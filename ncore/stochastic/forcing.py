@@ -20,7 +20,7 @@ from torch import nn
 from ncore.dynamics import CoreState
 from ncore.stochastic.wiener import ManifoldWiener
 
-FIELDS = ("zeta", "div", "temp", "q", "phib")
+FIELDS = ("zeta", "div", "temp", "q", "surface")  # "surface": Φ_b (isobaric) or ln pₛ (σ)
 
 
 class StochasticForcing(nn.Module):
@@ -29,15 +29,15 @@ class StochasticForcing(nn.Module):
         self.wiener = ManifoldWiener(core.hm_inv, core.hm_mu, core.ops.mass, length_scale_m)
         init = torch.log(torch.tensor(init_amplitude))
         self.log_amp = nn.ParameterDict(
-            {f: nn.Parameter(init.repeat(n_levels if f != "phib" else 1)) for f in FIELDS}
+            {f: nn.Parameter(init.repeat(n_levels if f != "surface" else 1)) for f in FIELDS}
         )
         self.generator: torch.Generator | None = None
 
     def increment(self, s: CoreState, dt: float, step_seconds: float, tscale: dict[str, torch.Tensor]) -> CoreState:
-        out = {}
+        out = []
         for f in FIELDS:
             x = getattr(s, f)
             dW = self.wiener.increment(tuple(x.shape[:-1]), dt, self.generator)
             amp = self.log_amp[f].exp() * tscale[f] * step_seconds**0.5
-            out[f] = dW * (amp[:, None] if f != "phib" else amp)
-        return CoreState(**out)
+            out.append(dW * (amp[:, None] if f != "surface" else amp))
+        return type(s)(*out)

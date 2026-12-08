@@ -1,0 +1,66 @@
+"""Terrain-following σ core: balance over orography, IMEX inverse, Killing-preserving viscosity, columns."""
+
+import numpy as np
+import pytest
+import torch
+
+from ncore.dynamics.primitive import R_DRY
+from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
+from ncore.dynamics.vertical import interp_fixed_source
+
+
+@pytest.fixture(scope="module")
+def mountain(mesh, ops):
+    lat = torch.tensor(mesh.lat, dtype=torch.float32)
+    lon = torch.tensor(mesh.lon, dtype=torch.float32)
+    oro = 9.81 * 3000 * torch.exp(-((lat - 0.6) ** 2 + (lon - 1.5) ** 2) / 0.05)
+    return SigmaPrimitiveEquations(ops, oro), oro
+
+
+def test_resting_atmosphere_over_mountain_stays_at_rest(mountain, ops):
+    """Isothermal rest state with pₛ in hydrostatic balance with a 3 km mountain: −∇Φ − RT∇ln pₛ = 0
+    discretely (D(a,b) = aΔb for constant a), and the diffusion acts on balanced departures."""
+    core, oro = mountain
+    L, V = len(core.sigma), ops.mass.shape[0]
+    T0 = 280.0
+    s0 = SigmaState(torch.zeros(1, L, V), torch.zeros(1, L, V), torch.full((1, L, V), T0), torch.zeros(1, L, V),
+                    (np.log(1e5) - oro / (R_DRY * T0))[None])
+    s1 = core.integrate(s0, 24 * 3600.0, 24)
+    assert s1.div.abs().max() < 1e-7 and s1.zeta.abs().max() < 1e-7  # vs synoptic δ ~ 1e-6, ζ ~ 1e-5
+    assert (s1.temp - T0).abs().max() < 0.1
+
+
+def test_sigma_implicit_inverse(mountain, ops):
+    core, _ = mountain
+    L, V = len(core.sigma), ops.mass.shape[0]
+    g = torch.Generator().manual_seed(0)
+    s = SigmaState(torch.zeros(2, L, V), torch.randn(2, L, V, generator=g) * 1e-6,
+                   core.t_ref[:, None] + torch.randn(2, L, V, generator=g), torch.zeros(2, L, V),
+                   np.log(1e5) + 0.01 * torch.randn(2, V, generator=g))
+    y = core.implicit_inverse(s, 600.0)
+    G = core.implicit_terms(y)
+    for f in ("div", "temp", "lnps"):
+        lhs, ref = getattr(y, f) - 600.0 * getattr(G, f), getattr(s, f)
+        assert ((lhs - ref).abs().max() / ref.abs().max()) < 1e-3
+
+
+def test_viscosity_does_not_spin_down_rigid_rotation(mountain, mesh, ops):
+    """(Δ + μ₁)² vanishes on the l = 1 (Killing) vorticity; plain Δ² would damp it."""
+    core, _ = mountain
+    zeta = torch.sin(torch.tensor(mesh.lat, dtype=torch.float32)).double()
+    lap = lambda x: ops.laplacian(x.float()).double()  # noqa: E731
+    kil = lap(zeta) + core.mu1 * zeta
+    m = ops.mass.double()
+    # damping rates (Rayleigh quotients) of the two viscosities on solid-body-rotation vorticity
+    rate_kil = ((lap(kil) + core.mu1 * kil) * zeta * m).sum() / (zeta * zeta * m).sum()
+    rate_plain = (lap(lap(zeta)) * zeta * m).sum() / (zeta * zeta * m).sum()
+    assert abs(rate_kil) < 1e-3 * abs(rate_plain)
+
+
+def test_column_interpolation_linear_in_log_p():
+    src = torch.log(torch.tensor([100.0, 500.0, 1000.0]))
+    x = (2.0 * src + 1.0)[None, :, None].expand(1, 3, 4).contiguous()
+    tgt = torch.log(torch.tensor([[50.0, 200.0, 700.0, 1100.0]])).T[None].expand(1, 4, 4).contiguous()
+    val, below, above = interp_fixed_source(x, src, tgt)
+    np.testing.assert_allclose(val[0, 1:3, 0], (2.0 * tgt[0, 1:3, 0] + 1.0), rtol=1e-6)
+    assert below[0, 0, 0] and above[0, 3, 0]

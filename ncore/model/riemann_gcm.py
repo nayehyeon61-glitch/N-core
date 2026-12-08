@@ -11,6 +11,15 @@ plus learned physics tendencies (NeuralGCM-style), one 6-hour step at a time.
 
 Only increments are remapped back, so the smoothing of the lat-lon → mesh → lat-lon round trip
 does not enter the prediction (it would otherwise dominate a 6-hour error).
+
+Two vertical coordinates:
+
+* ``vertical="isobaric"`` (v1): the ERA5 pressure levels themselves, flat lower boundary at 1000 hPa.
+  Input/output: u, v, t, z, q.
+* ``vertical="sigma"`` (v2): terrain-following σ = p/pₛ with orography Φₛ as the lower boundary and
+  prognostic surface pressure. ERA5 pressure-level columns are interpolated (in ln p) to σ levels on
+  encode and back on decode. Input/output: u, v, t, z, q **and sp** (surface pressure, Pa, [B, H, W]);
+  ``orography`` (surface geopotential, m²/s², [H, W]) is required at construction.
 """
 
 from __future__ import annotations
@@ -20,11 +29,15 @@ import torch
 from torch import nn
 
 from ncore.dynamics import CoreState, PressurePrimitiveEquations
-from ncore.dynamics.primitive import GRAVITY
+from ncore.dynamics.primitive import GRAVITY, R_DRY
+from ncore.dynamics.sigma import DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
+from ncore.dynamics.vertical import interp_fixed_source
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.manifold.remap import LatLonRemap
 
 VARS = ("u", "v", "t", "z", "q")
+LAPSE = 0.0065  # K/m, standard-atmosphere extrapolation below the lowest level
+_EXP = R_DRY * LAPSE / GRAVITY
 
 
 class RiemannianGCM(nn.Module):
@@ -40,14 +53,34 @@ class RiemannianGCM(nn.Module):
         hyperdiffusion_tau_h: float = 3.0,
         physics: nn.Module | None = None,
         stochastic: bool = False,
+        vertical: str = "isobaric",
+        orography=None,
+        sigma_levels=DEFAULT_SIGMA,
     ):
         super().__init__()
         self.mesh = SphereMesh.icosahedral(mesh_level)
         self.ops = ManifoldOperators(self.mesh)
-        self.core = PressurePrimitiveEquations(
-            self.ops, np.asarray(levels_hpa), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600, t_ref=t_ref
-        )
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
+        self.vertical = vertical
+        if vertical == "isobaric":
+            self.core = PressurePrimitiveEquations(
+                self.ops, np.asarray(levels_hpa), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600, t_ref=t_ref
+            )
+        elif vertical == "sigma":
+            if orography is None:
+                raise ValueError("vertical='sigma' needs the surface geopotential `orography` [H, W]")
+            oro = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(orography), dtype=torch.float32))
+            if t_ref is not None and len(t_ref) != len(sigma_levels):
+                t_ref = None
+            self.core = SigmaPrimitiveEquations(
+                self.ops, oro, sigma=np.asarray(sigma_levels), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600,
+                t_ref=t_ref,
+            )
+            self.register_buffer("ln_p_levels", torch.log(torch.as_tensor(np.asarray(levels_hpa) * 100.0,
+                                                                          dtype=torch.float32)), persistent=False)
+            self.register_buffer("ln_sigma", torch.log(self.core.sigma), persistent=False)
+        else:
+            raise ValueError(vertical)
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics
@@ -58,8 +91,67 @@ class RiemannianGCM(nn.Module):
 
             self.noise = StochasticForcing(self.core, len(self.levels))
 
+    @property
+    def variables(self) -> tuple[str, ...]:
+        return VARS + (("sp",) if self.vertical == "sigma" else ())
+
     # ------------------------------------------------------------------ encode / decode
-    def encode(self, x: dict[str, torch.Tensor]) -> CoreState:
+    def encode(self, x: dict[str, torch.Tensor]):
+        if self.vertical == "sigma":
+            return self._encode_sigma(x)
+        return self._encode_isobaric(x)
+
+    def diagnose(self, s) -> dict[str, torch.Tensor]:
+        if self.vertical == "sigma":
+            return self._diagnose_sigma(s)
+        return self._diagnose_isobaric(s)
+
+    def _encode_sigma(self, x: dict[str, torch.Tensor]) -> SigmaState:
+        """Pressure-level columns → σ levels at p = σ pₛ (linear in ln p; lapse-rate T below 1000 hPa)."""
+        lnps = torch.log(self.remap.scalar_to_mesh(x["sp"]))
+        tgt = (self.ln_sigma[:, None] + lnps.unsqueeze(-2))  # [B, Lσ, V] ln p of the σ levels
+        src = self.ln_p_levels
+
+        def col(f):  # f: [B, Lp, V]
+            val, _, _ = interp_fixed_source(f, src, tgt)
+            return val
+
+        t_p = self.remap.scalar_to_mesh(x["t"])
+        temp, _, below = interp_fixed_source(t_p, src, tgt)
+        temp = torch.where(below, t_p[..., -1:, :] * torch.exp(_EXP * (tgt - src[-1])), temp)  # p > 1000 hPa
+        q = col(self.remap.scalar_to_mesh(x["q"]))
+        u_p = self.remap.vector_to_mesh(x["u"], x["v"])  # [B, Lp, V, 3]
+        u_xyz = torch.stack([col(u_p[..., i]) for i in range(3)], -1)
+        r = self.ops.unit_xyz
+        u_xyz = u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r
+        zeta, div = self.ops.vort_div(u_xyz)
+        return SigmaState(zeta, div, temp, q, lnps)
+
+    def _diagnose_sigma(self, s: SigmaState) -> dict[str, torch.Tensor]:
+        """σ levels → ERA5 pressure levels (u, v, t, z, q) and sp, on the mesh."""
+        psi, chi = self.core.streamfunctions(s)
+        u_xyz = self.ops.velocity_xyz(psi, chi)
+        phi = self.core.geopotential(s.temp, s.q)
+        tv = self.core.virtual_temperature(s.temp, s.q)
+        src = self.ln_sigma
+        tgt = self.ln_p_levels[:, None] - s.lnps.unsqueeze(-2)  # ln σ of each pressure level, [B, Lp, V]
+
+        def col(f):
+            val, _, _ = interp_fixed_source(f, src, tgt)
+            return val
+
+        t, above, below = interp_fixed_source(s.temp, src, tgt)  # above: P < p_1 ; below: P > p_L
+        phi_p = col(phi)
+        TL, TvL, phiL = s.temp[..., -1:, :], tv[..., -1:, :], phi[..., -1:, :]
+        ratio = torch.exp(_EXP * (tgt - src[-1]))  # (P/p_L)^{RΓ/g}
+        t = torch.where(below, TL * ratio, t)
+        phi_p = torch.where(below, phiL + (GRAVITY * TvL / LAPSE) * (1 - ratio), phi_p)
+        phi_p = torch.where(above, phi[..., :1, :] + R_DRY * tv[..., :1, :] * (src[0] - tgt), phi_p)
+        q = col(s.q)
+        u = torch.stack([col(u_xyz[..., i]) for i in range(3)], -1)
+        return {"u_xyz": u, "t": t, "q": q, "z": phi_p, "sp": torch.exp(s.lnps)}
+
+    def _encode_isobaric(self, x: dict[str, torch.Tensor]) -> CoreState:
         """x: u, v, t, z (geopotential, m²/s²), q, each [B, L, H, W] in physical units."""
         u_xyz = self.remap.vector_to_mesh(x["u"], x["v"])
         r = self.ops.unit_xyz
@@ -70,7 +162,7 @@ class RiemannianGCM(nn.Module):
         phib = self.remap.scalar_to_mesh(x["z"][:, -1])
         return CoreState(zeta, div, temp, q, phib)
 
-    def diagnose(self, s: CoreState) -> dict[str, torch.Tensor]:
+    def _diagnose_isobaric(self, s: CoreState) -> dict[str, torch.Tensor]:
         psi, chi = self.core.streamfunctions(s)
         return {
             "u_xyz": self.ops.velocity_xyz(psi, chi),
@@ -82,8 +174,9 @@ class RiemannianGCM(nn.Module):
     def to_grid_increment(self, d0: dict, d1: dict) -> dict[str, torch.Tensor]:
         du, dv = self.remap.vector_to_grid(d1["u_xyz"] - d0["u_xyz"])
         out = {"u": du, "v": dv}
-        for k in ("t", "z", "q"):
-            out[k] = self.remap.scalar_to_grid(d1[k] - d0[k])
+        for k in ("t", "z", "q", "sp"):
+            if k in d0:
+                out[k] = self.remap.scalar_to_grid(d1[k] - d0[k])
         return out
 
     # ------------------------------------------------------------------ one step
@@ -95,10 +188,11 @@ class RiemannianGCM(nn.Module):
         noise = None
         if self.noise is not None and self.physics is not None:
             tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
+            tscale["surface"] = tscale.pop("phib")
             noise = lambda s, dt: self.noise.increment(s, dt, self.step_seconds, tscale)  # noqa: E731
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
-        y = {k: x[k] + inc[k] for k in VARS}
+        y = {k: x[k] + inc[k] for k in self.variables}
         y["q"] = y["q"].clamp_min(0)
         return y
 

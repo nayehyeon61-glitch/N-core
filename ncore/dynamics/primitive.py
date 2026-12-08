@@ -46,8 +46,31 @@ GRAVITY = 9.80665
 OMEGA = 7.292e-5
 
 
+class StateOps:
+    """Arithmetic shared by the prognostic state dataclasses (fields are tensors)."""
+
+    def map(self, fn, *others):
+        return type(self)(**{f.name: fn(getattr(self, f.name), *(getattr(o, f.name) for o in others)) for f in fields(self)})
+
+    @property
+    def surface(self) -> torch.Tensor:
+        """The 2-D prognostic field (Φ_b in the isobaric core, ln pₛ in the σ core)."""
+        return getattr(self, fields(self)[-1].name)
+
+    def with_fields(self, **kw):
+        d = {f.name: getattr(self, f.name) for f in fields(self)}
+        d.update(kw)
+        return type(self)(**d)
+
+    def __add__(self, o):
+        return self.map(lambda a, b: a + b, o)
+
+    def scale(self, c):
+        return self.map(lambda a: a * c)
+
+
 @dataclass
-class CoreState:
+class CoreState(StateOps):
     """Prognostic state on the mesh. Level fields [B, L, V]; ``phib`` [B, V]."""
 
     zeta: torch.Tensor
@@ -55,15 +78,6 @@ class CoreState:
     temp: torch.Tensor
     q: torch.Tensor
     phib: torch.Tensor
-
-    def map(self, fn, *others: CoreState) -> CoreState:
-        return CoreState(**{f.name: fn(getattr(self, f.name), *(getattr(o, f.name) for o in others)) for f in fields(self)})
-
-    def __add__(self, o: CoreState) -> CoreState:
-        return self.map(lambda a, b: a + b, o)
-
-    def scale(self, c) -> CoreState:
-        return self.map(lambda a: a * c)
 
 
 class PressurePrimitiveEquations(nn.Module):

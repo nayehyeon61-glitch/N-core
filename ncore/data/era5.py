@@ -12,9 +12,13 @@ VARS = ("u", "v", "t", "z", "q")
 
 
 class ERA5Pairs(torch.utils.data.Dataset):
-    def __init__(self, root: str, years: list[int], horizon: int = 1, stride: int = 1):
+    def __init__(self, root: str, years: list[int], horizon: int = 1, stride: int = 1, extra: tuple[str, ...] = ()):
+        """``extra``: additional variables to load, e.g. ``("sp",)`` for the σ core."""
         self.root, self.horizon = root, horizon
-        self.arrays = {y: {v: np.load(os.path.join(root, str(y), f"{v}.npy"), mmap_mode="r") for v in VARS} for y in years}
+        self.vars = VARS + tuple(extra)
+        self.arrays = {
+            y: {v: np.load(os.path.join(root, str(y), f"{v}.npy"), mmap_mode="r") for v in self.vars} for y in years
+        }
         # concatenate years into one timeline (contiguous calendar years → continuous 6-hourly series)
         self.years = years
         self.offsets, n = [], 0
@@ -35,7 +39,7 @@ class ERA5Pairs(torch.utils.data.Dataset):
         k = np.searchsorted(self.offsets, i, side="right") - 1
         y = self.years[k]
         j = i - self.offsets[k]
-        return {v: np.asarray(self.arrays[y][v][j]) for v in VARS}
+        return {v: np.asarray(self.arrays[y][v][j]) for v in self.vars}
 
     def time_of(self, i: int) -> float:
         k = np.searchsorted(self.offsets, i, side="right") - 1
@@ -45,6 +49,6 @@ class ERA5Pairs(torch.utils.data.Dataset):
     def __getitem__(self, n: int):
         i = int(self.index[n])
         states = [self._get(i + h) for h in range(self.horizon + 1)]
-        out = {v: torch.from_numpy(np.stack([s[v] for s in states])) for v in VARS}  # [H+1, L, lat, lon]
+        out = {v: torch.from_numpy(np.stack([s[v] for s in states])) for v in self.vars}  # [H+1, (L,) lat, lon]
         out["time"] = torch.tensor([self.time_of(i + h) for h in range(self.horizon + 1)], dtype=torch.float64)
         return out
