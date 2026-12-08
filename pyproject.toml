@@ -1,0 +1,18 @@
+[project]
+name = "ncore"
+version = "0.1.0"
+description = "N-core: flow-matching downscaling -> Riemannian dynamical core -> upscaling"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.1", "numpy"]
+
+[project.optional-dependencies]
+data = ["xarray", "zarr", "gcsfs", "dask"]
+plot = ["matplotlib"]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ncore*"]
