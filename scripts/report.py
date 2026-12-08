@@ -51,7 +51,6 @@ def main(run):
     (run / "results.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
-    plt.rcParams["font.family"] = ["NanumGothic", "DejaVu Sans"]
     fig, axs = plt.subplots(1, len(ch), figsize=(4 * len(ch), 3.4))
     for i, c in enumerate(ch):
         st = np.array(res[names[0]]["spectrum_truth"])[i]
