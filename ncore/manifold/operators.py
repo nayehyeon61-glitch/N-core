@@ -36,8 +36,13 @@ from ncore.manifold.mesh import SphereMesh
 class ManifoldOperators(nn.Module):
     """Differentiable operators on a :class:`SphereMesh`. Buffers follow ``.to(device)``."""
 
-    def __init__(self, mesh: SphereMesh, dtype: torch.dtype = torch.float32, poisson: bool = True):
+    def __init__(self, mesh: SphereMesh, dtype: torch.dtype = torch.float32, poisson: bool = True,
+                 solver: str = "dense"):
+        """``solver="dense"``: precomputed V×V pseudo-inverse (fast for V ≲ 3000, used by the tests and v1 results);
+        ``"sparse"``: sparse LU (``ncore.manifold.sparse``), for mesh level ≥ 5."""
         super().__init__()
+        assert solver in ("dense", "sparse")
+        self.solver = solver
         self.mesh = mesh
         f = mesh.faces
         cot = mesh.cot
@@ -48,8 +53,12 @@ class ManifoldOperators(nn.Module):
             S[:, a, b] = S[:, b, a] = -0.5 * cot[:, c]
         S[:, range(3), range(3)] = -S.sum(axis=2)
         V = mesh.n_vertices
-        K = np.zeros((V, V))
-        np.add.at(K, (f[:, :, None].repeat(3, 2), f[:, None, :].repeat(3, 1)), S)
+        import scipy.sparse as sps
+
+        rows, cols = f[:, :, None].repeat(3, 2), f[:, None, :].repeat(3, 1)
+        Ksp = sps.coo_matrix((S.ravel(), (rows.ravel(), cols.ravel())), shape=(V, V)).tocsr()
+        Ksp.sum_duplicates()
+        self.K_scipy = Ksp
         self.register_buffer("faces", torch.as_tensor(f, dtype=torch.long), persistent=False)
         self.register_buffer("S", torch.as_tensor(S, dtype=dtype), persistent=False)
         self.register_buffer("area", torch.as_tensor(mesh.area, dtype=dtype), persistent=False)
@@ -60,14 +69,24 @@ class ManifoldOperators(nn.Module):
         self.register_buffer("normal", torch.as_tensor(n, dtype=dtype), persistent=False)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            ks = torch.as_tensor(K).to_sparse_csr()
-        self.register_buffer("K_dense", torch.as_tensor(K, dtype=dtype), persistent=False)
+            ks = torch.sparse_csr_tensor(torch.as_tensor(Ksp.indptr, dtype=torch.long),
+                                         torch.as_tensor(Ksp.indices, dtype=torch.long),
+                                         torch.as_tensor(Ksp.data), size=(V, V))
         self._K_sparse = ks.to(dtype)
+        if solver == "dense":
+            K = Ksp.toarray()
+            self.register_buffer("K_dense", torch.as_tensor(K, dtype=dtype), persistent=False)
         east, north = mesh.tangent_frames()
         self.register_buffer("east", torch.as_tensor(east, dtype=dtype), persistent=False)
         self.register_buffer("north", torch.as_tensor(north, dtype=dtype), persistent=False)
         self.register_buffer("unit_xyz", torch.as_tensor(mesh.xyz / mesh.radius, dtype=dtype), persistent=False)
         # largest eigenvalue of -Δ (for stable time steps and hyperdiffusion scaling)
+        if solver == "sparse":
+            from ncore.manifold.sparse import PoissonSolver, largest_eigenvalue
+
+            self.lambda_max = largest_eigenvalue(Ksp, mesh.mass)
+            self._poisson = PoissonSolver(Ksp, mesh.mass) if poisson else None
+            return
         Mi = 1 / np.sqrt(mesh.mass)
         self.lambda_max = float(np.linalg.eigvalsh(Mi[:, None] * K * Mi[None, :])[-1])
         if poisson:
@@ -136,6 +155,8 @@ class ManifoldOperators(nn.Module):
         flat = x.reshape(-1, shp[-1])
         if self._K_sparse.device == x.device and self._K_sparse.dtype == x.dtype:
             y = torch.sparse.mm(self._K_sparse, flat.T).T
+        elif self.solver == "sparse":
+            y = torch.sparse.mm(self._K_sparse.to(device=x.device, dtype=x.dtype), flat.T).T
         else:
             y = flat @ self.K_dense
         return y.reshape(shp)
@@ -146,6 +167,8 @@ class ManifoldOperators(nn.Module):
 
     def inverse_laplacian(self, x: torch.Tensor) -> torch.Tensor:
         """ψ with Δψ = x − mean(x), mean(ψ) = 0."""
+        if self.solver == "sparse":
+            return self._poisson(x)
         return x @ self.poisson_T
 
     def div_flux(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

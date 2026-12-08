@@ -131,17 +131,22 @@ class PressurePrimitiveEquations(nn.Module):
         lam, E = np.linalg.eig(Gv)
         assert np.allclose(lam.imag, 0) and np.all(lam.real < 0), "vertical modes must be gravity waves"
         lam, E = lam.real, E.real
-        # horizontal eigenbasis of Laplace–Beltrami (only used as an exact solver for the implicit step)
         Mh = ops.mass.double().cpu().numpy()
-        Kd = ops.K_dense.double().cpu().numpy()
-        mu, U = np.linalg.eigh(Kd / np.sqrt(Mh)[:, None] / np.sqrt(Mh)[None, :])
-        mu = np.maximum(mu, 0)
         self.register_buffer("s_ref", torch.as_tensor(s_ref, dtype=dt), persistent=False)
         self.register_buffer("t_ref", torch.as_tensor(t_ref, dtype=dt), persistent=False)
         self.cb = float(cb)
         self.register_buffer("vm_E", torch.as_tensor(E, dtype=dt), persistent=False)
         self.register_buffer("vm_Einv", torch.as_tensor(np.linalg.inv(E), dtype=dt), persistent=False)
         self.register_buffer("vm_c2", torch.as_tensor(-lam, dtype=dt), persistent=False)  # squared phase speeds
+        if ops.solver == "sparse":  # Helmholtz by sparse LU per (γ, vertical mode)
+            from ncore.manifold.sparse import HelmholtzSolver
+
+            self._helmholtz = HelmholtzSolver(ops.K_scipy, Mh, -lam)
+            return
+        # horizontal eigenbasis of Laplace–Beltrami (only used as an exact solver for the implicit step)
+        Kd = ops.K_dense.double().cpu().numpy()
+        mu, U = np.linalg.eigh(Kd / np.sqrt(Mh)[:, None] / np.sqrt(Mh)[None, :])
+        mu = np.maximum(mu, 0)
         self.register_buffer("hm_fwd", torch.as_tensor(np.sqrt(Mh)[:, None] * U, dtype=dt), persistent=False)
         self.register_buffer("hm_inv", torch.as_tensor((U / np.sqrt(Mh)[:, None]).T, dtype=dt), persistent=False)
         self.register_buffer("hm_mu", torch.as_tensor(mu, dtype=dt), persistent=False)
@@ -205,9 +210,12 @@ class PressurePrimitiveEquations(nn.Module):
         if gamma == 0:
             return s
         rhs = s.div - gamma * self.ops.laplacian(self.geopotential(s.temp, s.phib))
-        r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd  # [.., L(modes), V(modes)]
-        r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
-        div = self._vmat(self.vm_E, r @ self.hm_inv)
+        if self.ops.solver == "sparse":
+            div = self._vmat(self.vm_E, self._helmholtz(self._vmat(self.vm_Einv, rhs), gamma))
+        else:
+            r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd  # [.., L(modes), V(modes)]
+            r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
+            div = self._vmat(self.vm_E, r @ self.hm_inv)
         om = self.omega(div)
         temp = s.temp + gamma * self.s_ref[:, None] * om
         phib = s.phib + gamma * self.cb * om[..., -1, :]

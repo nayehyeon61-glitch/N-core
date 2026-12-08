@@ -1,0 +1,15 @@
+# N-core (1) downscale → (2) Riemannian core at 2× resolution → (3) upscale, as one KAI network.
+# Copy this folder to KAI's configs/architecture/riemann_ds/.
+type: riemann_ds
+n_history: 0
+mesh_level: 5            # 10242 vertices, ~240 km: matches the 2.8125° grid inside a 5.625° dataset
+n_substeps: 12
+hyperdiffusion_tau_h: 3.0
+hidden: 192
+n_blocks: 3
+stochastic: false
+downscale: fm            # fm | reg | bilinear
+downscaler_dir: null     # e.g. /path/to/ncore_downscaling/era5_state_5p625_to_2p8125
+downscaler_config: fm_mu2nu
+n_members: 1
+ode_steps: 8

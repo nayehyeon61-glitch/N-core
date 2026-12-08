@@ -40,10 +40,13 @@ class RiemannianGCM(nn.Module):
         hyperdiffusion_tau_h: float = 3.0,
         physics: nn.Module | None = None,
         stochastic: bool = False,
+        solver: str = "auto",
     ):
         super().__init__()
         self.mesh = SphereMesh.icosahedral(mesh_level)
-        self.ops = ManifoldOperators(self.mesh)
+        if solver == "auto":  # dense V×V operators up to level 4, sparse LU above
+            solver = "dense" if mesh_level <= 4 else "sparse"
+        self.ops = ManifoldOperators(self.mesh, solver=solver)
         self.core = PressurePrimitiveEquations(
             self.ops, np.asarray(levels_hpa), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600, t_ref=t_ref
         )

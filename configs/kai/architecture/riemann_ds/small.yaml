@@ -1,0 +1,8 @@
+# CPU smoke size; bilinear downscaling so it runs on any channel set (e.g. KAI's synthetic data).
+base: _master.yaml
+mesh_level: 4
+n_substeps: 4
+hidden: 32
+n_blocks: 1
+downscale: bilinear
+n_members: 1

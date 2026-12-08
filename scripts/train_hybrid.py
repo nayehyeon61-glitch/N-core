@@ -74,6 +74,8 @@ def main() -> None:
     ap.add_argument("--horizon", type=int, default=1, help="rollout steps per sample (6 h each)")
     ap.add_argument("--init", default=None, help="checkpoint to start from")
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--mesh-level", type=int, default=4, help="5 for the 2.8125° grid (sparse solvers)")
+    ap.add_argument("--max-hours", type=float, default=None, help="stop (and save) after this wall time")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     torch.manual_seed(0)
@@ -82,13 +84,27 @@ def main() -> None:
     ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon)
     t_ref = np.load(os.path.join(a.data, str(a.train_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
     physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden)
-    model = RiemannianGCM(ds.levels, ds.lat, ds.lon, n_substeps=a.substeps, t_ref=t_ref, physics=physics)
+    if a.init:  # keep the reference profile the weights were trained with
+        t_ref = np.array(torch.load(a.init, map_location="cpu")["meta"]["t_ref"])
+    model = RiemannianGCM(ds.levels, ds.lat, ds.lon, mesh_level=a.mesh_level, n_substeps=a.substeps, t_ref=t_ref,
+                          physics=physics)
     statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
     physics.set_statics(model.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
     if a.init:
         ck = torch.load(a.init, map_location="cpu")
-        physics.load_state_dict(ck["physics"])
+        sd = {k: v for k, v in ck["physics"].items() if k != "statics"}  # statics are mesh-specific: set above
+        missing, unexpected = physics.load_state_dict(sd, strict=False)
+        assert not unexpected and set(missing) <= {"statics", "initialized"}, (missing, unexpected)
+        physics.initialized.fill_(True)
         diff_std = ck["grid_diff_std"]
+        if ck["meta"].get("mesh_level", 4) != a.mesh_level:
+            # new mesh: re-estimate the input normalisation (finer mesh ⇒ larger ζ, δ variance), keep the
+            # output tendency scales the weights were trained with
+            st, _ = compute_stats(ds, model, n=64)
+            for f in ("zeta", "div", "temp", "q", "phib"):
+                getattr(physics, f"{f}_std").copy_(st[f"{f}_std"])
+                if f in ("temp", "q", "phib"):
+                    getattr(physics, f"{f}_mean").copy_(st[f"{f}_mean"])
     else:
         st, diff_std = compute_stats(ds, model)
         physics.set_statistics(st)
@@ -100,7 +116,8 @@ def main() -> None:
         opt, lambda i: min(1.0, (i + 1) / 50) * 0.5 * (1 + math.cos(math.pi * min(i, a.iters) / a.iters))
     )
     loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=2, drop_last=True)
-    meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden}
+    meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden,
+            "mesh_level": a.mesh_level, "lat": ds.lat.tolist()}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")
     it, t0 = 0, time.time()
     while it < a.iters:
@@ -122,10 +139,12 @@ def main() -> None:
             log.flush()
             if it % 10 == 0:
                 print(rec, flush=True)
-            if it % 100 == 0 or it == a.iters:
+            out_of_time = a.max_hours is not None and time.time() - t0 > a.max_hours * 3600
+            if it % 100 == 0 or it == a.iters or out_of_time:
                 torch.save({"physics": physics.state_dict(), "grid_diff_std": diff_std, "meta": meta, "iter": it},
                            os.path.join(a.out, "checkpoint.pt"))
-            if it >= a.iters:
+            if it >= a.iters or out_of_time:
+                a.iters = it
                 break
 
 

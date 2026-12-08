@@ -1,16 +1,19 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ncore"
 version = "0.1.0"
-description = "N-core: a Riemannian-manifold (exterior calculus) dynamical core with learned physics, for ERA5."
+description = "N-core: flow-matching downscaling -> Riemannian-manifold (exterior calculus) dynamical core -> upscaling"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.4", "numpy>=1.26", "numcodecs>=0.12"]
 
 [project.optional-dependencies]
+data = ["xarray", "zarr", "gcsfs", "dask"]
+plot = ["matplotlib"]
 test = ["pytest>=8"]
+dev = ["pytest>=8"]
 kai = ["kai-alpha"]
 
 [project.entry-points."kai.plugins"]
