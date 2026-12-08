@@ -44,6 +44,8 @@ class RiemannArchConfig(ArchitectureConfig):
     hidden: int = Field(192, gt=0)
     n_blocks: int = Field(3, ge=0)
     stochastic: bool = False
+    initialization: Literal["none", "nnmi"] = Field(
+        "none", description="'nnmi': slow-manifold (Machenhauer) initialisation of each step's encoded state")
 
 
 @REGISTRY.register("architecture", "riemann")
@@ -68,7 +70,8 @@ class RiemannCoreArchitecture(Architecture):
         self.physics = ManifoldPhysics(L, hidden=cfg.hidden, n_blocks=cfg.n_blocks, n_static=0, n_aux=n_aux)
         self.model = RiemannianGCM(levels, lat_s, lon, mesh_level=cfg.mesh_level, step_hours=step_hours,
                                    n_substeps=cfg.n_substeps, hyperdiffusion_tau_h=cfg.hyperdiffusion_tau_h,
-                                   physics=self.physics, stochastic=cfg.stochastic)
+                                   physics=self.physics, stochastic=cfg.stochastic,
+                                   initialization=cfg.initialization)
         self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
         self.register_buffer("std", torch.as_tensor(std, dtype=torch.float32))
         self.register_buffer("delta_std", torch.as_tensor(delta_std, dtype=torch.float32))

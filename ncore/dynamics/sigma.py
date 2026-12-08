@@ -222,9 +222,13 @@ class SigmaPrimitiveEquations(nn.Module):
         return tend
 
     # ------------------------------------------------------------- IMEX
+    def linear_geopotential(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
+        """g in the linear gravity-wave operator: δ̇_lin = −Δg,  g = R H T + R T_ref ln pₛ."""
+        return R_DRY * self._vmat(self.Hm, temp) + R_DRY * self.t_ref[:, None] * lnps.unsqueeze(-2)
+
     def implicit_terms(self, s: SigmaState) -> SigmaState:
         z = torch.zeros_like(s.zeta)
-        ddiv = -self.ops.laplacian(R_DRY * self._vmat(self.Hm, s.temp) + R_DRY * self.t_ref[:, None] * s.lnps.unsqueeze(-2))
+        ddiv = -self.ops.laplacian(self.linear_geopotential(s.temp, s.lnps))
         dT = self._vmat(self.A_lin, s.div)
         dl = (s.div * self.b_lin[:, None]).sum(-2)
         return SigmaState(z, ddiv, dT, torch.zeros_like(s.q), dl)
@@ -235,7 +239,7 @@ class SigmaPrimitiveEquations(nn.Module):
     def implicit_inverse(self, s: SigmaState, gamma: float) -> SigmaState:
         if gamma == 0:
             return s
-        geo = R_DRY * self._vmat(self.Hm, s.temp) + R_DRY * self.t_ref[:, None] * s.lnps.unsqueeze(-2)
+        geo = self.linear_geopotential(s.temp, s.lnps)
         rhs = s.div - gamma * self.ops.laplacian(geo)
         r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd
         r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])

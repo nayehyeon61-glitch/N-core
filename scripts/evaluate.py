@@ -35,6 +35,9 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--out", default="eval.json")
+    ap.add_argument("--core", nargs="*", default=[], choices=["isobaric", "sigma"],
+                    help="extra pure cores to score (besides those matching the checkpoints)")
+    ap.add_argument("--core-init", nargs="*", default=["none"], choices=["none", "nnmi"])
     a = ap.parse_args()
     torch.set_num_threads(4)
     ds = ERA5Pairs(a.data, [a.year], horizon=a.steps, extra=("sp",))
@@ -45,19 +48,25 @@ def main() -> None:
     t_ref_default = np.load(os.path.join(a.data, "2015", "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
     statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
 
-    def build(vertical, physics=None, meta=None):
+    def build(vertical, physics=None, meta=None, initialization="none"):
         meta = meta or {}
         return RiemannianGCM(
             ds.levels, ds.lat, ds.lon, n_substeps=meta.get("substeps", 6),
             t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else t_ref_default, physics=physics,
             vertical=vertical, orography=ds.orog if vertical == "sigma" else None,
+            initialization=meta.get("initialization", initialization),
         ).eval()
+
+    def tag(vert, init):
+        return vert + ("+nnmi" if init == "nnmi" else "")
 
     models = {}
     cks = [(c, torch.load(c, map_location="cpu")) for c in a.checkpoint]
-    verticals = sorted({ck["meta"].get("vertical", "isobaric") for _, ck in cks}) or ["isobaric"]
-    for vert in verticals:
-        models[f"core_{vert}"] = build(vert)
+    cores = sorted({(ck["meta"].get("vertical", "isobaric"), ck["meta"].get("initialization", "none"))
+                    for _, ck in cks}) or [("isobaric", "none")]
+    cores = sorted(set(cores) | {(v, i) for v in a.core for i in a.core_init})
+    for vert, init in cores:
+        models[f"core_{tag(vert, init)}"] = build(vert, initialization=init)
     for path, ck in cks:
         meta = ck["meta"]
         vert = meta.get("vertical", "isobaric")
@@ -66,7 +75,7 @@ def main() -> None:
         phys.set_statics(hyb.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
         missing, unexpected = phys.load_state_dict(ck["physics"], strict=False)
         assert not unexpected and set(missing) <= {"initialized"}, (missing, unexpected)
-        models[f"hybrid_{vert}"] = hyb
+        models[f"hybrid_{tag(vert, meta.get('initialization', 'none'))}"] = hyb
 
     names = ["persistence", *models]
     sq = {n: {f"{v}{p}": np.zeros(a.steps) for v, p in HEADLINE} for n in names}

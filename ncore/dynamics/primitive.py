@@ -57,6 +57,10 @@ class StateOps:
         """The 2-D prognostic field (Φ_b in the isobaric core, ln pₛ in the σ core)."""
         return getattr(self, fields(self)[-1].name)
 
+    @property
+    def surface_name(self) -> str:
+        return fields(self)[-1].name
+
     def with_fields(self, **kw):
         d = {f.name: getattr(self, f.name) for f in fields(self)}
         d.update(kw)
@@ -170,6 +174,10 @@ class PressurePrimitiveEquations(nn.Module):
 
     def geopotential(self, temp: torch.Tensor, phib: torch.Tensor) -> torch.Tensor:
         return phib.unsqueeze(-2) + R_DRY * self._vmat(self.Hm, temp)
+
+    def linear_geopotential(self, temp: torch.Tensor, phib: torch.Tensor) -> torch.Tensor:
+        """g in the linear gravity-wave operator: δ̇_lin = −Δg."""
+        return self.geopotential(temp, phib)
 
     def streamfunctions(self, s: CoreState) -> tuple[torch.Tensor, torch.Tensor]:
         return self.ops.inverse_laplacian(s.zeta), self.ops.inverse_laplacian(s.div)

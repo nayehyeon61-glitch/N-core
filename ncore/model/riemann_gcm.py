@@ -12,6 +12,10 @@ plus learned physics tendencies (NeuralGCM-style), one 6-hour step at a time.
 Only increments are remapped back, so the smoothing of the lat-lon → mesh → lat-lon round trip
 does not enter the prediction (it would otherwise dominate a 6-hour error).
 
+``initialization="nnmi"`` projects S_t onto the slow manifold (Machenhauer iteration, see
+``ncore.dynamics.initialization``) before integrating; the increment is then taken from the balanced
+state, decode(S_{t+6h}) − decode(S_t^bal), so the removed gravity-wave noise is not added to x_t.
+
 Two vertical coordinates:
 
 * ``vertical="isobaric"`` (v1): the ERA5 pressure levels themselves, flat lower boundary at 1000 hPa.
@@ -29,6 +33,7 @@ import torch
 from torch import nn
 
 from ncore.dynamics import CoreState, PressurePrimitiveEquations
+from ncore.dynamics.initialization import machenhauer
 from ncore.dynamics.primitive import GRAVITY, R_DRY
 from ncore.dynamics.sigma import DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
 from ncore.dynamics.vertical import interp_fixed_source
@@ -56,8 +61,17 @@ class RiemannianGCM(nn.Module):
         vertical: str = "isobaric",
         orography=None,
         sigma_levels=DEFAULT_SIGMA,
+        initialization: str | None = None,
+        init_iters: int = 3,
+        init_cutoff_h: float = 12.0,
+        noise_fields: tuple[str, ...] | None = None,
     ):
         super().__init__()
+        if initialization not in (None, "none", "nnmi"):
+            raise ValueError(f"initialization must be None or 'nnmi', got {initialization!r}")
+        self.initialization = None if initialization == "none" else initialization
+        self.init_iters = init_iters
+        self.init_cutoff_h = init_cutoff_h
         self.mesh = SphereMesh.icosahedral(mesh_level)
         self.ops = ManifoldOperators(self.mesh)
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
@@ -89,7 +103,8 @@ class RiemannianGCM(nn.Module):
         if stochastic:
             from ncore.stochastic import StochasticForcing
 
-            self.noise = StochasticForcing(self.core, len(self.levels))
+            kw = {} if noise_fields is None else {"fields": tuple(noise_fields)}
+            self.noise = StochasticForcing(self.core, len(self.levels), **kw)
 
     @property
     def variables(self) -> tuple[str, ...]:
@@ -180,8 +195,14 @@ class RiemannianGCM(nn.Module):
         return out
 
     # ------------------------------------------------------------------ one step
+    def balance(self, s):
+        """Slow-manifold initialisation of a core state (identity unless ``initialization='nnmi'``)."""
+        if self.initialization != "nnmi":
+            return s
+        return machenhauer(self.core, s, n_iter=self.init_iters, period_cutoff_h=self.init_cutoff_h)
+
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
-        s0 = self.encode(x)
+        s0 = self.balance(self.encode(x))
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
