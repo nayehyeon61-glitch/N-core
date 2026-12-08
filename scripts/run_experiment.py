@@ -18,6 +18,7 @@ import torch
 from ncore.data.era5_wb2 import ERA5Downscaling
 from ncore.downscaling import FlowDownscaler
 from ncore.downscaling import metrics as M
+from ncore.downscaling.pipeline import save_stats
 
 CONFIGS = {
     # name: (source, stagger)
@@ -121,6 +122,11 @@ def main():
     C, ns, hr_shape = tr.hr.shape[1], tr.statics.shape[0], tr.hr.shape[-2:]
     idx = torch.arange(0, len(te), a.eval_every)
     log(f"train {len(tr)}  test {len(te)} (eval on {len(idx)})  channels {tr.channels}")
+
+    # everything the physical-units Downscaler needs to rebuild the run
+    d = np.load(f"{a.data}/era5_train.npz")
+    save_stats(out / "stats.npz", tr.stats, d["statics"], tr.channels, tr.lat_hr)
+    (out / "config.json").write_text(json.dumps({"base": a.base}))
 
     base = FlowDownscaler(C, ns, hr_shape, base=a.base)
     ck = out / "regression.pt"

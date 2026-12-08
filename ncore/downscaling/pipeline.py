@@ -7,6 +7,7 @@ Normalisation: per-channel z-score with the HR training statistics (stats.npz),
 applied to both LR and HR; statics (orography, land-sea mask) z-scored separately.
 """
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -26,8 +27,10 @@ def save_stats(path, stats, statics, channels, lat_hr):
 
 
 class Downscaler:
-    def __init__(self, run_dir, config="fm_mu2nu_spectral", base=24, device="cpu"):
+    def __init__(self, run_dir, config="fm_mu2nu_spectral", base=None, device="cpu"):
         run = Path(run_dir)
+        if base is None:  # architecture recorded by run_experiment.py
+            base = json.loads((run / "config.json").read_text())["base"]
         s = np.load(run / "stats.npz")
         self.channels = list(s["channels"])
         self.mean = torch.from_numpy(s["mean"]).to(device)[None]

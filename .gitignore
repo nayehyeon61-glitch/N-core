@@ -1,4 +1,4 @@
-runs/
-data/
+/runs/
+/data/
 __pycache__/
 *.egg-info/
