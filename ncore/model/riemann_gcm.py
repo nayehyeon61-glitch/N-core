@@ -63,7 +63,8 @@ class RiemannianGCM(nn.Module):
         sigma_levels=DEFAULT_SIGMA,
         initialization: str | None = None,
         init_iters: int = 3,
-        init_cutoff_h: float = 12.0,
+        init_cutoff_h: float | None = None,
+        init_method: str = "auto",
         noise_fields: tuple[str, ...] | None = None,
     ):
         super().__init__()
@@ -72,6 +73,7 @@ class RiemannianGCM(nn.Module):
         self.initialization = None if initialization == "none" else initialization
         self.init_iters = init_iters
         self.init_cutoff_h = init_cutoff_h
+        self.init_method = init_method
         self.mesh = SphereMesh.icosahedral(mesh_level)
         self.ops = ManifoldOperators(self.mesh)
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
@@ -199,7 +201,8 @@ class RiemannianGCM(nn.Module):
         """Slow-manifold initialisation of a core state (identity unless ``initialization='nnmi'``)."""
         if self.initialization != "nnmi":
             return s
-        return machenhauer(self.core, s, n_iter=self.init_iters, period_cutoff_h=self.init_cutoff_h)
+        return machenhauer(self.core, s, n_iter=self.init_iters, period_cutoff_h=self.init_cutoff_h,
+                           method=self.init_method)
 
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
         s0 = self.balance(self.encode(x))

@@ -82,9 +82,40 @@ def imbalance(core, s, period_cutoff_h: float = 12.0) -> torch.Tensor:
     return e.sum((-2, -1)).sqrt()
 
 
-def machenhauer(core, s, n_iter: int = 3, period_cutoff_h: float = 12.0, relax: float = 1.0):
+def helmholtz_vmodes(core, r: torch.Tensor, gamma: float) -> torch.Tensor:
+    """(I − γ² c_m² Δ)⁻¹ r for r in vertical-mode space [..., L, V] (grid in the horizontal): the Helmholtz
+    operator of the IMEX implicit step.  A core may provide its own ``helmholtz_vmodes`` (e.g. a sparse LU
+    on fine meshes); otherwise the dense Laplace–Beltrami eigenmodes are used."""
+    if hasattr(core, "helmholtz_vmodes"):
+        return core.helmholtz_vmodes(r, gamma)
+    rh = r @ core.hm_fwd
+    rh = rh / (1 + gamma**2 * core.vm_c2[:, None] * core.hm_mu[None, :])
+    return rh @ core.hm_inv
+
+
+DEFAULT_CUTOFF_H = {"modes": 12.0, "helmholtz": 6.0}  # best z500/wind skill on ERA5 2018 (docs/design.md §9.2)
+
+
+def machenhauer(core, s, n_iter: int = 3, period_cutoff_h: float | None = None, relax: float = 1.0,
+                method: str = "auto"):
     """Return the state projected (iteratively) onto ẏ_fast = 0.  Differentiable; ``relax`` < 1 damps
-    the update if the iteration is used far from balance."""
+    the update if the iteration is used far from balance.
+
+    ``method="modes"``: sharp cutoff on the Laplace–Beltrami eigenmodes (needs the dense ``hm_*`` buffers).
+    ``method="helmholtz"``: smooth cutoff w(ω) = ω²/(ω² + ω_c²), which needs only the Helmholtz solve
+    H_m = I − γ² c_m² Δ with γ = 1/ω_c — the IMEX implicit operator — because
+        w/c² ↔ (I − H_m⁻¹)/c_m²,     w/(μ c²) ↔ γ² H_m⁻¹,
+    so no eigenmodes and no inverse Laplacian are required (sparse solvers on fine meshes).
+    ``"auto"``: "modes" when the dense eigenmodes exist, else "helmholtz".
+    ``period_cutoff_h=None``: 12 h for "modes", 6 h for "helmholtz" (its weight is still 0.5 at the cutoff)."""
+    if method == "auto":
+        method = "modes" if hasattr(core, "hm_fwd") else "helmholtz"
+    if period_cutoff_h is None:
+        period_cutoff_h = DEFAULT_CUTOFF_H[method]
+    if method == "helmholtz":
+        return _machenhauer_helmholtz(core, s, n_iter, period_cutoff_h, relax)
+    if method != "modes":
+        raise ValueError(method)
     mask = fast_mode_mask(core, period_cutoff_h)
     one = torch.ones((), dtype=core.vm_c2.dtype)
     # 1/c² and 1/(μ c²) on the fast modes, 0 elsewhere (no 0·∞ on the null modes)
@@ -96,6 +127,28 @@ def machenhauer(core, s, n_iter: int = 3, period_cutoff_h: float = 12.0, relax: 
         dd, gd = gravity_mode_tendencies(core, s)
         d_delta = from_modes(gd * inv_c2)
         w = from_modes(dd * inv_muc2)
+        lin = core.implicit_terms(zero.with_fields(div=w))
+        surf = {s.surface_name: s.surface + lin.surface}
+        s = s.with_fields(div=s.div + d_delta, temp=s.temp + lin.temp, **surf)
+    return s
+
+
+def _machenhauer_helmholtz(core, s, n_iter: int, period_cutoff_h: float, relax: float):
+    gamma = period_cutoff_h * 3600.0 / (2 * math.pi)  # 1/ω_c
+    c2 = core.vm_c2
+    vmask = c2 > 1e-8 * c2.max()
+    inv_c2 = torch.where(vmask, relax / torch.where(vmask, c2, torch.ones_like(c2)), 0.0)[:, None]
+    g2 = torch.where(vmask, torch.full_like(c2, relax * gamma**2), 0.0)[:, None]
+    to_v = lambda x: core._vmat(core.vm_Einv, x)  # noqa: E731
+    from_v = lambda x: core._vmat(core.vm_E, x)  # noqa: E731
+    zero = s.map(torch.zeros_like)
+    for _ in range(n_iter):
+        with _adiabatic(core):
+            F = core.tendency(s)
+        dd = to_v(F.div)
+        gd = to_v(core.linear_geopotential(F.temp, F.surface))
+        d_delta = from_v((gd - helmholtz_vmodes(core, gd, gamma)) * inv_c2)
+        w = from_v(helmholtz_vmodes(core, dd, gamma) * g2)
         lin = core.implicit_terms(zero.with_fields(div=w))
         surf = {s.surface_name: s.surface + lin.surface}
         s = s.with_fields(div=s.div + d_delta, temp=s.temp + lin.temp, **surf)

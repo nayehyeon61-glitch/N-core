@@ -99,3 +99,31 @@ def test_initialisation_removes_surface_pressure_noise(sigma_core, mesh, ops):
     # here 36 → 25 Pa/h: what remains is the slow (period > 12 h) internal-mode adjustment of the bubble.
     # On ERA5 2018 states the same initialisation takes N₁ from 1.1 to 0.35 hPa/h (docs/design.md §10).
     assert n1(machenhauer(core, s0)) < 0.8 * n1(s0)
+
+
+def test_helmholtz_identities(sigma_core, ops):
+    """(I − H⁻¹)/c² = γ²(−Δ)H⁻¹ with H = I − γ²c²Δ: the soft cutoff needs no eigenmodes or Δ⁻¹."""
+    from ncore.dynamics.initialization import helmholtz_vmodes
+
+    core, _ = sigma_core
+    L, V = core.vm_E.shape[0], ops.mass.shape[0]
+    gamma = 6 * 3600 / (2 * np.pi)
+    r = torch.randn(1, L, V, generator=torch.Generator().manual_seed(1), dtype=torch.float64).float()
+    r = r - (r * ops.mass).sum(-1, keepdim=True) / ops.mass.sum()
+    h = helmholtz_vmodes(core, r, gamma)
+    # H h = r
+    back = h - gamma**2 * core.vm_c2[:, None] * ops.laplacian(h)
+    assert (back - r).abs().max() < 1e-3 * r.abs().max()
+    m = 2  # an internal mode with c² > 0
+    lhs = (r[:, m] - h[:, m]) / core.vm_c2[m]
+    rhs = -(gamma**2) * ops.laplacian(h[:, m])
+    assert (lhs - rhs).abs().max() < 1e-3 * rhs.abs().max()
+
+
+def test_helmholtz_variant_balances_without_eigenmodes(sigma_core, mesh, ops):
+    """The solver-agnostic variant (only Helmholtz solves, as with a sparse LU) also removes the fast part."""
+    core, oro = sigma_core
+    s0 = _warm_bubble(core, oro, mesh, ops.mass.shape[0])
+    sh = machenhauer(core, s0, method="helmholtz")
+    assert imbalance(core, sh, 6.0).item() < 0.25 * imbalance(core, s0, 6.0).item()
+    assert torch.equal(sh.zeta, s0.zeta) and torch.equal(sh.q, s0.q)
