@@ -59,3 +59,27 @@ def test_div_flux_is_conservative_and_symmetric(ops64):
     # ∫ c ∇·(a∇b) = ∫ b ∇·(a∇c)  (self-adjoint, negative)
     lhs, rhs = ops64.integrate(c * D), ops64.integrate(b * ops64.div_flux(a, c))
     assert abs(lhs - rhs) < 1e-10 * abs(lhs)
+
+
+def test_remap_handles_pole_inclusive_grid(mesh):
+    """A grid with ±90° rows (e.g. 0.25° ERA5) must not give NaN weights at the mesh's pole vertices."""
+    from ncore.manifold.remap import LatLonRemap
+
+    lat = np.linspace(-90, 90, 19)
+    lon = np.arange(36) * 10.0
+    assert np.isclose(np.abs(mesh.lat).max(), np.pi / 2)  # the mesh has exact pole vertices
+    r = LatLonRemap(mesh, lat, lon)
+    f = torch.sin(torch.deg2rad(torch.tensor(lat, dtype=torch.float32)))[:, None].expand(19, 36)
+    out = r.scalar_to_mesh(f)
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out, torch.sin(torch.tensor(mesh.lat, dtype=torch.float32)), atol=0.02)
+
+
+def test_remap_cell_centred_roundtrip_is_finite(mesh):
+    from ncore.manifold.remap import LatLonRemap
+
+    lat = -90 + 2.8125 / 2 + np.arange(64) * 2.8125
+    lon = np.arange(128) * 2.8125
+    r = LatLonRemap(mesh, lat, lon)
+    x = torch.randn(2, 64, 128)
+    assert torch.isfinite(r.scalar_to_grid(r.scalar_to_mesh(x))).all()

@@ -23,7 +23,9 @@ def _bilinear_weights(lat_grid, lon_grid, lat_pts, lon_pts):
     rows, cols, vals = [], [], []
     for p, (la, lo) in enumerate(zip(lat_pts, lon_pts)):
         i = np.clip(np.searchsorted(lat_ext, la) - 1, 0, H)
-        t = (la - lat_ext[i]) / (lat_ext[i + 1] - lat_ext[i])
+        width = lat_ext[i + 1] - lat_ext[i]
+        # a grid that already has a pole row makes the pseudo-pole interval zero-width: use the real row
+        t = (la - lat_ext[i]) / width if width > 0 else (1.0 if i == 0 else 0.0)
         x = ((lo - lon_grid[0]) % (2 * np.pi)) / dlon
         j0 = int(np.floor(x)) % W
         s = x - np.floor(x)
@@ -48,6 +50,8 @@ class LatLonRemap(nn.Module):
         super().__init__()
         lat, lon = np.deg2rad(lat_deg), np.deg2rad(lon_deg)
         H, W = len(lat), len(lon)
+        if not np.all(np.diff(lat) > 0):
+            raise ValueError("latitudes must be increasing (south → north); flip the grid before remapping")
         V = mesh.n_vertices
         # latlon (+2 poles) → mesh
         r, c, v = _bilinear_weights(lat, lon, mesh.lat, mesh.lon)

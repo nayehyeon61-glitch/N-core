@@ -79,6 +79,7 @@ class PressurePrimitiveEquations(nn.Module):
         self.ops = ops
         p = np.asarray(levels_hpa, dtype=np.float64) * 100.0
         assert np.all(np.diff(p) > 0), "levels must be ordered top → bottom (increasing pressure)"
+        assert len(p) >= 2, "at least two pressure levels are needed"
         L = len(p)
         ph = np.concatenate([[0.0], 0.5 * (p[1:] + p[:-1]), [p[-1]]])
         dp = np.diff(ph)

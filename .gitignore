@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
-data/
-runs/
+*.egg-info/
+/data/
+/runs/
 *.pt
 !docs/**/*.pt

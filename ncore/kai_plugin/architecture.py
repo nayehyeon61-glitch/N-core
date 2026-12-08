@@ -55,8 +55,9 @@ class RiemannCoreArchitecture(Architecture):
         super().__init__()
         levels = sorted({int(n[1:]) for n in names if n[:1] in CORE_VARS and n[1:].isdigit()})
         levels = [lv for lv in levels if all(f"{v}{lv}" in names for v in CORE_VARS)]
-        if not levels:
-            raise ValueError("the riemann core needs u, v, t, z on at least one common pressure level")
+        if len(levels) < 2:
+            raise ValueError("the riemann core needs u, v, t, z on at least two common pressure levels "
+                             "(vertical derivatives, ω and hydrostatics)")
         self.has_q = all(f"q{lv}" in names for lv in levels)
         idx = {n: i for i, n in enumerate(names)}
         vars_ = (*CORE_VARS, "q") if self.has_q else CORE_VARS

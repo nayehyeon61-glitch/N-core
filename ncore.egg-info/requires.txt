@@ -1,9 +1,0 @@
-torch>=2.4
-numpy>=1.26
-numcodecs>=0.12
-
-[kai]
-kai-alpha
-
-[test]
-pytest>=8
