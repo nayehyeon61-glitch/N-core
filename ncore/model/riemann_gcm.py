@@ -101,6 +101,7 @@ class RiemannianGCM(nn.Module):
         else:
             raise ValueError(vertical)
         self.step_seconds = step_hours * 3600.0
+        self.grad_checkpoint = False  # set True to trade compute for memory when training on fine meshes
         self.n_substeps = n_substeps
         self.physics = physics
         self.levels = np.asarray(levels_hpa)
@@ -217,7 +218,17 @@ class RiemannianGCM(nn.Module):
             tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
             tscale["surface"] = tscale.pop("phib")
             noise = lambda s, dt: self.noise.increment(s, dt, self.step_seconds, tscale)  # noqa: E731
-        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise)
+        if self.grad_checkpoint and torch.is_grad_enabled():
+            # recompute each IMEX sub-step in the backward pass instead of storing it (mesh ≥ 5 training)
+            from torch.utils.checkpoint import checkpoint
+
+            dt = self.step_seconds / self.n_substeps
+            s1 = s0
+            for _ in range(self.n_substeps):
+                s1 = checkpoint(lambda st: self.core.integrate(st, dt, 1, forcing=tend, noise=noise), s1,
+                                use_reentrant=False)
+        else:
+            s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
         y = {k: x[k] + inc[k] for k in self.variables}
         y["q"] = y["q"].clamp_min(0)

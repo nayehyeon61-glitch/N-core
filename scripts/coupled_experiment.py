@@ -110,8 +110,13 @@ def main():
     ap.add_argument("--posthoc-every", type=int, default=4, help="leads (6 h steps) between post-hoc D samples")
     ap.add_argument("--hr-substeps", type=int, default=12)
     ap.add_argument("--mesh-hr", type=int, default=5)
+    ap.add_argument("--hr-hyperdiff-tau", type=float, default=0.5,
+                    help="grid-scale damping time (h) of the 2.8125° core; 3 h (the 5.625° value) blows up after ~3.5 days")
     ap.add_argument("--models", nargs="+", default=["core", "hybrid"])
     ap.add_argument("--hr-inits", nargs="+", default=["D", "bilin", "oracle"])
+    ap.add_argument("--report-only", action="store_true", help="write results.json from partial.pkl and stop")
+    ap.add_argument("--skip-lr", action="store_true", help="only the 2.8125° runs (e.g. a second HR physics)")
+    ap.add_argument("--tag", default="", help="suffix for experiment names, e.g. '-ft'")
     ap.add_argument("--out", default="runs/coupled")
     ap.add_argument("--threads", type=int, default=4)
     a = ap.parse_args()
@@ -140,7 +145,8 @@ def main():
     phys_lr = load_physics(ck, L, lr_model, dl.orog, dl.lsm)
     P(f"LR core (mesh 4) built {time.time() - t0:.0f}s")
     t0 = time.time()
-    hr_model = RiemannianGCM(levels, dh.lat, dh.lon, mesh_level=a.mesh_hr, n_substeps=a.hr_substeps, t_ref=t_ref)
+    hr_model = RiemannianGCM(levels, dh.lat, dh.lon, mesh_level=a.mesh_hr, n_substeps=a.hr_substeps, t_ref=t_ref,
+                             hyperdiffusion_tau_h=a.hr_hyperdiff_tau)
     if a.checkpoint_hr:
         phys_hr = load_physics(torch.load(a.checkpoint_hr, map_location="cpu"), L, hr_model, dh.orog, dh.lsm)
     else:
@@ -186,7 +192,20 @@ def main():
     ics = np.linspace(0, len(dl) - 1, a.n_ics).astype(int)
     T0 = time.time()
     done = 0
-    for chunk in np.array_split(ics, max(1, len(ics) // a.ic_batch)):
+    import pickle
+
+    part = os.path.join(a.out, "partial.pkl")
+    all_scores = [se_lr, se_hr, crps_lr, crps_hr, se_fine, hk, hk_truth, spread_hr]
+    finished = []
+    if os.path.exists(part):  # resume: scores are sums over ICs, so finished chunks can be reloaded
+        saved = pickle.load(open(part, "rb"))
+        for sc, d in zip(all_scores, saved["scores"]):
+            sc.d = d
+        finished, done = saved["finished"], saved["done"]
+        P(f"resumed: {done} ICs already scored")
+    for ci_, chunk in enumerate(np.array_split(ics, max(1, len(ics) // a.ic_batch))):
+        if ci_ in finished or a.report_only:
+            continue
         bl = [dl[int(i)] for i in chunk]
         bh = [dh[int(i)] for i in chunk]
         assert all(torch.equal(x["time"], y["time"]) for x, y in zip(bl, bh))
@@ -201,10 +220,10 @@ def main():
         n = a.n_ens
 
         # persistence
-        for k in range(1, a.steps + 1):
+        for k in range(1, a.steps + 1) if not a.skip_lr else ():
             score("persistence", k, truth_l[0][:, None], truth_h[0][:, None], truth_l[k], truth_h[k])
         # LR core (+ post-hoc downscaling)
-        for m in a.models:
+        for m in a.models if not a.skip_lr else ():
             lr_model.physics = phys["lr"][m]
             x = x0_l
             with torch.no_grad():
@@ -224,20 +243,34 @@ def main():
             inits["bilin"] = fc["bilin"].downscale(x0_l, n=1)
         if "oracle" in a.hr_inits:
             inits["oracle"] = x0_h
-        for name, xi in inits.items():
-            nn_ = xi["u"].shape[0] // B
-            tt = times.repeat_interleave(nn_, 0)
-            u0 = pack_state(fc["D"].upscale(xi)).view(B, nn_, C, *truth_l[0].shape[-2:])
-            for m in a.models:
-                hr_model.physics = phys["hr"][m]
-                for k, xh, xl in fc["D"].rollout(xi, tt, a.steps):  # rollout = core + U, same for every init
-                    eh = pack_state(xh).view(B, nn_, C, *xh["u"].shape[-2:])
-                    el = pack_state(xl).view(B, nn_, C, *xl["u"].shape[-2:])
-                    score(f"{name}/{m}", k, el, eh, truth_l[k], truth_h[k])
+        # all initial states of this chunk go through the core as ONE batch (the sparse solves amortise well)
+        names = list(inits)
+        sizes = [inits[nm]["u"].shape[0] // B for nm in names]
+        xi = {v: torch.cat([inits[nm][v] for nm in names]) for v in VARS}
+        tt = torch.cat([times.repeat_interleave(nn_, 0) for nn_ in sizes])
+        u0_all = pack_state(fc["D"].upscale(xi))
+
+        def split(a_):  # [sum_i B*n_i, C, H, W] → {name: [B, n_i, C, H, W]}
+            out, i0 = {}, 0
+            for nm, nn_ in zip(names, sizes):
+                out[nm] = a_[i0:i0 + B * nn_].view(B, nn_, *a_.shape[1:])
+                i0 += B * nn_
+            return out
+
+        u0 = split(u0_all)
+        for m in a.models:
+            hr_model.physics = phys["hr"][m]
+            for k, xh, xl in fc["D"].rollout(xi, tt, a.steps):  # rollout = core + U, same for every init
+                eh, el = split(pack_state(xh)), split(pack_state(xl))
+                for nm in names:
+                    score(f"{nm}/{m}{a.tag}", k, el[nm], eh[nm], truth_l[k], truth_h[k])
                     # increment form of (3): x_LR(t) + U[x_HR(t+k) − x_HR(t)] — removes the U∘D round-trip error
-                    if name != "oracle":
-                        score(f"{name}/{m}/inc", k, truth_l[0][:, None] + el - u0, None, truth_l[k], truth_h[k])
+                    if nm != "oracle":
+                        score(f"{nm}/{m}{a.tag}/inc", k, truth_l[0][:, None] + el[nm] - u0[nm], None,
+                              truth_l[k], truth_h[k])
         done += B
+        finished.append(ci_)
+        pickle.dump({"scores": [sc.d for sc in all_scores], "finished": finished, "done": done}, open(part, "wb"))
         P(f"{done}/{len(ics)} ICs  {time.time() - T0:.0f}s")
 
     ci = {c: i for i, c in enumerate(channels)}

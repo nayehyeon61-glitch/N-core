@@ -81,6 +81,8 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--mesh-level", type=int, default=4, help="5 for the 2.8125° grid (sparse solvers)")
     ap.add_argument("--max-hours", type=float, default=None, help="stop (and save) after this wall time")
+    ap.add_argument("--grad-checkpoint", action="store_true", help="recompute IMEX sub-steps in backward (memory)")
+    ap.add_argument("--num-workers", type=int, default=2)
     ap.add_argument("--vertical", choices=["isobaric", "sigma"], default="isobaric")
     ap.add_argument("--initialization", choices=["none", "nnmi"], default="none",
                     help="slow-manifold (Machenhauer) initialisation of the encoded state each step")
@@ -99,6 +101,7 @@ def main() -> None:
                           physics=physics, vertical=a.vertical, orography=ds.orog if sigma else None,
                           initialization=a.initialization)
     VARS = model.variables
+    model.grad_checkpoint = a.grad_checkpoint
     statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
     physics.set_statics(model.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
     if a.init:
@@ -126,7 +129,8 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda i: min(1.0, (i + 1) / 50) * 0.5 * (1 + math.cos(math.pi * min(i, a.iters) / a.iters))
     )
-    loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=2, drop_last=True)
+    loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=a.num_workers,
+                                         drop_last=True)
     meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden,
             "vertical": a.vertical, "initialization": a.initialization, "mesh_level": a.mesh_level}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")

@@ -93,11 +93,15 @@ def main():
     save_stats(out / "stats.npz", stats, statics, channels, st_hr["lat"])
     (out / "config.json").write_text(json.dumps({"base": a.base}))
     del sub
-    HR = norm_fp16(a.hr_data, a.train_years, mean, std)
-    LR = norm_fp16(a.lr_data, a.train_years, mean, std)
     S = torch.from_numpy((statics - stats["s_mean"]) / stats["s_std"]).float()[None]
-    C, hr_shape = HR.shape[1], HR.shape[-2:]
-    log(f"train {len(HR)} samples, {C} channels, HR {tuple(hr_shape)}")
+    C, hr_shape = len(channels), tuple(statics.shape[-2:])
+    trained = (out / "regression.pt").exists() and (out / "fm_mu2nu.pt").exists()
+    if trained:  # evaluation only: skip loading the training set
+        HR = LR = None
+    else:
+        HR = norm_fp16(a.hr_data, a.train_years, mean, std)
+        LR = norm_fp16(a.lr_data, a.train_years, mean, std)
+        log(f"train {len(HR)} samples, {C} channels, HR {hr_shape}")
 
     def batches(seed):
         g = torch.Generator().manual_seed(seed)
@@ -156,40 +160,49 @@ def main():
     del HR, LR
 
     # ---------------------------------------------------------------- 2018 evaluation of the downscaler alone
+    # (scores accumulated per batch: the full ensemble does not fit in memory for CRPS)
     hr_te = load_years(a.hr_data, [a.test_year])[0]
     lr_te = load_years(a.lr_data, [a.test_year])[0]
     idx = np.arange(0, len(hr_te), a.eval_every)
     w = M.lat_weights(st_hr["lat"])
     sd, mu = torch.from_numpy(std)[None], torch.from_numpy(mean)[None]
-    acc = {k: [] for k in ("interp", "reg", "fm")}
-    truth_all = []
+    kinds = ("interp", "reg", "fm")
+    acc = {k: {"se": 0.0, "crps": 0.0, "var": 0.0, "pow": 0.0} for k in kinds}
+    pow_truth, n_tot = 0.0, 0
+    keep = np.abs(st_hr["lat"]) < 60
+
+    def hipow(x):  # summed zonal power at k > 32 (scales absent from the 5.625° grid), per channel
+        return (torch.fft.rfft(x[..., keep, :], dim=-1).abs() ** 2)[..., 33:].sum(-1).mean(-1).sum(0)
+
     model.eval()
     t0 = time.time()
     with torch.no_grad():
         for i in range(0, len(idx), 8):
             j = idx[i:i + 8]
+            B = len(j)
             x = torch.from_numpy(np.ascontiguousarray(hr_te[j]))
             y = (torch.from_numpy(np.ascontiguousarray(lr_te[j])) - mu) / sd
-            st = S.expand(len(j), -1, -1, -1)
+            st = S.expand(B, -1, -1, -1)
             m, u = model.mean(y, st)
-            e = model.sample(y, st, steps=a.ode_steps, n=a.n_ens).view(len(j), a.n_ens, C, *hr_shape)
-            acc["interp"].append(u * sd + mu)
-            acc["reg"].append(m * sd + mu)
-            acc["fm"].append(e * sd[:, None] + mu[:, None])
-            truth_all.append(x)
+            e = model.sample(y, st, steps=a.ode_steps, n=a.n_ens).view(B, a.n_ens, C, *hr_shape)
+            preds = {"interp": (u * sd + mu)[:, None], "reg": (m * sd + mu)[:, None],
+                     "fm": e * sd[:, None] + mu[:, None]}
+            for k, v in preds.items():
+                acc[k]["se"] += M.rmse(v.mean(1), x, w) ** 2 * B
+                acc[k]["pow"] += hipow(v[:, 0])
+                if v.shape[1] > 1:
+                    acc[k]["crps"] += M.crps_ensemble(v, x, w) * B
+                    acc[k]["var"] += M._wmean(v.var(1) * (a.n_ens + 1) / a.n_ens, w) * B
+            pow_truth += hipow(x)
+            n_tot += B
     log(f"eval sampling {time.time() - t0:.0f}s")
-    truth = torch.cat(truth_all)
-    res = {"channels": channels, "n": int(len(truth))}
-    for k, v in acc.items():
-        v = torch.cat(v)
-        pred = v.mean(1) if k == "fm" else v
-        r = {"rmse": M.rmse(pred, truth, w).tolist()}
+    res = {"channels": channels, "n": int(n_tot), "n_ens": a.n_ens}
+    for k in kinds:
+        r = {"rmse": (acc[k]["se"] / n_tot).sqrt().tolist(),
+             "highk_power_ratio": (acc[k]["pow"] / pow_truth).tolist()}
         if k == "fm":
-            r["crps"] = M.crps_ensemble(v, truth, w).tolist()
-            r["ssr"] = M.spread_skill(v, truth, w).tolist()
-            pred = v[:, 0]
-        sp, spt = M.zonal_spectrum(pred, st_hr["lat"]), M.zonal_spectrum(truth, st_hr["lat"])
-        r["highk_power_ratio"] = (sp[:, 33:].sum(-1) / spt[:, 33:].sum(-1)).tolist()
+            r["crps"] = (acc[k]["crps"] / n_tot).tolist()
+            r["ssr"] = ((acc[k]["var"] / n_tot).sqrt() / (acc[k]["se"] / n_tot).sqrt()).tolist()
         res[k] = r
     (out / "eval_2018.json").write_text(json.dumps(res))
     ci = {c: i for i, c in enumerate(channels)}
@@ -197,8 +210,7 @@ def main():
         i = ci[c]
         log(f"{c:6s} " + "  ".join(f"{k}: rmse {res[k]['rmse'][i]:.4g} hk {res[k]['highk_power_ratio'][i]:.2f}"
                                    + (f" crps {res[k]['crps'][i]:.4g} ssr {res[k]['ssr'][i]:.2f}" if k == "fm" else "")
-                                   for k in acc))
-
+                                   for k in kinds))
 
 if __name__ == "__main__":
     main()
