@@ -39,6 +39,7 @@ class RiemannianGCM(nn.Module):
         t_ref=None,
         hyperdiffusion_tau_h: float = 3.0,
         physics: nn.Module | None = None,
+        stochastic: bool = False,
     ):
         super().__init__()
         self.mesh = SphereMesh.icosahedral(mesh_level)
@@ -51,6 +52,11 @@ class RiemannianGCM(nn.Module):
         self.n_substeps = n_substeps
         self.physics = physics
         self.levels = np.asarray(levels_hpa)
+        self.noise = None
+        if stochastic:
+            from ncore.stochastic import StochasticForcing
+
+            self.noise = StochasticForcing(self.core, len(self.levels))
 
     # ------------------------------------------------------------------ encode / decode
     def encode(self, x: dict[str, torch.Tensor]) -> CoreState:
@@ -86,7 +92,11 @@ class RiemannianGCM(nn.Module):
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
-        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend)
+        noise = None
+        if self.noise is not None and self.physics is not None:
+            tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
+            noise = lambda s, dt: self.noise.increment(s, dt, self.step_seconds, tscale)  # noqa: E731
+        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
         y = {k: x[k] + inc[k] for k in VARS}
         y["q"] = y["q"].clamp_min(0)

@@ -259,12 +259,23 @@ class PressurePrimitiveEquations(nn.Module):
         return s + (k1 + k2.scale(2) + k3.scale(2) + k4).scale(dt / 6)
 
     def integrate(
-        self, s: CoreState, duration: float, n_steps: int, forcing: CoreState | None = None, scheme: str = "imex"
+        self,
+        s: CoreState,
+        duration: float,
+        n_steps: int,
+        forcing: CoreState | None = None,
+        scheme: str = "imex",
+        noise=None,
     ) -> CoreState:
+        """Integrate dS = [Dyn(S) + forcing] dt (+ noise). ``noise(s, dt)`` returns the Itô increment
+        Σ(S_k)ΔW_k added after each deterministic sub-step (Euler–Maruyama for the stochastic part)."""
         dt = duration / n_steps
         stepper = self.step_imex if scheme == "imex" else self.step
         for _ in range(n_steps):
+            dw = noise(s, dt) if noise is not None else None
             s = stepper(s, dt, forcing)
+            if dw is not None:
+                s = s + dw
         return s
 
     # ---------------------------------------------------------------- invariants (for tests/diagnostics)

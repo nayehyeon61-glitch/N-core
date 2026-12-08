@@ -1,0 +1,2 @@
+[kai.plugins]
+riemann = ncore.kai_plugin

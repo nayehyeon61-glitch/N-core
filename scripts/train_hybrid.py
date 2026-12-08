@@ -1,0 +1,133 @@
+"""Train the hybrid Riemannian GCM on ERA5 5.625° (6-hourly): learned physics, core fixed.
+
+    python -I scripts/train_hybrid.py --data data/era5_5p625_6h --out runs/hybrid
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ncore.data.era5 import VARS, ERA5Pairs  # noqa: E402
+from ncore.hybrid import ManifoldPhysics  # noqa: E402
+from ncore.model import RiemannianGCM  # noqa: E402
+
+
+def compute_stats(ds: ERA5Pairs, model: RiemannianGCM, n: int = 128) -> dict:
+    """Mesh-state mean/std/tendency scale and lat-lon 6 h-difference std, from training years only."""
+    rng = np.random.default_rng(0)
+    idx = rng.choice(len(ds), size=min(n, len(ds)), replace=False)
+    S0, S1, D = [], [], {v: [] for v in VARS}
+    with torch.no_grad():
+        for chunk in np.array_split(idx, max(1, len(idx) // 16)):
+            b = [ds[int(i)] for i in chunk]
+            x0 = {v: torch.stack([s[v][0] for s in b]) for v in VARS}
+            x1 = {v: torch.stack([s[v][1] for s in b]) for v in VARS}
+            S0.append(model.encode(x0))
+            S1.append(model.encode(x1))
+            for v in VARS:
+                D[v].append(x1[v] - x0[v])
+    dt = model.step_seconds
+    st = {}
+    for f in ("zeta", "div", "temp", "q", "phib"):
+        a = torch.cat([getattr(s, f) for s in S0])
+        b = torch.cat([getattr(s, f) for s in S1])
+        dims = (0, -1)
+        st[f"{f}_mean"] = a.mean(dims).reshape(-1)
+        st[f"{f}_std"] = a.std(dims).reshape(-1).clamp_min(1e-12)
+        st[f"{f}_tscale"] = ((b - a).std(dims) / dt).reshape(-1).clamp_min(1e-15)
+    st["zeta_mean"].zero_()
+    st["div_mean"].zero_()
+    w = []
+    for v in VARS:
+        w.append(torch.cat(D[v]).std(dim=(0, 2, 3)))
+    grid_diff_std = torch.stack(w)  # [5, L]
+    return st, grid_diff_std
+
+
+def loss_fn(pred, target, diff_std, lat_w):
+    tot = 0.0
+    for i, v in enumerate(VARS):
+        e = (pred[v] - target[v]) / diff_std[i][None, :, None, None]
+        tot = tot + (e**2 * lat_w).mean()
+    return tot / len(VARS)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/era5_5p625_6h")
+    ap.add_argument("--out", default="runs/hybrid")
+    ap.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016, 2017])
+    ap.add_argument("--iters", type=int, default=1500)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--substeps", type=int, default=6)
+    ap.add_argument("--hidden", type=int, default=192)
+    ap.add_argument("--horizon", type=int, default=1, help="rollout steps per sample (6 h each)")
+    ap.add_argument("--init", default=None, help="checkpoint to start from")
+    ap.add_argument("--threads", type=int, default=4)
+    a = ap.parse_args()
+    torch.set_num_threads(a.threads)
+    torch.manual_seed(0)
+    os.makedirs(a.out, exist_ok=True)
+
+    ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon)
+    t_ref = np.load(os.path.join(a.data, str(a.train_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
+    physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden)
+    model = RiemannianGCM(ds.levels, ds.lat, ds.lon, n_substeps=a.substeps, t_ref=t_ref, physics=physics)
+    statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
+    physics.set_statics(model.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
+    if a.init:
+        ck = torch.load(a.init, map_location="cpu")
+        physics.load_state_dict(ck["physics"])
+        diff_std = ck["grid_diff_std"]
+    else:
+        st, diff_std = compute_stats(ds, model)
+        physics.set_statistics(st)
+    lat_w = torch.tensor(np.cos(np.deg2rad(ds.lat)), dtype=torch.float32)[:, None]
+    lat_w = lat_w / lat_w.mean()
+
+    opt = torch.optim.AdamW(physics.parameters(), lr=a.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda i: min(1.0, (i + 1) / 50) * 0.5 * (1 + math.cos(math.pi * min(i, a.iters) / a.iters))
+    )
+    loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=2, drop_last=True)
+    meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden}
+    log = open(os.path.join(a.out, "train_log.jsonl"), "a")
+    it, t0 = 0, time.time()
+    while it < a.iters:
+        for b in loader:
+            x = {v: b[v][:, 0] for v in VARS}
+            loss = 0.0
+            for h in range(1, a.horizon + 1):
+                x = model(x, {"time": b["time"][:, h - 1]})
+                loss = loss + loss_fn(x, {v: b[v][:, h] for v in VARS}, diff_std, lat_w) / a.horizon
+            opt.zero_grad()
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(physics.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            it += 1
+            rec = {"iter": it, "loss": float(loss), "grad_norm": float(gn), "lr": sched.get_last_lr()[0],
+                   "elapsed_s": round(time.time() - t0, 1)}
+            log.write(json.dumps(rec) + "\n")
+            log.flush()
+            if it % 10 == 0:
+                print(rec, flush=True)
+            if it % 100 == 0 or it == a.iters:
+                torch.save({"physics": physics.state_dict(), "grid_diff_std": diff_std, "meta": meta, "iter": it},
+                           os.path.join(a.out, "checkpoint.pt"))
+            if it >= a.iters:
+                break
+
+
+if __name__ == "__main__":
+    main()

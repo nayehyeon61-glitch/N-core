@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: ncore
+Version: 0.1.0
+Summary: N-core: a Riemannian-manifold (exterior calculus) dynamical core with learned physics, for ERA5.
+Requires-Python: >=3.10
+Requires-Dist: torch>=2.4
+Requires-Dist: numpy>=1.26
+Requires-Dist: numcodecs>=0.12
+Provides-Extra: test
+Requires-Dist: pytest>=8; extra == "test"
+Provides-Extra: kai
+Requires-Dist: kai-alpha; extra == "kai"
