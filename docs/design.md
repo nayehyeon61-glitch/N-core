@@ -125,7 +125,47 @@ x_{t+6h} = x_t + R[decode(S_{t+6h}) − decode(S_t)]      (증분만 되돌려�
 - 학습 물리 `ManifoldPhysics`: 정점별 열(column) MLP + **manifold diffusion block** h ← h + MLP([h, ℓ²Δh]). 이웃 정보도 core와 같은 Laplace–Beltrami로 전달하므로 network 자체도 위경도 chart가 아니라 다양체 위에 정의됩니다. 출력층 0 초기화 → 학습 전에는 순수 core와 정확히 같음.
 - KAI: `ncore.kai_plugin` 이 `architecture` 타입 `riemann`으로 등록됩니다(`kai.plugins` entry point). KAI가 주는 정규화된 상태를 물리 단위로 되돌려 core를 돌리고 다시 정규화합니다. u, v, t, z(+q)가 있는 기압면을 자동으로 찾고, core가 다루지 않는 지상 변수는 현재 persistence로 통과시킵니다. KAI의 합성 데이터 smoke 실험(`one_step` → `multi_step` 2–3 step)이 끝까지 돌아가는 것을 확인했습니다.
 
-## 6. 한계와 다음 단계
+## 6. 결과: ERA5 2018 (5.625°, 6시간 간격)
+
+학습: 2015–2017 (6시간 간격 전체, 배치 8, 1200 iter, 1-step MSE, CPU 4코어 약 1.8시간). 시험: 2018년에서 고르게 뽑은
+초기시각 48개, 각 72시간(12 step) 예측. 위도 가중 RMSE. z는 지오퍼텐셜(m²/s², ÷9.81 하면 m).
+"core"는 학습 없는 순수 Riemannian core, "hybrid"는 core + 학습 물리입니다. 전체 수치는 `docs/results/eval_2018_hybrid_v1.json`.
+
+| 변수 | 모델 | 6 h | 24 h | 48 h | 72 h |
+|---|---|---|---|---|---|
+| z500 | persistence | 217 | 567 | 791 | 901 |
+|  | core | 183 | 361 | 560 | 710 |
+|  | **hybrid** | **98** | **240** | **421** | **621** |
+| t850 (K) | persistence | 1.18 | 2.67 | 3.55 | 3.90 |
+|  | core | 0.98 | 1.98 | 3.14 | 4.04 |
+|  | **hybrid** | **0.81** | **1.60** | **2.42** | **3.14** |
+| u850 (m/s) | persistence | 2.02 | 4.59 | 5.79 | 6.26 |
+|  | core | 1.96 | 3.73 | 5.11 | 6.02 |
+|  | **hybrid** | **1.49** | **2.86** | **4.11** | **5.23** |
+| v500 (m/s) | persistence | 3.59 | 8.22 | 9.90 | 10.4 |
+|  | core | 2.73 | 5.43 | 7.00 | 8.01 |
+|  | **hybrid** | **2.11** | **3.93** | **5.55** | **7.11** |
+| q700 (g/kg) | persistence | 0.51 | 1.17 | 1.48 | 1.59 |
+|  | core | 0.42 | 0.89 | 1.28 | 1.57 |
+|  | **hybrid** | **0.38** | **0.77** | **1.09** | **1.35** |
+
+해석:
+- 학습이 전혀 없는 core만으로도 모든 변수·리드에서 대부분 persistence보다 낫습니다(t850 72 h만 예외). 다양체 위 동역학이 실제 대기 변화를 설명한다는 뜻입니다.
+- 학습 물리를 더하면 z500 6 h 오차가 절반으로 줄고(183 → 98), 72 h까지 모든 변수에서 core와 persistence보다 낫습니다.
+- 비교 기준: WeatherBench(5.625°, 2017–2018)의 z500 72 h RMSE는 persistence 936, IFS T42 489, 운영 IFS 154입니다. 이번 hybrid(621)는 아직 T42 수준에 못 미칩니다. CPU에서 1-step만 짧게 학습했고, 지형 없는 하부 경계를 쓰기 때문입니다. multi-step 미세조정과 σ 좌표가 다음 개선 대상입니다.
+
+## 7. 2.8125° 격자에서 쓰기 (downscaling 결합 실험용)
+
+- 입력/출력: `RiemannianGCM.forward(x, {"time": unix초 [B]})`, `x`는 `u v t z q` 각각 `[B, L, H, W]` 물리 단위
+  (z: 지오퍼텐셜 m²/s², q: kg/kg, 위도 남→북 cell-centred, 경도 0°부터 동쪽). 같은 형식으로 6시간 뒤 상태를 돌려줍니다.
+  위경도 배열만 바꾸면 어떤 H×W에도 붙습니다(보간 가중치는 생성 시 계산).
+- 2.8125°(128×64)에는 `mesh_level=5`(10242 정점, ~240 km)를 권장합니다. CPU에서 확인: 생성 172초, 최대 메모리 6 GB,
+  6시간 1 step(배치 2, IMEX 12 step) 12초, 출력 유한값. mesh level 4로도 128×64 입출력은 그대로 돌아갑니다.
+- 학습 물리는 정점별 MLP + 정규화된 Laplace–Beltrami 블록이라 mesh 해상도에 무관하게 같은 가중치를 쓸 수 있지만,
+  level 5에서의 성능은 아직 검증하지 않았습니다(재학습 또는 미세조정 권장).
+- level 5 이상에서는 현재의 dense Poisson/Helmholtz 행렬(V²)이 메모리를 지배합니다. 더 올릴 때는 희소 CG 해법으로 바꾸는 것이 다음 작업입니다.
+
+## 8. 한계와 다음 단계
 
 - 하부 경계가 1000 hPa 평평한 면입니다(지형 없음). 다음: 다양체 위 σ 또는 hybrid 좌표(dinosaur와 같은 연직, 수평은 DEC).
 - KAI 경로에서 지상 변수(t2m, msl 등)는 아직 persistence.
