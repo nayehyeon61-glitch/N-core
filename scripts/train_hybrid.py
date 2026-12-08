@@ -79,6 +79,7 @@ def main() -> None:
     ap.add_argument("--horizon", type=int, default=1, help="rollout steps per sample (6 h each)")
     ap.add_argument("--init", default=None, help="checkpoint to start from")
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=2, help="DataLoader workers (0 saves memory)")
     ap.add_argument("--vertical", choices=["isobaric", "sigma"], default="isobaric")
     ap.add_argument("--initialization", choices=["none", "nnmi"], default="none",
                     help="slow-manifold (Machenhauer) initialisation of the encoded state each step")
@@ -110,7 +111,7 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda i: min(1.0, (i + 1) / 50) * 0.5 * (1 + math.cos(math.pi * min(i, a.iters) / a.iters))
     )
-    loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=2, drop_last=True)
+    loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=a.workers, drop_last=True)
     meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden,
             "vertical": a.vertical, "initialization": a.initialization}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")

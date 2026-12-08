@@ -7,7 +7,9 @@ spectral 변환 없이 **이산 외미분(DEC/FEEC) + Regge 메트릭 + Hodge st
 ```
 ncore/
   manifold/    mesh.py (이십면체 Regge 다양체) · operators.py (d, ∧, ⋆, Δ, Poisson) · remap.py (위경도 ⇄ mesh)
+               complex.py (de Rham 복합체, Hodge Laplacian, Gauss 곡률)
   dynamics/    primitive.py — 기압면 primitive equation (ζ-δ 형식), IMEX SIL3, 중력파 암시 처리
+               sigma.py — 지형 추종 σ 좌표 core (v2) · initialization.py — 느린 불변다양체 초기화
   stochastic/  Q-Wiener dW, geometric Euler–Maruyama (Cheng–Zhang–Sra), Itô 확률 강제
   hybrid/      physics.py — 다양체 위 학습 물리 (NeuralGCM 방식)
   model/       riemann_gcm.py — encode → core → decode (증분 방식)
@@ -24,6 +26,9 @@ tests/         연산자·보존법칙·IMEX·Itô 규칙·Feynman–Kac
 pip install -e ".[test]"
 python -m ncore.data.wb2_download --out data/era5_5p625_6h --years 2015 2016 2017 2018   # ~3 GB, 인증 불필요
 python -I scripts/train_hybrid.py --data data/era5_5p625_6h --out runs/hybrid --iters 1200
+# v2: 지형 σ core + 느린 다양체 초기화 (2018 z500 RMSE 6h/72h: v1 98/621 → v2 76/569)
+python -I scripts/train_hybrid.py --data data/era5_5p625_6h --out runs/hybrid_v2 --iters 1200 \
+    --vertical sigma --initialization nnmi --workers 0
 python -I scripts/evaluate.py --data data/era5_5p625_6h --checkpoint runs/hybrid/checkpoint.pt --out runs/hybrid/eval_2018.json
 pytest
 ```
