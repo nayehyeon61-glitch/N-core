@@ -59,8 +59,8 @@ class RiemannDSArchitecture(RiemannCoreArchitecture):
         Architecture.__init__(self)
         levels = sorted({int(n[1:]) for n in names if n[:1] in CORE_VARS and n[1:].isdigit()})
         levels = [lv for lv in levels if all(f"{v}{lv}" in names for v in CORE_VARS)]
-        if not levels:
-            raise ValueError("riemann_ds needs u, v, t, z on at least one common pressure level")
+        if len(levels) < 2:
+            raise ValueError("riemann_ds needs u, v, t, z on at least two common pressure levels")
         self.has_q = all(f"q{lv}" in names for lv in levels)
         idx = {n: i for i, n in enumerate(names)}
         vars_ = (*CORE_VARS, "q") if self.has_q else CORE_VARS
@@ -73,7 +73,7 @@ class RiemannDSArchitecture(RiemannCoreArchitecture):
         self.model = RiemannianGCM(levels, self.lat_hr, self.lon_hr, mesh_level=cfg.mesh_level,
                                    step_hours=step_hours, n_substeps=cfg.n_substeps,
                                    hyperdiffusion_tau_h=cfg.hyperdiffusion_tau_h, physics=self.physics,
-                                   stochastic=cfg.stochastic)
+                                   stochastic=cfg.stochastic, initialization=cfg.initialization)
         self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
         self.register_buffer("std", torch.as_tensor(std, dtype=torch.float32))
         self.register_buffer("delta_std", torch.as_tensor(delta_std, dtype=torch.float32))
@@ -95,7 +95,7 @@ class RiemannDSArchitecture(RiemannCoreArchitecture):
         self._meta = {"type": "riemann_ds", "levels": levels, "mesh_level": cfg.mesh_level,
                       "n_substeps": cfg.n_substeps, "channels": list(names), "has_q": self.has_q,
                       "downscale": cfg.downscale, "downscaler_config": cfg.downscaler_config,
-                      "n_members": cfg.n_members}
+                      "n_members": cfg.n_members, "initialization": cfg.initialization}
 
     # -------------------------------------------------------------- (1) downscale
     @torch.no_grad()

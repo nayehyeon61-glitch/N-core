@@ -1,0 +1,269 @@
+"""Primitive equations in terrain-following σ = p/pₛ coordinates on the Riemannian manifold.
+
+The 3-D atmosphere is the manifold S² × (0, 1]_σ. The σ surfaces are the leaves of a foliation that
+follows the terrain: the bottom leaf σ = 1 is the ground, where the geopotential is the orography Φₛ(x).
+Because the leaves are not level sets of Φ, the horizontal pressure-gradient force on a leaf picks up a
+second term (the coordinate/connection correction):
+
+    −∇_p Φ  =  −∇_σ Φ − RT ∇ ln pₛ
+
+With J(a,b) = ⋆(da∧db) and D(a,b) = ∇·(a∇b) as in the isobaric core:
+
+    ∂ζ/∂t = −J(ψ,η) − D(η,χ) − R J(T, ln pₛ) − D(σ̇,ψ_σ) − J(σ̇,χ_σ)
+    ∂δ/∂t =  D(η,ψ) + J(η,χ) − Δ(K + Φ) − R D(T, ln pₛ) − J(ψ_σ,σ̇) − D(σ̇,χ_σ)
+    ∂T/∂t = −u·∇T − σ̇ ∂T/∂σ + κT ω/p ,     ∂q/∂t = −u·∇q − σ̇ ∂q/∂σ
+    ∂ln pₛ/∂t = −∫₀¹ G dσ ,   G = δ + u·∇ln pₛ
+    σ̇(σ) = −∫₀^σ G dσ' + σ ∫₀¹ G dσ' ,    ω/p = u·∇ln pₛ − (1/σ) ∫₀^σ G dσ'
+    Φ(σ) = Φₛ + R ∫_σ^1 T dσ'/σ'
+
+Note R J(T, ln pₛ): a baroclinic (solenoidal) vorticity source that exists only because the σ leaves
+are tilted by terrain — in the flat isobaric core it is absent.
+
+Gravity waves are treated semi-implicitly exactly as in the isobaric core (and dinosaur): the linear
+operator about (T_ref(σ), ln pₛ) is eliminated to one Helmholtz problem per vertical mode, solved
+exactly on the Laplace–Beltrami eigenmodes of the mesh. Hyperdiffusion on ζ and δ is
+−ν(Δ + μ₁)², where μ₁ = −(l=1 eigenvalue of Δ): it vanishes on the discrete Killing fields (rigid
+rotations), so viscosity cannot spin down solid-body rotation (angular momentum), as for the
+Navier–Stokes operator Δ_B + Ric on a Riemannian manifold (μ₁ = 2K on the round sphere).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch import nn
+
+from ncore.dynamics.primitive import KAPPA, OMEGA, R_DRY, StateOps, standard_atmosphere_temperature
+from ncore.manifold import ManifoldOperators
+
+DEFAULT_SIGMA = np.array([50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 985]) / 1000.0
+
+
+@dataclass
+class SigmaState(StateOps):
+    """Prognostic σ-core state: ζ, δ, T, q [B, L, V] and ln pₛ [B, V] (pₛ in Pa)."""
+
+    zeta: torch.Tensor
+    div: torch.Tensor
+    temp: torch.Tensor
+    q: torch.Tensor
+    lnps: torch.Tensor
+
+
+class SigmaPrimitiveEquations(nn.Module):
+    def __init__(
+        self,
+        ops: ManifoldOperators,
+        orography: torch.Tensor,
+        sigma: np.ndarray = DEFAULT_SIGMA,
+        hyperdiffusion_tau_s: float = 3 * 3600.0,
+        t_ref: np.ndarray | None = None,
+        include_vertical_advection: bool = True,
+    ):
+        """``orography``: surface geopotential Φₛ [V] (m²/s²) on the mesh vertices."""
+        super().__init__()
+        self.ops = ops
+        s = np.asarray(sigma, dtype=np.float64)
+        assert np.all(np.diff(s) > 0) and s[0] > 0 and s[-1] < 1 and len(s) >= 2
+        L = len(s)
+        sh = np.concatenate([[0.0], 0.5 * (s[1:] + s[:-1]), [1.0]])  # interfaces
+        ds = np.diff(sh)
+        # ∫₀^{σ_k} G dσ ≈ Σ_{j<k} G_j Δσ_j + G_k (σ_k − σ_{k−½})   →  C G
+        C = np.zeros((L, L))
+        for k in range(L):
+            C[k, :k] = ds[:k]
+            C[k, k] = s[k] - sh[k]
+        # interface integrals Σ_{j≤k} G_j Δσ_j (k = 0..L−2 interior interfaces) and full-level σ̇ average
+        Ci = np.tril(np.ones((L, L))) * ds[None, :]  # row k: interface k+½
+        sig_half = sh[1:]  # σ_{k+½}
+        # σ̇_{k+½} = −Ci G + σ_{k+½} Σ G Δσ ;  σ̇ at full levels = average of the two interfaces (0 at top/bottom)
+        Sd_half = -Ci + np.outer(sig_half, ds)  # [L (interfaces ½..L+½ excl. top), L]
+        Sd_half[-1] = 0.0  # bottom interface σ̇ = 0 exactly
+        Avg = np.zeros((L, L))
+        for k in range(L):
+            Avg[k, k] = 0.5
+            if k > 0:
+                Avg[k, k - 1] = 0.5
+        Sfull = Avg @ Sd_half  # σ̇ at full levels = Sfull G
+        # hydrostatic Φ_k = Φₛ + R [T_L ln(1/σ_L) + Σ_{j≥k} ½(T_j+T_{j+1}) ln(σ_{j+1}/σ_j)]
+        H = np.zeros((L, L))
+        for k in range(L):
+            H[k, L - 1] += np.log(1.0 / s[-1])
+            for j in range(k, L - 1):
+                h = np.log(s[j + 1] / s[j])
+                H[k, j] += 0.5 * h
+                H[k, j + 1] += 0.5 * h
+        Ds = np.zeros((L, L))  # ∂/∂σ, second order on the non-uniform grid
+        for k in range(L):
+            if k == 0:
+                Ds[0, :2] = [-1 / (s[1] - s[0]), 1 / (s[1] - s[0])]
+            elif k == L - 1:
+                Ds[k, k - 1 : k + 1] = [-1 / (s[k] - s[k - 1]), 1 / (s[k] - s[k - 1])]
+            else:
+                hm, hp = s[k] - s[k - 1], s[k + 1] - s[k]
+                Ds[k, k - 1 : k + 2] = [-hp / (hm * (hm + hp)), (hp - hm) / (hm * hp), hm / (hp * (hm + hp))]
+        dt = ops.mass.dtype
+        reg = lambda n, a: self.register_buffer(n, torch.as_tensor(a, dtype=dt), persistent=False)  # noqa: E731
+        reg("sigma", s)
+        reg("dsigma", ds)
+        reg("Cm", C)
+        reg("Sfull", Sfull)
+        reg("Hm", H)
+        reg("Ds", Ds)
+        reg("inv_sigma", 1.0 / s)
+        self.register_buffer("orography", orography.to(dt), persistent=False)
+        self.register_buffer("f", (2 * OMEGA * ops.unit_xyz[:, 2]).clone(), persistent=False)
+        self.include_vertical_advection = include_vertical_advection
+        self.nu = 1.0 / (hyperdiffusion_tau_s * ops.lambda_max**2)
+
+        # ---- semi-implicit machinery (linearisation about T_ref(σ) at rest, flat ln pₛ)
+        if t_ref is None:
+            t_ref = standard_atmosphere_temperature(s * 1.0e5)
+        t_ref = np.asarray(t_ref, dtype=np.float64)
+        # T_lin = A δ ,  ln pₛ_lin = b·δ ,  δ̇_lin = −Δ(R H T + R T_ref ln pₛ)
+        A = -np.diag(Ds @ t_ref) @ Sfull - KAPPA * np.diag(t_ref / s) @ C
+        b = -ds
+        Gv = R_DRY * H @ A + R_DRY * np.outer(t_ref, b)
+        lam, E = np.linalg.eig(Gv)
+        # gravity-wave modes have λ < 0 (c² = −λ); the vertical discretisation leaves one near-null
+        # mode (|λ| ~ 1e−7 of the external mode), which is clipped to c² = 0
+        assert np.allclose(lam.imag, 0, atol=1e-6 * np.abs(lam).max()), lam
+        assert np.all(lam.real < 1e-5 * np.abs(lam).max()), lam
+        lam, E = np.minimum(lam.real, 0.0), E.real
+        Mh = ops.mass.double().cpu().numpy()
+        reg("t_ref", t_ref)
+        reg("A_lin", A)
+        reg("b_lin", b)
+        reg("vm_E", E)
+        reg("vm_Einv", np.linalg.inv(E))
+        reg("vm_c2", -lam)
+        if ops.solver == "sparse":  # mesh level ≥ 5: sparse LU per (γ, vertical mode), no dense eigenbasis
+            from ncore.manifold.sparse import HelmholtzSolver, smallest_eigenvalues
+
+            self._helmholtz = HelmholtzSolver(ops.K_scipy, Mh, -lam)
+            mu = smallest_eigenvalues(ops.K_scipy, Mh, 4)
+        else:
+            Kd = ops.K_dense.double().cpu().numpy()
+            mu, U = np.linalg.eigh(Kd / np.sqrt(Mh)[:, None] / np.sqrt(Mh)[None, :])
+            mu = np.maximum(mu, 0)
+            reg("hm_fwd", np.sqrt(Mh)[:, None] * U)
+            reg("hm_inv", (U / np.sqrt(Mh)[:, None]).T)
+            reg("hm_mu", mu)
+        # discrete Killing eigenvalue: l = 1 modes are eigenvectors 1..3 (0 is the constant)
+        self.mu1 = float(mu[1:4].mean())
+
+    # ------------------------------------------------------------- diagnostics
+    def _vmat(self, M, x):
+        return torch.einsum("kj,...jv->...kv", M, x)
+
+    def streamfunctions(self, s: SigmaState):
+        return self.ops.inverse_laplacian(s.zeta), self.ops.inverse_laplacian(s.div)
+
+    @staticmethod
+    def virtual_temperature(temp: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        """T_v = T(1 + 0.608 q): the density temperature that enters hydrostatics and the PGF."""
+        return temp * (1 + 0.6078 * q)
+
+    def geopotential(self, temp: torch.Tensor, q: torch.Tensor | None = None) -> torch.Tensor:
+        tv = temp if q is None else self.virtual_temperature(temp, q)
+        return self.orography + R_DRY * self._vmat(self.Hm, tv)
+
+    def pressure(self, s: SigmaState) -> torch.Tensor:
+        return self.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2)
+
+    def vertical(self, s: SigmaState, psi, chi):
+        """G, σ̇ (full levels), ω/p, ∂ln pₛ/∂t."""
+        lnps = s.lnps.unsqueeze(-2).expand_as(s.div)
+        u_grad = self.ops.jacobian(psi, lnps) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
+        G = s.div + u_grad
+        dlnps = -(G * self.dsigma[:, None]).sum(-2)
+        sdot = self._vmat(self.Sfull, G)
+        omega_p = u_grad - self.inv_sigma[:, None] * self._vmat(self.Cm, G)
+        return G, sdot, omega_p, dlnps, u_grad
+
+    # ------------------------------------------------------------- tendencies
+    def tendency(self, s: SigmaState) -> SigmaState:
+        o = self.ops
+        J, D, Gd = o.jacobian, o.div_flux, o.grad_dot
+        psi, chi = self.streamfunctions(s)
+        eta = s.zeta + self.f
+        phi = self.geopotential(s.temp, s.q)
+        tv = self.virtual_temperature(s.temp, s.q)
+        ke = o.kinetic_energy(psi, chi)
+        _, sdot, omega_p, dlnps, _ = self.vertical(s, psi, chi)
+        lnps = s.lnps.unsqueeze(-2).expand_as(s.temp)
+        dzeta = -J(psi, eta) - D(eta, chi) - R_DRY * J(tv, lnps)
+        ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
+        dT = -J(psi, s.temp) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
+        dq = -J(psi, s.q) - Gd(chi, s.q)
+        if self.include_vertical_advection:
+            psi_s, chi_s = self._vmat(self.Ds, psi), self._vmat(self.Ds, chi)
+            dzeta = dzeta - D(sdot, psi_s) - J(sdot, chi_s)
+            ddiv = ddiv - J(psi_s, sdot) - D(sdot, chi_s)
+            dT = dT - sdot * self._vmat(self.Ds, s.temp)
+            dq = dq - sdot * self._vmat(self.Ds, s.q)
+        tend = SigmaState(dzeta, ddiv, dT, dq, dlnps)
+        if self.nu > 0:
+            lap = o.laplacian
+            kil = lambda x: lap(x) + self.mu1 * x  # noqa: E731  (Δ + μ₁): zero on rigid rotations
+            hyp = lambda x: lap(lap(x - x.mean(-1, keepdim=True)))  # noqa: E731
+            # diffuse departures from the terrain-balanced state, not the raw σ-surface fields (otherwise
+            # diffusion of ln pₛ and of T along tilted σ leaves would itself generate circulation over
+            # mountains, cf. the orographic correction of horizontal diffusion in IFS):
+            #   ln pₛ + Φₛ/(R T_L)  (hydrostatic surface-pressure anomaly)
+            #   T − (∂T/∂ln σ)(ln pₛ − mean): first-order transfer from σ leaves to pressure surfaces,
+            #   ∇_p T = ∇_σ T − (∂T/∂ln p) ∇ln pₛ  (coefficient frozen)
+            lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+            dT_dlnsig = (self.sigma[:, None] * self._vmat(self.Ds, s.temp)).detach()
+            t_bal = s.temp - dT_dlnsig * (s.lnps - s.lnps.mean(-1, keepdim=True)).unsqueeze(-2)
+            tend = SigmaState(
+                tend.zeta - self.nu * kil(kil(s.zeta)),
+                tend.div - self.nu * kil(kil(s.div)),
+                tend.temp - self.nu * hyp(t_bal),
+                tend.q - self.nu * hyp(s.q),
+                tend.lnps - self.nu * hyp(lnps_bal),
+            )
+        return tend
+
+    # ------------------------------------------------------------- IMEX
+    def linear_geopotential(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
+        """g in the linear gravity-wave operator: δ̇_lin = −Δg,  g = R H T + R T_ref ln pₛ."""
+        return R_DRY * self._vmat(self.Hm, temp) + R_DRY * self.t_ref[:, None] * lnps.unsqueeze(-2)
+
+    def implicit_terms(self, s: SigmaState) -> SigmaState:
+        z = torch.zeros_like(s.zeta)
+        ddiv = -self.ops.laplacian(self.linear_geopotential(s.temp, s.lnps))
+        dT = self._vmat(self.A_lin, s.div)
+        dl = (s.div * self.b_lin[:, None]).sum(-2)
+        return SigmaState(z, ddiv, dT, torch.zeros_like(s.q), dl)
+
+    def explicit_terms(self, s: SigmaState) -> SigmaState:
+        return self.tendency(s) + self.implicit_terms(s).scale(-1.0)
+
+    def helmholtz_vmodes(self, r: torch.Tensor, gamma: float) -> torch.Tensor:
+        """(I − γ² c_m² Δ)⁻¹ per vertical mode m on r [..., L(modes), V] (dense eigenbasis or sparse LU)."""
+        if self.ops.solver == "sparse":
+            return self._helmholtz(r, gamma)
+        r = r @ self.hm_fwd
+        r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
+        return r @ self.hm_inv
+
+    def implicit_inverse(self, s: SigmaState, gamma: float) -> SigmaState:
+        if gamma == 0:
+            return s
+        geo = self.linear_geopotential(s.temp, s.lnps)
+        rhs = s.div - gamma * self.ops.laplacian(geo)
+        div = self._vmat(self.vm_E, self.helmholtz_vmodes(self._vmat(self.vm_Einv, rhs), gamma))
+        temp = s.temp + gamma * self._vmat(self.A_lin, div)
+        lnps = s.lnps + gamma * (div * self.b_lin[:, None]).sum(-2)
+        return SigmaState(s.zeta, div, temp, s.q, lnps)
+
+    # same SIL3 driver as the isobaric core
+    from ncore.dynamics.primitive import PressurePrimitiveEquations as _P
+
+    step_imex = _P.step_imex
+    step = _P.step
+    integrate = _P.integrate
+    del _P

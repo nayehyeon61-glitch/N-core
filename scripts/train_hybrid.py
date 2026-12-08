@@ -25,6 +25,7 @@ def compute_stats(ds: ERA5Pairs, model: RiemannianGCM, n: int = 128) -> dict:
     """Mesh-state mean/std/tendency scale and lat-lon 6 h-difference std, from training years only."""
     rng = np.random.default_rng(0)
     idx = rng.choice(len(ds), size=min(n, len(ds)), replace=False)
+    VARS = model.variables
     S0, S1, D = [], [], {v: [] for v in VARS}
     with torch.no_grad():
         for chunk in np.array_split(idx, max(1, len(idx) // 16)):
@@ -37,28 +38,32 @@ def compute_stats(ds: ERA5Pairs, model: RiemannianGCM, n: int = 128) -> dict:
                 D[v].append(x1[v] - x0[v])
     dt = model.step_seconds
     st = {}
-    for f in ("zeta", "div", "temp", "q", "phib"):
-        a = torch.cat([getattr(s, f) for s in S0])
-        b = torch.cat([getattr(s, f) for s in S1])
+    for f in ("zeta", "div", "temp", "q", "phib"):  # "phib" = the surface field (Φ_b or ln pₛ)
+        get = (lambda s: s.surface) if f == "phib" else (lambda s, f=f: getattr(s, f))
+        a = torch.cat([get(s) for s in S0])
+        b = torch.cat([get(s) for s in S1])
         dims = (0, -1)
         st[f"{f}_mean"] = a.mean(dims).reshape(-1)
         st[f"{f}_std"] = a.std(dims).reshape(-1).clamp_min(1e-12)
         st[f"{f}_tscale"] = ((b - a).std(dims) / dt).reshape(-1).clamp_min(1e-15)
     st["zeta_mean"].zero_()
     st["div_mean"].zero_()
-    w = []
+    grid_diff_std = {}
     for v in VARS:
-        w.append(torch.cat(D[v]).std(dim=(0, 2, 3)))
-    grid_diff_std = torch.stack(w)  # [5, L]
+        d = torch.cat(D[v])
+        grid_diff_std[v] = d.std(dim=(0, -2, -1)) if d.ndim == 4 else d.std().reshape(1)
     return st, grid_diff_std
 
 
 def loss_fn(pred, target, diff_std, lat_w):
+    """Latitude-weighted MSE, each variable-level normalised by its 6 h-change std."""
+    if not isinstance(diff_std, dict):  # v1 checkpoints stored a [5, L] tensor
+        diff_std = {v: diff_std[i] for i, v in enumerate(VARS)}
     tot = 0.0
-    for i, v in enumerate(VARS):
-        e = (pred[v] - target[v]) / diff_std[i][None, :, None, None]
+    for v, sd in diff_std.items():
+        e = (pred[v] - target[v]) / (sd[None, :, None, None] if pred[v].ndim == 4 else sd)
         tot = tot + (e**2 * lat_w).mean()
-    return tot / len(VARS)
+    return tot / len(diff_std)
 
 
 def main() -> None:
@@ -76,18 +81,24 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--mesh-level", type=int, default=4, help="5 for the 2.8125° grid (sparse solvers)")
     ap.add_argument("--max-hours", type=float, default=None, help="stop (and save) after this wall time")
+    ap.add_argument("--vertical", choices=["isobaric", "sigma"], default="isobaric")
+    ap.add_argument("--initialization", choices=["none", "nnmi"], default="none",
+                    help="slow-manifold (Machenhauer) initialisation of the encoded state each step")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     torch.manual_seed(0)
     os.makedirs(a.out, exist_ok=True)
 
-    ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon)
+    sigma = a.vertical == "sigma"
+    ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon, extra=("sp",) if sigma else ())
     t_ref = np.load(os.path.join(a.data, str(a.train_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
     physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden)
     if a.init:  # keep the reference profile the weights were trained with
         t_ref = np.array(torch.load(a.init, map_location="cpu")["meta"]["t_ref"])
     model = RiemannianGCM(ds.levels, ds.lat, ds.lon, mesh_level=a.mesh_level, n_substeps=a.substeps, t_ref=t_ref,
-                          physics=physics)
+                          physics=physics, vertical=a.vertical, orography=ds.orog if sigma else None,
+                          initialization=a.initialization)
+    VARS = model.variables
     statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
     physics.set_statics(model.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
     if a.init:
@@ -117,7 +128,7 @@ def main() -> None:
     )
     loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=2, drop_last=True)
     meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden,
-            "mesh_level": a.mesh_level, "lat": ds.lat.tolist()}
+            "vertical": a.vertical, "initialization": a.initialization, "mesh_level": a.mesh_level}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")
     it, t0 = 0, time.time()
     while it < a.iters:
@@ -133,7 +144,7 @@ def main() -> None:
             opt.step()
             sched.step()
             it += 1
-            rec = {"iter": it, "loss": float(loss), "grad_norm": float(gn), "lr": sched.get_last_lr()[0],
+            rec = {"iter": it, "loss": float(loss.detach()), "grad_norm": float(gn), "lr": sched.get_last_lr()[0],
                    "elapsed_s": round(time.time() - t0, 1)}
             log.write(json.dumps(rec) + "\n")
             log.flush()

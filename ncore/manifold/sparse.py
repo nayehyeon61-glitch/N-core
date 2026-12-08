@@ -118,3 +118,12 @@ def largest_eigenvalue(K: sp.spmatrix, mass: np.ndarray) -> float:
     mi = sp.diags(1 / np.sqrt(mass))
     A = (mi @ sp.csr_matrix(K, dtype=np.float64) @ mi).tocsr()
     return float(spla.eigsh(A, k=1, which="LA", return_eigenvectors=False, tol=1e-8)[0])
+
+
+def smallest_eigenvalues(K: sp.spmatrix, mass: np.ndarray, k: int = 4) -> np.ndarray:
+    """The k smallest eigenvalues μ of K v = μ M v (0 = constants, then the l = 1 triplet, …)."""
+    Kc = sp.csc_matrix(K, dtype=np.float64)
+    shift = -1e-3 * abs(Kc.diagonal()).mean() / np.mean(mass)  # shift-invert just below 0 (K is singular)
+    mu = spla.eigsh(Kc, k=k, M=sp.diags(np.asarray(mass, dtype=np.float64)).tocsc(), sigma=shift, which="LM",
+                    return_eigenvectors=False)
+    return np.sort(np.maximum(mu, 0))

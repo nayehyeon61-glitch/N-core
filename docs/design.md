@@ -165,9 +165,133 @@ x_{t+6h} = x_t + R[decode(S_{t+6h}) − decode(S_t)]      (증분만 되돌려�
   level 5에서의 성능은 아직 검증하지 않았습니다(재학습 또는 미세조정 권장).
 - level 5 이상에서는 현재의 dense Poisson/Helmholtz 행렬(V²)이 메모리를 지배합니다. 더 올릴 때는 희소 CG 해법으로 바꾸는 것이 다음 작업입니다.
 
-## 8. 한계와 다음 단계
+## 8. v2 강화: 지형, 곡률, de Rham 구조
 
-- 하부 경계가 1000 hPa 평평한 면입니다(지형 없음). 다음: 다양체 위 σ 또는 hybrid 좌표(dinosaur와 같은 연직, 수평은 DEC).
+### 8.1 지형 추종 σ 좌표 (`ncore/dynamics/sigma.py`)
+
+3차원 대기를 다양체 S² × (0, 1]_σ 로 보고, σ = p/pₛ 면들을 **지형을 따르는 엽층(foliation)**으로 씁니다. 바닥 잎
+σ = 1이 지표이고 그곳의 지오퍼텐셜이 지형 Φₛ(x)입니다. 잎이 Φ의 등위면이 아니라서 잎 위의 기압경도력에 보정항이 붙습니다.
+
+    −∇_p Φ = −∇_σ Φ − R T_v ∇ln pₛ
+
+와도–발산 형식에서는 이 항이 −R J(T_v, ln pₛ) (ζ 식)와 −R D(T_v, ln pₛ) (δ 식)가 됩니다. J(T_v, ln pₛ)는 지형 때문에 잎이
+기울어서 생기는 **솔레노이드(경압) 와도 원천**이고, 평평한 v1 core에는 없던 항입니다. 예측 변수는 ζ, δ, T, q, ln pₛ이고
+연속방정식 ∂ln pₛ/∂t = −∫₀¹(δ + u·∇ln pₛ)dσ, σ̇, ω/p는 dinosaur와 같은 형태입니다.
+
+- **균형 보존**: 정지한 등온 대기가 3 km 산 위에서 정역학 평형이면, 이산 연산자에서 D(a,b) = aΔb (a 상수)가 정확히 성립해
+  −ΔΦ − R D(T, ln pₛ) = 0 이 됩니다. 24시간 적분 후 잔여 발산·와도 < 1e-7 (테스트).
+- **지형 보정 확산**: 확산을 σ면 위 원시 값이 아니라 균형에서 벗어난 부분(ln pₛ + Φₛ/(R T_v), T − (∂T/∂ln σ)·ln pₛ′)에 겁니다.
+  보정 전에는 확산 자체가 산 위에서 순환을 만들었습니다(24시간 후 와도 8e-6 → 보정 후 1e-8).
+- **가온위**: 정역학과 기압경도에 T_v = T(1 + 0.608q)를 씁니다. 수증기를 무시하면 하층에서 지오퍼텐셜이 수백 m²/s² 어긋납니다.
+- **ERA5와의 연결**: 기압면 열(column)을 ln p에 대해 선형으로 σ면(p = σpₛ)에 보간하고, 되돌릴 때는 지하 기압면을 표준 감률(6.5 K/km)과
+  정역학으로 외삽합니다. 한쪽 좌표가 항상 고정(ln P_j 또는 ln σ_k)이라서 searchsorted 한 번으로 미분 가능하게 처리됩니다.
+
+### 8.2 곡률과 Killing 장 (`ncore/manifold/complex.py`, σ core의 점성)
+
+- **가우스 곡률**을 각결손 K_i = (2π − Σθ)/M_i 로 계산합니다. 이산 Gauss–Bonnet Σ K_i M_i = 2πχ = 4π 가 정확히 성립합니다
+  (Lee, *Riemannian Manifolds* 9장). mesh에서 K·a² ≈ 1 (0.997–1.145, 12개 원래 꼭짓점에서 큼).
+- 리만 다양체 위 Navier–Stokes 점성 연산자는 Δ_B + Ric 이고, 와도에 대해서는 Δ + 2K 가 됩니다. 이 연산자는 강체 회전(구면의 Killing 장,
+  l = 1 모드)에서 0이므로, 점성이 각운동량을 깎지 않습니다. v2는 ζ, δ 초확산을 −ν(Δ + μ₁)² 로 바꿨습니다. μ₁은 mesh Laplacian의
+  l = 1 고유값(=2K̄의 이산판, μ₁a² = 1.998)이라서 **이산 Killing 장에서 정확히 0**입니다. 강체 회전 와도의 감쇠율이 Δ²에 비해 1/1000 이하(테스트).
+
+### 8.3 이산 de Rham 복합체와 Hodge 이론 (`ncore/manifold/complex.py`)
+
+- d₀ (정점→변), d₁ (변→면) 부호 접속행렬과 ⋆₀, ⋆₁, ⋆₂ (Regge 메트릭)로 전체 복합체를 명시적으로 만들었습니다.
+- **d₁d₀ = 0** 정확히, 오일러 표수 2, **Betti 수 (1, 0, 1)** 를 Hodge Laplacian Δ₀, Δ₁, Δ₂의 핵 차원으로 확인합니다.
+  b₁ = 0이 "바람에 조화 성분이 없다 ⇒ (ζ, δ)가 바람을 완전히 결정한다"는 Hodge 분해의 근거입니다.
+- core의 cot 강성행렬이 정확히 d₀ᵀ⋆₁d₀ 임을 확인해서, vertex 연산자가 이 복합체에서 유도된 것임을 검증합니다.
+
+### 8.4 결과 (v2, σ core)
+
+(학습 후 추가)
+
+## 9. 책 기반 solver 보강: 느린 불변다양체, 다양체 위 확률미분, sub-Riemannian 잡음
+
+참고: Nipp & Stoffer, *Invariant Manifolds in Discrete and Continuous Dynamical Systems* (EMS Tracts 21);
+Émery, *Stochastic Calculus in Manifolds* (Springer 1989, e-ISBN 978-3-642-75051-9);
+Barilari–Boscain–Sigalotti (eds.), *Geometry, Analysis and Dynamics on sub-Riemannian Manifolds* Vol. I (Baudoin), Vol. II (Thalmaier).
+
+### 9.1 약했던 곳: 초기 불균형 충격
+
+v2 순수 σ core의 6시간 z500 RMSE는 204로 persistence(211)와 거의 같았습니다. 24시간부터는 크게 앞서므로
+역학은 맞는데, **출발 상태가 느린 다양체 위에 있지 않아** 처음 몇 시간 동안 중력파가 튀는 것입니다.
+5.625° 격자 → mesh 보간과 압력면 → σ 보간이 균형(지균·정역학 조정)을 깨뜨리기 때문입니다. 지표 기압 경향
+잡음 N₁ = ⟨|∂pₛ/∂t|⟩는 1.1 hPa/h로, 균형 잡힌 모델의 전형값(0.1–0.4 hPa/h)보다 몇 배 큽니다.
+
+### 9.2 느린 불변다양체 초기화 (`ncore/dynamics/initialization.py`)
+
+연직 모드 m(위상속도 c_m)과 Laplace–Beltrami 고유모드 k(고윳값 μ_k)마다 중력파 좌표 y = (δ̂, ĝ)는
+
+    ẏ_mk = Λ_mk y_mk + N_mk(x, y),   Λ_mk = [[0, μ_k], [−c_m², 0]],   |ω_mk| = c_m √μ_k
+
+를 따릅니다(g는 선형 지오퍼텐셜, x는 소용돌이도·비중력파 성분·q 같은 느린 좌표). 빠른 모드에서는
+ε = 1/|ω|인 **특이섭동계** ε ẏ = g(x, y)입니다.
+
+- Nipp–Stoffer 10장: 이런 계에는 근집합 g(x, h) = 0에서 O(ε) 떨어진 불변다양체 y = h(x, ε)가 있습니다.
+- 11장(강성 Runge–Kutta): Λ를 암시적으로 푸는 방법(우리 SIL3 IMEX)은 스스로 O(ε)만큼 가까운 불변다양체를 가집니다.
+  즉, 한 번 다양체 위에 올려놓으면 시간적분이 느린 성질을 유지합니다.
+- Machenhauer(1977) 반복은 근집합 ẏ = 0에 대한 고정점(graph transform) 반복입니다. 모드별로 Λ를 정확히 역산하면
+
+      Δδ̂ = ġ̂ / c_m²,     Δĝ = −δ̇̂ / μ_k      (주기 < 12 h인 모드만)
+
+  Δg는 중력파 고유벡터로 구현합니다. δ' = Eα에 대한 core의 선형 응답 (T', s') = (Aδ', b·δ')가 g를
+  G_v δ' = −E c² α만큼 바꾸므로 α = δ̇̂/(μ c²)이고, (ΔT, Δs)는 core의 `implicit_terms`를 δ'에 적용한 것입니다.
+  새 연산자를 만들지 않고 IMEX solver가 쓰는 바로 그 모드 분해(`vm_E`, `hm_fwd`)를 씁니다. 소용돌이도와 q는 그대로 둡니다.
+- 모델에서는 `RiemannianGCM(..., initialization="nnmi")`(KAI: `initialization: nnmi`). 증분은 균형 상태에서 잽니다:
+  x_{t+6h} = x_t + R[decode(S_{t+6h}) − decode(S_t^bal)]. 따라서 제거된 중력파 잡음이 예보에 더해지지 않습니다.
+
+결과(순수 σ core, ERA5 2018 초기장 8개, RMSE):
+
+| 초기화 | 불균형 | z500 6h | z500 24h | t850 6h | u850 6h | v500 24h |
+|---|---|---|---|---|---|---|
+| 없음 | 41 754 | 204 | 328 | 1.00 | 2.05 | 4.99 |
+| **주기 < 12 h, 3회 반복 (기본값)** | **802** | **134** | 301 | 0.99 | 2.04 | 4.99 |
+| 주기 < 24 h, 3회 | 1 841 | 153 | 296 | 0.99 | 2.11 | 5.02 |
+| 주기 < 48 h, 4회 | 5 127 | 150 | 291 | 1.03 | 2.66 | 5.08 |
+| Helmholtz형, 부드러운 차단 6 h, 3회 | 3 698 | 131 | 298 | 0.99 | 2.01 | 5.00 |
+| Helmholtz형, 부드러운 차단 12 h, 3회 | 912 | 147 | 295 | 0.99 | 2.03 | 5.01 |
+| persistence | | 211 | 561 | 1.21 | 1.99 | 8.05 |
+
+- N₁: 1.1 → 0.33–0.42 hPa/h (처음 12시간). 초기화가 바꾸는 양은 z500 156 m²/s², pₛ 1.6 hPa (rms) 정도입니다.
+- 차단 주기를 길게 하면 24시간 z500은 조금 좋아지지만 바람이 나빠집니다. 회전이 없는 중력파 모드를 쓰기 때문에, 주기가 길면
+  Rossby 진동수와 겹쳐 ġ = 0이 느린 변화까지 지워버립니다(그리고 반복도 덜 수렴합니다). 그래서 12시간을 기본값으로 했습니다.
+- **Helmholtz형(`method="helmholtz"`)**: 날카로운 차단 대신 w(ω) = ω²/(ω² + ω_c²)를 쓰면
+
+      w/c² ↔ (I − H_m⁻¹)/c_m²,     w/(μc²) ↔ γ² H_m⁻¹,     H_m = I − γ²c_m²Δ,  γ = 1/ω_c
+
+  이므로 고유모드도 Δ⁻¹도 필요 없고, IMEX 암시 단계와 같은 Helmholtz 풀이만 있으면 됩니다. 2.8125°(mesh level 5)에서
+  sparse LU를 쓰는 경우에도 그대로 동작합니다(core가 `helmholtz_vmodes`를 제공하면 그것을 씁니다). 기본 차단은 6시간이고,
+  성능은 날카로운 12시간 차단과 같습니다(위 표). 밀집 고유모드가 있으면 `"auto"`가 날카로운 차단을, 없으면 Helmholtz형을 고릅니다.
+- 테스트 `tests/test_initialization.py`: (δ, g) 쌍이 선형 연산자의 정확한 고유모드인지, 반복이 수렴하고 느린 장을 건드리지 않는지,
+  지형 위 정지 상태가 고정점인지, N₁ 감소, Helmholtz 항등식과 고유모드 없는 변형의 균형 효과.
+
+### 9.3 다양체 위 확률미분의 해석 (Émery)
+
+- 상태는 꼭짓점 값(이산 0-형식)들의 벡터공간에 있고 Σ가 상태에 의존하지 않으므로, Itô 적분과 Stratonovich 적분이 같습니다.
+  connection이 필요 없습니다(Émery 6–7장: 다양체 값 과정의 Itô 적분은 connection, 곧 Schwartz morphism이 있어야 정의되고,
+  Stratonovich는 내재적).
+- 점 값 과정(`geometric_sde.py`)은 Levi-Civita connection의 Exp를 쓰므로 그 connection에 대한 Itô SDE의 근사입니다. 생성자가
+  ½Δ인 과정이 Riemannian Brownian motion(5.16–5.18)이므로 Laplace–Beltrami 고유모드로 만든 Q-Wiener 잡음과 맞물립니다.
+- 상태 의존 잡음(SPPT형 Σ(S))으로 바꾸면 두 해석 사이에 표류 보정 ½Σ_i(∂Σ_i)Σ_i가 필요합니다. 이 내용은 `forcing.py` 주석에 남겼습니다.
+
+### 9.4 sub-Riemannian(저타원형) 잡음 (Baudoin vol. I, Thalmaier vol. II)
+
+- `StochasticForcing(..., fields=("zeta",))` 또는 `RiemannianGCM(stochastic=True, noise_fields=("zeta",))`: 잡음을 상태공간의
+  부분다발(회전 바람)에만 넣습니다(SKEB 구조). 확산은 퇴화 dS = A₀dt + Σ A_i∘dW^i이지만, Hörmander 조건, 곧 [A₀, A_i],
+  [A₀,[A₀, A_i]], …이 전체를 생성하면 분포는 매끄러운 밀도를 가집니다(Thalmaier: stochastic flows and hypoellipticity).
+- 우리 core에서 괄호의 사슬은 ζ → (Coriolis, D(f, ψ)) → δ → (중력파 항) → T, 지표면입니다. k번째 괄호로 닿는 변수의 분산은
+  짧은 시간에 t^(2k+1)로 자랍니다(Kolmogorov 척도). 측정값(1 h → 2 h 기울기)은 ζ 0.92, δ 3.05, T 5.24, Φ_b 4.9로
+  이론값 1, 3, 5, 5와 맞습니다(`tests/test_hypoelliptic.py`).
+- 물리적 의미: 잡음을 운동량에만 넣어도 앙상블은 모든 변수에서 퇴화하지 않습니다. 그러면서 T와 pₛ를 직접 흔들지 않으므로
+  정역학·질량 균형이 덜 깨집니다.
+- σ면(잎) 위에서만 작용하는 수평 점성은 Riemannian foliation의 수평 Laplacian, 곧 sub-Laplacian 구조입니다(Baudoin).
+  연직 혼합은 이류와 학습 물리가 맡습니다.
+- 진폭 학습(CRPS)은 아직 하지 않았습니다.
+
+## 10. 한계와 다음 단계
+
+- v1(isobaric)은 하부 경계가 평평합니다. v2(σ)에서 지형을 넣었지만, σ 좌표 특유의 급경사 기압경도 오차는 여전히 남습니다. 다음: hybrid σ–p 좌표.
+- σ 연직 차분은 dinosaur의 에너지 보존형(Simmons–Burridge)이 아니라 단순 중앙차분입니다.
 - KAI 경로에서 지상 변수(t2m, msl 등)는 아직 persistence.
 - 확률 진폭 Σ_θ 미학습(CRPS 학습 필요).
 - 해상도 연결: downscaling 스레드의 2.8125° 출력은 mesh level 5(10242 정점, ~240 km)와 맞습니다. 이 경우 같은 코드에서 `mesh_level=5`만 바꾸면 됩니다.

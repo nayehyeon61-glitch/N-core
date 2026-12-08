@@ -46,8 +46,35 @@ GRAVITY = 9.80665
 OMEGA = 7.292e-5
 
 
+class StateOps:
+    """Arithmetic shared by the prognostic state dataclasses (fields are tensors)."""
+
+    def map(self, fn, *others):
+        return type(self)(**{f.name: fn(getattr(self, f.name), *(getattr(o, f.name) for o in others)) for f in fields(self)})
+
+    @property
+    def surface(self) -> torch.Tensor:
+        """The 2-D prognostic field (Φ_b in the isobaric core, ln pₛ in the σ core)."""
+        return getattr(self, fields(self)[-1].name)
+
+    @property
+    def surface_name(self) -> str:
+        return fields(self)[-1].name
+
+    def with_fields(self, **kw):
+        d = {f.name: getattr(self, f.name) for f in fields(self)}
+        d.update(kw)
+        return type(self)(**d)
+
+    def __add__(self, o):
+        return self.map(lambda a, b: a + b, o)
+
+    def scale(self, c):
+        return self.map(lambda a: a * c)
+
+
 @dataclass
-class CoreState:
+class CoreState(StateOps):
     """Prognostic state on the mesh. Level fields [B, L, V]; ``phib`` [B, V]."""
 
     zeta: torch.Tensor
@@ -55,15 +82,6 @@ class CoreState:
     temp: torch.Tensor
     q: torch.Tensor
     phib: torch.Tensor
-
-    def map(self, fn, *others: CoreState) -> CoreState:
-        return CoreState(**{f.name: fn(getattr(self, f.name), *(getattr(o, f.name) for o in others)) for f in fields(self)})
-
-    def __add__(self, o: CoreState) -> CoreState:
-        return self.map(lambda a, b: a + b, o)
-
-    def scale(self, c) -> CoreState:
-        return self.map(lambda a: a * c)
 
 
 class PressurePrimitiveEquations(nn.Module):
@@ -79,6 +97,7 @@ class PressurePrimitiveEquations(nn.Module):
         self.ops = ops
         p = np.asarray(levels_hpa, dtype=np.float64) * 100.0
         assert np.all(np.diff(p) > 0), "levels must be ordered top → bottom (increasing pressure)"
+        assert len(p) >= 2, "at least two pressure levels are needed"
         L = len(p)
         ph = np.concatenate([[0.0], 0.5 * (p[1:] + p[:-1]), [p[-1]]])
         dp = np.diff(ph)
@@ -161,6 +180,10 @@ class PressurePrimitiveEquations(nn.Module):
     def geopotential(self, temp: torch.Tensor, phib: torch.Tensor) -> torch.Tensor:
         return phib.unsqueeze(-2) + R_DRY * self._vmat(self.Hm, temp)
 
+    def linear_geopotential(self, temp: torch.Tensor, phib: torch.Tensor) -> torch.Tensor:
+        """g in the linear gravity-wave operator: δ̇_lin = −Δg."""
+        return self.geopotential(temp, phib)
+
     def streamfunctions(self, s: CoreState) -> tuple[torch.Tensor, torch.Tensor]:
         return self.ops.inverse_laplacian(s.zeta), self.ops.inverse_laplacian(s.div)
 
@@ -204,18 +227,22 @@ class PressurePrimitiveEquations(nn.Module):
     def explicit_terms(self, s: CoreState) -> CoreState:
         return self.tendency(s) + self.implicit_terms(s).scale(-1.0)
 
+    def helmholtz_vmodes(self, r: torch.Tensor, gamma: float) -> torch.Tensor:
+        """(I − γ² c_m² Δ)⁻¹ per vertical mode m on r [..., L(modes), V] (dense eigenbasis or sparse LU).
+        Shared by the IMEX implicit step and the Machenhauer initialisation."""
+        if self.ops.solver == "sparse":
+            return self._helmholtz(r, gamma)
+        r = r @ self.hm_fwd
+        r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
+        return r @ self.hm_inv
+
     def implicit_inverse(self, s: CoreState, gamma: float) -> CoreState:
         """Solve Y − γ G(Y) = s exactly (G linear): one Helmholtz problem per vertical mode,
         (1 + γ² c_m² μ_k) δ̂ = r̂ on the Laplace–Beltrami eigenmodes μ_k of the mesh."""
         if gamma == 0:
             return s
         rhs = s.div - gamma * self.ops.laplacian(self.geopotential(s.temp, s.phib))
-        if self.ops.solver == "sparse":
-            div = self._vmat(self.vm_E, self._helmholtz(self._vmat(self.vm_Einv, rhs), gamma))
-        else:
-            r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd  # [.., L(modes), V(modes)]
-            r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
-            div = self._vmat(self.vm_E, r @ self.hm_inv)
+        div = self._vmat(self.vm_E, self.helmholtz_vmodes(self._vmat(self.vm_Einv, rhs), gamma))
         om = self.omega(div)
         temp = s.temp + gamma * self.s_ref[:, None] * om
         phib = s.phib + gamma * self.cb * om[..., -1, :]

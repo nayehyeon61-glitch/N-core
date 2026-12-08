@@ -1,6 +1,8 @@
 """Stage (1) retrained on the dynamic core's state: u, v, t, z, q on 13 pressure levels (65 channels),
 ERA5 5.625° → 2.8125°. Same model as exp1 (CorrDiff regression E(y) + flow matching μ_y=N(E(y),σ_ML²) → ν_y).
 
+    python -m ncore.data.wb2_download --grid 64x32  --out data/era5_5p625_6h
+    python -m ncore.data.wb2_download --grid 128x64 --out data/era5_2p8125_6h
     python -I scripts/train_state_downscaler.py --lr-data data/era5_5p625_6h --hr-data data/era5_2p8125_6h \
         --out runs/state_ds
 
@@ -21,7 +23,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ncore.coupled.regrid import VARS, state_channels  # noqa: E402
+from ncore.coupled.regrid import VARS, state_channels  # noqa: E402  (u, v, t, z, q)
 from ncore.downscaling import FlowDownscaler  # noqa: E402
 from ncore.downscaling import metrics as M  # noqa: E402
 from ncore.downscaling.pipeline import save_stats  # noqa: E402
@@ -79,13 +81,13 @@ def main():
         logf.write(msg + "\n")
         logf.flush()
 
-    st_hr = np.load(f"{a.hr_data}/statics.npz")
+    st_hr = np.load(f"{a.hr_data}/static.npz")  # layout of ncore.data.wb2_download
     levels = st_hr["levels"]
     channels = state_channels(levels)
     sub = np.concatenate(load_years(a.hr_data, a.train_years, stride=20))
     mean = sub.mean(axis=(0, 2, 3), keepdims=True)[0].astype(np.float32)
     std = sub.std(axis=(0, 2, 3), keepdims=True)[0].astype(np.float32)
-    statics = np.stack([st_hr["orog"], st_hr["lsm"]]).astype(np.float32)
+    statics = np.stack([st_hr["geopotential_at_surface"], st_hr["land_sea_mask"]]).astype(np.float32)
     stats = {"mean": mean, "std": std, "s_mean": statics.mean(axis=(1, 2), keepdims=True),
              "s_std": statics.std(axis=(1, 2), keepdims=True) + 1e-6}
     save_stats(out / "stats.npz", stats, statics, channels, st_hr["lat"])

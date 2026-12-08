@@ -18,7 +18,7 @@ ncore/
   hybrid/      physics.py — 다양체 위 학습 물리 (NeuralGCM 방식)
   model/       riemann_gcm.py — encode → core → decode (증분 방식)
   coupled/     regrid.py (U, 상태 ⇄ 채널) · pipeline.py (D → core → U)
-  data/        era5.py (core 상태: u v t z q × 13 기압면, 두 해상도) · era5_wb2.py (다운스케일링 exp1용 지상 변수)
+  data/        wb2_download.py + era5.py (core 상태 u v t z q (+sp) × 13 기압면, 5.625°/2.8125°) · era5_wb2.py (다운스케일링 exp1용)
   kai_plugin/  KAI-Alpha `riemann`, `riemann_ds`
 scripts/       train_hybrid.py · evaluate.py · run_experiment.py · train_state_downscaler.py · coupled_experiment.py
 configs/kai/   KAI용 architecture / experiment 설정
@@ -32,8 +32,8 @@ pip install -e ".[data,plot,test]"
 pytest
 
 # 데이터 (WeatherBench2 ERA5, 인증 불필요)
-python -m ncore.data.era5 --grid 64x32  --out data/era5_5p625_6h        # ~3 GB
-python -m ncore.data.era5 --grid 128x64 --out data/era5_2p8125_6h       # ~12 GB
+python -m ncore.data.wb2_download --grid 64x32  --out data/era5_5p625_6h    # ~3 GB
+python -m ncore.data.wb2_download --grid 128x64 --out data/era5_2p8125_6h   # ~12 GB
 
 # (2) core + 학습 물리, 5.625°
 python -I scripts/train_hybrid.py --data data/era5_5p625_6h --out runs/hybrid --iters 1200

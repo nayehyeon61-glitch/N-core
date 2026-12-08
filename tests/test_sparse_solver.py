@@ -50,3 +50,41 @@ def test_implicit_inverse_and_step_match():
     for f in ("zeta", "div", "temp", "q", "phib"):
         x, y = getattr(a, f), getattr(b, f)
         assert torch.allclose(x, y, rtol=1e-6, atol=1e-6 * x.abs().max()), f
+
+
+def _sigma_pair():
+    from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
+
+    mesh, d, s = _pair()
+    lat = torch.tensor(mesh.lat, dtype=torch.float64)
+    lon = torch.tensor(mesh.lon, dtype=torch.float64)
+    oro = 9.81 * 3000 * torch.exp(-((lat - 0.6) ** 2 + (lon - 1.5) ** 2) / 0.05)
+    cd, cs = SigmaPrimitiveEquations(d, oro), SigmaPrimitiveEquations(s, oro)
+    L, V = len(cd.sigma), mesh.n_vertices
+    g = torch.Generator().manual_seed(1)
+    st = SigmaState(1e-5 * torch.randn(2, L, V, generator=g, dtype=torch.float64),
+                    1e-6 * torch.randn(2, L, V, generator=g, dtype=torch.float64),
+                    cd.t_ref[:, None].double() + torch.randn(2, L, V, generator=g, dtype=torch.float64),
+                    torch.zeros(2, L, V, dtype=torch.float64),
+                    np.log(1e5) - oro / (287.0 * 280.0) + 0.001 * torch.randn(2, V, generator=g, dtype=torch.float64))
+    return cd, cs, st
+
+
+def test_sigma_core_sparse_matches_dense():
+    cd, cs, st = _sigma_pair()
+    assert abs(cd.mu1 - cs.mu1) / cd.mu1 < 1e-6
+    a, b = cd.integrate(st, 3600.0, 2), cs.integrate(st, 3600.0, 2)
+    for f in ("zeta", "div", "temp", "lnps"):
+        x, y = getattr(a, f), getattr(b, f)
+        assert torch.allclose(x, y, rtol=1e-6, atol=1e-6 * x.abs().max()), f
+
+
+def test_nnmi_helmholtz_sparse_matches_dense():
+    from ncore.dynamics.initialization import machenhauer
+
+    cd, cs, st = _sigma_pair()
+    a = machenhauer(cd, st, method="helmholtz")
+    b = machenhauer(cs, st, method="helmholtz")  # "auto" also resolves to helmholtz on the sparse core
+    for f in ("div", "temp", "lnps"):
+        x, y = getattr(a, f), getattr(b, f)
+        assert torch.allclose(x, y, rtol=1e-6, atol=1e-6 * x.abs().max()), f

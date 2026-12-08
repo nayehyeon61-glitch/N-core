@@ -44,6 +44,8 @@ class RiemannArchConfig(ArchitectureConfig):
     hidden: int = Field(192, gt=0)
     n_blocks: int = Field(3, ge=0)
     stochastic: bool = False
+    initialization: Literal["none", "nnmi"] = Field(
+        "none", description="'nnmi': slow-manifold (Machenhauer) initialisation of each step's encoded state")
 
 
 @REGISTRY.register("architecture", "riemann")
@@ -55,8 +57,9 @@ class RiemannCoreArchitecture(Architecture):
         super().__init__()
         levels = sorted({int(n[1:]) for n in names if n[:1] in CORE_VARS and n[1:].isdigit()})
         levels = [lv for lv in levels if all(f"{v}{lv}" in names for v in CORE_VARS)]
-        if not levels:
-            raise ValueError("the riemann core needs u, v, t, z on at least one common pressure level")
+        if len(levels) < 2:
+            raise ValueError("the riemann core needs u, v, t, z on at least two common pressure levels "
+                             "(vertical derivatives, ω and hydrostatics)")
         self.has_q = all(f"q{lv}" in names for lv in levels)
         idx = {n: i for i, n in enumerate(names)}
         vars_ = (*CORE_VARS, "q") if self.has_q else CORE_VARS
@@ -67,7 +70,8 @@ class RiemannCoreArchitecture(Architecture):
         self.physics = ManifoldPhysics(L, hidden=cfg.hidden, n_blocks=cfg.n_blocks, n_static=0, n_aux=n_aux)
         self.model = RiemannianGCM(levels, lat_s, lon, mesh_level=cfg.mesh_level, step_hours=step_hours,
                                    n_substeps=cfg.n_substeps, hyperdiffusion_tau_h=cfg.hyperdiffusion_tau_h,
-                                   physics=self.physics, stochastic=cfg.stochastic)
+                                   physics=self.physics, stochastic=cfg.stochastic,
+                                   initialization=cfg.initialization)
         self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
         self.register_buffer("std", torch.as_tensor(std, dtype=torch.float32))
         self.register_buffer("delta_std", torch.as_tensor(delta_std, dtype=torch.float32))

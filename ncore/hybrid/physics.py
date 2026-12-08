@@ -14,7 +14,7 @@ import math
 import torch
 from torch import nn
 
-from ncore.dynamics import CoreState
+from ncore.dynamics import CoreState  # noqa: F401  (also SigmaState: any StateOps dataclass)
 
 FIELDS = ("zeta", "div", "temp", "q")
 
@@ -82,7 +82,7 @@ class ManifoldPhysics(nn.Module):
         for f in FIELDS:
             x = getattr(s, f)
             feats.append((x - getattr(self, f"{f}_mean")[:, None]) / getattr(self, f"{f}_std")[:, None])
-        feats.append(((s.phib - self.phib_mean) / self.phib_std)[:, None])
+        feats.append(((s.surface - self.phib_mean) / self.phib_std)[:, None])  # Φ_b or ln pₛ
         psi, chi = model.core.streamfunctions(s)
         u, v = ops.velocity_en(psi, chi)
         feats += [u / self.wind_std[:, None], v / self.wind_std[:, None]]
@@ -117,4 +117,4 @@ class ManifoldPhysics(nn.Module):
         # vorticity/divergence tendencies must integrate to zero on the closed manifold
         for f in ("zeta", "div"):
             parts[f] = parts[f] - ops.mean(parts[f])[..., None]
-        return CoreState(parts["zeta"], parts["div"], parts["temp"], parts["q"], parts["phib"])
+        return type(s)(parts["zeta"], parts["div"], parts["temp"], parts["q"], parts["phib"])

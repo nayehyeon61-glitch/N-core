@@ -10,6 +10,22 @@ typical T-change of that variable (``tscale·T``):  ΔS = a · tscale · √T ·
 
 Itô's formula gives the energy the noise injects: for E = ½∫S² dA, dE = ⟨S, dS⟩ + ½ Tr(ΣQΣᵀ) dt —
 the second (Itô correction) term is a deterministic source that Stratonovich calculus would hide.
+
+Itô vs Stratonovich (Émery, *Stochastic Calculus in Manifolds*, ch. VI–VII): the state lives in a vector
+space of discrete 0-forms (vertex values), and Σ does not depend on S, so the Itô and Stratonovich
+integrals coincide here and no connection is needed. A state-dependent Σ(S) (e.g. SPPT-type multiplicative
+noise) would need the drift correction ½ Σ_i (∂Σ_i)Σ_i to switch interpretations; on a manifold-valued
+state the Itô form additionally needs a connection (Schwartz morphism), which is why the point-valued
+scheme in :mod:`ncore.stochastic.geometric_sde` uses Exp of the Levi-Civita connection.
+
+Hypoelliptic (sub-Riemannian) noise: ``fields`` restricts the noise to a sub-bundle of the state space,
+e.g. ``fields=("zeta",)`` forces the rotational wind only (the structure of stochastic kinetic-energy
+backscatter). The diffusion is then degenerate, dS = A₀(S)dt + Σ_i A_i ∘ dW^i with {A_i} not spanning;
+by Hörmander's theorem (Thalmaier, *Geometry of subelliptic diffusions*, in Barilari–Boscain–Sigalotti
+vol. II; Baudoin in vol. I) the law still has a smooth density when the brackets [A₀, A_i], [A₀,[A₀, A_i]],
+… span: the drift carries the vorticity noise into divergence (Coriolis, D(f, ψ)) and from there into
+temperature and surface pressure (the gravity-wave terms). The variance of a field reached through k
+brackets grows like t^(2k+1) at short times (Kolmogorov scaling) — tested in tests/test_hypoelliptic.py.
 """
 
 from __future__ import annotations
@@ -20,24 +36,32 @@ from torch import nn
 from ncore.dynamics import CoreState
 from ncore.stochastic.wiener import ManifoldWiener
 
-FIELDS = ("zeta", "div", "temp", "q", "phib")
+FIELDS = ("zeta", "div", "temp", "q", "surface")  # "surface": Φ_b (isobaric) or ln pₛ (σ)
 
 
 class StochasticForcing(nn.Module):
-    def __init__(self, core, n_levels: int, length_scale_m: float = 1.5e6, init_amplitude: float = 0.05):
+    def __init__(self, core, n_levels: int, length_scale_m: float = 1.5e6, init_amplitude: float = 0.05,
+                 fields: tuple[str, ...] = FIELDS):
         super().__init__()
+        unknown = set(fields) - set(FIELDS)
+        if unknown or not fields:
+            raise ValueError(f"fields must be a non-empty subset of {FIELDS}, got {fields}")
+        self.fields = tuple(f for f in FIELDS if f in fields)
         self.wiener = ManifoldWiener(core.hm_inv, core.hm_mu, core.ops.mass, length_scale_m)
         init = torch.log(torch.tensor(init_amplitude))
         self.log_amp = nn.ParameterDict(
-            {f: nn.Parameter(init.repeat(n_levels if f != "phib" else 1)) for f in FIELDS}
+            {f: nn.Parameter(init.repeat(n_levels if f != "surface" else 1)) for f in self.fields}
         )
         self.generator: torch.Generator | None = None
 
     def increment(self, s: CoreState, dt: float, step_seconds: float, tscale: dict[str, torch.Tensor]) -> CoreState:
-        out = {}
+        out = []
         for f in FIELDS:
             x = getattr(s, f)
+            if f not in self.fields:
+                out.append(torch.zeros_like(x))
+                continue
             dW = self.wiener.increment(tuple(x.shape[:-1]), dt, self.generator)
             amp = self.log_amp[f].exp() * tscale[f] * step_seconds**0.5
-            out[f] = dW * (amp[:, None] if f != "phib" else amp)
-        return CoreState(**out)
+            out.append(dW * (amp[:, None] if f != "surface" else amp))
+        return type(s)(*out)
