@@ -39,6 +39,8 @@ from ncore.dynamics.primitive import KAPPA, OMEGA, R_DRY, StateOps, standard_atm
 from ncore.manifold import ManifoldOperators
 
 DEFAULT_SIGMA = np.array([50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 985]) / 1000.0
+# layer boundaries for the energy-consistent scheme (centres ≈ the ERA5 levels / 1000 hPa)
+DEFAULT_BOUNDARIES = np.array([0, 75, 125, 175, 225, 275, 350, 450, 550, 650, 775, 887.5, 955, 1000]) / 1000.0
 
 
 @dataclass
@@ -61,14 +63,31 @@ class SigmaPrimitiveEquations(nn.Module):
         hyperdiffusion_tau_s: float = 3 * 3600.0,
         t_ref: np.ndarray | None = None,
         include_vertical_advection: bool = True,
+        vertical_scheme: str = "sb81",
+        boundaries: np.ndarray = DEFAULT_BOUNDARIES,
     ):
-        """``orography``: surface geopotential Φₛ [V] (m²/s²) on the mesh vertices."""
+        """``orography``: surface geopotential Φₛ [V] (m²/s²) on the mesh vertices.
+
+        ``vertical_scheme="sb81"`` (default): the energy-consistent Lorenz-grid scheme of Simmons & Burridge
+        (1981) / Durran §8.6 as in dinosaur — layers between ``boundaries`` (0 … 1), T at layer centres,
+        σ̇ at internal boundaries, ω/p built from the same α weights as the hydrostatic integral. The
+        discrete gravity-wave operator is then neutral for every statically stable column.
+        ``vertical_scheme="legacy"``: the v2 scheme (full levels ``sigma``, σ̇ averaged to full levels and
+        centred ∂/∂σ). It is not energy consistent: the vertical null mode turns unstable for realistic
+        tropical profiles and the integration blows up after ~3–4 days. Kept to reproduce v2 checkpoints."""
         super().__init__()
         self.ops = ops
+        self.vertical_scheme = vertical_scheme
+        if vertical_scheme == "sb81":
+            bnd = np.asarray(boundaries, dtype=np.float64)
+            assert np.isclose(bnd[0], 0) and np.isclose(bnd[-1], 1) and np.all(np.diff(bnd) > 0)
+            sigma = 0.5 * (bnd[1:] + bnd[:-1])
+        elif vertical_scheme != "legacy":
+            raise ValueError(vertical_scheme)
         s = np.asarray(sigma, dtype=np.float64)
         assert np.all(np.diff(s) > 0) and s[0] > 0 and s[-1] < 1 and len(s) >= 2
         L = len(s)
-        sh = np.concatenate([[0.0], 0.5 * (s[1:] + s[:-1]), [1.0]])  # interfaces
+        sh = bnd if vertical_scheme == "sb81" else np.concatenate([[0.0], 0.5 * (s[1:] + s[:-1]), [1.0]])
         ds = np.diff(sh)
         # ∫₀^{σ_k} G dσ ≈ Σ_{j<k} G_j Δσ_j + G_k (σ_k − σ_{k−½})   →  C G
         C = np.zeros((L, L))
@@ -123,7 +142,34 @@ class SigmaPrimitiveEquations(nn.Module):
             t_ref = standard_atmosphere_temperature(s * 1.0e5)
         t_ref = np.asarray(t_ref, dtype=np.float64)
         # T_lin = A δ ,  ln pₛ_lin = b·δ ,  δ̇_lin = −Δ(R H T + R T_ref ln pₛ)
-        A = -np.diag(Ds @ t_ref) @ Sfull - KAPPA * np.diag(t_ref / s) @ C
+        if vertical_scheme == "sb81":
+            # Durran §8.6 / dinosaur: α_k = ½ ln(σ_{k+1}/σ_k), α_{L−1} = −ln σ_{L−1};
+            #   Φ_k − Φₛ = R [α_k T_k + Σ_{j>k} (α_j + α_{j−1}) T_j]
+            #   f_k = Σ_{j≤k} G_j Δσ_j ;  σ̇_{k+½} = σ_{k+½} f_{L−1} − f_k ;
+            #   ω/p_k = u·∇ln pₛ − (α_k f_k + α_{k−1} f_{k−1}) / Δσ_k
+            alpha = np.append(0.5 * np.log(s[1:] / s[:-1]), -np.log(s[-1]))
+            H = np.zeros((L, L))
+            for k in range(L):
+                H[k, k] = alpha[k]
+                for j in range(k + 1, L):
+                    H[k, j] = alpha[j] + alpha[j - 1]
+            Cs = np.tril(np.ones((L, L))) * ds[None, :]
+            W = np.outer(sh[1:L], ds) - Cs[: L - 1]  # σ̇ at the L−1 internal boundaries
+            aC = alpha[:, None] * Cs
+            Om = (aC + np.vstack([np.zeros((1, L)), aC[:-1]])) / ds[:, None]
+            dc = np.diff(s)
+
+            def vadv_np(w, x):  # −(σ̇ ∂x/∂σ) at centres from boundary σ̇ (zero at top/bottom)
+                pr = np.concatenate([[0.0], w * np.diff(x) / dc, [0.0]])
+                return -0.5 * (pr[1:] + pr[:-1])
+
+            A = np.stack([-KAPPA * t_ref * (Om @ e) + vadv_np(W @ e, t_ref) for e in np.eye(L)], 1)
+            reg("Hm", H)
+            reg("Wm", W)
+            reg("Om", Om)
+            reg("inv_dc", 1.0 / dc)
+        else:
+            A = -np.diag(Ds @ t_ref) @ Sfull - KAPPA * np.diag(t_ref / s) @ C
         b = -ds
         Gv = R_DRY * H @ A + R_DRY * np.outer(t_ref, b)
         lam, E = np.linalg.eig(Gv)
@@ -149,6 +195,26 @@ class SigmaPrimitiveEquations(nn.Module):
         self.mu1 = float(mu[1:4].mean())
 
     # ------------------------------------------------------------- diagnostics
+    def gravity_wave_matrix(self, t_col) -> np.ndarray:
+        """G_v for a resting column with temperature profile ``t_col`` [L] and flat ln pₛ: δ̈ = Δ(G_v δ),
+        so each eigenvalue λ gives gravity waves with c² = −λ. A statically stable column must give λ ≤ 0
+        (λ > 0 means exponential growth at a rate √(λμ) on every horizontal scale)."""
+        t_col = np.asarray(t_col, dtype=np.float64)
+        f = lambda n: getattr(self, n).double().cpu().numpy()  # noqa: E731
+        L = len(t_col)
+        if self.vertical_scheme == "sb81":
+            W, Om, idc = f("Wm"), f("Om"), f("inv_dc")
+
+            def vadv(w, x):
+                pr = np.concatenate([[0.0], w * np.diff(x) * idc, [0.0]])
+                return -0.5 * (pr[1:] + pr[:-1])
+
+            A = np.stack([-KAPPA * t_col * (Om @ e) + vadv(W @ e, t_col) for e in np.eye(L)], 1)
+        else:
+            s = f("sigma")
+            A = -np.diag(f("Ds") @ t_col) @ f("Sfull") - KAPPA * np.diag(t_col / s) @ f("Cm")
+        return R_DRY * f("Hm") @ A + R_DRY * np.outer(t_col, -f("dsigma"))
+
     def _vmat(self, M, x):
         return torch.einsum("kj,...jv->...kv", M, x)
 
@@ -168,14 +234,33 @@ class SigmaPrimitiveEquations(nn.Module):
         return self.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2)
 
     def vertical(self, s: SigmaState, psi, chi):
-        """G, σ̇ (full levels), ω/p, ∂ln pₛ/∂t."""
+        """G, σ̇ (full levels for "legacy", the L−1 internal boundaries for "sb81"), ω/p, ∂ln pₛ/∂t."""
         lnps = s.lnps.unsqueeze(-2).expand_as(s.div)
         u_grad = self.ops.jacobian(psi, lnps) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
         G = s.div + u_grad
         dlnps = -(G * self.dsigma[:, None]).sum(-2)
+        if self.vertical_scheme == "sb81":
+            sdot = self._vmat(self.Wm, G)
+            omega_p = u_grad - self._vmat(self.Om, G)
+            return G, sdot, omega_p, dlnps, u_grad
         sdot = self._vmat(self.Sfull, G)
         omega_p = u_grad - self.inv_sigma[:, None] * self._vmat(self.Cm, G)
         return G, sdot, omega_p, dlnps, u_grad
+
+    def _half_diff(self, x):
+        """(x_{k+1} − x_k)/(σ_{k+1} − σ_k) at the internal boundaries."""
+        return (x[..., 1:, :] - x[..., :-1, :]) * self.inv_dc[:, None]
+
+    @staticmethod
+    def _to_centres(h):
+        """½(h_{k−½} + h_{k+½}) with h = 0 at the top and the ground."""
+        z = torch.zeros_like(h[..., :1, :])
+        hp = torch.cat([z, h, z], -2)
+        return 0.5 * (hp[..., 1:, :] + hp[..., :-1, :])
+
+    def vertical_advection(self, sdot_half, x):
+        """−(σ̇ ∂x/∂σ) at layer centres (dinosaur's centred_vertical_advection)."""
+        return -self._to_centres(sdot_half * self._half_diff(x))
 
     # ------------------------------------------------------------- tendencies
     def tendency(self, s: SigmaState) -> SigmaState:
@@ -192,7 +277,15 @@ class SigmaPrimitiveEquations(nn.Module):
         ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
         dT = -J(psi, s.temp) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
         dq = -J(psi, s.q) - Gd(chi, s.q)
-        if self.include_vertical_advection:
+        if self.include_vertical_advection and self.vertical_scheme == "sb81":
+            # σ̇ ∂v/∂σ = ½[σ̇_{k+½}(v_{k+1}−v_k)/Δσ + σ̇_{k−½}(v_k−v_{k−1})/Δσ], v = k×∇ψ + ∇χ ⇒ its curl and
+            # divergence are D(σ̇, ∂ψ) + J(σ̇, ∂χ) and J(∂ψ, σ̇) + D(σ̇, ∂χ) on each boundary, averaged to centres
+            psi_h, chi_h = self._half_diff(psi), self._half_diff(chi)
+            dzeta = dzeta - self._to_centres(D(sdot, psi_h) + J(sdot, chi_h))
+            ddiv = ddiv - self._to_centres(J(psi_h, sdot) + D(sdot, chi_h))
+            dT = dT + self.vertical_advection(sdot, s.temp)
+            dq = dq + self.vertical_advection(sdot, s.q)
+        elif self.include_vertical_advection:
             psi_s, chi_s = self._vmat(self.Ds, psi), self._vmat(self.Ds, chi)
             dzeta = dzeta - D(sdot, psi_s) - J(sdot, chi_s)
             ddiv = ddiv - J(psi_s, sdot) - D(sdot, chi_s)

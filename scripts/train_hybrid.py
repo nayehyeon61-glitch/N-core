@@ -1,6 +1,10 @@
-"""Train the hybrid Riemannian GCM on ERA5 5.625° (6-hourly): learned physics, core fixed.
+"""Train the hybrid Riemannian GCM on ERA5 5.625°: learned physics, core fixed.
 
-    python -I scripts/train_hybrid.py --data data/era5_5p625_6h --out runs/hybrid
+    python -I scripts/train_hybrid.py --data data/era5_5p625_6h --out runs/hybrid            # 6-hourly
+    python -I scripts/train_hybrid.py --data data/era5_5p625_daily --out runs/daily \
+        --vertical sigma --initialization nnmi --substeps 16                                # daily means (KAI)
+
+The model step is the record spacing of the data (``meta.json``: 24 h for daily means).
 """
 
 from __future__ import annotations
@@ -56,7 +60,7 @@ def compute_stats(ds: ERA5Pairs, model: RiemannianGCM, n: int = 128) -> dict:
 
 
 def loss_fn(pred, target, diff_std, lat_w):
-    """Latitude-weighted MSE, each variable-level normalised by its 6 h-change std."""
+    """Latitude-weighted MSE, each variable-level normalised by the std of its change over one step."""
     if not isinstance(diff_std, dict):  # v1 checkpoints stored a [5, L] tensor
         diff_std = {v: diff_std[i] for i, v in enumerate(VARS)}
     tot = 0.0
@@ -81,6 +85,7 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--workers", type=int, default=2, help="DataLoader workers (0 saves memory)")
     ap.add_argument("--vertical", choices=["isobaric", "sigma"], default="isobaric")
+    ap.add_argument("--vertical-scheme", choices=["sb81", "legacy"], default="sb81")
     ap.add_argument("--initialization", choices=["none", "nnmi"], default="none",
                     help="slow-manifold (Machenhauer) initialisation of the encoded state each step")
     a = ap.parse_args()
@@ -92,8 +97,11 @@ def main() -> None:
     ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon, extra=("sp",) if sigma else ())
     t_ref = np.load(os.path.join(a.data, str(a.train_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
     physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden)
-    model = RiemannianGCM(ds.levels, ds.lat, ds.lon, n_substeps=a.substeps, t_ref=t_ref, physics=physics,
-                          vertical=a.vertical, orography=ds.orog if sigma else None, initialization=a.initialization)
+    model = RiemannianGCM(ds.levels, ds.lat, ds.lon, step_hours=ds.step_hours, n_substeps=a.substeps, t_ref=t_ref,
+                          physics=physics, vertical=a.vertical, orography=ds.orog if sigma else None,
+                          initialization=a.initialization, vertical_scheme=a.vertical_scheme)
+    # daily means (KAI): the insolation feature is averaged over the same 00/06/12/18 UTC times
+    cosz_offsets = tuple(float(h) for h in range(0, 24, 6)) if ds.step_hours == 24 else (0.0,)
     VARS = model.variables
     statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
     physics.set_statics(model.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
@@ -101,6 +109,8 @@ def main() -> None:
         ck = torch.load(a.init, map_location="cpu")
         physics.load_state_dict(ck["physics"])
         diff_std = ck["grid_diff_std"]
+        if ck["meta"].get("step_hours", 6.0) != ds.step_hours:  # loss scale = change over *this* step
+            _, diff_std = compute_stats(ds, model)
     else:
         st, diff_std = compute_stats(ds, model)
         physics.set_statistics(st)
@@ -113,7 +123,8 @@ def main() -> None:
     )
     loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=a.workers, drop_last=True)
     meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden,
-            "vertical": a.vertical, "initialization": a.initialization}
+            "vertical": a.vertical, "initialization": a.initialization, "step_hours": ds.step_hours,
+            "vertical_scheme": a.vertical_scheme, "cosz_offsets_h": list(cosz_offsets)}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")
     it, t0 = 0, time.time()
     while it < a.iters:
@@ -121,7 +132,7 @@ def main() -> None:
             x = {v: b[v][:, 0] for v in VARS}
             loss = 0.0
             for h in range(1, a.horizon + 1):
-                x = model(x, {"time": b["time"][:, h - 1]})
+                x = model(x, {"time": b["time"][:, h - 1], "cosz_offsets_h": cosz_offsets})
                 loss = loss + loss_fn(x, {v: b[v][:, h] for v in VARS}, diff_std, lat_w) / a.horizon
             opt.zero_grad()
             loss.backward()

@@ -38,8 +38,11 @@ def main() -> None:
     ap.add_argument("--core", nargs="*", default=[], choices=["isobaric", "sigma"],
                     help="extra pure cores to score (besides those matching the checkpoints)")
     ap.add_argument("--core-init", nargs="*", default=["none"], choices=["none", "nnmi"])
+    ap.add_argument("--substeps", type=int, default=None, help="IMEX sub-steps per model step for pure cores")
+    ap.add_argument("--climatology-years", type=int, nargs="*", default=[],
+                    help="score a day-of-year climatology from these years (±15-day window)")
     a = ap.parse_args()
-    torch.set_num_threads(4)
+    torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
     ds = ERA5Pairs(a.data, [a.year], horizon=a.steps, extra=("sp",))
     ics = np.linspace(0, len(ds) - 1, a.n_ics).astype(int)
     lev = list(ds.levels)
@@ -48,13 +51,21 @@ def main() -> None:
     t_ref_default = np.load(os.path.join(a.data, "2015", "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
     statics = np.stack([(ds.orog - ds.orog.mean()) / ds.orog.std(), ds.lsm])
 
+    step_h = ds.step_hours
+    cosz_offsets = tuple(float(h) for h in range(0, 24, 6)) if step_h == 24 else (0.0,)
+    default_sub = a.substeps or max(6, int(round(step_h / 1.5)))
+
     def build(vertical, physics=None, meta=None, initialization="none"):
         meta = meta or {}
+        if meta and meta.get("step_hours", 6.0) != step_h:
+            raise ValueError(f"checkpoint step {meta.get('step_hours', 6.0)} h ≠ data step {step_h} h")
+        # σ checkpoints written before the energy-consistent scheme carry no "vertical_scheme": legacy
+        scheme = meta.get("vertical_scheme", "legacy") if meta else "sb81"
         return RiemannianGCM(
-            ds.levels, ds.lat, ds.lon, n_substeps=meta.get("substeps", 6),
+            ds.levels, ds.lat, ds.lon, step_hours=step_h, n_substeps=meta.get("substeps", default_sub),
             t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else t_ref_default, physics=physics,
             vertical=vertical, orography=ds.orog if vertical == "sigma" else None,
-            initialization=meta.get("initialization", initialization),
+            initialization=meta.get("initialization", initialization), vertical_scheme=scheme,
         ).eval()
 
     def tag(vert, init):
@@ -77,7 +88,23 @@ def main() -> None:
         assert not unexpected and set(missing) <= {"initialized"}, (missing, unexpected)
         models[f"hybrid_{tag(vert, meta.get('initialization', 'none'))}"] = hyb
 
-    names = ["persistence", *models]
+    EVARS_ALL = (*VARS, "sp")
+    clim = None
+    if a.climatology_years:  # day-of-year mean of the training years, smoothed over ±15 days
+        cds = ERA5Pairs(a.data, a.climatology_years, horizon=0, extra=("sp",))
+        per_day = round(24 / step_h)
+        sums = {v: 0.0 for v in EVARS_ALL}
+        clim = {}
+        for v in EVARS_ALL:
+            arrs = [np.asarray(cds.arrays[y][v][: 365 * per_day], dtype=np.float64) for y in a.climatology_years]
+            m = np.mean(arrs, 0)
+            k = 15 * per_day
+            pad = np.concatenate([m[-k:], m, m[:k]])
+            cs = np.cumsum(pad, 0)
+            sm = (cs[2 * k:] - np.concatenate([np.zeros_like(cs[:1]), cs[: -2 * k - 1]])) / (2 * k + 1)
+            clim[v] = torch.tensor(sm[: 365 * per_day], dtype=torch.float32)
+        del sums
+    names = ["persistence", *(["climatology"] if clim is not None else []), *models]
     sq = {n: {f"{v}{p}": np.zeros(a.steps) for v, p in HEADLINE} for n in names}
     EVARS = (*VARS, "sp")
     allsq = {n: {v: np.zeros((a.steps, len(lev) if v != "sp" else 1)) for v in EVARS} for n in names}
@@ -93,8 +120,13 @@ def main() -> None:
             for k in range(1, a.steps + 1):
                 tgt = {v: seq[v][:, k] for v in EVARS}
                 preds = {"persistence": x0}
+                if clim is not None:
+                    tk = times[:, k].numpy()
+                    doy = [min(int((t_ - ds.time_of(0)) // (step_h * 3600)) % (365 * round(24 / step_h)),
+                               365 * round(24 / step_h) - 1) for t_ in tk]
+                    preds["climatology"] = {v: clim[v][doy] for v in EVARS}
                 for n, m in models.items():
-                    out = m(state[n], {"time": times[:, k - 1]})
+                    out = m(state[n], {"time": times[:, k - 1], "cosz_offsets_h": cosz_offsets})
                     out.setdefault("sp", x0["sp"])  # the isobaric core does not predict sp: persistence
                     state[n] = out
                     preds[n] = out
@@ -104,7 +136,7 @@ def main() -> None:
                         allsq[n][v][k - 1] += np.atleast_1d(e.numpy())
             cnt += len(chunk)
             print(f"{cnt}/{len(ics)} ICs  {time.time() - t0:.0f}s", flush=True)
-    res = {"year": a.year, "n_ics": int(cnt), "lead_hours": [6 * (k + 1) for k in range(a.steps)], "rmse": {}}
+    res = {"year": a.year, "n_ics": int(cnt), "lead_hours": [step_h * (k + 1) for k in range(a.steps)], "rmse": {}}
     for n in names:
         res["rmse"][n] = {}
         for v in EVARS:
@@ -116,7 +148,7 @@ def main() -> None:
                 res["rmse"][n][f"{v}{p}"] = r[:, i].round(5).tolist()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(res, open(a.out, "w"), indent=1)
-    lead_idx = [i for i in (0, 3, 7, 11) if i < a.steps]
+    lead_idx = [i for i in ((0, 3, 7, 11) if step_h == 6 else (0, 2, 4, 6, 9)) if i < a.steps]
     print("RMSE (lead " + ", ".join(f"{res['lead_hours'][i]}h" for i in lead_idx) + ")")
     for key in [f"{v}{p}" for v, p in HEADLINE] + ["sp"]:
         row = "  ".join(f"{n}: " + "/".join(f"{res['rmse'][n][key][i]:.3g}" for i in lead_idx) for n in names)

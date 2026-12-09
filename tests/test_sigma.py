@@ -64,3 +64,19 @@ def test_column_interpolation_linear_in_log_p():
     val, below, above = interp_fixed_source(x, src, tgt)
     np.testing.assert_allclose(val[0, 1:3, 0], (2.0 * tgt[0, 1:3, 0] + 1.0), rtol=1e-6)
     assert below[0, 0, 0] and above[0, 3, 0]
+
+
+TROPICAL_COLUMN = np.array([206.0, 193.9, 206.4, 219.8, 231.8, 243.9, 256.6, 269.2, 276.3, 282.6, 290.2, 296.7, 300.0])
+
+
+def test_vertical_scheme_is_neutral_for_stable_columns(mountain):
+    """Simmons–Burridge/Durran (dinosaur) σ scheme: every gravity mode of a statically stable column is
+    neutral. The legacy v2 scheme had a growing near-null mode for realistic tropical soundings (ERA5,
+    5°S 52°W, July 2018), which blew the integration up after ~3.5 days."""
+    core, oro = mountain
+    assert core.vertical_scheme == "sb81"
+    for col in (TROPICAL_COLUMN, core.t_ref.double().numpy(), np.full(13, 250.0)):
+        lam = np.linalg.eigvals(core.gravity_wave_matrix(col)).real
+        assert lam.max() < 1e-6 * np.abs(lam).max(), lam.max()
+    legacy = SigmaPrimitiveEquations(core.ops, oro, vertical_scheme="legacy")
+    assert np.linalg.eigvals(legacy.gravity_wave_matrix(TROPICAL_COLUMN)).real.max() > 0.1

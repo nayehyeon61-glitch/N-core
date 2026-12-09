@@ -92,7 +92,10 @@ class ManifoldPhysics(nn.Module):
         geo = torch.stack([torch.sin(lat), torch.cos(lat), torch.sin(lon), torch.cos(lon)], 0).expand(B, 4, V)
         if "time" in forcings:
             t = forcings["time"]
-            cosz = solar_cos_zenith(t.double(), lat.double(), lon.double()).float()
+            # daily-mean states (KAI-style, mean of 00/06/12/18 UTC): average the insolation over the same times
+            offs = forcings.get("cosz_offsets_h", (0.0,))
+            cosz = sum(solar_cos_zenith(t.double() + 3600.0 * o, lat.double(), lon.double()) for o in offs)
+            cosz = (cosz / len(offs)).float()
             doy = (2 * math.pi * torch.remainder(t.double() / 86400.0, 365.2422) / 365.2422).float()
             sd, cd = torch.sin(doy)[:, None, None].expand(B, 1, V), torch.cos(doy)[:, None, None].expand(B, 1, V)
         else:  # no absolute time (e.g. inside KAI): the solar forcing arrives through `aux` instead

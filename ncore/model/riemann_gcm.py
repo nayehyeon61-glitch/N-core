@@ -35,7 +35,7 @@ from torch import nn
 from ncore.dynamics import CoreState, PressurePrimitiveEquations
 from ncore.dynamics.initialization import machenhauer
 from ncore.dynamics.primitive import GRAVITY, R_DRY
-from ncore.dynamics.sigma import DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
+from ncore.dynamics.sigma import DEFAULT_BOUNDARIES, DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
 from ncore.dynamics.vertical import interp_fixed_source
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.manifold.remap import LatLonRemap
@@ -61,6 +61,8 @@ class RiemannianGCM(nn.Module):
         vertical: str = "isobaric",
         orography=None,
         sigma_levels=DEFAULT_SIGMA,
+        vertical_scheme: str = "sb81",
+        sigma_boundaries=DEFAULT_BOUNDARIES,
         initialization: str | None = None,
         init_iters: int = 3,
         init_cutoff_h: float | None = None,
@@ -86,11 +88,12 @@ class RiemannianGCM(nn.Module):
             if orography is None:
                 raise ValueError("vertical='sigma' needs the surface geopotential `orography` [H, W]")
             oro = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(orography), dtype=torch.float32))
-            if t_ref is not None and len(t_ref) != len(sigma_levels):
+            n_sigma = len(sigma_boundaries) - 1 if vertical_scheme == "sb81" else len(sigma_levels)
+            if t_ref is not None and len(t_ref) != n_sigma:
                 t_ref = None
             self.core = SigmaPrimitiveEquations(
                 self.ops, oro, sigma=np.asarray(sigma_levels), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600,
-                t_ref=t_ref,
+                t_ref=t_ref, vertical_scheme=vertical_scheme, boundaries=np.asarray(sigma_boundaries),
             )
             self.register_buffer("ln_p_levels", torch.log(torch.as_tensor(np.asarray(levels_hpa) * 100.0,
                                                                           dtype=torch.float32)), persistent=False)

@@ -329,10 +329,48 @@ v2 순수 σ core의 6시간 z500 RMSE는 204로 persistence(211)와 거의 같�
   6–24시간에 기여합니다.
 - 체크포인트 `docs/results/hybrid_v2_sigma_nnmi_checkpoint.pt`, 점수 `docs/results/eval_2018_v1_v2.json`.
 
-## 10. 한계와 다음 단계
+## 10. v3: 일 단위(KAI 방식) 학습과 10일 예측, dinosaur 비교
+
+### 10.1 일평균 자료
+
+KAI-Alpha의 ERA5는 하루 단위입니다. 00/06/12/18 UTC 네 시각의 평균이 하루 값이고, 한 스텝 x_t → x_{t+1}이 하루입니다.
+같은 정의로 6시간 자료를 평균해 `data/era5_5p625_daily`를 만들었습니다(`python -m ncore.data.daily_mean`).
+`meta.json`의 `step_hours: 24`를 데이터 로더가 읽고, 모델 한 스텝이 24시간이 됩니다. 일사량 특징도 같은 네 시각의
+cos(천정각)을 평균합니다. KAI 플러그인은 `max_substep_h`(기본 1 h)로 substep 수를 정하므로 dt = 24 h에서 자동으로 24 substep이 됩니다.
+
+### 10.2 10일 적분에서 드러난 문제: 연직 차분의 불안정 모드
+
+v2 σ core를 10일 돌리면 3.5일째 발산했습니다(등압 core는 7일째). 원인은 수평 이산화가 아니라 **연직 차분**이었습니다.
+
+- 정지 기둥 하나의 선형 중력파 연산자 G_v(δ̈ = Δ(G_v δ))는 정적으로 안정한 기둥이면 고윳값이 모두 ≤ 0이어야 합니다.
+- v2 방식(σ̇를 full level로 평균하고 중앙차분 ∂/∂σ)은 에너지 일관성이 없습니다. 평균 T_ref에서는 null 모드가 거의 0이었지만,
+  실제 ERA5 기둥에 적용하면 **열대 기둥 등 70%(10 248개 중 7 145개)에서 양의 고윳값**이 생겼습니다. 성장률 √(λμ)은 모든
+  수평 규모에서 0이 아니어서, 고파수 필터를 더해도 막을 수 없었습니다(확인함). 적도 250 hPa 발산장이 먼저 커졌습니다.
+- dinosaur와 같은 **Simmons–Burridge(1981)/Durran §8.6** 방식으로 바꿨습니다. 층 경계 σ_{k±½}, 층 중심의 T, 내부 경계의
+  σ̇_{k+½} = σ_{k+½}f_{L} − f_k, 같은 α 가중치로 만든 정역학과 ω/p, 그리고 경계 σ̇로 하는 중앙 연직 이류를 씁니다. 수평 연산자(J, D, Δ)는
+  그대로입니다. 불안정 기둥은 3개로 줄었습니다. 이 3개는 실제로 지표층이 초단열인 기둥(dθ/dσ > 0)입니다.
+- `SigmaPrimitiveEquations(vertical_scheme="sb81")`가 기본값입니다. v2 체크포인트 재현용으로 `"legacy"`를 남겼습니다(메타데이터에
+  표시가 없는 σ 체크포인트는 legacy로 읽습니다). 테스트 `test_vertical_scheme_is_neutral_for_stable_columns`.
+
+### 10.3 dinosaur 비교 실험 (`scripts/compare_dinosaur.py`)
+
+수평 이산화(리만 다양체 DEC vs 구면조화 spectral)의 차이만 보도록 나머지는 맞췄습니다.
+
+- 같은 13개 σ층(`DEFAULT_BOUNDARIES`), 같은 연직 보간(ln p 선형, 지하 감률 외삽), 가온위 포함, 같은 초기장(2018 일평균 48개), 같은 점수 방식
+  (x̂ = x₀ + R[dec(S_k) − dec(S₀)], 위도 가중 RMSE).
+- dinosaur 쪽은 자기 표준 설정을 씁니다. Gaussian 격자 T21(64×32)·T42(128×64), IMEX SIL3(T42 dt = 20분), ERA5 노트북의
+  hyperdiffusion 필터(τ = 8.6 h·2.4^{−log₂(nlat/128)}), 6시간 digital filter initialization, T_ref = 250 K 등온.
+- 자유도: 우리 mesh level 4는 정점 2 562개, T42는 구면조화 계수 1 849개, T21은 506개입니다.
+
+### 10.4 결과
+
+(평가 후 추가)
+
+## 11. 한계와 다음 단계
 
 - v1(isobaric)은 하부 경계가 평평합니다. v2(σ)에서 지형을 넣었지만, σ 좌표 특유의 급경사 기압경도 오차는 여전히 남습니다. 다음: hybrid σ–p 좌표.
-- σ 연직 차분은 dinosaur의 에너지 보존형(Simmons–Burridge)이 아니라 단순 중앙차분입니다.
+- (해결, 10.2절) σ 연직 차분을 dinosaur와 같은 에너지 일관형(Simmons–Burridge/Durran)으로 바꿨습니다. 등압 core(v1)는
+  아직 예전 방식이고, 일평균 초기장에서 7일째 발산합니다(지표 부근 정적 불안정 기둥이 원인 후보).
 - KAI 경로에서 지상 변수(t2m, msl 등)는 아직 persistence.
 - 확률 진폭 Σ_θ 미학습(CRPS 학습 필요).
 - 해상도 연결: downscaling 스레드의 2.8125° 출력은 mesh level 5(10242 정점, ~240 km)와 맞습니다. 이 경우 같은 코드에서 `mesh_level=5`만 바꾸면 됩니다.

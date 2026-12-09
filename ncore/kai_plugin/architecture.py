@@ -16,6 +16,8 @@ batch (data-dependent init) and saved with the weights.
 
 from __future__ import annotations
 
+import math
+
 from typing import Any, Literal
 
 import numpy as np
@@ -39,7 +41,9 @@ class RiemannArchConfig(ArchitectureConfig):
     supported_grids: tuple[GridKind, ...] = ("latlon",)
     n_history: int = Field(0, ge=0, le=0)
     mesh_level: int = Field(4, ge=2, le=7, description="icosahedral subdivisions (4: 2562 vertices, ~480 km)")
-    n_substeps: int = Field(6, gt=0, description="IMEX SIL3 steps per model step")
+    n_substeps: int = Field(6, gt=0, description="IMEX SIL3 steps per model step (minimum)")
+    max_substep_h: float = Field(
+        1.0, gt=0, description="longest IMEX sub-step; KAI's daily step (dt = 24 h) then gets 24 sub-steps")
     hyperdiffusion_tau_h: float = Field(3.0, gt=0)
     hidden: int = Field(192, gt=0)
     n_blocks: int = Field(3, ge=0)
@@ -68,8 +72,9 @@ class RiemannCoreArchitecture(Architecture):
         lat_s = lat[::-1].copy() if self.flip_lat else lat
         L = len(levels)
         self.physics = ManifoldPhysics(L, hidden=cfg.hidden, n_blocks=cfg.n_blocks, n_static=0, n_aux=n_aux)
+        n_sub = max(cfg.n_substeps, math.ceil(step_hours / cfg.max_substep_h - 1e-9))
         self.model = RiemannianGCM(levels, lat_s, lon, mesh_level=cfg.mesh_level, step_hours=step_hours,
-                                   n_substeps=cfg.n_substeps, hyperdiffusion_tau_h=cfg.hyperdiffusion_tau_h,
+                                   n_substeps=n_sub, hyperdiffusion_tau_h=cfg.hyperdiffusion_tau_h,
                                    physics=self.physics, stochastic=cfg.stochastic,
                                    initialization=cfg.initialization)
         self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
@@ -77,7 +82,7 @@ class RiemannCoreArchitecture(Architecture):
         self.register_buffer("delta_std", torch.as_tensor(delta_std, dtype=torch.float32))
         self._levels = levels
         self._meta = {"type": "riemann", "levels": levels, "mesh_level": cfg.mesh_level,
-                      "n_substeps": cfg.n_substeps, "channels": list(names), "has_q": self.has_q}
+                      "n_substeps": n_sub, "step_hours": step_hours, "channels": list(names), "has_q": self.has_q}
 
     # -------------------------------------------------------------- KAI contract
     @classmethod
