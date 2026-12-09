@@ -202,11 +202,12 @@ class PressurePrimitiveEquations(nn.Module):
         dT = -J(psi, s.temp) - G(chi, s.temp) + KAPPA * s.temp * om / self.p[:, None]
         dq = -J(psi, s.q) - G(chi, s.q)
         if self.include_vertical_advection:
+            omv = self._boundary_upwind(om) if getattr(self, "upwind_boundary", False) else om
             psi_p, chi_p = self._vmat(self.Dp, psi), self._vmat(self.Dp, chi)
-            dzeta = dzeta - D(om, psi_p) - J(om, chi_p)
-            ddiv = ddiv - J(psi_p, om) - D(om, chi_p)
-            dT = dT - om * self._vmat(self.Dp, s.temp)
-            dq = dq - om * self._vmat(self.Dp, s.q)
+            dzeta = dzeta - D(omv, psi_p) - J(omv, chi_p)
+            ddiv = ddiv - J(psi_p, omv) - D(omv, chi_p)
+            dT = dT - omv * self._vmat(self.Dp, s.temp)
+            dq = dq - omv * self._vmat(self.Dp, s.q)
         omb = om[..., -1, :]
         Tb = s.temp[..., -1, :]
         dphib = (R_DRY * Tb / self.p[-1]) * omb - J(psi[..., -1, :], s.phib) - G(chi[..., -1, :], s.phib)
@@ -215,6 +216,19 @@ class PressurePrimitiveEquations(nn.Module):
             lap2 = lambda x: o.laplacian(o.laplacian(x))  # noqa: E731
             tend = tend + s.map(lambda x: -self.nu * lap2(x - x.mean(-1, keepdim=True)))
         return tend
+
+    @staticmethod
+    def _boundary_upwind(om: torch.Tensor) -> torch.Tensor:
+        """ω used for vertical advection with one-sided ∂/∂p at the end levels kept *upwind*.
+
+        At the lowest level ∂/∂p only looks upward, which is upwind for sinking air (ω > 0) but downwind
+        for rising air: a downwind difference amplifies the shortest resolved waves, and at 2.8125° this
+        grows into the 1000 hPa grid-scale blow-up after ~5 days. With no level below, rising air at the
+        bottom (and sinking air at the top) carries no vertical gradient information, so its vertical
+        advection is dropped (zero-gradient inflow)."""
+        top = om[..., :1, :].clamp_max(0.0)
+        bot = om[..., -1:, :].clamp_min(0.0)
+        return torch.cat([top, om[..., 1:-1, :], bot], dim=-2)
 
     # ---------------------------------------------------------------- IMEX splitting
     def implicit_terms(self, s: CoreState) -> CoreState:
@@ -306,12 +320,31 @@ class PressurePrimitiveEquations(nn.Module):
         Σ(S_k)ΔW_k added after each deterministic sub-step (Euler–Maruyama for the stochastic part)."""
         dt = duration / n_steps
         stepper = self.step_imex if scheme == "imex" else self.step
+        s = self.adjust(s)
         for _ in range(n_steps):
             dw = noise(s, dt) if noise is not None else None
             s = stepper(s, dt, forcing)
             if dw is not None:
                 s = s + dw
+            s = self.adjust(s)
         return s
+
+    def adjust(self, s):
+        """Column fixers applied after every sub-step (off by default, v1 behaviour):
+        dry convective adjustment (``self.convective_adjustment``) and q ≥ 0 (``self.clip_q``)."""
+        if getattr(self, "convective_adjustment", False):
+            from ncore.dynamics.adjustment import dry_adjust
+
+            eta, deta = self.column_coords()
+            temp, q, _ = dry_adjust(s.temp, s.q, eta, deta, tol=1e-3)
+            s = s.with_fields(temp=temp, q=q)
+        if getattr(self, "clip_q", False):
+            s = s.with_fields(q=s.q.clamp_min(0))
+        return s
+
+    def column_coords(self):
+        """(η_k, Δη_k) with p_k ∝ η_k in a column (here η = p)."""
+        return self.p, self.dp
 
     # ---------------------------------------------------------------- invariants (for tests/diagnostics)
     def energy(self, s: CoreState) -> torch.Tensor:

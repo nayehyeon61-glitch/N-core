@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--posthoc-every", type=int, default=4, help="leads (6 h steps) between post-hoc D samples")
     ap.add_argument("--hr-substeps", type=int, default=12)
     ap.add_argument("--mesh-hr", type=int, default=5)
+    ap.add_argument("--stabilize", action="store_true",
+                    help="core fixers in every model: dry convective adjustment, q >= 0, upwind boundary vertical advection")
     ap.add_argument("--hr-hyperdiff-tau", type=float, default=0.5,
                     help="grid-scale damping time (h) of the 2.8125° core; 3 h (the 5.625° value) blows up after ~3.5 days")
     ap.add_argument("--models", nargs="+", default=["core", "hybrid"])
@@ -141,12 +143,13 @@ def main():
     nsub = ck["meta"].get("substeps", 6)
 
     t0 = time.time()
-    lr_model = RiemannianGCM(levels, dl.lat, dl.lon, mesh_level=4, n_substeps=nsub, t_ref=t_ref)
+    fix = dict(convective_adjustment=True, clip_q=True, upwind_boundary=True) if a.stabilize else {}
+    lr_model = RiemannianGCM(levels, dl.lat, dl.lon, mesh_level=4, n_substeps=nsub, t_ref=t_ref, **fix)
     phys_lr = load_physics(ck, L, lr_model, dl.orog, dl.lsm)
     P(f"LR core (mesh 4) built {time.time() - t0:.0f}s")
     t0 = time.time()
     hr_model = RiemannianGCM(levels, dh.lat, dh.lon, mesh_level=a.mesh_hr, n_substeps=a.hr_substeps, t_ref=t_ref,
-                             hyperdiffusion_tau_h=a.hr_hyperdiff_tau)
+                             hyperdiffusion_tau_h=a.hr_hyperdiff_tau, **fix)
     if a.checkpoint_hr:
         phys_hr = load_physics(torch.load(a.checkpoint_hr, map_location="cpu"), L, hr_model, dh.orog, dh.lsm)
     else:

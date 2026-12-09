@@ -67,6 +67,9 @@ class RiemannianGCM(nn.Module):
         init_cutoff_h: float | None = None,
         init_method: str = "auto",
         noise_fields: tuple[str, ...] | None = None,
+        convective_adjustment: bool = False,
+        clip_q: bool = False,
+        upwind_boundary: bool = False,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -100,6 +103,9 @@ class RiemannianGCM(nn.Module):
             self.register_buffer("ln_sigma", torch.log(self.core.sigma), persistent=False)
         else:
             raise ValueError(vertical)
+        self.core.convective_adjustment = convective_adjustment
+        self.core.clip_q = clip_q
+        self.core.upwind_boundary = upwind_boundary
         self.step_seconds = step_hours * 3600.0
         self.grad_checkpoint = False  # set True to trade compute for memory when training on fine meshes
         self.n_substeps = n_substeps

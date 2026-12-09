@@ -266,4 +266,8 @@ class SigmaPrimitiveEquations(nn.Module):
     step_imex = _P.step_imex
     step = _P.step
     integrate = _P.integrate
+    adjust = _P.adjust
+
+    def column_coords(self):
+        return self.sigma, self.dsigma
     del _P
