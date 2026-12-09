@@ -48,6 +48,12 @@ class Downscaler:
         self.config = config
         self.model.to(device).eval()
 
+    def to(self, device):
+        """Move the frozen model, normalisation and statics (this is not an nn.Module)."""
+        self.mean, self.std, self.statics = self.mean.to(device), self.std.to(device), self.statics.to(device)
+        self.model.to(device)
+        return self
+
     @torch.no_grad()
     def __call__(self, lr, n=8, steps=8):
         """lr: (B,5,32,64) physical units -> (B,n,5,64,128) physical units."""

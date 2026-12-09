@@ -47,6 +47,11 @@ class StochasticForcing(nn.Module):
         if unknown or not fields:
             raise ValueError(f"fields must be a non-empty subset of {FIELDS}, got {fields}")
         self.fields = tuple(f for f in FIELDS if f in fields)
+        if not hasattr(core, "hm_inv"):
+            raise NotImplementedError(
+                "stochastic forcing needs the dense Laplace–Beltrami eigenbasis, which is only built with "
+                "solver='dense' (mesh_level <= 4 by default); use stochastic=False on finer meshes or pass "
+                "solver='dense' (needs O(V²) memory)")
         self.wiener = ManifoldWiener(core.hm_inv, core.hm_mu, core.ops.mass, length_scale_m)
         init = torch.log(torch.tensor(init_amplitude))
         self.log_amp = nn.ParameterDict(

@@ -104,6 +104,8 @@ class RiemannDSArchitecture(RiemannCoreArchitecture):
         if self.downscaler is None:
             return {v: upsample(a, (H, W)).repeat_interleave(self.n_members, 0) for v, a in x.items()}
         packed = torch.stack([x[v][:, i] for v, i in self._ds_order], 1)
+        if self.downscaler.mean.device != packed.device:  # frozen, not a submodule: follow the inputs
+            self.downscaler.to(packed.device)
         n = self.n_members if self.mode == "fm" else 1
         e = self.downscaler(packed.float(), n=n, steps=self.ode_steps)  # [B, n, C, H, W]
         e = e.expand(-1, self.n_members, -1, -1, -1).reshape(-1, e.shape[2], H, W)

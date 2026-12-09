@@ -51,7 +51,7 @@ def main() -> None:
     def build(vertical, physics=None, meta=None, initialization="none"):
         meta = meta or {}
         return RiemannianGCM(
-            ds.levels, ds.lat, ds.lon, n_substeps=meta.get("substeps", 6),
+            ds.levels, ds.lat, ds.lon, mesh_level=meta.get("mesh_level", 4), n_substeps=meta.get("substeps", 6),
             t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else t_ref_default, physics=physics,
             vertical=vertical, orography=ds.orog if vertical == "sigma" else None,
             initialization=meta.get("initialization", initialization),

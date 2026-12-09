@@ -7,7 +7,7 @@ name = "ncore"
 version = "0.1.0"
 description = "N-core: flow-matching downscaling -> Riemannian-manifold (exterior calculus) dynamical core -> upscaling"
 requires-python = ">=3.10"
-dependencies = ["torch>=2.4", "numpy>=1.26", "numcodecs>=0.12"]
+dependencies = ["torch>=2.4", "numpy>=1.26", "numcodecs>=0.12", "scipy>=1.11"]
 
 [project.optional-dependencies]
 data = ["xarray", "zarr", "gcsfs", "dask"]
