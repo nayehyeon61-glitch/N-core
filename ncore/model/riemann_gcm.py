@@ -80,6 +80,7 @@ class RiemannianGCM(nn.Module):
         casimir_tau_s: float = 0.0,
         casimir_grid_tau_h: float | None = 3.0,
         zeta_hyper_scale: float = 1.0,
+        init_diabatic: str | None = None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -88,6 +89,11 @@ class RiemannianGCM(nn.Module):
         self.init_iters = init_iters
         self.init_cutoff_h = init_cutoff_h
         self.init_method = init_method
+        # diabatic (moist) NNMI (design.md §17, Smith & Stechmann 2017): None = adiabatic; "column" = the slow
+        # manifold of the core forced by the column physics (latent heating); "all" = also the learned physics
+        if init_diabatic not in (None, "none", "column", "all"):
+            raise ValueError(f"init_diabatic must be None, 'column' or 'all', got {init_diabatic!r}")
+        self.init_diabatic = None if init_diabatic == "none" else init_diabatic
         if mesh_orientation not in ("default", "pole_vertex"):
             raise ValueError(f"mesh_orientation must be 'default' or 'pole_vertex', got {mesh_orientation!r}")
         # "pole_vertex": an icosahedron vertex on the Earth's axis, so the mesh keeps the 5-fold subgroup C5 of the
@@ -253,15 +259,40 @@ class RiemannianGCM(nn.Module):
         return out
 
     # ------------------------------------------------------------------ one step
-    def balance(self, s):
-        """Slow-manifold initialisation of a core state (identity unless ``initialization='nnmi'``)."""
+    def balance(self, s, forcing=None):
+        """Slow-manifold initialisation of a core state (identity unless ``initialization='nnmi'``); ``forcing``
+        (s ↦ tendency) makes it diabatic."""
         if self.initialization != "nnmi":
             return s
+        if forcing is not None:  # the forced iteration overshoots at full step: half steps, twice as many
+            return machenhauer(self.core, s, n_iter=2 * self.init_iters, period_cutoff_h=self.init_cutoff_h,
+                               method=self.init_method, relax=0.5, forcing=forcing)
         return machenhauer(self.core, s, n_iter=self.init_iters, period_cutoff_h=self.init_cutoff_h,
                            method=self.init_method)
 
+    def _diabatic_forcing(self, bc, forcings):
+        """Tendency s ↦ (column(s, dt) − s)/dt (+ learned physics) for the diabatic NNMI, dt = one sub-step."""
+        dt = self.step_seconds / self.n_substeps
+
+        def f(s):
+            q = s.map(torch.zeros_like)
+            if self.column is not None and bc is not None:
+                q = self.column(s, dt, bc)[0].map(lambda a, b: (a - b) / dt, s)
+            if self.init_diabatic == "all" and self.physics is not None:
+                q = q + self.physics(s, self, forcings)
+            return q
+
+        return f
+
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
-        s0 = self.balance(self.encode(x))
+        bc = None
+        if self.column is not None:
+            if "t2m" not in x or forcings is None or "time" not in forcings:
+                raise ValueError("column physics needs x['t2m'] (surface temperature) and forcings['time']")
+            bc = {"ts": self.column.surface_temperature(self.remap.scalar_to_mesh(x["t2m"])),
+                  "insolation": daily_insolation(self.mesh_lat, forcings["time"])}
+        s0 = self.encode(x)
+        s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
@@ -272,10 +303,6 @@ class RiemannianGCM(nn.Module):
             noise = lambda s, dt: self.noise.increment(s, dt, self.step_seconds, tscale)  # noqa: E731
         column = None
         if self.column is not None:
-            if "t2m" not in x or forcings is None or "time" not in forcings:
-                raise ValueError("column physics needs x['t2m'] (surface temperature) and forcings['time']")
-            bc = {"ts": self.column.surface_temperature(self.remap.scalar_to_mesh(x["t2m"])),
-                  "insolation": daily_insolation(self.mesh_lat, forcings["time"])}
             column = lambda s, dt: self.column(s, dt, bc)[0]  # noqa: E731
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))

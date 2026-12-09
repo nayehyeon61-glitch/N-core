@@ -41,6 +41,7 @@ from ncore.dynamics.moisture import LATENT_HEAT, q_sat, saturation_adjustment
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA, R_DRY
 
 STEFAN_BOLTZMANN = 5.670374e-8
+R_VAPOR = 461.5
 SOLAR_CONSTANT = 1361.0
 VON_KARMAN = 0.4
 
@@ -89,6 +90,13 @@ class ColumnOptions:
     hs_dthz: float = 10.0  # K, static stability of T_eq
     hs_sigma_b: float = 0.7
     rayleigh_kf_days: float = 0.0  # 1/k_f in days; 0 = off (HS use 1 day)
+    # first law for the irreversible momentum exchange (Gay-Balmaz 2019; Gay-Balmaz & Yoshimura 2019): the kinetic
+    # energy that friction removes reappears as heat where it is dissipated, each term ≥ 0 (second law), design.md §17
+    dissipative_heating: bool = False
+    # rain process (Gay-Balmaz 2019, §3): condensate falls at its terminal velocity, so the drag it exerts converts its
+    # potential energy into heat of the air it falls through (Pauluis, Balaji & Held 2000); with the phase-change
+    # entropy production R_v ln(q/q_s) per kg condensed as a diagnostic
+    rain_friction: bool = False
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "ColumnOptions":
@@ -247,6 +255,16 @@ class ColumnPhysics(nn.Module):
         u_new = _tridiag_solve(rep(lower), dg, rep(upper), rep(md) * uc)
         u_new = u_new.reshape(u.shape[0], 3, L, -1).permute(0, 2, 3, 1)
         out["stress"] = ds.unsqueeze(-1) * u_new[:, -1]  # N/m², opposing the wind
+        if o.dissipative_heating:
+            # backward Euler: ΔKE = −dt Σ D|Δu'|² − dt d_s|u'_L|² − ½ Σ m|u' − u|², every term a positive dissipation;
+            # shear dissipation at k±½ is shared by the two layers, the surface term heats the lowest layer
+            e_int = D * ((u_new[:, :-1] - u_new[:, 1:]) ** 2).sum(-1) * dt  # J/m² at the internal boundaries
+            heat = 0.5 * m * ((u_new - u) ** 2).sum(-1)
+            heat = heat + 0.5 * (torch.cat([e_int, zero], 1) + torch.cat([zero, e_int], 1))
+            heat[:, -1] = heat[:, -1] + ds * (u_new[:, -1] ** 2).sum(-1) * dt
+            s_new = s_new + heat / m
+            out["dissipation"] = heat.sum(1) / dt  # W/m²
+            out["entropy_production_friction"] = (heat / temp).sum(1) / dt  # W/m²/K, ≥ 0
         return (s_new - phi) / CP_DRY, q_new.clamp_min(0), u_new, out
 
     # ------------------------------------------------------------------ 3 simplified Betts–Miller convection
@@ -316,6 +334,38 @@ class ColumnPhysics(nn.Module):
         precip = torch.where(deep, Pq, torch.zeros_like(Pq)) / dt
         return temp + use * dT, (q + use * dq).clamp_min(0), {"conv_precip": precip, "cape": cape}
 
+    # ------------------------------------------------------------------ rain process (Gay-Balmaz 2019)
+    def rain_process(self, temp, q_pre, t_pre, q, lnps, dt):
+        """Frictional heating by the falling condensate and the entropy production of the phase change.
+
+        The condensate c_k = m_k (q_pre − q) formed in layer k falls at its terminal velocity (no acceleration), so
+        the drag it exerts on each layer j it passes does the work g F_j Δz_j, F_j the condensate flux through the
+        layer (counted from the middle of the layer where it forms). The sum is the potential energy of the
+        condensate above the surface, Σ_k c_k g z_k; it reappears as heat of the air instead of leaving with the
+        precipitation (first law). Re-evaporation (c < 0, the moistening of convection) reduces F.
+
+        Phase-change entropy production: (μ_v − μ_l)/T per kg condensed is R_v ln(e/e_s) ≈ R_v ln(q/q_s), ≥ 0 for
+        condensation from supersaturated air. Where the grid-box mean is subsaturated the condensation is sub-grid
+        (convective plumes) and the grid-mean affinity is negative; the diagnostic reports both parts.
+        """
+        ps = torch.exp(lnps)
+        p = self.core.sigma[:, None] * ps.unsqueeze(-2)
+        m = self.core.dsigma[:, None] * ps.unsqueeze(-2) / GRAVITY
+        c = m * (q_pre - q)  # kg/m² condensed per layer this step
+        f_bot = torch.cumsum(c, 1).clamp_min(0)  # flux through the bottom of each layer (index 0 = top)
+        f_top = torch.cat([torch.zeros_like(f_bot[:, :1]), f_bot[:, :-1]], 1)
+        # g Δz_j / (c_p m_j) with Δz_j = m_j R T_j / p_j: heating per kg of condensate passing through the layer
+        dtemp = GRAVITY * R_DRY * temp / (CP_DRY * p) * 0.5 * (f_top + f_bot)
+        heat = CP_DRY * m * dtemp  # J/m²
+        aff = R_VAPOR * torch.log(q_pre.clamp_min(1e-12) / q_sat(t_pre, p))  # J/kg/K
+        sig = c * aff
+        return temp + dtemp, {
+            "rain_dissipation": heat.sum(1) / dt,  # W/m²
+            "entropy_production_rain": (heat / temp).sum(1) / dt,  # W/m²/K
+            "entropy_production_phase": sig.clamp_min(0).sum(1) / dt,  # grid-resolved condensation
+            "entropy_production_phase_subgrid": sig.clamp_max(0).sum(1) / dt,  # condensation in subsaturated boxes
+        }
+
     # ------------------------------------------------------------------ 5 gray radiation
     def radiation(self, temp, q, lnps, dt, ts, insolation):
         o = self.opt
@@ -376,6 +426,7 @@ class ColumnPhysics(nn.Module):
             temp, q, u_new, fl = self.boundary_layer(temp, q, u, lnps, dt, bc["ts"])
             du = u_new - u
             fluxes.update(fl)
+        q_pre, t_pre = q, temp
         if o.convection:
             temp, q, fl = self.convection(temp, q, lnps, dt)
             fluxes.update(fl)
@@ -385,6 +436,9 @@ class ColumnPhysics(nn.Module):
             m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
             fluxes["ls_precip"] = ((q - q1) * m).sum(1) / dt
             q, temp = q1, t1
+        if o.rain_friction and (o.convection or o.condensation):
+            temp, fl = self.rain_process(temp, q_pre, t_pre, q, lnps, dt)
+            fluxes.update(fl)
         if o.radiation:
             temp, fl = self.radiation(temp, q, lnps, dt, bc["ts"], bc["insolation"])
             fluxes.update(fl)
@@ -398,6 +452,8 @@ class ColumnPhysics(nn.Module):
                 u = u + du
             kv = ((core.sigma - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0) / (o.rayleigh_kf_days * 86400)
             dr = -u * (dt * kv / (1 + dt * kv))[:, None, None]
+            if o.dissipative_heating:  # each layer damps itself: the local kinetic-energy loss is ≥ 0
+                temp = temp - 0.5 * (((u + dr) ** 2).sum(-1) - (u**2).sum(-1)) / CP_DRY
             du = dr if du is None else du + dr
         zeta, div = s.zeta, s.div
         if du is not None:

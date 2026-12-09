@@ -92,13 +92,23 @@ def main() -> None:
     ap.add_argument("--vertical-scheme", choices=["sb81", "legacy"], default="sb81")
     ap.add_argument("--initialization", choices=["none", "nnmi"], default="none",
                     help="slow-manifold (Machenhauer) initialisation of the encoded state each step")
+    ap.add_argument("--model-kw", default=None,
+                    help="JSON of extra RiemannianGCM options for the core, e.g. "
+                         "'{\"casimir_tau_s\": 3600, \"conservation\": [\"dry_mass\"], \"column_physics\": {...}}'")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
+    model_kw = json.loads(a.model_kw) if a.model_kw else {}
+    if "conservation" in model_kw:
+        model_kw["conservation"] = tuple(model_kw["conservation"])
+    column = model_kw.get("column_physics") is not None
     torch.manual_seed(0)
     os.makedirs(a.out, exist_ok=True)
 
     sigma = a.vertical == "sigma"
-    ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon, extra=("sp",) if sigma else ())
+    ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon,
+                   extra=(("sp", "t2m") if column else ("sp",)) if sigma else ())
+    if column:
+        model_kw["lsm"] = ds.lsm
     t_ref = np.load(os.path.join(a.data, str(a.train_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
     physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden, input_clip=a.physics_input_clip)
     q_max = None
@@ -108,7 +118,7 @@ def main() -> None:
     model = RiemannianGCM(ds.levels, ds.lat, ds.lon, step_hours=ds.step_hours, n_substeps=a.substeps, t_ref=t_ref,
                           physics=physics, vertical=a.vertical, orography=ds.orog if sigma else None,
                           initialization=a.initialization, vertical_scheme=a.vertical_scheme,
-                          saturation_adjustment=a.saturation_adjustment, q_max=q_max)
+                          saturation_adjustment=a.saturation_adjustment, q_max=q_max, **model_kw)
     # daily means (KAI): the insolation feature is averaged over the same 00/06/12/18 UTC times
     cosz_offsets = tuple(float(h) for h in range(0, 24, 6)) if ds.step_hours == 24 else (0.0,)
     VARS = model.variables
@@ -135,12 +145,15 @@ def main() -> None:
             "vertical": a.vertical, "initialization": a.initialization, "step_hours": ds.step_hours,
             "saturation_adjustment": a.saturation_adjustment, "q_max": None if q_max is None else q_max.tolist(),
             "input_clip": a.physics_input_clip,
-            "vertical_scheme": a.vertical_scheme, "cosz_offsets_h": list(cosz_offsets)}
+            "vertical_scheme": a.vertical_scheme, "cosz_offsets_h": list(cosz_offsets),
+            "model_kw": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_kw.items() if k != "lsm"}}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")
     it, t0 = 0, time.time()
     while it < a.iters:
         for b in loader:
             x = {v: b[v][:, 0] for v in VARS}
+            if column:  # surface temperature of the initial date: boundary condition of the column physics
+                x["t2m"] = b["t2m"][:, 0]
             loss = 0.0
             for h in range(1, a.horizon + 1):
                 x = model(x, {"time": b["time"][:, h - 1], "cosz_offsets_h": cosz_offsets})

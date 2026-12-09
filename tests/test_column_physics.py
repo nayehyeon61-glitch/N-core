@@ -102,3 +102,45 @@ def test_held_suarez_forcing(setup):
     c = 5400.0 * ((core.sigma[-1] - 0.7) / 0.3) / 86400
     ratio = float(s1.zeta[:, -1].norm() / s.zeta[:, -1].norm())
     assert abs(ratio - 1 / (1 + c)) < 2e-2
+
+
+def test_dissipative_heating_closes_the_first_law(setup):
+    """Friction with dissipative heating (Gay-Balmaz 2019): Σ m (c_p T + ½|u|²) is unchanged by the boundary-layer
+    momentum exchange (no heat or water exchange), and the heating is ≥ 0 in every layer (second law)."""
+    core, land, s, bc = setup
+    opts = {"bl_scalars": False, "convection": False, "condensation": False, "radiation": False,
+            "dissipative_heating": True}
+    col = ColumnPhysics(core, land, opts)
+    psi, chi = core.streamfunctions(s)
+    u = core.ops.velocity_xyz(psi, chi)
+    dt = 5400.0
+    t1, q1, u1, fl = col.boundary_layer(s.temp, s.q, u, s.lnps, dt, bc["ts"])
+    m = (core.dsigma[:, None] * torch.exp(s.lnps).unsqueeze(-2) / GRAVITY).double()
+    e0 = (m * (CP_DRY * s.temp.double() + 0.5 * (u.double() ** 2).sum(-1))).sum(1)
+    e1 = (m * (CP_DRY * t1.double() + 0.5 * (u1.double() ** 2).sum(-1))).sum(1)
+    assert float(fl["dissipation"].max()) > 10.0  # W/m²
+    assert float(((e1 - e0) / dt).abs().max()) < 0.01 * float(fl["dissipation"].max()) + 0.1  # float32 round-off
+    assert (t1 >= s.temp - 1e-4).all() and (fl["entropy_production_friction"] >= 0).all()
+
+
+def test_rain_friction_returns_the_condensate_potential_energy(setup):
+    """Rain process (Gay-Balmaz 2019): condensate falling at terminal velocity heats the air by its potential energy
+    above the surface, Σ_k c_k (Φ_k − Φ_s), and both entropy productions of the grid-resolved condensation are ≥ 0."""
+    core, land, s, bc = setup
+    p = core.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2)
+    lev = torch.arange(len(core.sigma))[None, :, None]
+    q = torch.where((lev >= 8) & (lev <= 14), 1.2 * q_sat(s.temp, p), s.q)  # supersaturated mid troposphere
+    s2 = SigmaState(s.zeta, s.div, s.temp, q, s.lnps)
+    base = {"surface": False, "convection": False, "condensation": True, "radiation": False}
+    dt = 86400.0
+    s_off, _ = ColumnPhysics(core, land, base)(s2, dt, bc)
+    s_on, fl = ColumnPhysics(core, land, {**base, "rain_friction": True})(s2, dt, bc)
+    m = core.dsigma[:, None] * torch.exp(s.lnps).unsqueeze(-2) / GRAVITY
+    c = m * (q - s_on.q)
+    pe = (c * (core.geopotential(s.temp, q) - core.orography.unsqueeze(-2))).sum(1)  # J/m²
+    heat = (CP_DRY * m * (s_on.temp - s_off.temp)).sum(1)
+    assert float(pe.max()) > 1e4
+    assert torch.allclose(heat, fl["rain_dissipation"] * dt, rtol=1e-3, atol=1.0)
+    assert float(((heat - pe).abs() / pe.clamp_min(1.0)).max()) < 0.1  # Δz = m R T / p vs the SB81 geopotential
+    assert (fl["entropy_production_rain"] >= 0).all() and (fl["entropy_production_phase"] >= 0).all()
+    assert float(fl["entropy_production_phase"].max()) > 0

@@ -859,3 +859,85 @@ Saltzman(1957)은 위도원 푸리에 파수에서, Boer & Shepherd(1983)는 구
    스펙트럼 닫힘(고유기저에서 n/n* ≳ 0.6에만 작용하고 그 아래에서는 약한 역산란)으로 바꾸는 것입니다.
 
 수치: `docs/results/lorenz/` (평가 JSON, 띠 합계, 스펙트럼 npz).
+
+## 17. 비평형 열역학과 습윤 균형, 그리고 그 기하 (Gay-Balmaz 2019, Gay-Balmaz & Yoshimura 2019, Novak & Tailleux 2018, Smith & Stechmann 2017, Abraham & Marsden)
+
+### 17.1 기하적 틀: Abraham & Marsden의 언어로
+
+Abraham & Marsden(*Foundations of Mechanics*, 2판)의 구조에 지금까지의 코어를 놓으면 네 논문이 각각 어디에 들어가는지 분명해집니다.
+
+| Abraham–Marsden | 코어에서의 대상 | 논문 / 절 |
+|---|---|---|
+| 배위 공간 Q = Diff(M), M = S² × [0, 1]_σ; 완전 유체는 Diff_μ 위의 측지선 (5.5.8, 4.4) | 공기 덩어리의 흐름 사상; 상태 (ζ, δ, T, q, pₛ)는 그 Euler 변수 | §13 |
+| 운동량 사상 J: T*Q → g*, 축약 위상공간 P_μ = J⁻¹(μ)/G_μ (4.2.1, 4.2.6, 4.3) | 입자 재명명 대칭의 운동량 사상이 Euler 변수(와도·질량·θ 분포)이고, 축약된 계가 Lie–Poisson 괄호 (DEC Jacobian, §13.1) | §13, §15 |
+| 리만 다양체 위 소산계 X = X_E + Y, Y 수직, dK·Y ≤ 0 ⇒ E 비증가 (3.7.16–17) | 경계층 마찰, Rayleigh 마찰: 속도만 바꾸는 섬유 방향 벡터장 | §14 |
+| 위의 소산계를 엔트로피 섬유로 늘린 계 TQ × ℝ_S, Ṡ = −dK·Y / T | 소산 가열: 잃은 운동에너지가 그 자리의 내부에너지가 됨 (제1법칙), Ṡ ≥ 0 (제2법칙) | Gay-Balmaz & Yoshimura 2019 |
+| 구속력 (d'Alembert, 3.7.9) | 종단속도로 떨어지는 비가 받는 항력: 비의 위치에너지가 공기의 열로 | Gay-Balmaz 2019 §3 |
+| 축약 위상공간 위 에너지의 최솟값 (에너지–Casimir) | 같은 θ 질량 분포(Casimir 준위)에서 단열 재배열로 얻는 기준 상태, 국소 APE = H − H_ref의 국소 밀도 | Novak & Tailleux 2018 |
+| 해밀턴 임계점의 특성 지수는 (λ, −λ, λ̄, −λ̄) 짝이고 중심 다양체는 짝수 차원이며 H의 섭동만으로 없앨 수 없음 (8.1) | 중력파 ±iω: 느린 다양체는 끌어당기지 않음, NNMI가 근 집합 ẏ_fast = 0을 찾음 | §9, Nipp–Stoffer |
+| forcing이 있는 계의 느린 다양체 | 잠열이 균형의 일부: PV와 M으로 정해지는 습윤 균형, 상 경계가 균형 안에서 정해짐 | Smith & Stechmann 2017 |
+
+식으로 쓰면, 축약 위상공간 P_μ(Lie–Poisson의 symplectic leaf)에 엔트로피 섬유를 붙인 P_μ × ℝ_S 위에서
+
+    X = X_H                         Lie–Poisson (DEC Jacobian), H와 Casimir 보존
+      + (z, S)_G                    metriplectic Casimir 소산 (§15): dH = 0, enstrophy만 감소
+      + Σ_α Y_α                     섬유 방향 마찰: 경계층, Rayleigh (dK·Y_α ≤ 0, AM 3.7.16); ∇⁴ 초확산도 이 꼴이지만 열은 아직 안 돌려줌
+      + (1/T) Σ_α (−dK·Y_α) ∂_S     소산 가열: 잃은 K가 내부에너지로 (Gay-Balmaz–Yoshimura의 현상론적 구속)
+      + Q_rain + Q_phase            비의 구속력 일, 응결 (Gay-Balmaz 2019)
+      + F_ext                       지면 플럭스, 복사, 뉴턴 냉각: 계의 경계(섬유의 끝 S² × {0, 1})로만 들어옴
+
+이고, F_ext가 없으면 dH/dt = 0, dS/dt ≥ 0입니다. 느린 다양체는 X_H의 중력파 방향(±iω)을 없앤 근 집합이고, 습윤 NNMI는 그것을
+X_H + Q로 다시 정의합니다.
+
+```mermaid
+flowchart LR
+  Q["Q = Diff(S² × [0,1]_σ)<br/>공기 흐름"] -->|"운동량 사상 J, 축약 (AM 4.2–4.3)"| P["P_μ: Lie–Poisson leaf<br/>(ζ, δ, T, q, pₛ), Casimir 고정"]
+  P -->|"X_H: DEC Jacobian"| P
+  P -->|"섬유 방향 Y_α (AM 3.7.16)"| E["P_μ × ℝ_S<br/>엔트로피 섬유"]
+  E -->|"−dK·Y / T ≥ 0"| E
+  P -->|"leaf 위 H의 최솟값"| R["Lorenz 기준 상태<br/>국소 APE = H − H_ref"]
+  P -->|"ẏ_fast = 0 (AM 8.1 중심 다양체)"| S["느린 다양체<br/>+ 잠열 Q: 습윤 균형"]
+```
+
+요약하면 코어는 **축약된 해밀턴 계(Lie–Poisson) + 섬유 방향의 소산 벡터장 + forcing**이고, 이번 단계는 두 번째 항을 Abraham–Marsden의
+소산계(에너지 감소)에서 Gay-Balmaz–Yoshimura의 열역학적 소산계(에너지 보존, 엔트로피 증가)로 바꾸고, 세 번째 항(잠열)을 느린
+다양체의 정의에 넣는 것입니다. §16의 metriplectic 괄호는 이 그림의 특수한 경우입니다. Morrison의 (z, S)_G는 엔트로피 함수 S가 Casimir일
+때만 에너지를 보존하는데, Gay-Balmaz–Yoshimura의 현상론적 구속은 엔트로피를 독립 변수로 두어 어떤 마찰이든 같은 방식으로 닫습니다.
+
+### 17.2 구현
+
+1. **소산 가열** (`ColumnOptions(dissipative_heating=True)`): 경계층 운동량 교환은 후방 Euler로 풀리므로 운동에너지 손실이 정확히
+   ΔK = −Δt Σ D|Δu′|² − Δt d_s|u′_L|² − ½ Σ m|u′ − u|²로 나뉘고 각 항이 ≥ 0입니다(층 사이 전단, 지면 응력, 암시적 단계 자체의 손실).
+   각 항을 그것이 생긴 층에 열로 돌려줍니다. Σ m(c_pT + ½|u|²)가 반올림 오차 안에서 보존됩니다(테스트
+   `test_dissipative_heating_closes_the_first_law`). 엔트로피 생성 Σ heat/T를 진단으로 냅니다.
+2. **비 과정** (`rain_friction=True`): 층 k에서 생긴 응결물 c_k가 종단속도로 떨어지며 지나는 층 j에 g F_j Δz_j만큼 일을 하고, 그 합은
+   응결물의 지면 위 위치에너지 Σ c_k (Φ_k − Φ_s)입니다(테스트에서 SB81 지오퍼텐셜과 10% 안). 상변화의 엔트로피 생성
+   R_v ln(q/q_s) × 응결량도 진단합니다.
+3. **국소 APE** (`ncore/physics/thermo.py`): 기준 θ_r(p)(층별 면적 평균, 안정화), 중립 부력 고도 p_r, E_a = R∫(θ − θ_r)(p′/p₀)^κ dln p′
+   (12점 Gauss–Legendre), 효율 Y = 1 − (p_r/p)^κ. `evaluate.py --spectra-out`이 성분 `Ea`와 1일째 빠진 국소 APE 생성 Σ m Y c_p ΔT를 저장합니다.
+   기준 상태는 두 가지입니다. `reference_theta`는 층별 면적 평균(안정화), `sorted_reference_theta`는 Lorenz의 단열 재배열(모든 공기를
+   θ 순서로 다시 쌓음)로, 같은 θ 질량 분포(Casimir 준위 집합) 위에서 엔탈피의 최솟값입니다. 곧 Abraham–Marsden의 축약 위상공간
+   위 에너지의 바닥이 Lorenz 기준 상태이고, 국소 APE는 그 바닥에서 잰 각 공기 덩어리의 높이입니다. ERA5 2018(12일)의 연직 적분:
+   이차식(B&S) 5.45, 면적 평균 기준 국소 APE 4.23, 재배열 기준 4.04 MJ/m². 이차식은 성층이 약한 지면 근처에서 과대평가하고,
+   재배열 기준은 극지의 찬 공기를 바닥에 깔아(1000 hPa θ_r 275 K, 면적 평균 289 K) 하층 APE를 더 정확히 셉니다.
+4. **습윤(비단열) NNMI** (`RiemannianGCM(init_diabatic="column" | "all")`): Machenhauer 반복을 forcing이 있는 계
+   ẏ = Λy + N(x, y) + Q(x, y)의 근 집합으로 합니다. Q는 섬유 물리(대류·응결)의 한 부분 단계 경향("all"이면 학습된 물리도).
+   정지 상태에 5 K/일의 깊은 가열을 준 시험에서 단열 NNMI는 강제 불균형 237을 그대로 둡니다(정지 상태는 이미 단열 균형). 완전 걸음의
+   강제 반복은 1회 126, 3회 165, 6회 371로 넘어가며 커지므로, 반 걸음(relax 0.5)으로 반복 수를 두 배로 합니다: 3회 21, 6회 13(테스트
+   `test_diabatic_nnmi_balances_the_forced_system`은 따뜻한 기포 상태에서 같은 비교). 상 경계 때문에 강제 계의 느린 다양체는 매끄럽지 않고(부력의 꺾임) 그래서 반복이
+   덜 수축적인 것이 Smith–Stechmann의 PV-and-M 역산이 비선형인 이유와 같습니다.
+
+### 17.3 ERA5 상태에서의 제1·2법칙 수지 (2018, IC 8개, 한 부분 단계, `scripts/thermo_budget.py`)
+
+| 전구 평균 | 값 |
+|---|---|
+| 경계층 마찰 소산 → 열 | 0.43 W/m² |
+| 비 낙하 마찰 → 열 (강수 2.05 mm/일) | 0.37 W/m² (응결물 평균 높이 약 1.6 km) |
+| 엔트로피 생성: 마찰 / 비 | 1.5 / 1.3 mW/m²/K |
+| 상변화 엔트로피 생성: 격자 평균이 과포화인 곳 / 아포화인 곳 | +0.05 / −2.1 mW/m²/K |
+
+마찰과 비의 소산은 각각 실제 대기의 추정치(경계층 약 2 W/m², 강수 약 1.5 W/m², Pauluis et al. 2000)보다 작습니다. 일평균 바람이
+약하고, Betts–Miller 대류가 응결물을 낮은 층(구름 아래 층의 완화)에서 만들기 때문입니다. 마지막 줄이 중요합니다. 대류 응결의 거의
+전부가 격자 평균으로는 아포화인 상자에서 일어나므로 격자 평균의 친화도 R_v ln(q/q_s)는 음수입니다. 실제 응결은 포화된 플룸 안에서
+일어나고(친화도 ≈ 0) 비가역성은 혼합과 재증발에 있으므로, 제2법칙을 격자에서 맞추려면 플룸의 상태를 변수로 가진 대류(질량 플럭스)가
+필요하다는 뜻입니다. 지금의 이완형 대류는 그 엔트로피 수지를 표현하지 못합니다.

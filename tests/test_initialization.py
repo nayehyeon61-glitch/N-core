@@ -127,3 +127,26 @@ def test_helmholtz_variant_balances_without_eigenmodes(sigma_core, mesh, ops):
     sh = machenhauer(core, s0, method="helmholtz")
     assert imbalance(core, sh, 6.0).item() < 0.25 * imbalance(core, s0, 6.0).item()
     assert torch.equal(sh.zeta, s0.zeta) and torch.equal(sh.q, s0.q)
+
+
+def test_diabatic_nnmi_balances_the_forced_system(sigma_core, mesh, ops):
+    """Diabatic NNMI (Smith & Stechmann 2017: latent heating is part of the balanced dynamics): with a steady
+    heating Q the iteration finds the root set of the forced fast tendency, which the adiabatic root set misses."""
+    core, oro = sigma_core
+    s0 = _warm_bubble(core, oro, mesh, ops.mass.shape[0])
+    lat = torch.tensor(mesh.lat, dtype=torch.float32)
+    lon = torch.tensor(mesh.lon, dtype=torch.float32)
+    L = len(core.sigma)
+    prof = torch.sin(torch.pi * torch.as_tensor(core.sigma, dtype=torch.float32)).clamp_min(0)[:, None]
+    heat = 5.0 / 86400 * prof * torch.exp(-((lat - 0.2) ** 2 + (lon - 2.0) ** 2) / 0.03)  # 5 K/day, deep column
+    zero = s0.map(torch.zeros_like)
+    q_tend = zero.with_fields(temp=heat[None].expand(1, L, -1).contiguous())
+    forcing = lambda s: q_tend  # noqa: E731
+    s_ad = machenhauer(core, s0)
+    s_di = machenhauer(core, s0, n_iter=6, relax=0.5, forcing=forcing)  # full steps overshoot (period-2 swing)
+    i_ad = imbalance(core, s_ad, forcing=forcing).item()
+    i_di = imbalance(core, s_di, forcing=forcing).item()
+    assert i_di < 0.5 * i_ad, (i_ad, i_di)
+    # the heating drives a divergent circulation (low-level convergence, upper divergence) that is kept
+    assert (s_di.div - s_ad.div).abs().max() > 1e-7
+    assert torch.equal(s_di.zeta, s0.zeta) and torch.equal(s_di.q, s0.q)
