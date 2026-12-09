@@ -34,6 +34,7 @@ from torch import nn
 
 from ncore.dynamics import CoreState, PressurePrimitiveEquations
 from ncore.dynamics.initialization import machenhauer
+from ncore.dynamics.moisture import saturation_adjustment
 from ncore.dynamics.primitive import GRAVITY, R_DRY
 from ncore.dynamics.sigma import DEFAULT_BOUNDARIES, DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
 from ncore.dynamics.vertical import interp_fixed_source
@@ -68,6 +69,8 @@ class RiemannianGCM(nn.Module):
         init_cutoff_h: float | None = None,
         init_method: str = "auto",
         noise_fields: tuple[str, ...] | None = None,
+        saturation_adjustment: bool = False,
+        q_max=None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -104,6 +107,13 @@ class RiemannianGCM(nn.Module):
         self.n_substeps = n_substeps
         self.physics = physics
         self.levels = np.asarray(levels_hpa)
+        # large-scale condensation of supersaturated vapour after each step (see ncore.dynamics.moisture)
+        self.saturation_adjustment = saturation_adjustment
+        self.register_buffer("p_levels", torch.as_tensor(self.levels * 100.0, dtype=torch.float32)[:, None, None],
+                             persistent=False)
+        # per pressure level upper bound of q (the training years' maximum): the stratospheric cold trap
+        self.register_buffer("q_max", None if q_max is None else
+                             torch.as_tensor(np.asarray(q_max), dtype=torch.float32)[:, None, None], persistent=False)
         self.noise = None
         if stochastic:
             from ncore.stochastic import StochasticForcing
@@ -221,6 +231,8 @@ class RiemannianGCM(nn.Module):
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
         y = {k: x[k] + inc[k] for k in self.variables}
         y["q"] = y["q"].clamp_min(0)
+        if self.saturation_adjustment:
+            y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
         return y
 
 

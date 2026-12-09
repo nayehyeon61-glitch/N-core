@@ -85,6 +85,10 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--workers", type=int, default=2, help="DataLoader workers (0 saves memory)")
     ap.add_argument("--vertical", choices=["isobaric", "sigma"], default="isobaric")
+    ap.add_argument("--physics-input-clip", type=float, default=None,
+                    help="clamp the physics' normalised inputs to +-this")
+    ap.add_argument("--saturation-adjustment", action="store_true",
+                    help="condense supersaturated vapour after each step (keeps long rollouts in range)")
     ap.add_argument("--vertical-scheme", choices=["sb81", "legacy"], default="sb81")
     ap.add_argument("--initialization", choices=["none", "nnmi"], default="none",
                     help="slow-manifold (Machenhauer) initialisation of the encoded state each step")
@@ -96,10 +100,15 @@ def main() -> None:
     sigma = a.vertical == "sigma"
     ds = ERA5Pairs(a.data, a.train_years, horizon=a.horizon, extra=("sp",) if sigma else ())
     t_ref = np.load(os.path.join(a.data, str(a.train_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
-    physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden)
+    physics = ManifoldPhysics(len(ds.levels), hidden=a.hidden, input_clip=a.physics_input_clip)
+    q_max = None
+    if a.saturation_adjustment:  # per-level maximum of q in the training years: the stratospheric cold trap
+        q_max = np.max([np.load(os.path.join(a.data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
+                        for y in a.train_years], axis=0)
     model = RiemannianGCM(ds.levels, ds.lat, ds.lon, step_hours=ds.step_hours, n_substeps=a.substeps, t_ref=t_ref,
                           physics=physics, vertical=a.vertical, orography=ds.orog if sigma else None,
-                          initialization=a.initialization, vertical_scheme=a.vertical_scheme)
+                          initialization=a.initialization, vertical_scheme=a.vertical_scheme,
+                          saturation_adjustment=a.saturation_adjustment, q_max=q_max)
     # daily means (KAI): the insolation feature is averaged over the same 00/06/12/18 UTC times
     cosz_offsets = tuple(float(h) for h in range(0, 24, 6)) if ds.step_hours == 24 else (0.0,)
     VARS = model.variables
@@ -124,6 +133,8 @@ def main() -> None:
     loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=a.workers, drop_last=True)
     meta = {"levels": ds.levels.tolist(), "t_ref": t_ref.tolist(), "substeps": a.substeps, "hidden": a.hidden,
             "vertical": a.vertical, "initialization": a.initialization, "step_hours": ds.step_hours,
+            "saturation_adjustment": a.saturation_adjustment, "q_max": None if q_max is None else q_max.tolist(),
+            "input_clip": a.physics_input_clip,
             "vertical_scheme": a.vertical_scheme, "cosz_offsets_h": list(cosz_offsets)}
     log = open(os.path.join(a.out, "train_log.jsonl"), "a")
     it, t0 = 0, time.time()

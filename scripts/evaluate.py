@@ -38,6 +38,12 @@ def main() -> None:
     ap.add_argument("--core", nargs="*", default=[], choices=["isobaric", "sigma"],
                     help="extra pure cores to score (besides those matching the checkpoints)")
     ap.add_argument("--core-init", nargs="*", default=["none"], choices=["none", "nnmi"])
+    ap.add_argument("--saturation-adjustment", action="store_true",
+                    help="condense supersaturated vapour after each hybrid step (ncore.dynamics.moisture)")
+    ap.add_argument("--physics-input-clip", type=float, default=None,
+                    help="clamp the learned physics' normalised inputs to +-this (keeps long rollouts in range)")
+    ap.add_argument("--q-max-years", type=int, nargs="*", default=[2015, 2016, 2017],
+                    help="years whose per-level maximum of q caps the vapour with --saturation-adjustment")
     ap.add_argument("--substeps", type=int, default=None, help="IMEX sub-steps per model step for pure cores")
     ap.add_argument("--climatology-years", type=int, nargs="*", default=[],
                     help="score a day-of-year climatology from these years (±15-day window)")
@@ -55,17 +61,24 @@ def main() -> None:
     cosz_offsets = tuple(float(h) for h in range(0, 24, 6)) if step_h == 24 else (0.0,)
     default_sub = a.substeps or max(6, int(round(step_h / 1.5)))
 
+    def q_max_of(years):  # per-level maximum of q in the given years (the stratospheric cold-trap bound)
+        return np.max([np.load(os.path.join(a.data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
+                       for y in years], axis=0)
+
     def build(vertical, physics=None, meta=None, initialization="none"):
         meta = meta or {}
         if meta and meta.get("step_hours", 6.0) != step_h:
             raise ValueError(f"checkpoint step {meta.get('step_hours', 6.0)} h ≠ data step {step_h} h")
         # σ checkpoints written before the energy-consistent scheme carry no "vertical_scheme": legacy
         scheme = meta.get("vertical_scheme", "legacy") if meta else "sb81"
+        satadj = bool(meta.get("saturation_adjustment", False) or (a.saturation_adjustment and physics is not None))
         return RiemannianGCM(
             ds.levels, ds.lat, ds.lon, step_hours=step_h, n_substeps=meta.get("substeps", default_sub),
             t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else t_ref_default, physics=physics,
             vertical=vertical, orography=ds.orog if vertical == "sigma" else None,
             initialization=meta.get("initialization", initialization), vertical_scheme=scheme,
+            saturation_adjustment=satadj,
+            q_max=(meta.get("q_max") or q_max_of(a.q_max_years)) if satadj else None,
         ).eval()
 
     def tag(vert, init):
@@ -81,12 +94,15 @@ def main() -> None:
     for path, ck in cks:
         meta = ck["meta"]
         vert = meta.get("vertical", "isobaric")
-        phys = ManifoldPhysics(len(lev), hidden=meta["hidden"])
+        clip = meta.get("input_clip") or a.physics_input_clip
+        phys = ManifoldPhysics(len(lev), hidden=meta["hidden"], input_clip=clip)
         hyb = build(vert, phys, meta)
         phys.set_statics(hyb.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
         missing, unexpected = phys.load_state_dict(ck["physics"], strict=False)
         assert not unexpected and set(missing) <= {"initialized"}, (missing, unexpected)
-        models[f"hybrid_{tag(vert, meta.get('initialization', 'none'))}"] = hyb
+        name = f"hybrid_{tag(vert, meta.get('initialization', 'none'))}" + ("+satadj" if hyb.saturation_adjustment else "") + (
+            f"+clip{clip:g}" if clip else "")
+        models[name] = hyb
 
     EVARS_ALL = (*VARS, "sp")
     clim = None

@@ -44,9 +44,18 @@ class _Block(nn.Module):
 
 
 class ManifoldPhysics(nn.Module):
-    def __init__(self, n_levels: int, hidden: int = 192, n_blocks: int = 3, n_static: int = 2, n_aux: int = 0):
+    def __init__(self, n_levels: int, hidden: int = 192, n_blocks: int = 3, n_static: int = 2, n_aux: int = 0,
+                 input_clip: float | None = None):
         super().__init__()
         L = n_levels
+        # bound on the normalised state features: a long rollout can drift to states the network never saw
+        # (|x| of 10-15 std at the tropical tropopause after 9 days), where its tendencies feed the drift.
+        # Either one number for all features (``input_clip``) or, better, the training range of every feature
+        # (``fit_input_bounds``): a single number small enough to stop the drift also cuts real extremes of
+        # some features and costs skill from day 1.
+        self.input_clip = input_clip
+        self.register_buffer("input_lo", torch.zeros(0), persistent=False)
+        self.register_buffer("input_hi", torch.zeros(0), persistent=False)
         self.n_levels = L
         self.n_aux = n_aux
         # state, phib, (u,v), cosz, lat/lon/doy, statics, external features (e.g. KAI's aux channels)
@@ -75,17 +84,30 @@ class ManifoldPhysics(nn.Module):
         """[n_static, V] normalised static fields (orography, land-sea mask) on the mesh."""
         self.statics = statics_on_mesh.float()
 
-    def forward(self, s: CoreState, model, forcings: dict | None) -> CoreState:
-        ops = model.ops
-        B, L, V = s.temp.shape
+    def state_features(self, s: CoreState, model) -> torch.Tensor:
+        """[B, 6L + 1, V]: the normalised state the network reads (ζ, δ, T, q, surface, u, v)."""
         feats = []
         for f in FIELDS:
             x = getattr(s, f)
             feats.append((x - getattr(self, f"{f}_mean")[:, None]) / getattr(self, f"{f}_std")[:, None])
         feats.append(((s.surface - self.phib_mean) / self.phib_std)[:, None])  # Φ_b or ln pₛ
         psi, chi = model.core.streamfunctions(s)
-        u, v = ops.velocity_en(psi, chi)
+        u, v = model.ops.velocity_en(psi, chi)
         feats += [u / self.wind_std[:, None], v / self.wind_std[:, None]]
+        return torch.cat(feats, 1)
+
+    def set_input_bounds(self, lo: torch.Tensor, hi: torch.Tensor) -> None:
+        self.input_lo, self.input_hi = lo.float().reshape(-1, 1), hi.float().reshape(-1, 1)
+
+    def forward(self, s: CoreState, model, forcings: dict | None) -> CoreState:
+        ops = model.ops
+        B, L, V = s.temp.shape
+        x_state = self.state_features(s, model)
+        if self.input_lo.numel():
+            x_state = torch.maximum(torch.minimum(x_state, self.input_hi), self.input_lo)
+        elif self.input_clip is not None:
+            x_state = x_state.clamp(-self.input_clip, self.input_clip)
+        feats = [x_state]
         lat = torch.asin(ops.unit_xyz[:, 2].clamp(-1, 1))
         lon = torch.atan2(ops.unit_xyz[:, 1], ops.unit_xyz[:, 0])
         forcings = forcings or {}
@@ -121,3 +143,20 @@ class ManifoldPhysics(nn.Module):
         for f in ("zeta", "div"):
             parts[f] = parts[f] - ops.mean(parts[f])[..., None]
         return type(s)(parts["zeta"], parts["div"], parts["temp"], parts["q"], parts["phib"])
+
+
+@torch.no_grad()
+def fit_input_bounds(model, batches, margin: float = 0.25) -> tuple[torch.Tensor, torch.Tensor]:
+    """Training range of every state feature of ``model.physics``, widened by ``margin`` × (max − min).
+
+    ``batches``: grid states (dicts as the model's input) from the training years. The model's own encoder
+    and slow-manifold balance are applied, so the range is that of what the network actually reads."""
+    lo = hi = None
+    for x in batches:
+        f = model.physics.state_features(model.balance(model.encode(x)), model)
+        a, b = f.amin(dim=(0, 2)), f.amax(dim=(0, 2))
+        lo = a if lo is None else torch.minimum(lo, a)
+        hi = b if hi is None else torch.maximum(hi, b)
+    pad = margin * (hi - lo)
+    model.physics.set_input_bounds(lo - pad, hi + pad)
+    return lo - pad, hi + pad
