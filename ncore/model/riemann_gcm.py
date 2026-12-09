@@ -82,6 +82,7 @@ class RiemannianGCM(nn.Module):
         zeta_hyper_scale: float = 1.0,
         init_diabatic: str | None = None,
         t_clim=None,
+        hyper_heating: bool = False,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -142,6 +143,10 @@ class RiemannianGCM(nn.Module):
             self.core.casimir_kmax = (None if casimir_grid_tau_h is None
                                       else 1.0 / (casimir_grid_tau_h * 3600 * self.ops.lambda_max))
             self.core.zeta_hyper_scale = float(zeta_hyper_scale)
+        if hyper_heating:
+            if vertical != "sigma":
+                raise ValueError("hyper_heating is implemented for the σ core")
+            self.core.hyper_heating = True  # ∇⁴ viscosity's kinetic-energy loss returned as heat (design.md §18.5)
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
         self.column = None

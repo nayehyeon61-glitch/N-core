@@ -100,3 +100,42 @@ def test_noether_fixers_hold_mass_and_energy(mountain, mesh, ops):
         core.mass_fixer, core.energy_fixer = False, False
     assert ((core.total_mass(s1) - m0).abs() / m0).max() < 1e-5
     assert ((core.total_energy(s1) - e0).abs() / e0).max() < 1e-5
+
+
+def test_viscous_heating_returns_the_kinetic_energy(mesh, ops64):
+    """M∇H = 0 for the ∇⁴ viscosity (design.md §18.5): the heating ε ≥ 0 puts back, layer by layer, exactly the
+    kinetic energy that the viscosity of ζ and δ removes (dK from the core's own quadratic K, checked against a
+    central difference of the total K)."""
+    from ncore.dynamics.primitive import CP_DRY, GRAVITY
+
+    V = mesh.n_vertices
+    core = SigmaPrimitiveEquations(ops64, torch.zeros(V, dtype=torch.float64))
+    L = len(core.sigma)
+    lat = torch.tensor(mesh.lat, dtype=torch.float64)
+    g = torch.Generator().manual_seed(0)
+    zeta = (2e-5 * torch.sin(2 * lat)[None, None] * torch.ones(1, L, 1, dtype=torch.float64)
+            + 3e-6 * torch.randn(1, L, V, generator=g, dtype=torch.float64))
+    div = 1e-6 * torch.randn(1, L, V, generator=g, dtype=torch.float64)
+    s = SigmaState(zeta, div, core.t_ref[:, None] + 10 * torch.cos(lat)[None, None],
+                   torch.zeros(1, L, V, dtype=torch.float64),
+                   np.log(1e5) + 0.01 * torch.randn(1, V, generator=g, dtype=torch.float64))
+    psi, chi = core.streamfunctions(s)
+    kil = lambda x: ops64.laplacian(x) + core.mu1 * x  # noqa: E731
+    fz, fd = -core.nu * kil(kil(s.zeta)), -core.nu * kil(kil(s.div))
+    heat = core.viscous_heating(s, psi, chi, fz, fd)
+    dm = torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+
+    def kinetic(z, d):
+        return ops64.integrate((dm * ops64.kinetic_energy(ops64.inverse_laplacian(z), ops64.inverse_laplacian(d)))
+                               .sum(-2))
+
+    dk = 0.5 * (kinetic(s.zeta + fz, s.div + fd) - kinetic(s.zeta - fz, s.div - fd))  # exact for a quadratic
+    assert (dk < 0).all()
+    assert torch.allclose(ops64.integrate((dm * heat).sum(-2)), -dk, rtol=1e-6)
+    assert heat.min() >= 0
+    # the tendency carries it: with hyper_heating on, dT/dt changes by exactly ε/c_p
+    core.hyper_heating = True
+    t_on = core.tendency(s).temp
+    core.hyper_heating = False
+    t_off = core.tendency(s).temp
+    assert torch.allclose(t_on - t_off, heat / CP_DRY, rtol=1e-9, atol=1e-16)

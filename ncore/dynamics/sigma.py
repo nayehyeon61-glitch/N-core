@@ -88,6 +88,9 @@ class SigmaPrimitiveEquations(nn.Module):
         self.casimir_tau = 0.0
         self.casimir_kmax = None  # cap of the along-stream diffusivity τ|u|² (m²/s); None = no cap
         self.zeta_hyper_scale = 1.0
+        # return the kinetic energy that the ∇⁴ viscosity of ζ and δ removes as local heat (design.md §18.5): the
+        # metriplectic condition M∇H = 0 of the dissipative bracket (Morrison 1986; Gay-Balmaz–Yoshimura 2019)
+        self.hyper_heating = False
         if vertical_scheme == "sb81":
             bnd = np.asarray(boundaries, dtype=np.float64)
             assert np.isclose(bnd[0], 0) and np.isclose(bnd[-1], 1) and np.all(np.diff(bnd) > 0)
@@ -317,14 +320,36 @@ class SigmaPrimitiveEquations(nn.Module):
             lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
             dT_dlnsig = (self.sigma[:, None] * self._vmat(self.Ds, s.temp)).detach()
             t_bal = s.temp - dT_dlnsig * (s.lnps - s.lnps.mean(-1, keepdim=True)).unsqueeze(-2)
+            f_zeta = -self.zeta_hyper_scale * self.nu * kil(kil(s.zeta))
+            f_div = -self.nu * kil(kil(s.div))
+            heat = self.viscous_heating(s, psi, chi, f_zeta, f_div) / CP_DRY if self.hyper_heating else 0.0
             tend = SigmaState(
-                tend.zeta - self.zeta_hyper_scale * self.nu * kil(kil(s.zeta)),
-                tend.div - self.nu * kil(kil(s.div)),
-                tend.temp - self.nu * hyp(t_bal),
+                tend.zeta + f_zeta,
+                tend.div + f_div,
+                tend.temp - self.nu * hyp(t_bal) + heat,
                 tend.q - self.nu * hyp(s.q),
                 tend.lnps - self.nu * hyp(lnps_bal),
             )
         return tend
+
+    def viscous_heating(self, s: SigmaState, psi, chi, f_zeta, f_div) -> torch.Tensor:
+        """Local heating ε ≥ 0 (W/kg) that returns the kinetic energy the viscosity (f_zeta, f_div) removes.
+
+        The loss is the first variation of the core's own discrete K (``ops.kinetic_energy`` is a quadratic form,
+        so by polarisation dK = K(ψ+δψ, χ+δχ) − K(ψ, χ) − K(δψ, δχ) exactly), δψ = Δ⁻¹f_ζ, δχ = Δ⁻¹f_δ. Pointwise
+        −dK is not sign-definite (it also holds the divergence of a flux of energy), so on every layer its
+        positive part is rescaled to the layer's pₛ-weighted total: ∫ dm ε = −∫ dm dK on each σ layer (M∇H = 0,
+        the total energy keeps its value) and ε ≥ 0 everywhere (entropy production ε/T ≥ 0)."""
+        ke = self.ops.kinetic_energy
+        dpsi, dchi = self.ops.inverse_laplacian(f_zeta), self.ops.inverse_laplacian(f_div)
+        dk = ke(psi + dpsi, chi + dchi) - ke(psi, chi) - ke(dpsi, dchi)  # [..., L, V], W/kg
+        e = -dk
+        w = torch.exp(s.lnps).unsqueeze(-2) * self.ops.mass  # pₛ dA: the mass weight on a σ layer
+        loss = (w * e).sum(-1, keepdim=True)
+        pos = e.clamp(min=0)
+        norm = (w * pos).sum(-1, keepdim=True)
+        ok = (loss > 0) & (norm > 0)
+        return torch.where(ok, pos * loss / torch.where(ok, norm, torch.ones_like(norm)), e)
 
     # ------------------------------------------------------------- IMEX
     def linear_geopotential(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
