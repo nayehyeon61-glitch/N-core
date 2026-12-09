@@ -42,6 +42,12 @@ def main() -> None:
                     help="condense supersaturated vapour after each hybrid step (ncore.dynamics.moisture)")
     ap.add_argument("--physics-input-clip", type=float, default=None,
                     help="clamp the learned physics' normalised inputs to +-this (keeps long rollouts in range)")
+    ap.add_argument("--fixers", nargs="*", default=[], choices=["mass", "dry_mass", "energy"],
+                    help="Noether fixers of the σ core for every model (design.md §13)")
+    ap.add_argument("--skip-matching-cores", action="store_true",
+                    help="score only the hybrids (and the --core list), not the pure cores matching the checkpoints")
+    ap.add_argument("--mesh-orientation", default="default", choices=["default", "pole_vertex"],
+                    help="pole_vertex: icosahedron vertex on the Earth's axis (keeps C5 ⊂ SO(2); design.md §13)")
     ap.add_argument("--q-max-years", type=int, nargs="*", default=[2015, 2016, 2017],
                     help="years whose per-level maximum of q caps the vapour with --saturation-adjustment")
     ap.add_argument("--substeps", type=int, default=None, help="IMEX sub-steps per model step for pure cores")
@@ -77,18 +83,23 @@ def main() -> None:
             t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else t_ref_default, physics=physics,
             vertical=vertical, orography=ds.orog if vertical == "sigma" else None,
             initialization=meta.get("initialization", initialization), vertical_scheme=scheme,
-            saturation_adjustment=satadj,
+            saturation_adjustment=satadj, conservation=tuple(a.fixers) if vertical == "sigma" else (),
             q_max=(meta.get("q_max") or q_max_of(a.q_max_years)) if satadj else None,
+            mesh_orientation=a.mesh_orientation,
         ).eval()
 
     def tag(vert, init):
-        return vert + ("+nnmi" if init == "nnmi" else "")
+        fix = "".join(f"+{f}" for f in a.fixers) if vert == "sigma" else ""
+        rot = "+c5" if a.mesh_orientation == "pole_vertex" else ""
+        return vert + ("+nnmi" if init == "nnmi" else "") + fix + rot
 
     models = {}
     cks = [(c, torch.load(c, map_location="cpu")) for c in a.checkpoint]
     cores = sorted({(ck["meta"].get("vertical", "isobaric"), ck["meta"].get("initialization", "none"))
-                    for _, ck in cks}) or [("isobaric", "none")]
+                    for _, ck in cks}) or ([] if a.core else [("isobaric", "none")])
     cores = sorted(set(cores) | {(v, i) for v in a.core for i in a.core_init})
+    if a.skip_matching_cores:
+        cores = sorted({(v, i) for v in a.core for i in a.core_init})
     for vert, init in cores:
         models[f"core_{tag(vert, init)}"] = build(vert, initialization=init)
     for path, ck in cks:

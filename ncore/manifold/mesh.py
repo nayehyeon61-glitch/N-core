@@ -88,8 +88,12 @@ class SphereMesh:
         return np.unique(np.sort(e, axis=1), axis=0)
 
     @classmethod
-    def icosahedral(cls, level: int = 4, radius: float = EARTH_RADIUS) -> SphereMesh:
+    def icosahedral(cls, level: int = 4, radius: float = EARTH_RADIUS, rotation=None) -> SphereMesh:
+        """``rotation`` (a 3×3 rotation matrix) turns the whole mesh rigidly; the intrinsic (Regge) geometry is
+        unchanged, only its placement relative to the Earth's axis (see ``ncore.manifold.symmetry``)."""
         v, f = _icosahedron()
+        if rotation is not None:
+            v = v @ np.asarray(rotation, dtype=np.float64).T
         for _ in range(level):
             v, f = _subdivide(v, f)
         # orient every face outward

@@ -14,10 +14,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 # reference palette (dataviz skill), fixed order; baselines in neutral grays
 SERIES = [
-    ("hybrid_sigma+nnmi+satadj", "ours: hybrid (core + learned physics)", "#257de0", "-"),
-    ("core_sigma+nnmi", "ours: pure Riemannian core", "#f47230", "-"),
-    ("dinosaur_T42+dfi", "dinosaur T42 (spectral)", "#00b894", "-"),
-    ("dinosaur_T21+dfi", "dinosaur T21 (spectral)", "#f2a600", "-"),
+    ("kg:kalman", "ours: Kalman graph (worlds + manifold dW)", "#257de0", "-"),
+    ("kg:hybrid", "ours: hybrid (core + learned physics)", "#f47230", "-"),
+    ("core_sigma+nnmi", "ours: pure Riemannian core", "#00b894", "-"),
+    ("dinosaur_T42+dfi", "dinosaur T42 (spectral)", "#f2a600", "-"),
+    ("dinosaur_T21+dfi", "dinosaur T21 (spectral)", "#ee7fac", "-"),
     ("persistence", "persistence", "#666666", "--"),
     ("climatology", "climatology", "#9c9c9c", ":"),
 ]
@@ -28,6 +29,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval", nargs="+", required=True)
     ap.add_argument("--dinosaur", nargs="*", default=[])
+    ap.add_argument("--kalman", default=None, help="kalman_graph_2018.json; its final arm is shown as kg:kalman")
+    ap.add_argument("--kalman-arm", default="blend", help="blend or cover_g<g>")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     res, lead = {}, None
@@ -36,8 +39,13 @@ def main():
         lead = r["lead_hours"]
         for k, v in r["rmse"].items():
             res.setdefault(k, v)
+    if a.kalman:
+        r = json.load(open(a.kalman))
+        for k, v in r["rmse"].items():
+            res["kg:" + k] = v
+        res["kg:kalman"] = r["rmse"][a.kalman_arm]
     days = [h / 24 for h in lead]
-    fig, axes = plt.subplots(1, len(PANELS), figsize=(16, 3.8), constrained_layout=True)
+    fig, axes = plt.subplots(1, len(PANELS), figsize=(16, 4.4), constrained_layout=True)
     for ax, (var, title) in zip(axes, PANELS):
         for key, label, color, ls in SERIES:
             if key in res and var in res[key]:
@@ -48,7 +56,8 @@ def main():
         ax.grid(alpha=0.25, lw=0.6)
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
-    axes[0].legend(fontsize=7.5, frameon=False, loc="lower right")
+    handles, labels = axes[0].get_legend_handles_labels()  # one legend under the panels, clear of the lines
+    fig.legend(handles, labels, fontsize=8.5, frameon=False, loc="outside lower center", ncol=4)
     fig.suptitle("ERA5 2018, 48 initial dates, 5.625°: 10-day forecasts from one-day steps", fontsize=11)
     fig.savefig(a.out, dpi=150)
     print("| 모델 | " + " | ".join(f"{d:.0f}일" for d in days) + " |")

@@ -35,7 +35,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from ncore.dynamics.primitive import KAPPA, OMEGA, R_DRY, StateOps, standard_atmosphere_temperature
+from ncore.dynamics.primitive import (CP_DRY, GRAVITY, KAPPA, OMEGA, R_DRY, StateOps,
+                                     standard_atmosphere_temperature)
 from ncore.manifold import ManifoldOperators
 
 DEFAULT_SIGMA = np.array([50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 985]) / 1000.0
@@ -78,6 +79,10 @@ class SigmaPrimitiveEquations(nn.Module):
         super().__init__()
         self.ops = ops
         self.vertical_scheme = vertical_scheme
+        # Noether / Casimir fixers (design.md §13): project every sub-step back onto the level set of total
+        # mass (and of total energy) along the uniform gauge direction; set by RiemannianGCM(conservation=...)
+        self.mass_fixer = False
+        self.energy_fixer = False
         if vertical_scheme == "sb81":
             bnd = np.asarray(boundaries, dtype=np.float64)
             assert np.isclose(bnd[0], 0) and np.isclose(bnd[-1], 1) and np.all(np.diff(bnd) > 0)
@@ -346,5 +351,48 @@ class SigmaPrimitiveEquations(nn.Module):
 
     step_imex = _P.step_imex
     step = _P.step
-    integrate = _P.integrate
     del _P
+
+    # ------------------------------------------------------------- Noether charges
+    def total_mass(self, s: SigmaState) -> torch.Tensor:
+        """∫ pₛ/g dA (kg): a Casimir of the compressible Lie–Poisson bracket (density advected by the flow)."""
+        return self.ops.integrate(torch.exp(s.lnps)) / GRAVITY
+
+    def total_energy(self, s: SigmaState) -> torch.Tensor:
+        """∫∫ (K + c_p T) dp/g dA + ∫ Φₛ pₛ/g dA (J): the Noether charge of time translation (dry, adiabatic)."""
+        psi, chi = self.streamfunctions(s)
+        ke = self.ops.kinetic_energy(psi, chi)
+        dm = torch.exp(s.lnps).unsqueeze(-2) * self.dsigma[:, None] / GRAVITY
+        col = (dm * (ke + CP_DRY * s.temp)).sum(-2) + self.orography * torch.exp(s.lnps) / GRAVITY
+        return self.ops.integrate(col)
+
+    def integrate(self, s: SigmaState, duration: float, n_steps: int, forcing: SigmaState | None = None,
+                  scheme: str = "imex", noise=None) -> SigmaState:
+        """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers.
+
+        Mass fixer: the ln pₛ form of the continuity equation and the time stepping do not keep ∫pₛ (the pure core
+        gained 1.8 % of its mass in 10 days from ERA5 states). After every sub-step ln pₛ is shifted uniformly so
+        that the mass equals its value before the sub-step plus what the forcing adds (∫pₛ F_lnps dt); with
+        ``mass_fixer = "dry"`` the forcing may only redistribute mass (the dry-air mass of the whole atmosphere is
+        conserved, and a learned physics that was trained to offset the core's drift must not keep doing so).
+        Energy fixer (no forcing only): the total energy the dynamics lose in a sub-step, mostly the kinetic energy
+        taken out by the hyperdiffusion, is put back as a uniform warming, as energy fixers in GCMs do."""
+        dt = duration / n_steps
+        stepper = self.step_imex if scheme == "imex" else self.step
+        for _ in range(n_steps):
+            dw = noise(s, dt) if noise is not None else None
+            if self.mass_fixer:
+                m_target = self.total_mass(s)
+                if forcing is not None and self.mass_fixer != "dry":
+                    m_target = m_target + dt * self.ops.integrate(torch.exp(s.lnps) * forcing.lnps) / GRAVITY
+            e0 = self.total_energy(s) if (self.energy_fixer and forcing is None) else None
+            s = stepper(s, dt, forcing)
+            if self.mass_fixer:
+                shift = torch.log(m_target / self.total_mass(s))
+                s = SigmaState(s.zeta, s.div, s.temp, s.q, s.lnps + shift[..., None])
+            if e0 is not None:
+                dT = (e0 - self.total_energy(s)) / (CP_DRY * self.total_mass(s))
+                s = SigmaState(s.zeta, s.div, s.temp + dT[..., None, None], s.q, s.lnps)
+            if dw is not None:
+                s = s + dw
+        return s

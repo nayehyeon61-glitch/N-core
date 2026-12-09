@@ -53,3 +53,24 @@ def test_member_nll_is_smallest_when_truth_is_one_more_member():
         members = centre + amp * torch.randn((5, *centre.shape), generator=g)
         nlls.append(float(member_nll(members, truth, w)[0].mean()))
     assert nlls[1] < nlls[0] and nlls[1] < nlls[2]
+
+
+def test_world_manifold_metric_groups_and_spd_smoothing():
+    from ncore.assimilation.world_manifold import (affine_invariant_distance, energy_metric, expand_group_weights,
+                                                   group_covariance, spd_smooth_leads)
+    lev = [50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000]
+    w, g = energy_metric(lev)
+    assert w.shape == (66,) and g.max() == 13 and w[3 * 13] == 0  # z is not in the energy metric
+    g0 = torch.Generator().manual_seed(2)
+    A = torch.randn(4, 66, 3, 3, generator=g0, dtype=torch.float64)
+    P = A @ A.mT + 0.1 * torch.eye(3, dtype=torch.float64)
+    Pg = group_covariance(P, w, g)
+    assert Pg.shape == (4, 14, 3, 3)
+    S = expand_group_weights(blue_weights(Pg), g)
+    assert S.shape == (4, 66, 3) and torch.allclose(S[:, 0], S[:, 13 * 2])  # u and t of level 0 share weights
+    # a geometric sequence P_d = c^d P_0 is a geodesic: the interior is unchanged by the symmetric kernel
+    seq = torch.stack([1.5**d * P[0, 0] for d in range(5)])
+    sm = spd_smooth_leads(seq)
+    assert torch.allclose(sm[1:-1], seq[1:-1], rtol=1e-6)
+    d = affine_invariant_distance(P[0, 0], P[0, 1])
+    assert d > 0 and torch.allclose(d, affine_invariant_distance(P[0, 1], P[0, 0]), rtol=1e-6)

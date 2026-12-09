@@ -40,6 +40,7 @@ from ncore.dynamics.sigma import DEFAULT_BOUNDARIES, DEFAULT_SIGMA, SigmaPrimiti
 from ncore.dynamics.vertical import interp_fixed_source
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.manifold.remap import LatLonRemap
+from ncore.manifold.symmetry import polar_rotation
 
 VARS = ("u", "v", "t", "z", "q")
 LAPSE = 0.0065  # K/m, standard-atmosphere extrapolation below the lowest level
@@ -71,6 +72,8 @@ class RiemannianGCM(nn.Module):
         noise_fields: tuple[str, ...] | None = None,
         saturation_adjustment: bool = False,
         q_max=None,
+        conservation: tuple[str, ...] = (),
+        mesh_orientation: str = "default",
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -79,7 +82,12 @@ class RiemannianGCM(nn.Module):
         self.init_iters = init_iters
         self.init_cutoff_h = init_cutoff_h
         self.init_method = init_method
-        self.mesh = SphereMesh.icosahedral(mesh_level)
+        if mesh_orientation not in ("default", "pole_vertex"):
+            raise ValueError(f"mesh_orientation must be 'default' or 'pole_vertex', got {mesh_orientation!r}")
+        # "pole_vertex": an icosahedron vertex on the Earth's axis, so the mesh keeps the 5-fold subgroup C5 of the
+        # SO(2) that the Coriolis term leaves (the default orientation keeps only C2; design.md §13)
+        rot = polar_rotation() if mesh_orientation == "pole_vertex" else None
+        self.mesh = SphereMesh.icosahedral(mesh_level, rotation=rot)
         self.ops = ManifoldOperators(self.mesh)
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
         self.vertical = vertical
@@ -103,6 +111,16 @@ class RiemannianGCM(nn.Module):
             self.register_buffer("ln_sigma", torch.log(self.core.sigma), persistent=False)
         else:
             raise ValueError(vertical)
+        # Noether fixers of the σ core ("mass", "dry_mass", "energy"; ncore.dynamics.sigma.integrate). "mass" keeps
+        # the global mass change of the forcing, "dry_mass" lets the forcing only redistribute mass.
+        unknown = set(conservation) - {"mass", "dry_mass", "energy"}
+        if unknown or (conservation and vertical != "sigma") or {"mass", "dry_mass"} <= set(conservation):
+            raise ValueError(f"conservation must be a subset of ('mass' | 'dry_mass', 'energy') for the σ core, "
+                             f"got {conservation}")
+        self.conservation = tuple(conservation)
+        if vertical == "sigma":
+            self.core.mass_fixer = "dry" if "dry_mass" in conservation else ("mass" in conservation)
+            self.core.energy_fixer = "energy" in conservation
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics

@@ -35,6 +35,8 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from ncore.assimilation import WorldLevels, blend, blue_weights, error_covariance, member_nll  # noqa: E402
+from ncore.assimilation.world_manifold import (energy_metric, expand_group_weights, group_covariance,  # noqa: E402
+                                               spd_smooth_leads)
 from ncore.data.era5 import ERA5Pairs  # noqa: E402
 from ncore.hybrid import ManifoldPhysics  # noqa: E402
 from ncore.model.riemann_gcm import RiemannianGCM  # noqa: E402
@@ -72,9 +74,16 @@ def main():
     ap.add_argument("--input-clip", type=float, default=0.0, help="clamp of the physics inputs (0: none)")
     ap.add_argument("--vnet", type=int, default=3, help="spherical-harmonic levels of the V (T10, T5, T2)")
     ap.add_argument("--ridge", type=float, default=0.05)
+    ap.add_argument("--metric", choices=["flat", "energy-level", "energy-column"], default="flat",
+                    help="how the worlds are averaged: per channel, or the Fréchet mean in the energy metric "
+                         "(ncore.assimilation.world_manifold)")
+    ap.add_argument("--spd-smooth", action="store_true", help="smooth P along the leads on SPD(K)")
     ap.add_argument("--gains", type=float, nargs="*", default=[0.3, 0.7], help="cover gains g to try (empty: none)")
     ap.add_argument("--gain-ics", type=int, default=16, help="fit-year ICs for choosing g")
     ap.add_argument("--gain-days", type=int, default=5)
+    ap.add_argument("--cover-fit-ics", type=int, default=24, help="fit-year ICs for refitting the cover's weights")
+    ap.add_argument("--force-cover", action="store_true",
+                    help="run the cover with the best non-zero gain even when the fit year prefers the blend")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--out", default="runs/kalman_graph")
     a = ap.parse_args()
@@ -274,9 +283,19 @@ def main():
     wf, tf, _, ff = cached("fit", fit, ics_fit, a.days, a.members, amp, seed=1)
     wt, tt, mt, ft = cached("test", test, ics_test, a.days, a.members, amp, seed=2, keep_members=True)
     log["failed"] = {"fit": ff, "test": ft}
+    def weights_of(P):  # BLUE weights [D, J, C, K] in the chosen metric of the worlds
+        if a.metric == "flat":
+            return blue_weights(spd_smooth_leads(P) if a.spd_smooth else P, a.ridge).float()
+        col = a.metric == "energy-column"
+        Pg = group_covariance(P, ew, grp, column=col)
+        Pg = spd_smooth_leads(Pg) if a.spd_smooth else Pg
+        return expand_group_weights(blue_weights(Pg, a.ridge), grp, column=col).float()
+
+    ew, grp = energy_metric(lev)
+    sfx = "" if a.metric == "flat" and not a.spd_smooth else f" {a.metric}{'+spd' if a.spd_smooth else ''}"
     P = error_covariance([wf[n] for n in names], tf, levels, w, chunk=1)  # [D, J, C, K, K]
-    S = blue_weights(P, a.ridge).float()  # [D, J, C, K]
-    np.save(os.path.join(a.out, "blend_weights.npy"), S.numpy())
+    S = weights_of(P)  # [D, J, C, K]
+    np.save(os.path.join(a.out, f"blend_weights{sfx.replace(' ', '_')}.npy"), S.numpy())
     y = blend_all(wt, S)
     res = {n: headline(rmse(wt[n], tt)) for n in names}
     for j in range(a.members):
@@ -300,27 +319,34 @@ def main():
 
         scores = {0.0: nscore(blend_all({n: wf[n][idx, :D] for n in names}, S[:D]))}
         for g in a.gains:
-            cw, ctr, _, _ = cached(f"gain g={g}", fit, ics_fit[idx], D, a.members, amp, gain=g, S=S, seed=3)
+            cw, ctr, _, _ = cached(f"gain g={g}{sfx}", fit, ics_fit[idx], D, a.members, amp, gain=g, S=S, seed=3)
             scores[g] = nscore(blend_all(cw, S[:D]))
             print("gain", g, "score", scores[g], "free", scores[0.0], flush=True)
         log["gain_scores"] = {str(k): v for k, v in scores.items()}
         best = min(scores, key=scores.get)
         print("gain scores", scores, "best", best, flush=True)
+        if not best and a.force_cover:
+            best = min((g for g in scores if g), key=scores.get)
+            log["cover_forced"] = True
     if best:
         # refit the weights on the fit year's cover run, then the test-year cover
-        cw, ctr, _, _ = cached(f"cover fit g={best}", fit, ics_fit, a.days, a.members, amp, gain=best, S=S, seed=4)
-        S2 = blue_weights(error_covariance([cw[n] for n in names], ctr, levels, w, chunk=1), a.ridge).float()
-        np.save(os.path.join(a.out, "cover_weights.npy"), S2.numpy())
-        ct, ctt, cmt, fc = cached(f"cover test g={best}", test, ics_test, a.days, a.members, amp, gain=best, S=S2,
+        sub = ics_fit[np.linspace(0, len(ics_fit) - 1, min(a.cover_fit_ics, len(ics_fit))).astype(int)]
+        cw, ctr, _, _ = cached(f"cover fit g={best}{sfx}", fit, sub, a.days, a.members, amp, gain=best, S=S, seed=4)
+        S2 = weights_of(error_covariance([cw[n] for n in names], ctr, levels, w, chunk=1))
+        np.save(os.path.join(a.out, f"cover_weights{sfx.replace(' ', '_')}.npy"), S2.numpy())
+        ct, ctt, cmt, fc = cached(f"cover test g={best}{sfx}", test, ics_test, a.days, a.members, amp, gain=best, S=S2,
                                   seed=5)
         yc = blend_all(ct, S2)
-        res[f"cover_g{best:g}"] = headline(rmse(yc, ctt))
-        res[f"cover_g{best:g}/hybrid"] = headline(rmse(ct["hybrid"], ctt))
-        res[f"cover_g{best:g}/dw"] = headline(rmse(ct["dw"], ctt))
+        arm = f"cover_g{best:g}{sfx.replace(' ', '_')}"
+        res[arm] = headline(rmse(yc, ctt))
+        res[arm + "/hybrid"] = headline(rmse(ct["hybrid"], ctt))
+        res[arm + "/core"] = headline(rmse(ct["core"], ctt))
+        res[arm + "/dw"] = headline(rmse(ct["dw"], ctt))
         log["failed"]["cover_test"] = fc
     out = {"year": a.test_year, "n_ics": len(ics_test), "lead_hours": [24.0 * (k + 1) for k in range(a.days)],
            "rmse": res, "log": log}
-    json.dump(out, open(os.path.join(a.out, "kalman_graph_2018.json"), "w"), indent=1, default=float)
+    json.dump(out, open(os.path.join(a.out, f"kalman_graph_2018{sfx.replace(' ', '_')}.json"), "w"), indent=1,
+              default=float)
     for v in ("z500", "t850", "u850"):
         print(v, {n: [round(x, 2) for x in r[v][:5]] for n, r in res.items() if not n.startswith("dw_member")})
 

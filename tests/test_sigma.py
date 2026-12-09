@@ -80,3 +80,23 @@ def test_vertical_scheme_is_neutral_for_stable_columns(mountain):
         assert lam.max() < 1e-6 * np.abs(lam).max(), lam.max()
     legacy = SigmaPrimitiveEquations(core.ops, oro, vertical_scheme="legacy")
     assert np.linalg.eigvals(legacy.gravity_wave_matrix(TROPICAL_COLUMN)).real.max() > 0.1
+
+
+def test_noether_fixers_hold_mass_and_energy(mountain, mesh, ops):
+    """The mass fixer restores ∫pₛ/g exactly after every sub-step; the energy fixer also restores the total
+    energy ∫∫(K + c_pT)dp/g + ∫Φₛpₛ/g that the hyperdiffusion and time stepping lose (design.md §13)."""
+    core, oro = mountain
+    L, V = len(core.sigma), ops.mass.shape[0]
+    lat = torch.tensor(mesh.lat, dtype=torch.float32)
+    g = torch.Generator().manual_seed(1)
+    zeta = 2e-5 * torch.sin(2 * lat)[None, None] * torch.ones(1, L, 1) + 1e-6 * torch.randn(1, L, V, generator=g)
+    s0 = SigmaState(zeta, torch.zeros(1, L, V), core.t_ref[:, None] + 10 * torch.cos(lat)[None, None],
+                    torch.zeros(1, L, V), (np.log(1e5) - oro / (R_DRY * 280.0))[None])
+    m0, e0 = core.total_mass(s0), core.total_energy(s0)
+    try:
+        core.mass_fixer, core.energy_fixer = True, True
+        s1 = core.integrate(s0, 12 * 3600.0, 12)
+    finally:
+        core.mass_fixer, core.energy_fixer = False, False
+    assert ((core.total_mass(s1) - m0).abs() / m0).max() < 1e-5
+    assert ((core.total_energy(s1) - e0).abs() / e0).max() < 1e-5
