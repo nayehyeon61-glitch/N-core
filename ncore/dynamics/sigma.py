@@ -367,7 +367,7 @@ class SigmaPrimitiveEquations(nn.Module):
         return self.ops.integrate(col)
 
     def integrate(self, s: SigmaState, duration: float, n_steps: int, forcing: SigmaState | None = None,
-                  scheme: str = "imex", noise=None) -> SigmaState:
+                  scheme: str = "imex", noise=None, column=None) -> SigmaState:
         """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers.
 
         Mass fixer: the ln pₛ form of the continuity equation and the time stepping do not keep ∫pₛ (the pure core
@@ -376,7 +376,9 @@ class SigmaPrimitiveEquations(nn.Module):
         ``mass_fixer = "dry"`` the forcing may only redistribute mass (the dry-air mass of the whole atmosphere is
         conserved, and a learned physics that was trained to offset the core's drift must not keep doing so).
         Energy fixer (no forcing only): the total energy the dynamics lose in a sub-step, mostly the kinetic energy
-        taken out by the hyperdiffusion, is put back as a uniform warming, as energy fixers in GCMs do."""
+        taken out by the hyperdiffusion, is put back as a uniform warming, as energy fixers in GCMs do.
+        ``column(s, dt)``: fibre-wise physics applied after every sub-step (Lie–Trotter splitting; it exchanges
+        energy with the surface and space, so the energy fixer is off when it is given)."""
         dt = duration / n_steps
         stepper = self.step_imex if scheme == "imex" else self.step
         for _ in range(n_steps):
@@ -385,7 +387,7 @@ class SigmaPrimitiveEquations(nn.Module):
                 m_target = self.total_mass(s)
                 if forcing is not None and self.mass_fixer != "dry":
                     m_target = m_target + dt * self.ops.integrate(torch.exp(s.lnps) * forcing.lnps) / GRAVITY
-            e0 = self.total_energy(s) if (self.energy_fixer and forcing is None) else None
+            e0 = self.total_energy(s) if (self.energy_fixer and forcing is None and column is None) else None
             s = stepper(s, dt, forcing)
             if self.mass_fixer:
                 shift = torch.log(m_target / self.total_mass(s))
@@ -393,6 +395,8 @@ class SigmaPrimitiveEquations(nn.Module):
             if e0 is not None:
                 dT = (e0 - self.total_energy(s)) / (CP_DRY * self.total_mass(s))
                 s = SigmaState(s.zeta, s.div, s.temp + dT[..., None, None], s.q, s.lnps)
+            if column is not None:
+                s = column(s, dt)
             if dw is not None:
                 s = s + dw
         return s

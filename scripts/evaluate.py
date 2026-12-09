@@ -44,6 +44,9 @@ def main() -> None:
                     help="clamp the learned physics' normalised inputs to +-this (keeps long rollouts in range)")
     ap.add_argument("--fixers", nargs="*", default=[], choices=["mass", "dry_mass", "energy"],
                     help="Noether fixers of the σ core for every model (design.md §13)")
+    ap.add_argument("--column-physics", nargs="*", default=[], metavar="NAME=JSON",
+                    help="extra pure σ cores with textbook column physics (ncore.physics, design.md §14); "
+                         "the surface temperature t2m of the initial date is held as a boundary condition")
     ap.add_argument("--skip-matching-cores", action="store_true",
                     help="score only the hybrids (and the --core list), not the pure cores matching the checkpoints")
     ap.add_argument("--mesh-orientation", default="default", choices=["default", "pole_vertex"],
@@ -55,7 +58,7 @@ def main() -> None:
                     help="score a day-of-year climatology from these years (±15-day window)")
     a = ap.parse_args()
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
-    ds = ERA5Pairs(a.data, [a.year], horizon=a.steps, extra=("sp",))
+    ds = ERA5Pairs(a.data, [a.year], horizon=a.steps, extra=("sp", "t2m") if a.column_physics else ("sp",))
     ics = np.linspace(0, len(ds) - 1, a.n_ics).astype(int)
     lev = list(ds.levels)
     w = torch.tensor(np.cos(np.deg2rad(ds.lat)), dtype=torch.float32)[:, None]
@@ -71,7 +74,7 @@ def main() -> None:
         return np.max([np.load(os.path.join(a.data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
                        for y in years], axis=0)
 
-    def build(vertical, physics=None, meta=None, initialization="none"):
+    def build(vertical, physics=None, meta=None, initialization="none", column=None):
         meta = meta or {}
         if meta and meta.get("step_hours", 6.0) != step_h:
             raise ValueError(f"checkpoint step {meta.get('step_hours', 6.0)} h ≠ data step {step_h} h")
@@ -85,7 +88,7 @@ def main() -> None:
             initialization=meta.get("initialization", initialization), vertical_scheme=scheme,
             saturation_adjustment=satadj, conservation=tuple(a.fixers) if vertical == "sigma" else (),
             q_max=(meta.get("q_max") or q_max_of(a.q_max_years)) if satadj else None,
-            mesh_orientation=a.mesh_orientation,
+            mesh_orientation=a.mesh_orientation, column_physics=column, lsm=ds.lsm if column is not None else None,
         ).eval()
 
     def tag(vert, init):
@@ -102,6 +105,11 @@ def main() -> None:
         cores = sorted({(v, i) for v in a.core for i in a.core_init})
     for vert, init in cores:
         models[f"core_{tag(vert, init)}"] = build(vert, initialization=init)
+    for spec in a.column_physics:
+        cname, _, js = spec.partition("=")
+        for init in a.core_init:
+            models[f"core_{tag('sigma', init)}+col:{cname}"] = build("sigma", initialization=init,
+                                                                    column=json.loads(js or "{}"))
     for path, ck in cks:
         meta = ck["meta"]
         vert = meta.get("vertical", "isobaric")
@@ -142,6 +150,9 @@ def main() -> None:
             times = torch.stack([s["time"] for s in b])
             x0 = {v: seq[v][:, 0] for v in EVARS}
             state = {n: x0 for n in models}
+            if a.column_physics:  # surface temperature of the initial date: a boundary condition of the physics
+                t2m0 = torch.stack([s_["t2m"][0] for s_ in b])
+                state = {n: ({**x0, "t2m": t2m0} if "+col:" in n else x0) for n in models}
             for k in range(1, a.steps + 1):
                 tgt = {v: seq[v][:, k] for v in EVARS}
                 preds = {"persistence": x0}

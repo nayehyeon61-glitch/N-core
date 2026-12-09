@@ -1,0 +1,365 @@
+"""Column physics on the fibres of the σ core: textbook parameterizations in flux form.
+
+Geometry. The model atmosphere is the trivial bundle E = S² × [0, 1]_σ. The dynamical core moves the state along
+the base S² (advection, pressure gradient, Coriolis: the DEC operators of ``ncore.manifold``); the physics acts on
+each fibre (column) separately and never couples two vertices. Every process here is written as the divergence of
+a vertical flux on the fibre, carried on the layer boundaries of the Simmons–Burridge grid,
+
+    m_k dX_k/dt = F_{k+½} − F_{k−½},        m_k = Δp_k / g,
+
+so the fibre integral Σ m_k dX_k/dt = F_surface − F_top is a boundary term (Stokes' theorem on the fibre) and the
+column budgets close to round-off. The boundary of E is the surface S² × {1} and the top S² × {0}: surface fluxes
+of momentum, heat and water and the radiative fluxes enter only there. Dry-air mass is not changed (the dry-mass
+Noether charge of §13 holds), and the processes are applied after each dynamical sub-step (Lie–Trotter splitting,
+exp(Δt X_phys) ∘ exp(Δt X_dyn)).
+
+Processes (references: Satoh, *Atmospheric Circulation Dynamics and General Circulation Models*, 2nd ed.;
+Wallace & Hobbs, *Atmospheric Science*, 2nd ed.):
+
+1. surface layer: neutral bulk formulas τ = ρC_D|v|v, H = ρc_pC_H|v|(θ_s − θ_1), E = ρC_Eβ|v|(q_s(T_s) − q_1),
+   C = (k / ln(z_1/z_0))² (Satoh 11.3.3, eq. 11.3.15–18; W&H 9.3);
+2. boundary layer: K-profile diffusion K = k u_* z (1 − z/h)² of momentum, dry static energy s = c_pT + Φ and q,
+   implicit in time (Satoh 11.2.2, 11.3.4);
+3. moist convection: simplified Betts–Miller relaxation to the pseudo-adiabat of the lowest-layer parcel with
+   relative humidity RH_c, enthalpy conserving (Satoh 14.5.2, 15.2; Frierson 2007, J. Atmos. Sci. 64);
+4. large-scale condensation: saturation adjustment at p = σpₛ (``ncore.dynamics.moisture``);
+5. radiation: gray two-stream longwave dU/dτ = U − σT⁴, dD/dτ = σT⁴ − D (Satoh 10.6, eq. 10.6.7–8; W&H 4.5) with
+   an optical depth from well-mixed gases and water vapour, dτ = (a + b q) dp/p₀ (Byrne & O'Gorman 2013, J. Clim.
+   26), and daily-mean insolation absorbed with τ_sw = τ_s0 (p/pₛ)² (O'Gorman & Schneider 2008).
+
+The surface temperature T_s is a boundary condition (held at its initial value, as SST is in NWP).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+from ncore.dynamics.moisture import LATENT_HEAT, q_sat, saturation_adjustment
+from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA, R_DRY
+
+STEFAN_BOLTZMANN = 5.670374e-8
+SOLAR_CONSTANT = 1361.0
+VON_KARMAN = 0.4
+
+
+@dataclass
+class ColumnOptions:
+    surface: bool = True  # bulk surface fluxes + boundary-layer diffusion
+    bl_scalars: bool = True  # also exchange heat and water with the surface and mix them (False: momentum only)
+    # "mixed": the surface heat and water fluxes decrease linearly to zero at the mixed-layer top h, so they warm
+    # and moisten the whole layer uniformly (Satoh 15.4; the daytime convective layer that a daily mean averages);
+    # "diffusive": they enter the lowest layer and spread only by the (stability-limited) K diffusion
+    flux_profile: str = "mixed"
+    mixed_depth: float = 1000.0  # m
+    convection: bool = True  # simplified Betts–Miller
+    condensation: bool = True  # large-scale saturation adjustment
+    radiation: bool = True  # gray two-stream longwave + absorbed insolation
+    z0_ocean: float = 2e-4  # roughness length (m)
+    z0_land: float = 0.1
+    # constants below are set so that the global-mean fluxes on ERA5 2016 states match the textbook budget
+    # (W&H fig. 4.34 / Satoh 12.2: OLR ≈ 239, surface LW down ≈ 340, SW absorbed in the atmosphere ≈ 78,
+    # latent ≈ 80 W/m²); see docs/design.md §14
+    beta_land: float = 0.2  # evaporation efficiency over land (soil moisture), 1 over the ocean
+    skin_ocean: float = 0.5  # T_s = t2m + offset (K): the sea surface is a little warmer than the 2 m air
+    skin_land: float = 0.0
+    ri_stable: float = 5.0  # stability function f(Ri) = 1/(1 + c Ri)² for Ri > 0, (1 − 16 Ri)^½ for Ri < 0
+    gust: float = 1.0  # m/s added in quadrature to |v₁|
+    pbl_depth: float = 1500.0  # m, height of the K profile
+    k_min: float = 0.0  # background diffusivity (m²/s)
+    tau_conv_h: float = 2.0  # Betts–Miller relaxation time
+    rh_conv: float = 0.7  # relative humidity of the convective reference profile
+    entrainment: float = 2e-4  # 1/m: the plume mixes in environmental air, dh_p/dz = −ε (h_p − h_env) (Satoh 15.3)
+    conv_subcloud: bool = True  # relax the sub-cloud layer too (Frierson 2007): convection then removes the
+    #                             boundary-layer moisture that the surface flux supplies
+    lw_a: float = 1.2  # dτ = (a + b q) dp / p0 (Byrne & O'Gorman use a = 0.87, b = 1998 without clouds)
+    lw_b: float = 1000.0
+    lw_p0: float = 1.0e5
+    sw_tau0: float = 0.4
+    albedo: float = 0.3  # planetary (cloud) albedo applied to the insolation at the top
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "ColumnOptions":
+        return cls(**(d or {}))
+
+
+def daily_insolation(lat_rad: torch.Tensor, timestamp: torch.Tensor) -> torch.Tensor:
+    """Daily-mean TOA insolation (W/m²) at latitudes ``lat_rad`` [V] for UTC timestamps [B] (Berger-free
+    approximation: declination and Earth–Sun distance from the day of year; W&H 2.7, Satoh 13.2)."""
+    doy = ((timestamp.double() / 86400.0) % 365.2422)[:, None]  # day of the tropical year since 1 Jan (±1 day)
+    gamma = 2 * math.pi * doy / 365.2422
+    decl = (0.006918 - 0.399912 * torch.cos(gamma) + 0.070257 * torch.sin(gamma) - 0.006758 * torch.cos(2 * gamma)
+            + 0.000907 * torch.sin(2 * gamma) - 0.002697 * torch.cos(3 * gamma) + 0.00148 * torch.sin(3 * gamma))
+    dist = 1.000110 + 0.034221 * torch.cos(gamma) + 0.001280 * torch.sin(gamma) + 0.000719 * torch.cos(2 * gamma)
+    phi = lat_rad.double()[None, :]
+    cos_h0 = (-torch.tan(phi) * torch.tan(decl)).clamp(-1.0, 1.0)
+    h0 = torch.arccos(cos_h0)
+    q = SOLAR_CONSTANT / math.pi * dist * (h0 * torch.sin(phi) * torch.sin(decl)
+                                           + torch.cos(phi) * torch.cos(decl) * torch.sin(h0))
+    return q.clamp_min(0).float()
+
+
+def _tridiag_solve(lower, diag, upper, rhs):
+    """Thomas algorithm along dim −2 (levels) for [B, L, V(, C)] systems; lower[k] multiplies x[k−1]."""
+    L = diag.shape[1]
+    c = [None] * L
+    d = [None] * L
+    c[0] = upper[:, 0] / diag[:, 0]
+    d[0] = rhs[:, 0] / diag[:, 0]
+    for k in range(1, L):
+        den = diag[:, k] - lower[:, k] * c[k - 1]
+        c[k] = upper[:, k] / den
+        d[k] = (rhs[:, k] - lower[:, k] * d[k - 1]) / den
+    x = [None] * L
+    x[L - 1] = d[L - 1]
+    for k in range(L - 2, -1, -1):
+        x[k] = d[k] - c[k] * x[k + 1]
+    return torch.stack(x, 1)
+
+
+class ColumnPhysics(nn.Module):
+    """Fibre-wise physics for ``SigmaPrimitiveEquations`` with the "sb81" layers.
+
+    ``__call__(state, dt, bc)`` returns the new state and a dict of fluxes (W/m², kg/m²/s) for budget checks;
+    ``bc`` holds ``ts`` [B, V] surface temperature (K) and ``insolation`` [B, V] daily-mean TOA flux (W/m²)."""
+
+    def __init__(self, core, lsm_mesh: torch.Tensor, options: ColumnOptions | dict | None = None):
+        super().__init__()
+        if core.vertical_scheme != "sb81":
+            raise ValueError("column physics needs the layer boundaries of vertical_scheme='sb81'")
+        self.core = core
+        self.opt = options if isinstance(options, ColumnOptions) else ColumnOptions.from_dict(options)
+        dtp = core.sigma.dtype
+        bnd = torch.cat([torch.zeros(1, dtype=dtp), torch.cumsum(core.dsigma, 0)])
+        self.register_buffer("bnd", bnd, persistent=False)
+        land = lsm_mesh.to(dtp).clamp(0, 1)
+        self.register_buffer("land", land, persistent=False)
+        z0 = torch.exp(land * math.log(self.opt.z0_land) + (1 - land) * math.log(self.opt.z0_ocean))
+        self.register_buffer("z0", z0, persistent=False)
+        self.register_buffer("beta", land * self.opt.beta_land + (1 - land), persistent=False)
+
+    # ------------------------------------------------------------------ helpers
+    def _layers(self, temp, q, lnps):
+        ps = torch.exp(lnps)  # [B, V]
+        ph = self.bnd[:, None] * ps.unsqueeze(-2)  # [B, L+1, V] boundary pressures
+        p = self.core.sigma[:, None] * ps.unsqueeze(-2)  # [B, L, V]
+        m = (ph[:, 1:] - ph[:, :-1]) / GRAVITY  # kg/m²
+        phi = self.core.geopotential(temp, q)  # [B, L, V]
+        return ps, ph, p, m, phi
+
+    def _stability(self, ri):
+        """Louis-type stability function of the bulk Richardson number (Satoh 11.3.3 universal functions)."""
+        stable = 1.0 / (1.0 + self.opt.ri_stable * ri.clamp_min(0)) ** 2
+        unstable = torch.sqrt(1.0 - 16.0 * ri.clamp_max(0)).clamp_max(3.0)
+        return torch.where(ri > 0, stable, unstable)
+
+    def surface_temperature(self, t2m_mesh):
+        return t2m_mesh + self.land * self.opt.skin_land + (1 - self.land) * self.opt.skin_ocean
+
+    # ------------------------------------------------------------------ 1-2 surface layer + boundary layer
+    def boundary_layer(self, temp, q, u, lnps, dt, ts):
+        o = self.opt
+        ps, ph, p, m, phi = self._layers(temp, q, lnps)
+        L = temp.shape[1]
+        z = (phi - self.core.orography) / GRAVITY  # height above the surface [B, L, V]
+        tv = temp * (1 + 0.6078 * q)
+        rho = p / (R_DRY * tv)
+        z1 = z[:, -1].clamp_min(10.0)
+        speed = torch.sqrt((u[:, -1] ** 2).sum(-1) + o.gust**2)  # [B, V]
+        cd = (VON_KARMAN / torch.log(z1 / self.z0)) ** 2  # neutral (Satoh 11.3.18)
+        # stratification: bulk Richardson numbers with virtual potential temperature θ_v = T_v (p_s/p)^κ
+        thv = tv * (ps.unsqueeze(1) / p) ** KAPPA
+        ts_v = ts * (1 + 0.6078 * q_sat(ts, ps) * self.beta)
+        ri_s = GRAVITY * z1 * (thv[:, -1] - ts_v) / (thv[:, -1] * speed**2)
+        f_s = self._stability(ri_s)
+        cdm = cd * f_s
+        ustar = torch.sqrt(cdm) * speed
+        ds = rho[:, -1] * cdm * speed  # kg/m²/s: surface exchange "conductance" (C_H = C_E = C_D)
+        # K at the internal boundaries k+½ (between layers k and k+1), height of the boundary
+        zb = 0.5 * (z[:, 1:] + z[:, :-1])
+        dz = (z[:, :-1] - z[:, 1:]).clamp_min(1.0)
+        shear2 = ((u[:, :-1] - u[:, 1:]) ** 2).sum(-1) + 0.01 * dz  # (+ a small floor, m²/s²)
+        ri = GRAVITY * dz * (thv[:, :-1] - thv[:, 1:]) / (0.5 * (thv[:, :-1] + thv[:, 1:]) * shear2)
+        h = o.pbl_depth
+        K = (VON_KARMAN * ustar.unsqueeze(1) * zb * (1 - zb / h).clamp_min(0) ** 2 * self._stability(ri)
+             + o.k_min)
+        rhob = 0.5 * (rho[:, 1:] + rho[:, :-1])
+        D = rhob * K / dz  # [B, L−1, V] kg/m²/s
+        zero = torch.zeros_like(D[:, :1])
+        Dm = torch.cat([zero, D], 1)  # D_{k−½}
+        Dp = torch.cat([D, zero], 1)  # D_{k+½}
+        md = m / dt
+        lower, upper = -Dm, -Dp
+        diag = md + Dm + Dp
+        # scalars: s = c_pT + Φ (Φ held during the step), q; bottom flux ds (X_s − X_L) implicit in X_L
+        s_dry = CP_DRY * temp + phi
+        s_srf = CP_DRY * ts + self.core.orography
+        q_srf = q_sat(ts, ps)
+        beta = self.beta
+        out = {}
+        bottom = torch.zeros_like(diag)
+        bottom[:, -1] = 1.0
+
+        def solve(x, cs, xs):  # cs [B, V] bottom conductance, xs surface value
+            dg = diag + bottom * cs.unsqueeze(1)
+            r = md * x + bottom * (cs * xs).unsqueeze(1)
+            return _tridiag_solve(lower, dg, upper, r)
+
+        if o.bl_scalars and o.flux_profile == "mixed":
+            # bulk fluxes from the current lowest layer (explicit: the mixed layer's relaxation time is ~1 day)
+            fs = ds * (s_srf - s_dry[:, -1])
+            fq = ds * beta * (q_srf - q[:, -1])
+            # F(z) = F_s (1 − z/h)₊ on the layer boundaries; layer k gets F(z_{k+½}) − F(z_{k−½})
+            zh = torch.cat([zb, torch.zeros_like(zb[:, :1])], 1)  # lower boundary height of each layer
+            zt = torch.cat([z[:, :1] * 2, zb], 1)  # upper boundary height (top layer: generous)
+            prof = lambda zz: (1 - zz / o.mixed_depth).clamp_min(0)  # noqa: E731
+            share = prof(zh) - prof(zt)  # fraction of the surface flux deposited in each layer, Σ = 1
+            share = share / share.sum(1, keepdim=True).clamp_min(1e-9)
+            s_new = solve(s_dry + dt * share * fs.unsqueeze(1) / m, torch.zeros_like(ds), s_srf)
+            q_new = solve(q + dt * share * fq.unsqueeze(1) / m, torch.zeros_like(ds), q_srf)
+            out["sensible"], out["evaporation"] = fs, fq
+        elif o.bl_scalars:
+            s_new = solve(s_dry, ds, s_srf)
+            q_new = solve(q, ds * beta, q_srf)
+            out["sensible"] = ds * (s_srf - s_new[:, -1])  # W/m² into the atmosphere
+            out["evaporation"] = ds * beta * (q_srf - q_new[:, -1])  # kg/m²/s
+        else:
+            s_new, q_new = s_dry, q
+            out["sensible"] = torch.zeros_like(ds)
+            out["evaporation"] = torch.zeros_like(ds)
+        # momentum: surface value 0 (drag); the three Cartesian components share the tridiagonal operator
+        uc = u.permute(0, 3, 1, 2).reshape(-1, L, u.shape[2])  # [B*3, L, V]
+        rep = lambda a: a.repeat_interleave(3, 0)  # noqa: E731
+        dg = rep(diag + bottom * ds.unsqueeze(1))
+        u_new = _tridiag_solve(rep(lower), dg, rep(upper), rep(md) * uc)
+        u_new = u_new.reshape(u.shape[0], 3, L, -1).permute(0, 2, 3, 1)
+        out["stress"] = ds.unsqueeze(-1) * u_new[:, -1]  # N/m², opposing the wind
+        return (s_new - phi) / CP_DRY, q_new.clamp_min(0), u_new, out
+
+    # ------------------------------------------------------------------ 3 simplified Betts–Miller convection
+    @staticmethod
+    def parcel_temperature(h0, q0, phi, p, n_iter: int = 4):
+        """T with c_pT + L·min(q0, q_s(T, p)) = h0 − Φ on every layer (moist static energy of the lifted parcel;
+        dry adiabat below the LCL, pseudo-adiabat above). h0, q0 broadcast against phi, p."""
+        target = h0 - phi
+        t = (target / CP_DRY).clamp_min(150.0)  # dry estimate (a parcel lifted into the stratosphere is very cold)
+        for _ in range(n_iter):
+            qs = q_sat(t, p)
+            sat = qs < q0
+            qv = torch.where(sat, qs, q0)
+            # dq_s/dT = q_s L / (R_v T²)
+            dqs = torch.where(sat, qs * LATENT_HEAT / (461.5 * t**2), torch.zeros_like(t))
+            f = CP_DRY * t + LATENT_HEAT * qv - target
+            t = (t - f / (CP_DRY + LATENT_HEAT * dqs)).clamp_min(150.0)
+        return t
+
+    def convection(self, temp, q, lnps, dt):
+        o = self.opt
+        ps, ph, p, m, phi = self._layers(temp, q, lnps)
+        L = temp.shape[1]
+        h_env = CP_DRY * temp + phi + LATENT_HEAT * q
+        z = (phi - self.core.orography.unsqueeze(-2)) / GRAVITY
+        # entraining, precipitating plume from the surface layer: its moist static energy and vapour relax to the
+        # environment with height; condensate falls out (vapour carried up is at most q_s of the plume)
+        hk, qk = h_env[:, -1], q[:, -1]
+        tps, qps, q0s = [], [], []
+        for k in range(L - 1, -1, -1):
+            if k < L - 1:
+                mix = torch.exp(-o.entrainment * (z[:, k] - z[:, k + 1]).clamp_min(0))
+                hk = h_env[:, k] + (hk - h_env[:, k]) * mix
+                qk = q[:, k] + (qk - q[:, k]) * mix
+            t_k = self.parcel_temperature(hk, qk, phi[:, k], p[:, k])
+            q0s.append(qk)
+            qk = torch.minimum(qk, q_sat(t_k, p[:, k]))
+            tps.append(t_k)
+            qps.append(qk)
+        tp = torch.stack(tps[::-1], 1)
+        qp = torch.stack(qps[::-1], 1)
+        q0 = torch.stack(q0s[::-1], 1)  # plume vapour before condensation on each layer
+        buoy = tp * (1 + 0.6078 * qp) - temp * (1 + 0.6078 * q)  # T_v excess of the parcel
+        # cloud top: highest layer of the buoyant region connected to the lowest layer through layers that
+        # are buoyant or below the LFC; take the topmost buoyant layer above which the parcel stays negative
+        pos = buoy > 0
+        idx = torch.arange(L, device=temp.device)[None, :, None]
+        top = torch.where(pos, idx, torch.full_like(idx, L)).min(1).values  # highest buoyant layer index
+        cape = (R_DRY * buoy.clamp_min(0) * (m * GRAVITY / p)).sum(1)  # ∫ R T_v' dln p
+        active = (cape > 0) & (top < L - 1)
+        # convective region: from the cloud top down to the surface layer (conv_subcloud, Frierson 2007), or only
+        # the cloud layer above the LCL
+        cloudy = (q_sat(tp, p) < q0) | torch.full_like(buoy, o.conv_subcloud, dtype=torch.bool)
+        region = (idx >= top.unsqueeze(1)) & cloudy & active.unsqueeze(1)
+        f = 1 - math.exp(-dt / (o.tau_conv_h * 3600))
+        q_ref = o.rh_conv * q_sat(tp, p)
+        dT0 = -f * (temp - tp)
+        dq = -f * (q - q_ref)
+        rf = region.to(temp.dtype)
+        Pq = -(m * dq * rf).sum(1)  # kg/m² of condensate removed
+        deep = active & (Pq > 0)
+        # enthalpy conservation: shift T_ref uniformly so that ∫c_p δT dm = L P
+        msum = (m * rf).sum(1).clamp_min(1e-9)
+        shift = (LATENT_HEAT * Pq - CP_DRY * (m * dT0 * rf).sum(1)) / (CP_DRY * msum)
+        dT = dT0 + shift.unsqueeze(1)
+        use = (region & deep.unsqueeze(1)).to(temp.dtype)
+        precip = torch.where(deep, Pq, torch.zeros_like(Pq)) / dt
+        return temp + use * dT, (q + use * dq).clamp_min(0), {"conv_precip": precip, "cape": cape}
+
+    # ------------------------------------------------------------------ 5 gray radiation
+    def radiation(self, temp, q, lnps, dt, ts, insolation):
+        o = self.opt
+        ps, ph, p, m, phi = self._layers(temp, q, lnps)
+        L = temp.shape[1]
+        dtau = (o.lw_a + o.lw_b * q.clamp_min(0)) * (ph[:, 1:] - ph[:, :-1]) / o.lw_p0  # [B, L, V]
+        trans = torch.exp(-dtau)
+        B = STEFAN_BOLTZMANN * temp**4
+        # downward from the top (D = 0), upward from the surface (U = σT_s⁴)
+        D = [torch.zeros_like(ps)]
+        for k in range(L):
+            D.append(D[-1] * trans[:, k] + B[:, k] * (1 - trans[:, k]))
+        U = [STEFAN_BOLTZMANN * ts**4]
+        for k in range(L - 1, -1, -1):
+            U.append(U[-1] * trans[:, k] + B[:, k] * (1 - trans[:, k]))
+        D = torch.stack(D, 1)  # boundaries 0..L (top → surface)
+        U = torch.stack(U[::-1], 1)
+        # shortwave: absorbed with τ_sw = τ_s0 (p/pₛ)², no atmospheric reflection
+        s_top = (1 - o.albedo) * insolation
+        S = s_top.unsqueeze(1) * torch.exp(-o.sw_tau0 * (self.bnd[:, None] ** 2))  # [B, L+1, V]
+        net_up = U - D - S  # net upward flux at the boundaries
+        heat = (net_up[:, 1:] - net_up[:, :-1])  # W/m² absorbed by each layer
+        dT = heat * dt / (CP_DRY * m)
+        return temp + dT, {"olr": U[:, 0], "lw_down_srf": D[:, -1], "sw_abs_atm": s_top - S[:, -1],
+                           "rad_atm": heat.sum(1)}
+
+    # ------------------------------------------------------------------ all
+    def forward(self, s, dt: float, bc: dict):
+        from ncore.dynamics.sigma import SigmaState
+
+        o = self.opt
+        core = self.core
+        temp, q, lnps = s.temp, s.q, s.lnps
+        fluxes = {}
+        du = None
+        if o.surface:
+            psi, chi = core.streamfunctions(s)
+            u = core.ops.velocity_xyz(psi, chi)  # [B, L, V, 3]
+            temp, q, u_new, fl = self.boundary_layer(temp, q, u, lnps, dt, bc["ts"])
+            du = u_new - u
+            fluxes.update(fl)
+        if o.convection:
+            temp, q, fl = self.convection(temp, q, lnps, dt)
+            fluxes.update(fl)
+        if o.condensation:
+            p = core.sigma[:, None] * torch.exp(lnps).unsqueeze(-2)
+            q1, t1 = saturation_adjustment(q, temp, p)
+            m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
+            fluxes["ls_precip"] = ((q - q1) * m).sum(1) / dt
+            q, temp = q1, t1
+        if o.radiation:
+            temp, fl = self.radiation(temp, q, lnps, dt, bc["ts"], bc["insolation"])
+            fluxes.update(fl)
+        zeta, div = s.zeta, s.div
+        if du is not None:
+            dz, dd = core.ops.vort_div(du)
+            zeta, div = zeta + dz, div + dd
+        return SigmaState(zeta, div, temp, q, lnps), fluxes

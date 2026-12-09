@@ -41,6 +41,7 @@ from ncore.dynamics.vertical import interp_fixed_source
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.manifold.remap import LatLonRemap
 from ncore.manifold.symmetry import polar_rotation
+from ncore.physics import ColumnPhysics, daily_insolation
 
 VARS = ("u", "v", "t", "z", "q")
 LAPSE = 0.0065  # K/m, standard-atmosphere extrapolation below the lowest level
@@ -74,6 +75,8 @@ class RiemannianGCM(nn.Module):
         q_max=None,
         conservation: tuple[str, ...] = (),
         mesh_orientation: str = "default",
+        column_physics: dict | None = None,
+        lsm=None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -121,6 +124,17 @@ class RiemannianGCM(nn.Module):
         if vertical == "sigma":
             self.core.mass_fixer = "dry" if "dry_mass" in conservation else ("mass" in conservation)
             self.core.energy_fixer = "energy" in conservation
+        # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
+        # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
+        self.column = None
+        if column_physics is not None:
+            if vertical != "sigma" or vertical_scheme != "sb81":
+                raise ValueError("column_physics needs vertical='sigma' with vertical_scheme='sb81'")
+            if lsm is None:
+                raise ValueError("column_physics needs the land–sea mask `lsm` [H, W]")
+            lsm_m = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(lsm), dtype=torch.float32))
+            self.column = ColumnPhysics(self.core, lsm_m, column_physics)
+            self.register_buffer("mesh_lat", torch.as_tensor(self.mesh.lat, dtype=torch.float32), persistent=False)
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics
@@ -245,9 +259,18 @@ class RiemannianGCM(nn.Module):
             tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
             tscale["surface"] = tscale.pop("phib")
             noise = lambda s, dt: self.noise.increment(s, dt, self.step_seconds, tscale)  # noqa: E731
-        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise)
+        column = None
+        if self.column is not None:
+            if "t2m" not in x or forcings is None or "time" not in forcings:
+                raise ValueError("column physics needs x['t2m'] (surface temperature) and forcings['time']")
+            bc = {"ts": self.column.surface_temperature(self.remap.scalar_to_mesh(x["t2m"])),
+                  "insolation": daily_insolation(self.mesh_lat, forcings["time"])}
+            column = lambda s, dt: self.column(s, dt, bc)[0]  # noqa: E731
+        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
         y = {k: x[k] + inc[k] for k in self.variables}
+        if "t2m" in x:  # boundary condition, persisted
+            y["t2m"] = x["t2m"]
         y["q"] = y["q"].clamp_min(0)
         if self.saturation_adjustment:
             y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
