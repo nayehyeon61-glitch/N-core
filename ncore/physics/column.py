@@ -90,6 +90,10 @@ class ColumnOptions:
     hs_dthz: float = 10.0  # K, static stability of T_eq
     hs_sigma_b: float = 0.7
     rayleigh_kf_days: float = 0.0  # 1/k_f in days; 0 = off (HS use 1 day)
+    # reference state of the relaxation: "hs" = the idealised T_eq above; "climatology" = the day-of-year mean
+    # temperature of the training years (an open thermodynamic port, design.md §18): it supplies the planetary
+    # APE generation of the real seasonal state; needs bc["t_ref_p"] [B, Lp, V] on the pressure levels bc["ln_p"]
+    newtonian_ref: str = "hs"
     # first law for the irreversible momentum exchange (Gay-Balmaz 2019; Gay-Balmaz & Yoshimura 2019): the kinetic
     # energy that friction removes reappears as heat where it is dissipated, each term ≥ 0 (second law), design.md §17
     dissipative_heating: bool = False
@@ -406,8 +410,25 @@ class ColumnPhysics(nn.Module):
         kt = ka + (ks - ka) * w * cos2**2
         return teq, kt.expand_as(teq)
 
-    def newtonian(self, temp, lnps, dt):
-        teq, kt = self.held_suarez_teq(lnps)
+    def climatology_teq(self, lnps, t_ref_p, ln_p):
+        """Day-of-year climatological T on the σ levels: linear in ln p from the pressure levels ln_p (ascending),
+        held constant beyond the first and last level; k_T as Held & Suarez."""
+        lnp = torch.log(self.core.sigma[:, None] * torch.exp(lnps).unsqueeze(-2))  # [B, L, V]
+        B, L, V = lnp.shape
+        lp = ln_p.to(lnp.dtype)
+        x = lnp.clamp(lp[0], lp[-1])
+        i = torch.searchsorted(lp, x.reshape(-1).contiguous()).clamp(1, len(lp) - 1).reshape(B, L, V)
+        w = (x - lp[i - 1]) / (lp[i] - lp[i - 1])
+        t0 = t_ref_p.gather(1, i - 1)
+        t1 = t_ref_p.gather(1, i)
+        _, kt = self.held_suarez_teq(lnps)
+        return t0 + w * (t1 - t0), kt
+
+    def newtonian(self, temp, lnps, dt, bc=None):
+        if self.opt.newtonian_ref == "climatology":
+            teq, kt = self.climatology_teq(lnps, bc["t_ref_p"], bc["ln_p"])
+        else:
+            teq, kt = self.held_suarez_teq(lnps)
         t1 = (temp + dt * kt * teq) / (1 + dt * kt)  # implicit
         m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
         return t1, {"newtonian_heating": (CP_DRY * (t1 - temp) * m).sum(1) / dt}
@@ -443,7 +464,7 @@ class ColumnPhysics(nn.Module):
             temp, fl = self.radiation(temp, q, lnps, dt, bc["ts"], bc["insolation"])
             fluxes.update(fl)
         if o.newtonian:
-            temp, fl = self.newtonian(temp, lnps, dt)
+            temp, fl = self.newtonian(temp, lnps, dt, bc)
             fluxes.update(fl)
         if o.rayleigh_kf_days > 0:  # Held–Suarez boundary-layer friction, implicit
             psi, chi = core.streamfunctions(s)

@@ -144,3 +144,21 @@ def test_rain_friction_returns_the_condensate_potential_energy(setup):
     assert float(((heat - pe).abs() / pe.clamp_min(1.0)).max()) < 0.1  # Δz = m R T / p vs the SB81 geopotential
     assert (fl["entropy_production_rain"] >= 0).all() and (fl["entropy_production_phase"] >= 0).all()
     assert float(fl["entropy_production_phase"].max()) > 0
+
+
+def test_climatology_port_relaxes_to_the_reference(setup):
+    """Open thermodynamic port (design.md §18): the Newtonian relaxation toward a climatological T given on pressure
+    levels interpolates it to the σ levels (linear in ln p) and moves T toward it at the Held–Suarez rates."""
+    core, land, s, bc = setup
+    lev = torch.tensor([50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000.0]) * 100
+    ln_p = torch.log(lev)
+    tref = (200.0 + 15.0 * (ln_p - ln_p[0]))[None, :, None].expand(1, 13, s.temp.shape[-1]).contiguous()
+    opts = {"surface": False, "convection": False, "condensation": False, "radiation": False,
+            "newtonian": True, "newtonian_ref": "climatology"}
+    col = ColumnPhysics(core, land, opts)
+    teq, kt = col.climatology_teq(s.lnps, tref, ln_p)
+    lnp = torch.log(core.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2)).clamp(ln_p[0], ln_p[-1])
+    assert torch.allclose(teq, 200.0 + 15.0 * (lnp - ln_p[0]), atol=1e-3)  # exact for a profile linear in ln p
+    s1, fl = col(s, 86400.0, {**bc, "t_ref_p": tref, "ln_p": ln_p})
+    assert ((s1.temp - teq).abs() <= (s.temp - teq).abs() + 1e-4).all()
+    assert torch.isfinite(fl["newtonian_heating"]).all()

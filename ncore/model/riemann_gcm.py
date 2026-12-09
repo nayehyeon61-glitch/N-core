@@ -81,6 +81,7 @@ class RiemannianGCM(nn.Module):
         casimir_grid_tau_h: float | None = 3.0,
         zeta_hyper_scale: float = 1.0,
         init_diabatic: str | None = None,
+        t_clim=None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -151,6 +152,14 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("column_physics needs the land–sea mask `lsm` [H, W]")
             lsm_m = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(lsm), dtype=torch.float32))
             self.column = ColumnPhysics(self.core, lsm_m, column_physics)
+            # day-of-year climatological temperature [365, Lp, H, W] of the training years for the open
+            # thermodynamic port ColumnOptions(newtonian_ref="climatology"), kept on the mesh
+            self.t_clim_mesh = None
+            if t_clim is not None:
+                tc = torch.as_tensor(np.asarray(t_clim), dtype=torch.float32)
+                self.t_clim_mesh = torch.cat([self.remap.scalar_to_mesh(tc[i:i + 32]) for i in range(0, len(tc), 32)])
+            elif self.column.opt.newtonian and self.column.opt.newtonian_ref == "climatology":
+                raise ValueError("newtonian_ref='climatology' needs t_clim [365, levels, H, W]")
             self.register_buffer("mesh_lat", torch.as_tensor(self.mesh.lat, dtype=torch.float32), persistent=False)
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
@@ -291,6 +300,9 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("column physics needs x['t2m'] (surface temperature) and forcings['time']")
             bc = {"ts": self.column.surface_temperature(self.remap.scalar_to_mesh(x["t2m"])),
                   "insolation": daily_insolation(self.mesh_lat, forcings["time"])}
+            if self.t_clim_mesh is not None:
+                bc["t_ref_p"] = self.t_clim_mesh[day_of_year(forcings["time"]).to(self.t_clim_mesh.device)]
+                bc["ln_p"] = self.ln_p_levels
         s0 = self.encode(x)
         s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
         tend = None
@@ -313,6 +325,17 @@ class RiemannianGCM(nn.Module):
         if self.saturation_adjustment:
             y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
         return y
+
+
+def day_of_year(t) -> torch.Tensor:
+    """0-based day of year (≤ 364) of UTC unix times, the middle of a daily-mean record."""
+    import datetime as _dt
+
+    out = []
+    for v in torch.as_tensor(t, dtype=torch.float64).reshape(-1).tolist():
+        d = _dt.datetime.fromtimestamp(v + 43200, tz=_dt.timezone.utc)
+        out.append(min(d.timetuple().tm_yday - 1, 364))
+    return torch.tensor(out, dtype=torch.long)
 
 
 def z_to_height(z: torch.Tensor) -> torch.Tensor:

@@ -88,6 +88,18 @@ def main() -> None:
     cosz_offsets = tuple(float(h) for h in range(0, 24, 6)) if step_h == 24 else (0.0,)
     default_sub = a.substeps or max(6, int(round(step_h / 1.5)))
 
+    def t_clim_of(years):  # day-of-year mean T of the training years, ±15-day running mean (the port's T_ref)
+        per_day = round(24 / step_h)
+        arrs = [np.asarray(np.load(os.path.join(a.data, str(y), "t.npy"), mmap_mode="r")[: 365 * per_day],
+                           dtype=np.float32) for y in years]
+        m = np.mean(arrs, 0)
+        m = m.reshape(365, per_day, *m.shape[1:]).mean(1)  # daily
+        k = 15
+        pad = np.concatenate([m[-k:], m, m[:k]])
+        cs = np.cumsum(pad, 0, dtype=np.float64)
+        sm = (cs[2 * k:] - np.concatenate([np.zeros_like(cs[:1]), cs[: -2 * k - 1]])) / (2 * k + 1)
+        return sm[:365].astype(np.float32)
+
     def q_max_of(years):  # per-level maximum of q in the given years (the stratospheric cold-trap bound)
         return np.max([np.load(os.path.join(a.data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
                        for y in years], axis=0)
@@ -133,6 +145,8 @@ def main() -> None:
     for vname, kw in variants:
         kw = dict(kw)
         col = kw.pop("column_physics", None)
+        if col and col.get("newtonian") and col.get("newtonian_ref") == "climatology":
+            kw["t_clim"] = t_clim_of(a.q_max_years)  # training years only (2015–2017 by default)
         for init in a.core_init:
             models[f"core_{tag('sigma', init)}+v:{vname}"] = build("sigma", initialization=init, column=col, **kw)
     hvariants = [("", None)] + [(n, json.loads(js or "{}")) for n, _, js in (v.partition("=") for v in a.hybrid_variants)]
@@ -191,7 +205,8 @@ def main() -> None:
         p_pa = np.asarray(lev, dtype=np.float64) * 100
         tr = np.asarray(t_ref_default, dtype=np.float64)
         stab = 0.2857 * tr / p_pa - np.gradient(tr, p_pa)  # s = κT̄/p − ∂T̄/∂p
-        COMPS = ("K", "Krot", "I", "Z", "A", "C", "M", "Ea")  # Ea: local APE density, area mean in the n = 0 slot
+        # Ea: local APE density, area mean in the n = 0 slot; W: ω variance (C = −(R/p) a b r decomposition)
+        COMPS = ("K", "Krot", "I", "Z", "A", "C", "M", "Ea", "W")
         mass64 = ref.ops.mass.double()
 
         def local_ape(temp):  # Novak & Tailleux (2018), design.md §17

@@ -82,3 +82,7 @@ def test_lorenz_energetics_transfers_conserve(mesh, ops64):
         scale = en[k].abs().sum(-1)
         assert (en[k].sum(-1).abs() < 1e-8 * scale).all(), k
     assert (en["A"] >= 0).all() and (en["K"] >= 0).all()
+    # conversion = amplitude × amplitude × cospectral correlation: |r_n| ≤ 1 (Cauchy–Schwarz per n)
+    cA = torch.as_tensor(287.05 / (p * np.array([1.4e-3, 5e-4, 5e-4])))[:, None]
+    ab = torch.sqrt(2 * en["W"] * 2 * en["A"] / cA) * torch.as_tensor(287.05 / p)[:, None]
+    assert (en["C"].abs() <= ab * (1 + 1e-9) + 1e-30).all() and float(en["W"].sum()) > 0

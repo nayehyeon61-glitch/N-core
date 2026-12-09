@@ -83,6 +83,8 @@ class ModalSpectrum:
           C(n)   = −(R/p) Σ ω̂ T̂                            conversion A → K (−ωα, Saltzman's C(n)); ω kinematic
           I(n)   = Σ ζ̂ N̂/λ,  N = −J(ψ, ζ)                  KE transfer of the rotational flow (Σ_n I = 0)
           M(n)   = −R/(p s) Σ T̂ (J(ψ, T))^                 APE transfer by the rotational flow (Σ_n M = 0)
+          W(n)   = ½ Σ ω̂²                                  ω variance: with A it splits C into amplitude and phase,
+                   C(n) = −(R/p) a_n b_n r_n,  a_n = (2W)^½, b_n = (Σ T̂²)^½, r_n the ω–T cospectral correlation
         """
         rate = {}
         p = torch.as_tensor(np.asarray(p_pa, dtype=np.float64), dtype=self.dtype)[:, None]
@@ -98,6 +100,7 @@ class ModalSpectrum:
         rate["K"] = self._bin(0.5 * (zh**2 + dh**2) * self._inv_mu)
         rate["A"] = self._bin(0.5 * th**2) * cA
         rate["C"] = -self._bin(oh * th) * (287.05 / p)
+        rate["W"] = self._bin(0.5 * oh**2)
         psi = ops.inverse_laplacian(zeta)
         rate["I"] = self._bin(zh * self.coefficients(-ops.jacobian(psi, zeta)) * self._inv_mu)
         rate["M"] = -self._bin(th * self.coefficients(ops.jacobian(psi, tp.to(psi.dtype)))) * cA
