@@ -1,0 +1,8 @@
+# Copy to KAI's configs/experiments/synthetic/ (with architecture/riemann_ds/ next to the other networks).
+base: ../_master.yaml
+name: synthetic-riemann-ds-smoke
+data: data/synthetic_6h
+architecture: architecture/riemann_ds/small
+curriculum: curriculum/smoke
+evaluation: {base: evaluation/_master, lead_hours: 18}
+runtime: {device: cpu, project: smoke}

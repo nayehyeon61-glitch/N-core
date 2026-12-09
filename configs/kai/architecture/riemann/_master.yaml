@@ -1,0 +1,10 @@
+# Riemannian manifold core (N-core). Copy this folder to KAI's configs/architecture/riemann/.
+type: riemann
+n_history: 0
+mesh_level: 4
+n_substeps: 6
+hyperdiffusion_tau_h: 3.0
+hidden: 192
+n_blocks: 3
+stochastic: false
+initialization: none   # "nnmi": slow-manifold initialisation (removes the 6-h gravity-wave shock)
