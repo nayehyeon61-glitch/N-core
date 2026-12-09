@@ -75,3 +75,30 @@ def test_daily_insolation_matches_textbook():
     # polar night: no sun at 89°N around the December solstice
     dec = daily_insolation(lat, torch.tensor([1.5e9 - (1.5e9 % (365.2422 * 86400)) + 354 * 86400.0]))
     assert dec[0, -1] < 1.0 and dec[0, 0] > 400
+
+
+def test_held_suarez_forcing(setup):
+    """Newtonian relaxation (Held & Suarez 1994): T_eq values, implicit step moves T toward T_eq, budget closes."""
+    core, land, s, bc = setup
+    col = ColumnPhysics(core, land, {"surface": False, "convection": False, "condensation": False,
+                                     "radiation": False, "newtonian": True, "rayleigh_kf_days": 1.0})
+    lnps = torch.full_like(s.lnps, math.log(1e5))
+    teq, kt = col.held_suarez_teq(lnps)
+    lat = col.lat
+    eq, pole = lat.abs().argmin(), lat.abs().argmax()
+    assert abs(float(teq[0, -1, eq]) - 315 * core.sigma[-1] ** (2 / 7)) < 1.0  # near-surface tropics
+    assert float(teq.min()) >= 200.0 and float(teq[0, 0, pole]) == 200.0  # stratospheric floor
+    assert abs(float(kt[0, -1, eq]) * 86400 - (1 / 40 + (1 / 4 - 1 / 40) * (core.sigma[-1] - 0.7) / 0.3)) < 3e-3
+    dt = 5400.0
+    s1, fl = col(s, dt, bc)
+    teq_s, _ = col.held_suarez_teq(s.lnps)
+    d0, d1 = (s.temp - teq_s).abs(), (s1.temp - teq_s).abs()
+    assert (d1 <= d0 + 1e-4).all()
+    m = core.dsigma[:, None] * torch.exp(s.lnps).unsqueeze(-2) / GRAVITY
+    heat = (CP_DRY * (s1.temp - s.temp).double() * m).sum(1) / dt
+    assert torch.allclose(heat, fl["newtonian_heating"].double(), rtol=1e-4, atol=1e-3)
+    # Rayleigh friction acts only below σ_b and only removes kinetic energy
+    assert (s1.zeta[:, core.sigma < 0.7] == s.zeta[:, core.sigma < 0.7]).all()
+    c = 5400.0 * ((core.sigma[-1] - 0.7) / 0.3) / 86400
+    ratio = float(s1.zeta[:, -1].norm() / s.zeta[:, -1].norm())
+    assert abs(ratio - 1 / (1 + c)) < 2e-2

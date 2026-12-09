@@ -52,8 +52,10 @@ def main() -> None:
                     help="extra pure σ cores with RiemannianGCM options, e.g. "
                          "'cas={\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"column_physics\": {...}}'")
     ap.add_argument("--spectra-out", default=None,
-                    help="also accumulate Laplace–Beltrami kinetic-energy spectra of ERA5 and every model (npz)")
-    ap.add_argument("--spectra-levels", type=int, nargs="*", default=[250, 500, 850])
+                    help="also accumulate the Lorenz energy cycle per Laplace–Beltrami degree (K, A, C, transfers) "
+                         "of ERA5 and every model on all levels (npz)")
+    ap.add_argument("--spectra-leads", type=int, nargs="*", default=None,
+                    help="steps at which to accumulate the spectra (default: all; the day-1 residual always)")
     ap.add_argument("--skip-matching-cores", action="store_true",
                     help="score only the hybrids (and the --core list), not the pure cores matching the checkpoints")
     ap.add_argument("--mesh-orientation", default="default", choices=["default", "pole_vertex"],
@@ -157,23 +159,52 @@ def main() -> None:
     EVARS = (*VARS, "sp")
     allsq = {n: {v: np.zeros((a.steps, len(lev) if v != "sp" else 1)) for v in EVARS} for n in names}
     spec = None
-    if a.spectra_out:  # kinetic-energy spectra in the mesh's Laplace–Beltrami eigenbasis (design.md §15)
+    if a.spectra_out:  # Lorenz energy cycle per Laplace–Beltrami degree n (design.md §15–16)
         ref = next(iter(models.values()))
         spec = ModalSpectrum(ref.ops)
-        lev_idx = [lev.index(p) for p in a.spectra_levels]
+        p_pa = np.asarray(lev, dtype=np.float64) * 100
+        tr = np.asarray(t_ref_default, dtype=np.float64)
+        stab = 0.2857 * tr / p_pa - np.gradient(tr, p_pa)  # s = κT̄/p − ∂T̄/∂p
+        COMPS = ("K", "Krot", "I", "Z", "A", "C", "M")
         spec_sum = {}
 
         def add_spectra(name, k, fields):
-            u_xyz = ref.remap.vector_to_mesh(fields["u"][:, lev_idx], fields["v"][:, lev_idx])
+            u_xyz = ref.remap.vector_to_mesh(fields["u"], fields["v"])
             r = ref.ops.unit_xyz
             u_xyz = u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r
             zeta, div = ref.ops.vort_div(u_xyz)
-            acc = spec_sum.setdefault(name, np.zeros((a.steps + 1, 4, len(lev_idx), spec.n_max + 1)))
-            acc[k, 0] += spec.kinetic(zeta.double(), div.double()).sum(0).numpy()  # [levels, n]
-            acc[k, 1] += spec.rotational(zeta.double()).sum(0).numpy()
-            te, tz = spec.transfer(ref.ops, zeta)  # 2-D energy / enstrophy transfer (Frisch §9.7)
-            acc[k, 2] += te.sum(0).numpy()
-            acc[k, 3] += tz.sum(0).numpy()
+            temp = ref.remap.scalar_to_mesh(fields["t"])
+            en = spec.energetics(ref.ops, zeta, div, temp, p_pa, stab)
+            en["Krot"] = spec.rotational(zeta)
+            en["Z"] = spec.transfer(ref.ops, zeta)[1]
+            acc = spec_sum.setdefault(name, np.zeros((a.steps + 1, len(COMPS), len(lev), spec.n_max + 1)))
+            for c, key in enumerate(COMPS):
+                acc[k, c] += en[key].sum(0).numpy()
+
+        def mesh_fields(f):
+            u_xyz = ref.remap.vector_to_mesh(f["u"], f["v"])
+            r = ref.ops.unit_xyz
+            zeta, div = ref.ops.vort_div(u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r)
+            return zeta.double(), div.double(), ref.remap.scalar_to_mesh(f["t"]).double()
+
+        cA = torch.as_tensor(287.05 / (p_pa * stab))[:, None]
+        res_sum = {}
+
+        def add_residual(name, x_0, x_1, y_1):
+            """Day-1 missing sources per n (B&S's 2α_n E_n and 2β_n A_n that the model lacks, design.md §16):
+            the ERA5-minus-model increment r projected on the mid-day ERA5 state, dK = Σ(ζ̂ r̂_ζ + δ̂ r̂_δ)/λ,
+            dA = R/(p s) Σ T̂ r̂_T (W/kg; > 0: the model lacks a source at that scale)."""
+            z0_, d0_, t0_ = mesh_fields(x_0)
+            z1_, d1_, t1_ = mesh_fields(x_1)
+            zy, dy, ty = mesh_fields(y_1)
+            zm, dm, tm = (z0_ + z1_) / 2, (d0_ + d1_) / 2, (t0_ + t1_) / 2
+            dts = step_h * 3600
+            co = spec.coefficients
+            gk = spec._bin((co(zm) * co((z1_ - zy) / dts) + co(dm) * co((d1_ - dy) / dts)) * spec._inv_mu)
+            ga = spec._bin(co(tm - tm.mean(-1, keepdim=True)) * co((t1_ - ty) / dts)) * cA
+            acc = res_sum.setdefault(name, np.zeros((2, len(lev), spec.n_max + 1)))
+            acc[0] += gk.sum(0).numpy()
+            acc[1] += ga.sum(0).numpy()
     cnt = 0
     t0 = time.time()
     with torch.no_grad():
@@ -186,7 +217,7 @@ def main() -> None:
             if need_t2m:  # surface temperature of the initial date: a boundary condition of the physics
                 t2m0 = torch.stack([s_["t2m"][0] for s_ in b])
                 state = {n: ({**x0, "t2m": t2m0} if models[n].column is not None else x0) for n in models}
-            if spec is not None:
+            if spec is not None and (a.spectra_leads is None or 0 in a.spectra_leads):
                 add_spectra("era5", 0, x0)
             for k in range(1, a.steps + 1):
                 tgt = {v: seq[v][:, k] for v in EVARS}
@@ -202,9 +233,14 @@ def main() -> None:
                     state[n] = out
                     preds[n] = out
                 if spec is not None:
-                    add_spectra("era5", k, tgt)
+                    full = a.spectra_leads is None or k in a.spectra_leads
+                    if full:
+                        add_spectra("era5", k, tgt)
                     for n in models:
-                        add_spectra(n, k, preds[n])
+                        if full:
+                            add_spectra(n, k, preds[n])
+                        if k == 1:
+                            add_residual(n, x0, tgt, preds[n])
                 for n in names:
                     for v in EVARS:
                         e = ((preds[n][v] - tgt[v]) ** 2 * w).mean(dim=(-1, -2)).sum(0)  # [L] or scalar
@@ -223,10 +259,12 @@ def main() -> None:
                 res["rmse"][n][f"{v}{p}"] = r[:, i].round(5).tolist()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(res, open(a.out, "w"), indent=1)
-    if spec is not None:  # mean over ICs; [lead 0..steps, (E total, E rotational, T_E, T_Z), level, n]
-        np.savez(a.spectra_out, levels=np.array(a.spectra_levels), lead_hours=step_h * np.arange(a.steps + 1),
+    if spec is not None:  # mean over ICs; [lead 0..steps, component (see "components"), level, n]
+        np.savez(a.spectra_out, levels=np.array(lev), lead_hours=step_h * np.arange(a.steps + 1),
+                 components=np.array(COMPS), stability=stab,
                  degree=np.arange(spec.n_max + 1), radius=spec.radius,
-                 **{f"E_{n}": v / cnt for n, v in spec_sum.items()})
+                 **{f"E_{n}": v / cnt for n, v in spec_sum.items()},
+                 **{f"R_{n}": v / cnt for n, v in res_sum.items()})
     lead_idx = [i for i in ((0, 3, 7, 11) if step_h == 6 else (0, 2, 4, 6, 9)) if i < a.steps]
     print("RMSE (lead " + ", ".join(f"{res['lead_hours'][i]}h" for i in lead_idx) + ")")
     for key in [f"{v}{p}" for v, p in HEADLINE] + ["sp"]:

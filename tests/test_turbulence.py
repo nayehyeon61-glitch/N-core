@@ -65,3 +65,20 @@ def test_transfer_sums_to_zero(mesh, ops64):
     assert (tz.sum(-1).abs() < 1e-9 * tz.abs().sum(-1)).all()
     pi = ModalSpectrum.flux(te.numpy())
     assert np.allclose(pi[..., -1], 0) and np.allclose(pi[..., 0], -te[..., 0].numpy())
+
+
+def test_lorenz_energetics_transfers_conserve(mesh, ops64):
+    """Saltzman / Boer–Shepherd budget terms: the rotational transfers of K and A only redistribute (Σ_n = 0)."""
+    sp = ModalSpectrum(ops64)
+    psi, _ = _fields(mesh, ops64)
+    L = 3
+    zeta = torch.stack([ops64.laplacian(psi) * (1 + 0.2 * k) for k in range(L)], -2)  # [2, L, V]
+    div = 0.1 * zeta.flip(-1)
+    lat = torch.tensor(mesh.lat, dtype=torch.float64)
+    temp = torch.stack([250 + 20 * torch.cos(lat) ** 2 + 1e-6 * psi[b] for b in range(2)])[:, None].repeat(1, L, 1)
+    p = np.array([25000.0, 50000.0, 85000.0])
+    en = sp.energetics(ops64, zeta, div, temp, p, np.array([1.4e-3, 5e-4, 5e-4]))
+    for k in ("I", "M"):
+        scale = en[k].abs().sum(-1)
+        assert (en[k].sum(-1).abs() < 1e-8 * scale).all(), k
+    assert (en["A"] >= 0).all() and (en["K"] >= 0).all()

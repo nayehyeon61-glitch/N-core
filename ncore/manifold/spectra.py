@@ -71,6 +71,38 @@ class ModalSpectrum:
         zh, nh = self.coefficients(zeta), self.coefficients(nl)
         return self._bin(zh * nh * self._inv_mu), self._bin(zh * nh)
 
+    def energetics(self, ops, zeta: torch.Tensor, div: torch.Tensor, temp: torch.Tensor, p_pa: np.ndarray,
+                   stability: np.ndarray) -> dict[str, torch.Tensor]:
+        """Scale-by-scale Lorenz energy cycle on pressure levels (Saltzman 1957; Boer & Shepherd 1983, eqs. 12–17).
+
+        zeta, div, temp: [..., L, V] on the pressure levels p_pa (Pa, ascending from the top); stability
+        s(p) = κT̄/p − ∂T̄/∂p of the reference profile (K/Pa). Per level and total wavenumber n (area means):
+
+          K(n)   = ½ Σ (ζ̂² + δ̂²)/λ                         kinetic energy
+          A(n)   = R/(2 p s) Σ T̂²                          available potential energy (B&S eq. 13: ½ c_p γ T'²)
+          C(n)   = −(R/p) Σ ω̂ T̂                            conversion A → K (−ωα, Saltzman's C(n)); ω kinematic
+          I(n)   = Σ ζ̂ N̂/λ,  N = −J(ψ, ζ)                  KE transfer of the rotational flow (Σ_n I = 0)
+          M(n)   = −R/(p s) Σ T̂ (J(ψ, T))^                 APE transfer by the rotational flow (Σ_n M = 0)
+        """
+        rate = {}
+        p = torch.as_tensor(np.asarray(p_pa, dtype=np.float64), dtype=self.dtype)[:, None]
+        cA = torch.as_tensor(287.05 / (p_pa * stability), dtype=self.dtype)[:, None]
+        # kinematic ω from the top (ω = 0 at p = 0): ω_k = −∫₀^{p_k} δ dp, trapezoids
+        d = div.to(self.dtype)
+        dp = torch.diff(torch.as_tensor(np.concatenate([[0.0], p_pa]), dtype=self.dtype))
+        dmid = torch.cat([d[..., :1, :], 0.5 * (d[..., 1:, :] + d[..., :-1, :])], -2)
+        omega = -torch.cumsum(dmid * dp[:, None], -2)
+        tp = temp.to(self.dtype)
+        tp = tp - (tp * ops.mass.to(self.dtype)).sum(-1, keepdim=True) / self.area  # n = 0 removed anyway
+        zh, dh, th, oh = (self.coefficients(x) for x in (zeta, div, tp, omega))
+        rate["K"] = self._bin(0.5 * (zh**2 + dh**2) * self._inv_mu)
+        rate["A"] = self._bin(0.5 * th**2) * cA
+        rate["C"] = -self._bin(oh * th) * (287.05 / p)
+        psi = ops.inverse_laplacian(zeta)
+        rate["I"] = self._bin(zh * self.coefficients(-ops.jacobian(psi, zeta)) * self._inv_mu)
+        rate["M"] = -self._bin(th * self.coefficients(ops.jacobian(psi, tp.to(psi.dtype)))) * cA
+        return rate
+
     @staticmethod
     def flux(t: torch.Tensor | np.ndarray) -> np.ndarray:
         """Π(n) = Σ_{n'>n} T(n'): the transfer out of the scales ≤ n into the scales > n."""

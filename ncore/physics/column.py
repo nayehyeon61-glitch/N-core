@@ -79,6 +79,16 @@ class ColumnOptions:
     lw_p0: float = 1.0e5
     sw_tau0: float = 0.4
     albedo: float = 0.3  # planetary (cloud) albedo applied to the insolation at the top
+    # Held & Suarez (1994) forcing: Newtonian relaxation of T to a zonally symmetric radiative-convective equilibrium
+    # T_eq(φ, p) with k_T = k_a + (k_s − k_a) max(0, (σ − σ_b)/(1 − σ_b)) cos⁴φ; Rayleigh friction k_f in σ > σ_b.
+    # The relaxation is the APE generation G = c_p γ T'(T_eq − T) k_T that drives the Lorenz cycle (design.md §16)
+    newtonian: bool = False
+    hs_ka_days: float = 40.0
+    hs_ks_days: float = 4.0
+    hs_dty: float = 60.0  # K, equator-to-pole contrast of T_eq
+    hs_dthz: float = 10.0  # K, static stability of T_eq
+    hs_sigma_b: float = 0.7
+    rayleigh_kf_days: float = 0.0  # 1/k_f in days; 0 = off (HS use 1 day)
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "ColumnOptions":
@@ -139,6 +149,7 @@ class ColumnPhysics(nn.Module):
         z0 = torch.exp(land * math.log(self.opt.z0_land) + (1 - land) * math.log(self.opt.z0_ocean))
         self.register_buffer("z0", z0, persistent=False)
         self.register_buffer("beta", land * self.opt.beta_land + (1 - land), persistent=False)
+        self.register_buffer("lat", torch.as_tensor(core.ops.mesh.lat, dtype=dtp), persistent=False)
 
     # ------------------------------------------------------------------ helpers
     def _layers(self, temp, q, lnps):
@@ -332,6 +343,25 @@ class ColumnPhysics(nn.Module):
                            "rad_atm": heat.sum(1)}
 
     # ------------------------------------------------------------------ all
+    def held_suarez_teq(self, lnps):
+        """T_eq(φ, p) and k_T(φ, σ) of Held & Suarez (1994) on the σ levels, [B, L, V]."""
+        o = self.opt
+        p = self.core.sigma[:, None] * torch.exp(lnps).unsqueeze(-2)
+        sin2 = torch.sin(self.lat) ** 2
+        cos2 = 1 - sin2
+        teq = (315.0 - o.hs_dty * sin2 - o.hs_dthz * torch.log(p / 1e5) * cos2) * (p / 1e5) ** KAPPA
+        teq = teq.clamp_min(200.0)
+        ka, ks = 1 / (o.hs_ka_days * 86400), 1 / (o.hs_ks_days * 86400)
+        w = ((self.core.sigma - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0)[:, None]
+        kt = ka + (ks - ka) * w * cos2**2
+        return teq, kt.expand_as(teq)
+
+    def newtonian(self, temp, lnps, dt):
+        teq, kt = self.held_suarez_teq(lnps)
+        t1 = (temp + dt * kt * teq) / (1 + dt * kt)  # implicit
+        m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
+        return t1, {"newtonian_heating": (CP_DRY * (t1 - temp) * m).sum(1) / dt}
+
     def forward(self, s, dt: float, bc: dict):
         from ncore.dynamics.sigma import SigmaState
 
@@ -358,6 +388,17 @@ class ColumnPhysics(nn.Module):
         if o.radiation:
             temp, fl = self.radiation(temp, q, lnps, dt, bc["ts"], bc["insolation"])
             fluxes.update(fl)
+        if o.newtonian:
+            temp, fl = self.newtonian(temp, lnps, dt)
+            fluxes.update(fl)
+        if o.rayleigh_kf_days > 0:  # Held–Suarez boundary-layer friction, implicit
+            psi, chi = core.streamfunctions(s)
+            u = core.ops.velocity_xyz(psi, chi)
+            if du is not None:
+                u = u + du
+            kv = ((core.sigma - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0) / (o.rayleigh_kf_days * 86400)
+            dr = -u * (dt * kv / (1 + dt * kv))[:, None, None]
+            du = dr if du is None else du + dr
         zeta, div = s.zeta, s.div
         if du is not None:
             dz, dd = core.ops.vort_div(du)
