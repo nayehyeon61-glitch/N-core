@@ -93,7 +93,6 @@ def main() -> None:
     if a.climatology_years:  # day-of-year mean of the training years, smoothed over ±15 days
         cds = ERA5Pairs(a.data, a.climatology_years, horizon=0, extra=("sp",))
         per_day = round(24 / step_h)
-        sums = {v: 0.0 for v in EVARS_ALL}
         clim = {}
         for v in EVARS_ALL:
             arrs = [np.asarray(cds.arrays[y][v][: 365 * per_day], dtype=np.float64) for y in a.climatology_years]
@@ -103,7 +102,6 @@ def main() -> None:
             cs = np.cumsum(pad, 0)
             sm = (cs[2 * k:] - np.concatenate([np.zeros_like(cs[:1]), cs[: -2 * k - 1]])) / (2 * k + 1)
             clim[v] = torch.tensor(sm[: 365 * per_day], dtype=torch.float32)
-        del sums
     names = ["persistence", *(["climatology"] if clim is not None else []), *models]
     sq = {n: {f"{v}{p}": np.zeros(a.steps) for v, p in HEADLINE} for n in names}
     EVARS = (*VARS, "sp")
