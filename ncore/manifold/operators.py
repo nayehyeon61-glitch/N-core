@@ -218,6 +218,25 @@ class ManifoldOperators(nn.Module):
     def en_to_xyz(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         return u.unsqueeze(-1) * self.east + v.unsqueeze(-1) * self.north
 
+    def casimir_dissipation(self, psi: torch.Tensor, q: torch.Tensor, tau: float,
+                            k_max: float | None = None) -> torch.Tensor:
+        """∇·(c u (u·∇q)) with u = k×∇ψ, built face by face (anticipated-vorticity / Casimir dissipation;
+        Sadourny & Basdevant 1985, Gay-Balmaz & Holm 2013, design.md §15).
+
+        c = τ / (1 + τ|u|²/K_max) on each face: APVM with time scale τ in weak flow, along-stream diffusion of q
+        with diffusivity at most K_max in strong flow (keeps the explicit step stable in the jets).
+        Exact discrete identities for any c ≥ 0 per face (weak divergence = −adjoint of the face gradient):
+          Σ_i M_i ψ_i (·)_i = −Σ_T |T| c (u·∇q)(u·∇ψ) = 0         energy (Hamiltonian) is conserved,
+          Σ_i M_i q_i (·)_i = −Σ_T |T| c (u·∇q)² ≤ 0              the Casimir ∫q² only decays,
+        so the term carries enstrophy to its sink without touching energy: the 2-D dual cascade
+        (Kraichnan–Batchelor; Frisch §9.7) in one bracket-compatible operator."""
+        gp, gq = self.face_gradient(psi), self.face_gradient(q)
+        u = torch.cross(self.normal.expand_as(gp), gp, dim=-1)  # k×∇ψ on each face
+        c = tau if k_max is None else tau / (1 + tau * (u * u).sum(-1, keepdim=True) / k_max)
+        flux = c * (u * gq).sum(-1, keepdim=True) * u  # [..., F, 3]
+        per = -torch.einsum("fai,...fi->...fa", self.grad_basis, flux) * self.area[:, None]
+        return self._scatter(per) / self.mass
+
     def vort_div(self, u_xyz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(ζ, δ) of a vertex vector field [..., V, 3] in weak form:
         ∫φ_i δ = −∫∇φ_i·u,  ∫φ_i ζ = ∫∇φ_i·(k×u)."""

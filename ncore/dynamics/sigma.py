@@ -83,6 +83,11 @@ class SigmaPrimitiveEquations(nn.Module):
         # mass (and of total energy) along the uniform gauge direction; set by RiemannianGCM(conservation=...)
         self.mass_fixer = False
         self.energy_fixer = False
+        # energy-conserving enstrophy (Casimir) dissipation of the absolute vorticity, time scale τ (s; 0 = off) and
+        # the factor that scales the hyperdiffusion of ζ when it is on (design.md §15)
+        self.casimir_tau = 0.0
+        self.casimir_kmax = None  # cap of the along-stream diffusivity τ|u|² (m²/s); None = no cap
+        self.zeta_hyper_scale = 1.0
         if vertical_scheme == "sb81":
             bnd = np.asarray(boundaries, dtype=np.float64)
             assert np.isclose(bnd[0], 0) and np.isclose(bnd[-1], 1) and np.all(np.diff(bnd) > 0)
@@ -296,6 +301,8 @@ class SigmaPrimitiveEquations(nn.Module):
             ddiv = ddiv - J(psi_s, sdot) - D(sdot, chi_s)
             dT = dT - sdot * self._vmat(self.Ds, s.temp)
             dq = dq - sdot * self._vmat(self.Ds, s.q)
+        if self.casimir_tau > 0:
+            dzeta = dzeta + o.casimir_dissipation(psi, eta, self.casimir_tau, self.casimir_kmax)
         tend = SigmaState(dzeta, ddiv, dT, dq, dlnps)
         if self.nu > 0:
             lap = o.laplacian
@@ -311,7 +318,7 @@ class SigmaPrimitiveEquations(nn.Module):
             dT_dlnsig = (self.sigma[:, None] * self._vmat(self.Ds, s.temp)).detach()
             t_bal = s.temp - dT_dlnsig * (s.lnps - s.lnps.mean(-1, keepdim=True)).unsqueeze(-2)
             tend = SigmaState(
-                tend.zeta - self.nu * kil(kil(s.zeta)),
+                tend.zeta - self.zeta_hyper_scale * self.nu * kil(kil(s.zeta)),
                 tend.div - self.nu * kil(kil(s.div)),
                 tend.temp - self.nu * hyp(t_bal),
                 tend.q - self.nu * hyp(s.q),

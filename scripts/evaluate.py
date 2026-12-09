@@ -21,6 +21,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ncore.data.era5 import VARS, ERA5Pairs  # noqa: E402
 from ncore.hybrid import ManifoldPhysics  # noqa: E402
+from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
 from ncore.model import RiemannianGCM  # noqa: E402
 
 HEADLINE = [("z", 500), ("t", 850), ("u", 850), ("v", 500), ("q", 700), ("z", 850), ("t", 500)]
@@ -47,6 +48,12 @@ def main() -> None:
     ap.add_argument("--column-physics", nargs="*", default=[], metavar="NAME=JSON",
                     help="extra pure σ cores with textbook column physics (ncore.physics, design.md §14); "
                          "the surface temperature t2m of the initial date is held as a boundary condition")
+    ap.add_argument("--sigma-variants", nargs="*", default=[], metavar="NAME=JSON",
+                    help="extra pure σ cores with RiemannianGCM options, e.g. "
+                         "'cas={\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"column_physics\": {...}}'")
+    ap.add_argument("--spectra-out", default=None,
+                    help="also accumulate Laplace–Beltrami kinetic-energy spectra of ERA5 and every model (npz)")
+    ap.add_argument("--spectra-levels", type=int, nargs="*", default=[250, 500, 850])
     ap.add_argument("--skip-matching-cores", action="store_true",
                     help="score only the hybrids (and the --core list), not the pure cores matching the checkpoints")
     ap.add_argument("--mesh-orientation", default="default", choices=["default", "pole_vertex"],
@@ -58,7 +65,9 @@ def main() -> None:
                     help="score a day-of-year climatology from these years (±15-day window)")
     a = ap.parse_args()
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
-    ds = ERA5Pairs(a.data, [a.year], horizon=a.steps, extra=("sp", "t2m") if a.column_physics else ("sp",))
+    variants = [(n, json.loads(js or "{}")) for n, _, js in (v.partition("=") for v in a.sigma_variants)]
+    need_t2m = bool(a.column_physics) or any("column_physics" in kw for _, kw in variants)
+    ds = ERA5Pairs(a.data, [a.year], horizon=a.steps, extra=("sp", "t2m") if need_t2m else ("sp",))
     ics = np.linspace(0, len(ds) - 1, a.n_ics).astype(int)
     lev = list(ds.levels)
     w = torch.tensor(np.cos(np.deg2rad(ds.lat)), dtype=torch.float32)[:, None]
@@ -74,7 +83,7 @@ def main() -> None:
         return np.max([np.load(os.path.join(a.data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
                        for y in years], axis=0)
 
-    def build(vertical, physics=None, meta=None, initialization="none", column=None):
+    def build(vertical, physics=None, meta=None, initialization="none", column=None, **extra):
         meta = meta or {}
         if meta and meta.get("step_hours", 6.0) != step_h:
             raise ValueError(f"checkpoint step {meta.get('step_hours', 6.0)} h ≠ data step {step_h} h")
@@ -89,6 +98,7 @@ def main() -> None:
             saturation_adjustment=satadj, conservation=tuple(a.fixers) if vertical == "sigma" else (),
             q_max=(meta.get("q_max") or q_max_of(a.q_max_years)) if satadj else None,
             mesh_orientation=a.mesh_orientation, column_physics=column, lsm=ds.lsm if column is not None else None,
+            **extra,
         ).eval()
 
     def tag(vert, init):
@@ -110,6 +120,11 @@ def main() -> None:
         for init in a.core_init:
             models[f"core_{tag('sigma', init)}+col:{cname}"] = build("sigma", initialization=init,
                                                                     column=json.loads(js or "{}"))
+    for vname, kw in variants:
+        kw = dict(kw)
+        col = kw.pop("column_physics", None)
+        for init in a.core_init:
+            models[f"core_{tag('sigma', init)}+v:{vname}"] = build("sigma", initialization=init, column=col, **kw)
     for path, ck in cks:
         meta = ck["meta"]
         vert = meta.get("vertical", "isobaric")
@@ -141,6 +156,24 @@ def main() -> None:
     sq = {n: {f"{v}{p}": np.zeros(a.steps) for v, p in HEADLINE} for n in names}
     EVARS = (*VARS, "sp")
     allsq = {n: {v: np.zeros((a.steps, len(lev) if v != "sp" else 1)) for v in EVARS} for n in names}
+    spec = None
+    if a.spectra_out:  # kinetic-energy spectra in the mesh's Laplace–Beltrami eigenbasis (design.md §15)
+        ref = next(iter(models.values()))
+        spec = ModalSpectrum(ref.ops)
+        lev_idx = [lev.index(p) for p in a.spectra_levels]
+        spec_sum = {}
+
+        def add_spectra(name, k, fields):
+            u_xyz = ref.remap.vector_to_mesh(fields["u"][:, lev_idx], fields["v"][:, lev_idx])
+            r = ref.ops.unit_xyz
+            u_xyz = u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r
+            zeta, div = ref.ops.vort_div(u_xyz)
+            acc = spec_sum.setdefault(name, np.zeros((a.steps + 1, 4, len(lev_idx), spec.n_max + 1)))
+            acc[k, 0] += spec.kinetic(zeta.double(), div.double()).sum(0).numpy()  # [levels, n]
+            acc[k, 1] += spec.rotational(zeta.double()).sum(0).numpy()
+            te, tz = spec.transfer(ref.ops, zeta)  # 2-D energy / enstrophy transfer (Frisch §9.7)
+            acc[k, 2] += te.sum(0).numpy()
+            acc[k, 3] += tz.sum(0).numpy()
     cnt = 0
     t0 = time.time()
     with torch.no_grad():
@@ -150,9 +183,11 @@ def main() -> None:
             times = torch.stack([s["time"] for s in b])
             x0 = {v: seq[v][:, 0] for v in EVARS}
             state = {n: x0 for n in models}
-            if a.column_physics:  # surface temperature of the initial date: a boundary condition of the physics
+            if need_t2m:  # surface temperature of the initial date: a boundary condition of the physics
                 t2m0 = torch.stack([s_["t2m"][0] for s_ in b])
-                state = {n: ({**x0, "t2m": t2m0} if "+col:" in n else x0) for n in models}
+                state = {n: ({**x0, "t2m": t2m0} if models[n].column is not None else x0) for n in models}
+            if spec is not None:
+                add_spectra("era5", 0, x0)
             for k in range(1, a.steps + 1):
                 tgt = {v: seq[v][:, k] for v in EVARS}
                 preds = {"persistence": x0}
@@ -166,6 +201,10 @@ def main() -> None:
                     out.setdefault("sp", x0["sp"])  # the isobaric core does not predict sp: persistence
                     state[n] = out
                     preds[n] = out
+                if spec is not None:
+                    add_spectra("era5", k, tgt)
+                    for n in models:
+                        add_spectra(n, k, preds[n])
                 for n in names:
                     for v in EVARS:
                         e = ((preds[n][v] - tgt[v]) ** 2 * w).mean(dim=(-1, -2)).sum(0)  # [L] or scalar
@@ -184,6 +223,10 @@ def main() -> None:
                 res["rmse"][n][f"{v}{p}"] = r[:, i].round(5).tolist()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(res, open(a.out, "w"), indent=1)
+    if spec is not None:  # mean over ICs; [lead 0..steps, (E total, E rotational, T_E, T_Z), level, n]
+        np.savez(a.spectra_out, levels=np.array(a.spectra_levels), lead_hours=step_h * np.arange(a.steps + 1),
+                 degree=np.arange(spec.n_max + 1), radius=spec.radius,
+                 **{f"E_{n}": v / cnt for n, v in spec_sum.items()})
     lead_idx = [i for i in ((0, 3, 7, 11) if step_h == 6 else (0, 2, 4, 6, 9)) if i < a.steps]
     print("RMSE (lead " + ", ".join(f"{res['lead_hours'][i]}h" for i in lead_idx) + ")")
     for key in [f"{v}{p}" for v, p in HEADLINE] + ["sp"]:

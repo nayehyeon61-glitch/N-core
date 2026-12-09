@@ -77,6 +77,9 @@ class RiemannianGCM(nn.Module):
         mesh_orientation: str = "default",
         column_physics: dict | None = None,
         lsm=None,
+        casimir_tau_s: float = 0.0,
+        casimir_grid_tau_h: float | None = 3.0,
+        zeta_hyper_scale: float = 1.0,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -124,6 +127,14 @@ class RiemannianGCM(nn.Module):
         if vertical == "sigma":
             self.core.mass_fixer = "dry" if "dry_mass" in conservation else ("mass" in conservation)
             self.core.energy_fixer = "energy" in conservation
+        if casimir_tau_s > 0 or zeta_hyper_scale != 1.0:
+            if vertical != "sigma":
+                raise ValueError("Casimir dissipation is implemented for the σ core")
+            self.core.casimir_tau = float(casimir_tau_s)
+            # K_max: the along-stream diffusivity whose damping time at the grid scale (λ_max) is casimir_grid_tau_h
+            self.core.casimir_kmax = (None if casimir_grid_tau_h is None
+                                      else 1.0 / (casimir_grid_tau_h * 3600 * self.ops.lambda_max))
+            self.core.zeta_hyper_scale = float(zeta_hyper_scale)
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
         self.column = None
