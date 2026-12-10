@@ -87,8 +87,8 @@ def main():
     ax.plot(d, [r["energy_Wm2"] for r in rows], color=SERIES[2], lw=2, label="resolved energy, Itô exchange")
     ax.plot(d, [r["closed_Wm2"] for r in rows], color=SERIES[3], lw=2, label="resolved + reservoir")
     ax.axhline(0.0, color=TEXT2, lw=1, ls=":")
-    style(ax, "adiabatic core from ERA5: energy change since day 0 (W/m²)", "days")
-    ax.legend(fontsize=8, frameon=False, loc="lower right")
+    style(ax, "adiabatic core from ERA5: energy change (W/m²)", "days")
+    ax.legend(fontsize=8, frameon=False, loc="center right", bbox_to_anchor=(1.0, 0.57))
 
     fig.tight_layout()
     fig.savefig(a.out)
