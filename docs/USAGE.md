@@ -29,15 +29,17 @@ python -m ncore.data.daily_mean --src data/era5_5p625_6h --out data/era5_5p625_d
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --out forecast_20180701.nc
 ```
 
-- 세계 4개를 하루 단위로 10일 돌리고 BLUE 가중치로 섞습니다. 날짜 하나에 약 1분 40초가 걸립니다.
+- 세계 4개를 하루 단위로 10일 돌리고 BLUE 가중치로 섞습니다(design.md §22.11). 날짜 하나에 약 3분이 걸립니다.
   - `v3`: 하이브리드 v3
-  - `v4`: 하이브리드 v4
-  - `core`: E2 순수 코어 (마찰, Casimir, 질량 고정, 기후값 포트)
+  - `v4pi`: 하이브리드 v4 + 그 자신의 Π 장 (4 멤버, 출력은 멤버 평균)
+  - `core6`: 코어 v6 = 구조 보존 동역학 + Itô 교환 + Π 장 (4 멤버 평균, 신경망 없음)
   - `clim`: 기후값
-- 가중치는 `docs/results/kalman_graph_v2/kalman_blend.pt`이고, 2014년에 적합했습니다. 2018 IC 48개에서 z500 RMSE는 1 / 3 / 5 / 10일에 155 / 389 / 576 / 751 m²/s²입니다.
+- 가중치는 `docs/results/kalman_graph_v3/kalman_blend.pt`이고, 2014년에 적합했습니다. 2018 IC 48개에서 z500 RMSE는 1 / 3 / 5 / 7 / 10일에 148 / 379 / 565 / 673 / 738 m²/s²입니다.
+- 이전 그래프(v3, v4, E2 코어, 기후값; 결정론, 약 1분 40초, 155 / 389 / 576 / 685 / 751):
+  `--blend docs/results/kalman_graph_v2/kalman_blend.pt`
 - 출력은 NetCDF입니다.
   - 차원은 `(world, time, lead, level, lat, lon)`입니다(sp는 level 없음).
-  - world 좌표는 `v3, v4, core, clim, kalman`이고, `kalman`이 블렌드입니다.
+  - world 좌표는 `v3, v4pi, core6, clim, kalman`이고, `kalman`이 블렌드입니다.
 - 자료 디렉터리에 검증 날짜가 있으면 세계별 z500·t850 RMSE를 출력합니다(`--no-score`로 끔).
 - 날짜를 여러 개 주면 한 번에 돕니다: `--date 2018-07-01 2018-07-08 2018-07-15`.
 - `--days`는 최대 10입니다(가중치가 10일까지).
@@ -74,6 +76,8 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --w
 # 맞춘 생성·소멸 법칙, 신경망 없음). core5x4 = 한 초기 상태의 4 멤버(무작위 힘 중심화), 출력은 4 멤버 평균.
 # 전날 자료가 있으면 Π 장이 전날 잔차로 시작합니다. 2018 z500 10일: 평균 RMSE 791, CRPS 333
 python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v5=core5x4 --date 2018-07-01
+# 코어 v6 (design.md §22.10: + Itô 교환, Π 법칙은 Itô 앙상블이 남긴 잔차로 맞춤). 2018 z500 10일 평균 787
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6=core6x4 --date 2018-07-01
 # 같은 것을 플래그로: +pi4 / +pi (멤버 하나), +pidet = 무작위 힘 없이 원천과 소멸 부분만
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds pidet=core+sp+pidet --no-blend
 # 법칙을 다시 맞추기: 훈련 연도의 하루 예측 잔차 수집(약 30분) → 맞춤(약 2분). 표는 docs/results/pifield/pi_field.pt
@@ -89,12 +93,12 @@ Python에서:
 
 ```python
 from ncore.forecast import Forecaster, KalmanBlend
-fc = Forecaster("data/era5_5p625_daily", {"v3": "docs/results/hybrid_v3_daily_checkpoint.pt",
-                                          "v4": "docs/results/papers/hybrid_v4_daily_checkpoint.pt",
-                                          "core": "core", "clim": "clim"})
+kg = KalmanBlend.load("docs/results/kalman_graph_v3/kalman_blend.pt")
+fc = Forecaster("data/era5_5p625_daily", kg.specs)  # v3, v4pi, core6, clim (저장소 루트에서 실행)
 x0, t0 = fc.initial_state(["2018-07-01"])
-worlds = fc.run(x0, t0, days=10)                  # {이름: [N, 10, 66, 32, 64]} (u, v, t, z, q × 13층, sp)
-best = KalmanBlend.load("docs/results/kalman_graph_v2/kalman_blend.pt")(worlds)
+fc.pi_warm_start(x0, t0, ensemble=True)           # Π 장이 전날 잔차로 시작
+worlds = fc.run(x0, t0, days=10, ensemble=True)   # {이름: [N, 10, 66, 32, 64]} (u, v, t, z, q × 13층, sp); 앙상블은 평균
+best = kg(worlds)                                 # fc.members_out[이름] = 멤버 [N, M, 10, 66, 32, 64]
 ```
 
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
@@ -106,7 +110,12 @@ python -I scripts/kalman_fit.py --data data/era5_5p625_daily --fit-year 2014 --o
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --blend runs/my_blend.pt
 ```
 
-2014년 IC 48개 × 10일, 약 30분입니다. 새 하이브리드 체크포인트나 다른 코어 설정을 세계로 넣으려면 `--worlds`에 추가합니다.
+2014년 IC 48개 × 10일, 약 30분입니다(앙상블 세계는 멤버 수만큼 더 걸립니다: 지금 기본 그래프의 세계로는 약 2시간
+30분). 새 하이브리드 체크포인트나 다른 코어 설정을 세계로 넣으려면 `--worlds`에 추가합니다. 지금 기본 그래프의 세계:
+`v3=docs/results/hybrid_v3_daily_checkpoint.pt core6=core6x4 clim=clim
+'v4pi=docs/results/papers/hybrid_v4_daily_checkpoint.pt|{"pi_field": {"tables": "docs/results/pifield/pi_field_hybrid_v4.pt", "evolution": "flow", "noise": 1.2721, "members": 4}}'`.
+이미 돌려 둔 세계 배열(`scripts/ito_exchange.py`가 남기는 `NAME.mean.npy` 등)로 섞기만 하려면
+`scripts/kalman_graph_best.py`를 씁니다(`docs/results/kalman_graph_v3/run.sh`).
 시험 연도(2018)로 적합하지 마세요(점수가 낙관적이 됩니다).
 
 ## 5. 평가 (2018, IC 48개, 10일)

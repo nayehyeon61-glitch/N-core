@@ -47,7 +47,8 @@ def main():
     runs, truth, t0 = [], [], time.time()
     for b in range(0, len(dates), a.batch):
         x0, ts = fc.initial_state(dates[b:b + a.batch])
-        runs.append(fc.run(x0, ts, a.days))
+        fc.pi_warm_start(x0, ts, ensemble=True)  # worlds with a Π field start from yesterday's residual
+        runs.append(fc.run(x0, ts, a.days, ensemble=True))  # an ensemble world (core6x4, ...) gives its members' mean
         truth.append(fc.truth(ts, a.days))
         print(f"{min(b + a.batch, len(dates))}/{len(dates)} ICs {time.time() - t0:.0f}s failed={fc.failed}", flush=True)
     worlds = {n: np.concatenate([r[n] for r in runs]) for n in specs}

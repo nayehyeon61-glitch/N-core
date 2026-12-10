@@ -70,7 +70,7 @@ def main():
         p = r["paired_vs_ref"][f"blend:{s}"]["z500"]
         ax.fill_between(days, p["lo"], p["hi"], color=col, alpha=0.18, lw=0)
         ax.plot(days, p["mean"], color=col, lw=2, marker="o", ms=3.5, label=slab[s])
-    style(ax, f"z500 RMSE minus {slab[a.sets[0]]} (95 % bootstrap)", ylabel="m²/s²")
+    style(ax, f"z500 RMSE minus {slab[a.sets[0]].split(' (')[0]} (paired, 95 % CI)", ylabel="m²/s²")
     ax.legend(fontsize=7, frameon=False)
 
     ax = axes[2]
@@ -84,7 +84,8 @@ def main():
             ax.plot(days, wl[n], color=ORDER[k % len(ORDER)], lw=1.8, label=LABELS.get(n, n))
             k += 1
         ax.axhline(0, color=TEXT2, lw=1)
-        style(ax, f"z500 weights, largest scales ({slab.get(a.weights, a.weights)})", ylabel="BLUE weight")
+        style(ax, f"z500 weights at the largest scales: {slab.get(a.weights, a.weights).split(' (')[0]}",
+              ylabel="BLUE weight")
         ax.legend(fontsize=7, frameon=False)
     fig.tight_layout()
     fig.savefig(a.out, dpi=150)

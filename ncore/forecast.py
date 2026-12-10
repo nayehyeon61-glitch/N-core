@@ -243,9 +243,13 @@ class Forecaster:
                   if getattr(m, "pi", None) is not None and m.pi.evolution == "flow" and m.pi.noise > 0}
         if not models:
             return []
+        # a date whose day before is not in the data directory starts cold (zero past residual)
+        prev = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
+        sel = [j for j, d in enumerate(prev) if os.path.exists(os.path.join(self.data, d[:4], "t.npy"))]
+        if not sel:
+            return []
         try:
-            prev = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
-            xp, tp = self.initial_state(prev)
+            xp, tp = self.initial_state([prev[j] for j in sel])
         except (OSError, IndexError, KeyError, ValueError):
             return []
         for m in models.values():
@@ -254,7 +258,9 @@ class Forecaster:
             m.pi.reset()
             yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
             m.pi.noise, m.pi.ledger_every, m.exchange = keep
-            y = m.pi.pack(m.encode(x0)) - m.pi.pack(m.encode(yp))
+            x_now = m.pi.pack(m.encode(x0))
+            y = torch.zeros_like(x_now)
+            y[sel] = x_now[sel] - m.pi.pack(m.encode(yp))
             names = [n for n, mm in models.items() if mm is m]
             M = self.members_of(names[0]) if ensemble else 1
             m.pi.warm_start(y.repeat_interleave(M, 0))

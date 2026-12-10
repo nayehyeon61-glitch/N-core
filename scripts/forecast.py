@@ -1,7 +1,11 @@
 """10-day forecast with the Riemannian core, the hybrids and the Kalman graph blend (design.md §19).
 
-    # Kalman graph (v3 + v4 + E2 core + climatology, the worlds and weights of the blend file):
+    # Kalman graph of the best worlds (design.md §22.11: hybrid v3, hybrid v4 + Π field (4 members), core v6
+    # (4 members), climatology; ensemble worlds give their members' mean):
     python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --out forecast_20180701.nc
+    # the previous graph (v3 + v4 + E2 core + climatology, deterministic, about 3× cheaper):
+    python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 \
+        --blend docs/results/kalman_graph_v2/kalman_blend.pt
 
     # one world only, e.g. the pure core or a hybrid checkpoint (no blend):
     python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds core=core --no-blend
@@ -27,7 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from ncore.forecast import VARS, Forecaster, KalmanBlend, rmse  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-DEFAULT_BLEND = os.path.join(ROOT, "docs", "results", "kalman_graph_v2", "kalman_blend.pt")
+DEFAULT_BLEND = os.path.join(ROOT, "docs", "results", "kalman_graph_v3", "kalman_blend.pt")
 
 
 def main():
