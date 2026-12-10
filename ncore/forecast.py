@@ -39,6 +39,9 @@ CORE_E2 = {"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": ["mas
 # the Itô energy exchange of design.md §21 (kwargs of ncore.stochastic.exchange.ItoEnergyExchange)
 # the reservoir starts empty: an analysis carries no sub-grid debt, the noise grows as the core starts to lose energy
 EXCHANGE_ITO = {"tau_b_h": 24.0, "band": [6, 24], "init": "zero"}
+# the Π field's law fitted on 2015–2017 by scripts/pi_field_fit.py (design.md §22)
+PI_TABLES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "results", "pifield",
+                         "pi_field.pt")
 
 
 def to_arr(x: dict) -> torch.Tensor:
@@ -102,8 +105,13 @@ class Forecaster:
                 if fl.startswith("ito") and fl[3:].isdigit():
                     members = int(fl[3:])
                     flags = (flags - {fl}) | {"ito"}
-            if not flags <= {"sp", "mid", "ito", "bs"} or {"ito", "bs"} <= flags:
-                raise ValueError(f"unknown core flags in {spec!r}: use core+sp, +mid, and +ito, +itoM or +bs")
+            pi_members = 1
+            for fl in list(flags):  # +piM: M adjacent members per initial state, centred random forces of the Π field
+                if fl.startswith("pi") and fl[2:].isdigit():
+                    pi_members = int(fl[2:])
+                    flags = (flags - {fl}) | {"pi"}
+            if not flags <= {"sp", "mid", "ito", "bs", "pi", "pidet"} or {"ito", "bs"} <= flags or {"pi", "pidet"} <= flags:
+                raise ValueError(f"unknown core flags in {spec!r}: use core+sp, +mid, +ito, +itoM or +bs, +pi, +piM or +pidet")
             kw.update(structure_preserving=True, conservation=[])  # mass is conserved without a fixer
             if "mid" in flags:
                 kw["time_scheme"] = "midpoint"
@@ -111,6 +119,10 @@ class Forecaster:
                 kw["energy_exchange"] = {**EXCHANGE_ITO, "members": members}
             if "bs" in flags:  # the same energy given back without noise (deterministic backscatter)
                 kw["energy_exchange"] = {**EXCHANGE_ITO, "coherent": 1.0}
+            if "pi" in flags:  # Π field (design.md §22): creation–annihilation law of the past residuals, flow form
+                kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "members": pi_members}
+            if "pidet" in flags:  # its deterministic part alone (source and annihilation, no random force)
+                kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "noise": 0.0}
             return self._build(**kw)
         if spec.startswith("core:"):
             return self._build(**json.loads(spec[5:]))

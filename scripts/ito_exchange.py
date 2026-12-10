@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ncore.forecast import CORE_E2, VARS, Forecaster, from_arr, to_arr  # noqa: E402
 from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
+from ncore.stochastic.pifield import PiField  # noqa: E402
 
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-24": (13, 24), "n25-40": (25, 40)}
 HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
@@ -71,7 +72,7 @@ def main():
             pk = ex.get("pi_field")
             if pk is not None and float(pk.get("noise", 1.0)) > 0:
                 pk.setdefault("members", a.members)  # the members of an initial state get centred random forces
-            kw.update(ex)
+            kw.update({k: v for k, v in ex.items() if k != "warm_start"})
         elif ex is not None:
             kw["energy_exchange"] = ex
         variants[name] = ex
@@ -141,7 +142,19 @@ def main():
         tv_t = np.zeros((len(dates), D, len(li), nb))
         books, pi_books, failed = [], [], 0
         t_start = time.time()
-        for i0 in range(0, len(dates), a.ic_batch):
+        # the environment may restart during a long variant: every batch is saved and a rerun goes on after it
+        part_path = os.path.join(a.out, f"{name}.partial.pt")
+        tag = {"dates": dates, "members": M, "days": D, "ic_batch": a.ic_batch, "seed": a.seed, "spec": specs[name]}
+        start = 0
+        if os.path.exists(part_path):
+            part = torch.load(part_path, weights_only=False)
+            if part["tag"] == tag:
+                se_mem, se_mean, var, crps = part["se_mem"], part["se_mean"], part["var"], part["crps"]
+                ke, tv, ke_t, tv_t = part["ke"], part["tv"], part["ke_t"], part["tv_t"]
+                books, pi_books, failed, start = part["books"], part["pi_books"], part["failed"], part["next"]
+                t_start -= part["seconds"]
+                log(f"{name}: resuming at IC {start}")
+        for i0 in range(start, len(dates), a.ic_batch):
             dd = dates[i0:i0 + a.ic_batch]
             x0, t0 = fc.initial_state(dd)
             n = len(dd)
@@ -151,6 +164,18 @@ def main():
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             if model.pi is not None:
                 model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
+            if model.pi is not None and ex.get("warm_start"):
+                # the Π field's past: what its deterministic part left unexplained of yesterday's one-day forecast
+                prev = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in dd]
+                xp, tp = fc.initial_state(prev)
+                keep = (model.pi.noise, model.pi.ledger_every)
+                model.pi.noise, model.pi.ledger_every = 0.0, 0
+                model.pi.reset()
+                with torch.no_grad():
+                    yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
+                    y_prev = PiField.pack(model.encode(x0)) - PiField.pack(model.encode(yp))
+                model.pi.noise, model.pi.ledger_every = keep
+                model.pi.warm_start(y_prev.repeat_interleave(M, 0))
             out = fc_one.run(xm, tm, D)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
@@ -180,6 +205,10 @@ def main():
                     crps[c][i0:i0 + n, k] = ((np.abs(f - y[:, None]).mean(1) - pair) * w).mean((-2, -1))
             log(f"{name}: ICs {i0 + n}/{len(dates)} ({time.time() - t_start:.0f} s) z500 d{D} member "
                 f"{np.sqrt(se_mem['z500'][:i0 + n, -1].mean()):.0f} mean {np.sqrt(se_mean['z500'][:i0 + n, -1].mean()):.0f}")
+            torch.save({"tag": tag, "se_mem": se_mem, "se_mean": se_mean, "var": var, "crps": crps, "ke": ke, "tv": tv,
+                        "ke_t": ke_t, "tv_t": tv_t, "books": books, "pi_books": pi_books, "failed": failed,
+                        "next": i0 + n, "seconds": time.time() - t_start}, part_path + ".tmp")
+            os.replace(part_path + ".tmp", part_path)
         r = {"members": M, "failed": failed, "seconds": round(time.time() - t_start),
              "rmse_member": {c: np.sqrt(se_mem[c].mean(0)).round(5).tolist() for c in ch},
              "rmse_mean": {c: np.sqrt(se_mean[c].mean(0)).round(5).tolist() for c in ch},
@@ -210,6 +239,8 @@ def main():
                 r["pi_wm2"][k] = round(float(np.nanmean(np.where(np.isfinite(v), v, np.nan)) / (D * 86400.0)), 5)
         res[name] = r
         json.dump(res, open(res_path, "w"), indent=1)
+        if os.path.exists(part_path):
+            os.remove(part_path)
         log(f"{name}: done in {r['seconds']} s, failed {failed}")
 
     # paired bootstrap of the day-D z500 MSE differences against the first variant

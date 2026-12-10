@@ -71,6 +71,15 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds i
 # 멤버 하나(중심화 없음)는 +ito, 같은 에너지를 잡음 없이 돌려주는 대조군은 +bs
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds bs=core+sp+bs --no-blend
 
+# Π 장 코어 (design.md §22: 과거 하루 예측 잔차에서 맞춘 생성·소멸 법칙. 신경망 없음, 차수별 선형 행렬과 공분산).
+# +pi4 = 한 초기 상태의 4 멤버(무작위 힘 중심화), +pi = 멤버 하나, +pidet = 무작위 힘 없이 원천과 소멸 부분만
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds pi=core+sp+pi4 \
+    --date 2018-07-01 2018-07-01 2018-07-01 2018-07-01
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds pidet=core+sp+pidet --no-blend
+# 법칙을 다시 맞추기: 훈련 연도의 하루 예측 잔차 수집(약 30분) → 맞춤(약 2분). 표는 docs/results/pifield/pi_field.pt
+python scripts/pi_field_fit.py collect --data data/era5_5p625_daily --out runs/pifield
+python scripts/pi_field_fit.py fit --data data/era5_5p625_daily --out runs/pifield --tables docs/results/pifield/pi_field.pt
+
 # 코어 설정을 바꾸기: core:{RiemannianGCM 인자 JSON}. 예: 물리 없는 코어
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --no-blend \
     --worlds bare='core:{"conservation":["mass"]}'

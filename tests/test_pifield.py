@@ -274,3 +274,25 @@ def test_ledger_is_the_work_done_on_the_flow(setup):
             want = (pi.energies(core, forced)[i] - pi.energies(core, free)[i]) / area
             assert ((got - want).abs() < 0.1 * want.abs()).all(), (evolution, name, got, want)
         assert pi.book["seconds"] == pytest.approx(2400.0)
+
+
+def test_warm_start_conditions_the_random_force_on_yesterday(setup):
+    """Given yesterday's day mean m of the random force, today's day mean has expectation lag1 · m (the fitted
+    day-to-day correlation); a degree without memory forgets it."""
+    mesh, ops, core, state, lat, lon = setup
+    K, N = 8, 600
+    tb = tables(core)
+    tb["lag1"] = torch.full((N_MAX + 1,), 0.4, dtype=F64)
+    tb["lag1"][2] = 0.0
+    pi = PiField(core, tb, evolution="flow")
+    pi.generator = torch.Generator().manual_seed(12)
+    m0 = pi.sample(1)  # some pattern of the law's own shape, [1, P, V]
+    pi.warm_start(m0.expand(N, -1, -1))
+    pi.reset()  # the forecaster resets before a run: the past is kept
+    today = torch.stack([pi.advance(N, K, 86400.0 / K) for _ in range(K)]).mean(0).mean(0)  # [P, V]
+    c_today, c_prev = today @ pi.fwd, m0[0] @ pi.fwd
+    for n, want in ((2, 0.0), (4, 0.4), (N_MAX, 0.4)):
+        sel = pi.deg == n
+        slope = float((c_today[:, sel] * c_prev[:, sel]).sum() / (c_prev[:, sel] ** 2).sum())
+        assert abs(slope - want) < 0.08, (n, slope)
+    assert pi._warm is None

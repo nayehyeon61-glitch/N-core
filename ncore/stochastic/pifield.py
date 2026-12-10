@@ -155,6 +155,7 @@ class PiField(nn.Module):
         self.generator: torch.Generator | None = None
         self.book: dict = {}
         self.ar: torch.Tensor | None = None  # the random force of "flow" in mode space [B, P, M], a state of the module
+        self._warm: torch.Tensor | None = None  # yesterday's day mean of it, if known (``warm_start``)
         self._ar_par: dict = {}
 
     # ------------------------------------------------------------------ the state as the fit sees it
@@ -236,11 +237,28 @@ class PiField(nn.Module):
         one-day-increment units [batch, P, V]. The first call draws from the stationary law."""
         rho, amp, _ = self.lifetime(K, dt)
         new = torch.einsum("mpq,bqm->bpm", self.Cm, self._z(batch)) * amp
+        if (self.ar is None or self.ar.shape[0] != batch) and self._warm is not None and self._warm.shape[0] == batch:
+            # the force at the end of yesterday given yesterday's day mean m (jointly Gaussian AR(1) values):
+            # E[π_K | m] = (a/g) m, Var = S (1 − a²/g), a = cov(π_K, mean)/S = (1 − ρᴷ)/(K(1 − ρ)), g = var(mean)/S
+            a = (1 - rho**K) / (K * (1 - rho))
+            g = amp**-2
+            self.ar = (a / g) * self._warm + torch.sqrt((1 - a**2 / g).clamp_min(0)) * new
+            self._warm = None
+            new = torch.einsum("mpq,bqm->bpm", self.Cm, self._z(batch)) * amp
         if self.ar is None or self.ar.shape[0] != batch:
             self.ar = new
         else:
             self.ar = rho * self.ar + torch.sqrt(1 - rho**2) * new
         return self.ar @ self.inv
+
+    def warm_start(self, y_prev: torch.Tensor):
+        """Give the random force of "flow" its past: ``y_prev`` [B, P, V] is what the law did not explain of
+        yesterday's one-day forecast (analysis − forecast with the deterministic part of the Π field). The process
+        then starts from its law conditioned on that day mean instead of from the stationary law, so on the first
+        day its mean is the fitted day-to-day correlation times ``y_prev``. Call it after ``reset``-ing or before
+        the forecast (``reset`` keeps it); it is used up by the first sub-step."""
+        m = (torch.nan_to_num(y_prev).to(self.fwd.dtype) @ self.fwd) * (self.deg > 0)
+        self._warm = m
 
     def forcing(self, core, s, doy, seconds: float, n_steps: int = 16, extra=None) -> "PiForcing":
         """The creation–annihilation forcing of the core over ``seconds`` in ``n_steps`` sub-steps: an object the
