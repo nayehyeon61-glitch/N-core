@@ -10,7 +10,8 @@ them with the Kalman graph's BLUE weights (design.md §12, §19).
     best = kg(worlds)                                     # [N, D, C, H, W]
 
 World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
-= the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core:{JSON}"`` = the
+= the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core5"`` /
+``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
 """
@@ -42,6 +43,17 @@ EXCHANGE_ITO = {"tau_b_h": 24.0, "band": [6, 24], "init": "zero"}
 # the Π field's law fitted on 2015–2017 by scripts/pi_field_fit.py (design.md §22)
 PI_TABLES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "results", "pifield",
                          "pi_field.pt")
+# amplitude of its random force that closes the core's one-day kinetic-energy deficit (fit.json: energy_closing_noise)
+PI_NOISE = 1.32
+
+
+def core_v5(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v5 (design.md §22.7): the E2 core, structure-preserving, with its Π field
+    (flow form, energy-closing random force)."""
+    kw = json.loads(json.dumps(CORE_E2))
+    kw.update(structure_preserving=True, conservation=[],
+              pi_field={"tables": PI_TABLES, "evolution": "flow", "noise": PI_NOISE, "members": int(members)})
+    return kw
 
 
 def to_arr(x: dict) -> torch.Tensor:
@@ -97,6 +109,11 @@ class Forecaster:
     def _build_world(self, spec: str):
         if spec == "core":
             return self._build(**json.loads(json.dumps(CORE_E2)))
+        if spec == "core5" or (spec.startswith("core5x") and spec[6:].isdigit()):
+            # core v5 (design.md §22.7): structure-preserving dynamics + Π field, dx = [Dyn(x) + Π(x, t)] dt;
+            # core5xM: M adjacent members per initial state (centred random forces)
+            members = int(spec[6:]) if spec != "core5" else 1
+            return self._build(**core_v5(members))
         if spec.startswith("core+"):  # E2 with the structure-preserving discretisation (design.md §20)
             kw = json.loads(json.dumps(CORE_E2))
             flags = set(spec.split("+")[1:])
@@ -120,18 +137,19 @@ class Forecaster:
             if "bs" in flags:  # the same energy given back without noise (deterministic backscatter)
                 kw["energy_exchange"] = {**EXCHANGE_ITO, "coherent": 1.0}
             if "pi" in flags:  # Π field (design.md §22): creation–annihilation law of the past residuals, flow form
-                kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "members": pi_members}
+                kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "noise": PI_NOISE, "members": pi_members}
             if "pidet" in flags:  # its deterministic part alone (source and annihilation, no random force)
                 kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "noise": 0.0}
             return self._build(**kw)
         if spec.startswith("core:"):
             return self._build(**json.loads(spec[5:]))
+        spec, _, extra = spec.partition("|")  # "checkpoint.pt|{JSON}": the hybrid with further RiemannianGCM kwargs
         ck = torch.load(spec, map_location="cpu", weights_only=False)
         meta = ck["meta"]
         if meta.get("step_hours") != 24.0:
             raise ValueError(f"{spec}: forecasts run on daily steps, the checkpoint has {meta.get('step_hours')} h")
         phys = ManifoldPhysics(self.L, hidden=meta["hidden"], input_clip=meta.get("input_clip") or None)
-        m = self._build(phys, meta, **dict(meta.get("model_kw") or {}))
+        m = self._build(phys, meta, **{**dict(meta.get("model_kw") or {}), **(json.loads(extra) if extra else {})})
         statics = np.stack([(self.orog - self.orog.mean()) / self.orog.std(), self.lsm])
         phys.set_statics(m.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
         missing, unexpected = phys.load_state_dict(ck["physics"], strict=False)
@@ -186,6 +204,30 @@ class Forecaster:
                 seq.append(to_arr({v: s[v] for v in (*VARS, "sp")}).numpy()[0])
             out.append(np.stack(seq))
         return np.stack(out)
+
+    @torch.no_grad()
+    def pi_warm_start(self, x0: dict, t0: torch.Tensor) -> list[str]:
+        """Give the Π field of every world that has one (flow form, with its random force) its past (design.md
+        §22.3): what its deterministic part leaves unexplained of yesterday's one-day forecast. Needs the day before
+        each initial date in the data directory. Returns the names of the worlds that were started warm; call it
+        before ``run``."""
+        models = {n: m for n, m in self.models.items()
+                  if getattr(m, "pi", None) is not None and m.pi.evolution == "flow" and m.pi.noise > 0}
+        if not models:
+            return []
+        try:
+            prev = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
+            xp, tp = self.initial_state(prev)
+        except (OSError, IndexError, KeyError, ValueError):
+            return []
+        for m in models.values():
+            keep = (m.pi.noise, m.pi.ledger_every)
+            m.pi.noise, m.pi.ledger_every = 0.0, 0
+            m.pi.reset()
+            yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
+            m.pi.noise, m.pi.ledger_every = keep
+            m.pi.warm_start(m.pi.pack(m.encode(x0)) - m.pi.pack(m.encode(yp)))
+        return list(models)
 
     # ------------------------------------------------------------------ run
     @torch.no_grad()

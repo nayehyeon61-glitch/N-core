@@ -57,6 +57,9 @@ def main():
     fc = Forecaster(a.data, specs)
     print(f"worlds {list(specs)} built in {time.time() - t0:.0f}s", flush=True)
     x0, ts = fc.initial_state(a.date)
+    warm = fc.pi_warm_start(x0, ts)  # the Π field starts from yesterday's residual where the day before is on disk
+    if warm:
+        print(f"Π field of {warm} started from yesterday's residual", flush=True)
     worlds = fc.run(x0, ts, a.days, log=lambda s: print(s, f"{time.time() - t0:.0f}s", flush=True))
     if any(fc.failed.values()):
         print("blown-up samples continued as climatology:", fc.failed)

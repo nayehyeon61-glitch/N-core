@@ -52,9 +52,12 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--variants", nargs="+", required=True, metavar="NAME=JSON|none")
     ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
+    ap.add_argument("--verbose", action="store_true", help="log every forecast day")
+    ap.add_argument("--hybrid", default=None, help="a hybrid checkpoint: the variants run on it instead of the pure core")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
+    torch.set_flush_denormal(True)  # a member near its limits can fill the arrays with subnormals and crawl
 
     def log(msg):
         stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%H:%M:%S KST")
@@ -77,6 +80,10 @@ def main():
             kw["energy_exchange"] = ex
         variants[name] = ex
         specs[name] = "core:" + json.dumps(kw)
+        if a.hybrid:  # the trained hybrid as it is, plus the variant's kwargs
+            add = {} if ex is None else ({k: v for k, v in ex.items() if k != "warm_start"}
+                                         if ("pi_field" in ex or "energy_exchange" in ex) else {"energy_exchange": ex})
+            specs[name] = a.hybrid + ("|" + json.dumps(add) if add else "")
     fc = Forecaster(a.data, specs)
     L, lev = fc.L, list(fc.levels)
     lat = fc.lat
@@ -176,7 +183,9 @@ def main():
                     y_prev = PiField.pack(model.encode(x0)) - PiField.pack(model.encode(yp))
                 model.pi.noise, model.pi.ledger_every = keep
                 model.pi.warm_start(y_prev.repeat_interleave(M, 0))
-            out = fc_one.run(xm, tm, D)[name]  # [n·M, D, C, H, W]
+            t_b = time.time()
+            out = fc_one.run(xm, tm, D, log=lambda m: log(f"{name}: ICs {i0}+ {m} ({time.time() - t_b:.0f} s)")
+                             if a.verbose else None)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
                 pi_books.append({k: v.numpy() for k, v in model.pi.book.items() if k != "seconds"})

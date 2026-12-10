@@ -990,5 +990,6 @@
    "antisym_share": 0.2204,
    "damping_share": 0.8977
   }
- ]
+ ],
+ "energy_closing_noise": 1.3176
 }

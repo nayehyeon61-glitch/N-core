@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--ito", default="ito")
     ap.add_argument("--day", default="pi_day")
     ap.add_argument("--flow", default="pi_flow")
+    ap.add_argument("--flow-label", default="core v5: dynamics + Π field")
     ap.add_argument("--clim", default="docs/results/pifield/clim_ref_2018.json",
                     help="reference scores of the climatology for the same dates (key = number of initial dates)")
     ap.add_argument("--out", default="docs/results/pifield/pi_field.png")
@@ -61,8 +62,9 @@ def main():
     ax.axhline(0, color=TEXT2, lw=1)
     ax.set_xticks(np.arange(len(parts)))
     ax.set_xticklabels([p[1] for p in parts], fontsize=8)
+    ax.set_ylim(top=0.5)
     style(ax, "kinetic energy after one day: analysis − forecast (W/m²)", "")
-    ax.legend(fontsize=8, frameon=False, loc="upper right")
+    ax.legend(fontsize=8, frameon=False, loc="upper center", ncol=3)
 
     # (b) lifetime of the random force: its day-to-day correlation per degree
     ax = axes[0, 1]
@@ -89,13 +91,14 @@ def main():
     ax.set_xticks(np.arange(len(bl)))
     ax.set_xticklabels([b[1:] for b in bl], fontsize=8)
     ax.axhline(0, color=TEXT2, lw=1)
+    ax.set_ylim(0, 45)
     style(ax, "residual variance explained by the state, 2017 (%)", "total wavenumber band")
-    ax.legend(fontsize=8, frameon=False, loc="upper right", ncol=2)
+    ax.legend(fontsize=8, frameon=False, loc="upper left", ncol=2)
 
     D = res["meta"]["days"]
     days = np.arange(1, D + 1)
     rows = [(a.base, "deterministic core", C_BASE), (a.ito, "Itô exchange (§21)", C_ITO),
-            (a.day, "Π field, day form", C_DAY), (a.flow, "Π field, flow form", C_FLOW)]
+            (a.day, "Π field, day form", C_DAY), (a.flow, a.flow_label, C_FLOW)]
     rows = [r for r in rows if r[0] in res]
 
     ax = axes[1, 0]

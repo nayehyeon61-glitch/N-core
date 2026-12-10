@@ -296,3 +296,24 @@ def test_warm_start_conditions_the_random_force_on_yesterday(setup):
         slope = float((c_today[:, sel] * c_prev[:, sel]).sum() / (c_prev[:, sel] ** 2).sum())
         assert abs(slope - want) < 0.08, (n, slope)
     assert pi._warm is None
+
+
+def test_core_integrates_its_pi_field(setup):
+    """Core v5: with ``core.pi`` set, ``core.integrate(..., doy=)`` is the same integration as passing the Π forcing
+    by hand, and without ``doy`` (or with core.pi = None) it is the plain dynamics."""
+    mesh, ops, core, state, lat, lon = setup
+    s = state(2)
+    doy = torch.tensor([40, 40])
+    tb = tables(core)
+    by_hand = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0)
+    want = core.integrate(s, 7200.0, 4, forcing=by_hand.forcing(core, s, doy, 7200.0, 4))
+    core.pi = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0)
+    try:
+        got = core.integrate(s, 7200.0, 4, doy=doy)
+        plain = core.integrate(s, 7200.0, 4)
+    finally:
+        core.pi = None
+    assert torch.allclose(got.zeta, want.zeta, rtol=0, atol=1e-18) and torch.allclose(got.lnps, want.lnps, rtol=0, atol=1e-14)
+    free = core.integrate(s, 7200.0, 4)
+    assert torch.equal(plain.zeta, free.zeta)
+    assert (got.zeta - free.zeta).abs().max() > 0

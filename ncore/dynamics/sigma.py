@@ -85,6 +85,9 @@ class SigmaPrimitiveEquations(nn.Module):
         self.energy_fixer = False
         # energy-conserving enstrophy (Casimir) dissipation of the absolute vorticity, time scale τ (s; 0 = off) and
         # the factor that scales the hyperdiffusion of ζ when it is on (design.md §15)
+        # Π field (design.md §22): the creation–annihilation equation of the core, dx = [Dyn(x) + Π(x, t)] dt. Set by
+        # RiemannianGCM(pi_field=...); ``integrate`` applies it when it is given the day of year (``doy``).
+        self.pi = None
         self.casimir_tau = 0.0
         self.casimir_kmax = None  # cap of the along-stream diffusivity τ|u|² (m²/s); None = no cap
         self.zeta_hyper_scale = 1.0
@@ -598,7 +601,7 @@ class SigmaPrimitiveEquations(nn.Module):
         return self.ops.integrate(col)
 
     def integrate(self, s: SigmaState, duration: float, n_steps: int, forcing: SigmaState | None = None,
-                  scheme: str = "imex", noise=None, column=None, exchange=None) -> SigmaState:
+                  scheme: str = "imex", noise=None, column=None, exchange=None, doy=None) -> SigmaState:
         """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers. ``forcing`` is a
         tendency state held over the call or a callable x ↦ tendency state evaluated at every stage (the Π field's
         pressure tendency is given as ∂pₛ/∂t, so its ln pₛ tendency depends on the stage's pₛ: design.md §22).
@@ -614,7 +617,11 @@ class SigmaPrimitiveEquations(nn.Module):
         energy with the surface and space, so the energy fixer is off when it is given).
         ``exchange``: an ``ncore.stochastic.exchange.ItoEnergyExchange`` (design.md §21). Before the sub-step the
         energy the ∇⁴ terms are about to remove is booked into its sub-grid reservoir; after it the reservoir is
-        released as a random rotational kick whose Itô correction is the mean kinetic-energy generation."""
+        released as a random rotational kick whose Itô correction is the mean kinetic-energy generation.
+        ``doy``: day of year [B] of the start; with ``self.pi`` set the core integrates its full equation
+        dx = [Dyn(x) + Π(x, t) + forcing] dt, the Π field's creation and annihilation included (design.md §22.7)."""
+        if self.pi is not None and doy is not None:
+            forcing = self.pi.forcing(self, s, doy, duration, n_steps, extra=forcing)
         dt = duration / n_steps
         if scheme == "imex":
             stepper = self.step_imex_mass if self.flux_continuity else self.step_imex

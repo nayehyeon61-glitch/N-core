@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import sys
 import time
@@ -52,7 +53,7 @@ def core_spec() -> str:
 @torch.no_grad()
 def collect(a):
     os.makedirs(a.out, exist_ok=True)
-    fc = Forecaster(a.data, {"base": core_spec()})
+    fc = Forecaster(a.data, {"base": a.world or core_spec()})
     model = fc.models["base"]
     days = []
     for y in a.years:
@@ -330,6 +331,10 @@ def fit(a):
                       "level": round(v["level"] * (86400.0 if m == "kinetic" else 1.0), 3)}
         report[f"{m}_{unit}"] = out
     report["level_units"] = {"kinetic": "J/m² of the forecast in the band", "temp": "K² (σ-mean variance)"}
+    # the random force scaled so that creation supplies the cross term too: then source + state part + creation equals
+    # the measured one-day kinetic-energy deficit of the core (``PiField(noise=...)``, design.md §22.6)
+    kt = report["kinetic_wm2"]["total"]
+    report["energy_closing_noise"] = round(math.sqrt(max(kt["spontaneous"] + kt["cross"], 0.0) / kt["spontaneous"]), 4)
     # Onsager check (day form, physical units): kinetic matrix γ_n = −B_n C_n (ẋ = −γ X, X = C⁻¹x): the share of its
     # antisymmetric part (non-dissipative: rotation, waves) and the share of damping in its symmetric part
     ons = []
@@ -359,6 +364,7 @@ def main():
     c.add_argument("--stride", type=int, default=1)
     c.add_argument("--batch", type=int, default=24)
     c.add_argument("--limit", type=int, default=0)
+    c.add_argument("--world", default=None, help="forecast world spec instead of the pure core (e.g. a hybrid checkpoint)")
     f = sub.add_parser("fit")
     f.add_argument("--data", default="data/era5_5p625_daily")
     f.add_argument("--out", required=True)
