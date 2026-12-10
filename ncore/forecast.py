@@ -1,0 +1,234 @@
+"""Forecast front end: run the Riemannian core, the hybrids and climatology from a daily-mean ERA5 state, and blend
+them with the Kalman graph's BLUE weights (design.md §12, §19).
+
+    from ncore.forecast import Forecaster, KalmanBlend
+    fc = Forecaster("data/era5_5p625_daily", {"v3": "docs/results/hybrid_v3_daily_checkpoint.pt", "core": "core",
+                                              "clim": "clim"})
+    x0, t0 = fc.initial_state("2018-07-01")
+    worlds = fc.run(x0, t0, days=10)                      # {name: [N, D, C, H, W]}
+    kg = KalmanBlend.load("docs/results/kalman_graph_v2/kalman_blend.pt")
+    best = kg(worlds)                                     # [N, D, C, H, W]
+
+World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core:{JSON}"`` = the pure core
+with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
+day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+
+import numpy as np
+import torch
+
+from ncore.assimilation import WorldLevels, blend, blue_weights, error_covariance
+from ncore.data.era5 import ERA5Pairs
+from ncore.hybrid import ManifoldPhysics
+from ncore.model.riemann_gcm import RiemannianGCM
+
+VARS = ("u", "v", "t", "z", "q")
+# the pure core of design.md §18.2 (E2): surface drag and momentum mixing, Casimir dissipation, Noether mass fixer,
+# Newtonian relaxation to the day-of-year climatology of T (open thermodynamic port)
+CORE_E2 = {"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": ["mass"],
+           "column_physics": {"bl_scalars": False, "convection": False, "condensation": False, "radiation": False,
+                              "newtonian": True, "newtonian_ref": "climatology"}}
+
+
+def to_arr(x: dict) -> torch.Tensor:
+    """dict of [B, L, H, W] (+ sp [B, H, W]) → [B, C, H, W], C = 5 L + 1."""
+    return torch.cat([x[v] for v in VARS] + [x["sp"][:, None]], 1)
+
+
+def from_arr(a: torch.Tensor, L: int) -> dict:
+    out = {v: a[:, i * L:(i + 1) * L] for i, v in enumerate(VARS)}
+    out["sp"] = a[:, 5 * L]
+    return out
+
+
+def day_of_year(t: float) -> int:
+    """0-based day of year of a unix time (UTC), capped at 364 (the climatology has 365 days)."""
+    return min(dt.datetime.fromtimestamp(float(t), dt.timezone.utc).timetuple().tm_yday - 1, 364)
+
+
+class Forecaster:
+    """Builds the worlds once and runs them free from daily-mean initial states (one step = one day)."""
+
+    def __init__(self, data: str, worlds: dict[str, str], clim_years=(2015, 2016, 2017), substeps: int = 16):
+        self.data, self.clim_years = data, list(clim_years)
+        st = np.load(os.path.join(data, "static.npz"))
+        self.lat, self.lon, self.levels = st["lat"], st["lon"], [int(p) for p in st["levels"]]
+        self.orog, self.lsm = st["geopotential_at_surface"], st["land_sea_mask"]
+        self.L = len(self.levels)
+        self.cosz = tuple(float(h) for h in range(0, 24, 6))
+        self.q_max = np.max([np.load(os.path.join(data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
+                             for y in self.clim_years], axis=0)
+        self.t_ref = np.load(os.path.join(data, str(self.clim_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
+        self.substeps = substeps
+        self._clim = None
+        self.specs = dict(worlds)
+        self.models = {n: self._build_world(s) for n, s in worlds.items() if s != "clim"}
+
+    # ------------------------------------------------------------------ worlds
+    def _build(self, physics=None, meta=None, **kw):
+        meta = meta or {}
+        col = kw.pop("column_physics", None)
+        if "conservation" in kw:
+            kw["conservation"] = tuple(kw["conservation"])
+        if col and col.get("newtonian") and col.get("newtonian_ref") == "climatology":
+            kw["t_clim"] = self.climatology_of("t")
+        return RiemannianGCM(
+            self.levels, self.lat, self.lon, step_hours=24.0, n_substeps=meta.get("substeps", self.substeps),
+            t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else self.t_ref, physics=physics, vertical="sigma",
+            orography=self.orog, initialization=meta.get("initialization", "nnmi"),
+            vertical_scheme=meta.get("vertical_scheme", "sb81"), saturation_adjustment=physics is not None,
+            q_max=self.q_max if physics is not None else None, column_physics=col,
+            lsm=self.lsm if col is not None else None, **kw).eval()
+
+    def _build_world(self, spec: str):
+        if spec == "core":
+            return self._build(**json.loads(json.dumps(CORE_E2)))
+        if spec.startswith("core:"):
+            return self._build(**json.loads(spec[5:]))
+        ck = torch.load(spec, map_location="cpu", weights_only=False)
+        meta = ck["meta"]
+        if meta.get("step_hours") != 24.0:
+            raise ValueError(f"{spec}: forecasts run on daily steps, the checkpoint has {meta.get('step_hours')} h")
+        phys = ManifoldPhysics(self.L, hidden=meta["hidden"], input_clip=meta.get("input_clip") or None)
+        m = self._build(phys, meta, **dict(meta.get("model_kw") or {}))
+        statics = np.stack([(self.orog - self.orog.mean()) / self.orog.std(), self.lsm])
+        phys.set_statics(m.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
+        missing, unexpected = phys.load_state_dict(ck["physics"], strict=False)
+        assert not unexpected and set(missing) <= {"initialized"}, (missing, unexpected)
+        return m
+
+    def climatology_of(self, v: str) -> np.ndarray:
+        """Day-of-year mean of the climatology years, ±15-day running mean (365, ...): as scripts/evaluate.py."""
+        m = np.mean([np.asarray(np.load(os.path.join(self.data, str(y), f"{v}.npy"), mmap_mode="r")[:365],
+                                dtype=np.float64) for y in self.clim_years], 0)
+        pad = np.concatenate([m[-15:], m, m[:15]])
+        cs = np.cumsum(pad, 0)
+        return ((cs[30:] - np.concatenate([np.zeros_like(cs[:1]), cs[:-31]])) / 31)[:365].astype(np.float32)
+
+    def climatology(self, times) -> torch.Tensor:
+        """[N, C, H, W] climatology at the given valid times (unix s)."""
+        if self._clim is None:
+            self._clim = torch.cat([torch.tensor(self.climatology_of(v)).reshape(365, -1, len(self.lat), len(self.lon))
+                                    for v in (*VARS, "sp")], 1)
+        return self._clim[[day_of_year(t) for t in times]]
+
+    # ------------------------------------------------------------------ states
+    def initial_state(self, dates) -> tuple[dict, torch.Tensor]:
+        """Daily-mean ERA5 states of the given dates ('YYYY-MM-DD', one or a list) from the data directory."""
+        dates = [dates] if isinstance(dates, str) else list(dates)
+        xs, ts = [], []
+        for d in dates:
+            day = dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+            ds = ERA5Pairs(self.data, [day.year], horizon=0, extra=("sp", "t2m"))
+            i = (day - dt.datetime(day.year, 1, 1, tzinfo=dt.timezone.utc)).days
+            s = ds[i]
+            xs.append({v: s[v][0] for v in (*VARS, "sp", "t2m")})
+            ts.append(float(s["time"][0]))
+        x0 = {v: torch.stack([x[v] for x in xs]) for v in xs[0]}
+        return x0, torch.tensor(ts, dtype=torch.float64)
+
+    def truth(self, t0: torch.Tensor, days: int) -> np.ndarray | None:
+        """ERA5 at the valid times [N, D, C, H, W], or None when the data directory does not reach them."""
+        out = []
+        for t in t0.tolist():
+            seq = []
+            for k in range(1, days + 1):
+                day = dt.datetime.fromtimestamp(t + 86400 * k, dt.timezone.utc)
+                p = os.path.join(self.data, str(day.year), "t.npy")
+                if not os.path.exists(p):
+                    return None
+                ds = ERA5Pairs(self.data, [day.year], horizon=0, extra=("sp",))
+                j = (day - dt.datetime(day.year, 1, 1, tzinfo=dt.timezone.utc)).days
+                if j >= len(ds):
+                    return None
+                s = ds[j]
+                seq.append(to_arr({v: s[v] for v in (*VARS, "sp")}).numpy()[0])
+            out.append(np.stack(seq))
+        return np.stack(out)
+
+    # ------------------------------------------------------------------ run
+    @torch.no_grad()
+    def run(self, x0: dict, t0: torch.Tensor, days: int = 10, log=None) -> dict[str, np.ndarray]:
+        """Free runs of every world, {name: [N, D, C, H, W]} in physical units. A sample that blows up goes on as
+        climatology (its count is in ``self.failed``)."""
+        N = t0.shape[0]
+        times = torch.stack([t0 + 86400.0 * k for k in range(days + 1)], 1)  # [N, D+1]
+        out = {n: np.zeros((N, days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32) for n in self.specs}
+        st = {n: dict(x0) for n in self.models}
+        self.failed = {n: 0 for n in self.models}
+        for k in range(1, days + 1):
+            cl = self.climatology(times[:, k].tolist())
+            f = {"time": times[:, k - 1], "cosz_offsets_h": self.cosz}
+            for n, m in self.models.items():
+                y = m(st[n], f)
+                y.setdefault("sp", x0["sp"])
+                arr = to_arr(y)
+                bad = ~torch.isfinite(arr).flatten(1).all(1)
+                if bad.any():
+                    self.failed[n] += int(bad.sum())
+                    arr[bad] = cl[bad]
+                    y = {**from_arr(arr, self.L), "t2m": x0["t2m"]}
+                out[n][:, k - 1] = arr.numpy()
+                st[n] = y
+            for n, s in self.specs.items():
+                if s == "clim":
+                    out[n][:, k - 1] = cl.numpy()
+            if log:
+                log(f"day {k}/{days}")
+        return out
+
+
+class KalmanBlend:
+    """BLUE weights of the Kalman graph's free blend: per lead d, spherical-harmonic band j of the V levels, channel c,
+    and world k (``S [D, J, C, K]``), fitted on a fit year's free runs (ncore.assimilation.kalman_graph)."""
+
+    def __init__(self, S: torch.Tensor, names: list[str], lat: np.ndarray, vnet: int = 3, specs: dict | None = None,
+                 info: dict | None = None):
+        self.S, self.names, self.lat, self.vnet = S.float(), list(names), np.asarray(lat), vnet
+        self.specs, self.info = dict(specs or {}), dict(info or {})
+        self.levels = WorldLevels(torch.tensor(np.sin(np.deg2rad(self.lat))), torch.tensor(np.cos(np.deg2rad(self.lat))),
+                                  vnet)
+
+    @classmethod
+    def fit(cls, worlds: dict[str, np.ndarray], truth: np.ndarray, lat, vnet: int = 3, ridge: float = 0.05,
+            specs: dict | None = None, info: dict | None = None) -> "KalmanBlend":
+        names = list(worlds)
+        w = torch.tensor(np.cos(np.deg2rad(lat)), dtype=torch.float32)[:, None]
+        w = w / w.mean()
+        levels = WorldLevels(torch.tensor(np.sin(np.deg2rad(lat))), torch.tensor(np.cos(np.deg2rad(lat))), vnet)
+        P = error_covariance([torch.tensor(np.asarray(worlds[n])) for n in names], torch.tensor(np.asarray(truth)),
+                             levels, w, chunk=1)
+        return cls(blue_weights(P, ridge), names, lat, vnet, specs, {**(info or {}), "ridge": ridge})
+
+    def save(self, path: str):
+        torch.save({"S": self.S, "names": self.names, "lat": self.lat, "vnet": self.vnet, "specs": self.specs,
+                    "info": self.info}, path)
+
+    @classmethod
+    def load(cls, path: str) -> "KalmanBlend":
+        d = torch.load(path, map_location="cpu", weights_only=False)
+        return cls(d["S"], d["names"], d["lat"], d["vnet"], d.get("specs"), d.get("info"))
+
+    def __call__(self, worlds: dict[str, np.ndarray]) -> np.ndarray:
+        """Blend of the worlds (same names as the fit) [N, D, C, H, W]; D ≤ the fitted leads."""
+        missing = [n for n in self.names if n not in worlds]
+        if missing:
+            raise KeyError(f"the blend needs the worlds {missing}")
+        N, D = worlds[self.names[0]].shape[:2]
+        if D > self.S.shape[0]:
+            raise ValueError(f"the weights cover {self.S.shape[0]} days, the forecast has {D}")
+        S = self.S[:D]
+        return np.concatenate([blend([torch.tensor(np.asarray(worlds[n][i:i + 2])) for n in self.names], S,
+                                     self.levels).numpy() for i in range(0, N, 2)])
+
+
+def rmse(pred: np.ndarray, truth: np.ndarray, lat) -> np.ndarray:
+    """Latitude-weighted RMSE [D, C] of [N, D, C, H, W] fields."""
+    w = np.cos(np.deg2rad(np.asarray(lat)))[:, None]
+    w = w / w.mean()
+    return np.sqrt(((np.asarray(pred) - truth) ** 2 * w).mean(axis=(0, -2, -1)))

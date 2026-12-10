@@ -1,0 +1,145 @@
+# N-core 사용법: dynamic core, 하이브리드, Kalman graph
+
+모든 명령은 저장소 루트(`N-core/`)에서 실행합니다. CPU 4코어 기준 시간입니다.
+
+## 0. 설치
+
+```bash
+git clone https://github.com/nayehyeon61-glitch/N-core.git
+cd N-core
+git checkout claude/project-thread-cv8emn
+pip install -e ".[test,forecast]"      # torch, numpy, xarray, netCDF4, pytest
+pytest                                  # 65개 테스트
+```
+
+## 1. 데이터 (ERA5 5.625°, WeatherBench2, 인증 불필요)
+
+```bash
+# 6시간 자료 (약 0.8 GB/년). 2014는 Kalman graph 가중치 적합용, 2015–2017은 학습·기후값, 2018은 시험
+python -m ncore.data.wb2_download --out data/era5_5p625_6h --years 2014 2015 2016 2017 2018
+# 일평균 자료 (모델의 한 걸음 = 하루)
+python -m ncore.data.daily_mean --src data/era5_5p625_6h --out data/era5_5p625_daily --years 2014 2015 2016 2017 2018
+```
+
+예보만 할 때도 2015–2017은 필요합니다(기후값 세계와 E2 코어의 기후값 기준장).
+
+## 2. 예보: Kalman graph 블렌드 (기본)
+
+```bash
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --out forecast_20180701.nc
+```
+
+- 세계 4개를 하루 단위로 10일 돌리고 BLUE 가중치로 섞습니다. 날짜 하나에 약 1분 40초가 걸립니다.
+  - `v3`: 하이브리드 v3
+  - `v4`: 하이브리드 v4
+  - `core`: E2 순수 코어 (마찰, Casimir, 질량 고정, 기후값 포트)
+  - `clim`: 기후값
+- 가중치는 `docs/results/kalman_graph_v2/kalman_blend.pt`이고, 2014년에 적합했습니다. 2018 IC 48개에서 z500 RMSE는 1 / 3 / 5 / 10일에 155 / 389 / 576 / 751 m²/s²입니다.
+- 출력은 NetCDF입니다.
+  - 차원은 `(world, time, lead, level, lat, lon)`입니다(sp는 level 없음).
+  - world 좌표는 `v3, v4, core, clim, kalman`이고, `kalman`이 블렌드입니다.
+- 자료 디렉터리에 검증 날짜가 있으면 세계별 z500·t850 RMSE를 출력합니다(`--no-score`로 끔).
+- 날짜를 여러 개 주면 한 번에 돕니다: `--date 2018-07-01 2018-07-08 2018-07-15`.
+- `--days`는 최대 10입니다(가중치가 10일까지).
+
+결과 읽기:
+
+```python
+import xarray as xr
+ds = xr.open_dataset("forecast_20180701.nc")
+z500_kalman = ds.z.sel(world="kalman", level=500)       # [time, lead, lat, lon]
+```
+
+## 3. 예보: 세계 하나만 (블렌드 없음)
+
+```bash
+# 순수 리만 다양체 코어 (E2: 물리 + 기후값 포트, 학습 없음)
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds core=core --no-blend
+
+# 하이브리드 (코어 + 학습 물리)
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 \
+    --worlds v4=docs/results/papers/hybrid_v4_daily_checkpoint.pt --no-blend
+
+# 코어 설정을 바꾸기: core:{RiemannianGCM 인자 JSON}. 예: 물리 없는 코어
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --no-blend \
+    --worlds bare='core:{"conservation":["mass"]}'
+```
+
+Python에서:
+
+```python
+from ncore.forecast import Forecaster, KalmanBlend
+fc = Forecaster("data/era5_5p625_daily", {"v3": "docs/results/hybrid_v3_daily_checkpoint.pt",
+                                          "v4": "docs/results/papers/hybrid_v4_daily_checkpoint.pt",
+                                          "core": "core", "clim": "clim"})
+x0, t0 = fc.initial_state(["2018-07-01"])
+worlds = fc.run(x0, t0, days=10)                  # {이름: [N, 10, 66, 32, 64]} (u, v, t, z, q × 13층, sp)
+best = KalmanBlend.load("docs/results/kalman_graph_v2/kalman_blend.pt")(worlds)
+```
+
+## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
+
+```bash
+python -I scripts/kalman_fit.py --data data/era5_5p625_daily --fit-year 2014 --out runs/my_blend.pt \
+    --worlds v3=docs/results/hybrid_v3_daily_checkpoint.pt \
+             v4=docs/results/papers/hybrid_v4_daily_checkpoint.pt core=core clim=clim
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --blend runs/my_blend.pt
+```
+
+2014년 IC 48개 × 10일, 약 30분입니다. 새 하이브리드 체크포인트나 다른 코어 설정을 세계로 넣으려면 `--worlds`에 추가합니다.
+시험 연도(2018)로 적합하지 마세요(점수가 낙관적이 됩니다).
+
+## 5. 평가 (2018, IC 48개, 10일)
+
+```bash
+# 하이브리드 v3, v4 (공통 표본 채점, 쌍 비교, 스펙트럼)
+python -I scripts/evaluate.py --data data/era5_5p625_daily --year 2018 --n-ics 48 --batch 8 --steps 10 \
+    --checkpoint docs/results/hybrid_v3_daily_checkpoint.pt docs/results/papers/hybrid_v4_daily_checkpoint.pt \
+    --saturation-adjustment --fixers dry_mass --skip-matching-cores --out runs/eval_hybrid_2018.json
+
+# 순수 코어 E0 / E2 비교 (약 20분)
+D='"bl_scalars":false,"convection":false,"condensation":false,"radiation":false'
+C='"casimir_tau_s":3600,"zeta_hyper_scale":0.5'
+python -I scripts/evaluate.py --data data/era5_5p625_daily --year 2018 --n-ics 48 --batch 8 --steps 10 \
+    --core-init nnmi --fixers mass --skip-matching-cores \
+    --sigma-variants "E0={$C,\"column_physics\":{$D}}" \
+                     "E2={$C,\"column_physics\":{$D,\"newtonian\":true,\"newtonian_ref\":\"climatology\"}}" \
+    --out runs/eval_core_2018.json
+
+# Kalman graph 전체 실험 (dW 세계와 순환 분석 포함, 수 시간), 이어서 세계 교체 비교 (약 30분, design.md §19)
+python -I scripts/kalman_graph_experiment.py --data data/era5_5p625_daily \
+    --checkpoint docs/results/hybrid_v3_daily_checkpoint.pt --out runs/kalman_graph
+python -I scripts/kalman_graph_refresh.py --reuse runs/kalman_graph --out runs/kalman_graph_v2 \
+    --hybrid v4=docs/results/papers/hybrid_v4_daily_checkpoint.pt \
+    --core-kw '{"casimir_tau_s":3600,"zeta_hyper_scale":0.5,"conservation":["mass"],"column_physics":{"bl_scalars":false,"convection":false,"condensation":false,"radiation":false,"newtonian":true,"newtonian_ref":"climatology"}}'
+```
+
+## 6. 하이브리드 학습 (일 단위)
+
+```bash
+# v4: v3에서 논문 물리(§17)로 200 반복 미세조정 (약 1시간)
+KW='{"casimir_tau_s":3600,"zeta_hyper_scale":0.5,"conservation":["dry_mass"],"column_physics":{"bl_scalars":false,"convection":true,"condensation":true,"radiation":false,"entrainment":3e-4,"dissipative_heating":true}}'
+python -I scripts/train_hybrid.py --data data/era5_5p625_daily --out runs/daily_v4 --vertical sigma --initialization nnmi \
+    --substeps 16 --saturation-adjustment --init docs/results/hybrid_v3_daily_checkpoint.pt \
+    --iters 200 --batch 4 --lr 3e-4 --workers 0 --model-kw "$KW"
+
+# v3: v2(6시간) 체크포인트에서 일평균으로 600 반복 (design.md §10.5; 학습률 등 나머지는 기본값)
+python -I scripts/train_hybrid.py --data data/era5_5p625_daily --out runs/daily_v3 --vertical sigma --initialization nnmi \
+    --substeps 16 --init docs/results/hybrid_v2_sigma_nnmi_checkpoint.pt --iters 600 --batch 4 --workers 0
+```
+
+학습한 체크포인트는 `--worlds 이름=runs/daily_v4/checkpoint.pt`로 바로 예보·Kalman 적합에 쓸 수 있습니다.
+
+## 7. KAI-Alpha에서
+
+`pip install -e .` 하면 `kai.plugins` entry point로 `riemann` 네트워크가 등록됩니다.
+`configs/kai/architecture/riemann/`을 KAI의 `configs/architecture/`에, `configs/kai/experiments/*.yaml`을 KAI의
+`configs/experiments/<grid>/`에 복사하고 평소처럼 `kai-train`을 실행합니다.
+
+## 참고
+
+- 같은 스레드 수와 배치에서는 결과가 비트 단위로 재현됩니다.
+  - 스레드 수나 배치 구성이 바뀌면 부동소수 합산 순서가 달라집니다.
+  - v4의 대류 판정이 그 차이를 키워서, 1일 z500이 RMS 약 3 m²/s²(최대 약 85) 다를 수 있습니다. 통계 점수에는 영향이 없습니다.
+- 스레드 수: `NCORE_THREADS=4` 또는 `--threads 4`. 무거운 작업 두 개를 동시에 돌리면 크게 느려집니다.
+- 설계와 결과: `docs/design.md`. Kalman graph는 §12와 §19, 순수 코어 물리는 §14–18에 있습니다.

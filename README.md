@@ -22,6 +22,12 @@ tests/         연산자·보존법칙·IMEX·Itô 규칙·Feynman–Kac
 
 ## 빠른 시작
 
+예보(코어, 하이브리드, Kalman graph 블렌드)와 평가·학습 명령 전체는 [`docs/USAGE.md`](docs/USAGE.md)에 있습니다.
+
+```bash
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01   # Kalman graph 10일 예보 → NetCDF
+```
+
 ```bash
 pip install -e ".[test]"
 python -m ncore.data.wb2_download --out data/era5_5p625_6h --years 2015 2016 2017 2018   # ~3 GB, 인증 불필요
