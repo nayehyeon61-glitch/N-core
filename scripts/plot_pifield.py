@@ -52,8 +52,8 @@ def main():
 
     # (a) the one-day kinetic-energy deficit of the core and what each part of the law supplies
     ax = axes[0, 0]
-    parts = [("deficit", "deficit of\nthe core"), ("source", "source J"), ("state", "state part\nB x′"),
-             ("spontaneous", "random\nforce y"), ("cross", "not\nrepresentable")]
+    parts = [("deficit", "core's\ndeficit"), ("source", "source\nJ"), ("state", "state\npart B x′"),
+             ("spontaneous", "random\nforce y"), ("cross", "cross\nterm")]
     bands = ["n1-5", "n6-12", "n13-24"]
     wd = 0.26
     for j, b in enumerate(bands):
@@ -63,8 +63,8 @@ def main():
     ax.set_xticks(np.arange(len(parts)))
     ax.set_xticklabels([p[1] for p in parts], fontsize=8)
     ax.set_ylim(top=0.5)
-    style(ax, "kinetic energy after one day: analysis − forecast (W/m²)", "")
-    ax.legend(fontsize=8, frameon=False, loc="upper center", ncol=3)
+    style(ax, "one-day KE deficit of the core and its supply (W/m²)", "")
+    ax.legend(fontsize=8, frameon=False, loc="upper right")
 
     # (b) lifetime of the random force: its day-to-day correlation per degree
     ax = axes[0, 1]
@@ -72,7 +72,7 @@ def main():
     ax.plot(n, fit["day"]["lag1"][1:], color=C_DAY, lw=2, label="day form")
     ax.plot(n, fit["flow"]["lag1"][1:], color=C_FLOW, lw=2, label="flow form")
     ax.axhline(0, color=TEXT2, lw=1, ls=":")
-    style(ax, "random force: correlation between consecutive days", "total wavenumber n")
+    style(ax, "random force: day-to-day correlation", "total wavenumber n")
     ax.legend(fontsize=8, frameon=False, loc="upper right")
 
     # (c) what the state explains of the residual, test year, per band
@@ -93,6 +93,7 @@ def main():
     ax.axhline(0, color=TEXT2, lw=1)
     ax.set_ylim(0, 45)
     style(ax, "residual variance explained by the state, 2017 (%)", "total wavenumber band")
+    ax.title.set_fontsize(9.5)
     ax.legend(fontsize=8, frameon=False, loc="upper left", ncol=2)
 
     D = res["meta"]["days"]
@@ -124,7 +125,7 @@ def main():
         ax.plot(days, res[k]["ke_ratio"]["500"]["n6-12"], color=col, lw=2, label=lab)
     ax.axhline(1.0, color=TEXT2, lw=1, ls=":")
     ax.set_ylim(0, 1.3)
-    style(ax, "500 hPa kinetic energy / ERA5, wavenumbers 6–12")
+    style(ax, "500 hPa kinetic energy / ERA5, n = 6–12")
     ax.legend(fontsize=8, frameon=False, loc="lower left")
 
     fig.tight_layout()

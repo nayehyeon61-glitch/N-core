@@ -71,10 +71,12 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds i
 # 멤버 하나(중심화 없음)는 +ito, 같은 에너지를 잡음 없이 돌려주는 대조군은 +bs
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds bs=core+sp+bs --no-blend
 
-# Π 장 코어 (design.md §22: 과거 하루 예측 잔차에서 맞춘 생성·소멸 법칙. 신경망 없음, 차수별 선형 행렬과 공분산).
-# +pi4 = 한 초기 상태의 4 멤버(무작위 힘 중심화), +pi = 멤버 하나, +pidet = 무작위 힘 없이 원천과 소멸 부분만
-python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds pi=core+sp+pi4 \
+# 코어 v5 (design.md §22.7: 구조 보존 동역학 + Π 장, dx = [Dyn(x) + Π(x, t)] dt. Π 장 = 과거 하루 예측 잔차에서
+# 맞춘 생성·소멸 법칙, 신경망 없음). 확률 예보이므로 같은 날짜를 멤버 수만큼 반복합니다. core5x4 = 한 초기 상태의
+# 4 멤버(무작위 힘 중심화). 전날 자료가 있으면 Π 장이 전날 잔차로 시작합니다. 2018 z500 10일: 평균 RMSE 791, CRPS 333
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v5=core5x4 \
     --date 2018-07-01 2018-07-01 2018-07-01 2018-07-01
+# 같은 것을 플래그로: +pi4 / +pi (멤버 하나), +pidet = 무작위 힘 없이 원천과 소멸 부분만
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds pidet=core+sp+pidet --no-blend
 # 법칙을 다시 맞추기: 훈련 연도의 하루 예측 잔차 수집(약 30분) → 맞춤(약 2분). 표는 docs/results/pifield/pi_field.pt
 python scripts/pi_field_fit.py collect --data data/era5_5p625_daily --out runs/pifield
