@@ -342,8 +342,8 @@ class SigmaPrimitiveEquations(nn.Module):
             tend = SigmaState(
                 tend.zeta + f_zeta,
                 tend.div + f_div,
-                tend.temp - self.nu * hyp(t_bal) + heat,
-                tend.q - self.nu * hyp(s.q),
+                tend.temp - self.nu * self._mass_weight(s) * hyp(t_bal) + heat,
+                tend.q - self.nu * self._mass_weight(s) * hyp(s.q),
                 tend.lnps - self.nu * (self._conservative_lnps_diffusion(s, lnps_bal) if self.flux_continuity
                                        else hyp(lnps_bal)),
             )
@@ -368,6 +368,15 @@ class SigmaPrimitiveEquations(nn.Module):
         ok = (loss > 0) & (norm > 0)
         return torch.where(ok, pos * loss / torch.where(ok, norm, torch.ones_like(norm)), e)
 
+    def _mass_weight(self, s: SigmaState):
+        """p̄/pₛ with ``flux_continuity`` (1 otherwise): the ∇⁴ diffusion of a layer quantity x is then
+        pₛ ∂x/∂t = −ν p̄ ∇⁴x, so ∫∫ x dm (tracer mass, enthalpy) is not changed by it (∫∇⁴x dA = 0 exactly)."""
+        if not self.flux_continuity:
+            return 1.0
+        ps = torch.exp(s.lnps)
+        pbar = self.ops.integrate(ps) / self.ops.integrate(torch.ones_like(ps))
+        return (pbar[..., None] / ps).unsqueeze(-2)
+
     def _conservative_lnps_diffusion(self, s: SigmaState, lnps_bal: torch.Tensor) -> torch.Tensor:
         """∇⁴ diffusion of the balanced surface pressure in mass form: pₛ ∂ln pₛ/∂t = −ν∇⁴(p̄ ln pₛ_bal) with the
         global-mean p̄, so the diffusion moves mass but never creates it (∫∇⁴x dA = 0 exactly)."""
@@ -376,6 +385,15 @@ class SigmaPrimitiveEquations(nn.Module):
         pbar = (self.ops.integrate(ps) / self.ops.integrate(torch.ones_like(ps)))[..., None]
         x = pbar * (lnps_bal - lnps_bal.mean(-1, keepdim=True))
         return lap(lap(x)) / ps
+
+    def lnps_diffusion_mass(self, s: SigmaState):
+        """pₛ × (the ∇⁴ part of ∂ln pₛ/∂t) with ``flux_continuity``: mass moved by the numerical diffusion. The tracer
+        update leaves it out, so the water in the moved air is not counted twice (∫q × this ≠ 0); 0 otherwise."""
+        if not (self.flux_continuity and self.nu > 0):
+            return 0.0
+        tv = self.virtual_temperature(s.temp, s.q)
+        lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+        return -self.nu * torch.exp(s.lnps) * self._conservative_lnps_diffusion(s, lnps_bal)
 
     def mass_tendency(self, x: SigmaState, tend: SigmaState) -> torch.Tensor:
         """∂pₛ/∂t = pₛ ∂ln pₛ/∂t: with ``flux_continuity`` the dynamical part is the conservative divergence of the
@@ -414,6 +432,7 @@ class SigmaPrimitiveEquations(nn.Module):
             g.append(G(y))
         out = s
         dps = torch.zeros_like(ps0)
+        dQ = torch.zeros_like(s.q)  # tracer mass pₛq: Σ_j b_j^ex [pₛ ∂q/∂t + q ∂pₛ/∂t]_j, each ∫ = 0 exactly
         for j in range(4):
             if b_ex[j]:
                 out = out + f[j].scale(dt * b_ex[j])
@@ -422,12 +441,16 @@ class SigmaPrimitiveEquations(nn.Module):
             psi_j, chi_j = self.streamfunctions(ys[j])
             L_j = -(self.ops.div_flux(ps0.unsqueeze(-2), chi_j) * self.dsigma[:, None]).sum(-2)
             if b_ex[j]:
-                P_j = torch.exp(ys[j].lnps) * (f[j].lnps + g[j].lnps)
+                ps_j = torch.exp(ys[j].lnps)
+                P_j = ps_j * (f[j].lnps + g[j].lnps)
                 dps = dps + b_ex[j] * (P_j - L_j)
+                Pq = P_j - self.lnps_diffusion_mass(ys[j])  # advective mass flux divergence only
+                dQ = dQ + b_ex[j] * (ps_j.unsqueeze(-2) * f[j].q + ys[j].q * Pq.unsqueeze(-2))
             if b_im[j]:
                 dps = dps + b_im[j] * L_j
         ps1 = (ps0 + dt * dps).clamp_min(1e3)
-        return SigmaState(out.zeta, out.div, out.temp, out.q, torch.log(ps1))
+        q1 = (ps0.unsqueeze(-2) * s.q + dt * dQ) / ps1.unsqueeze(-2)
+        return SigmaState(out.zeta, out.div, out.temp, q1, torch.log(ps1))
 
     def step_midpoint(self, s: SigmaState, dt: float, forcing: SigmaState | None = None) -> SigmaState:
         """Implicit midpoint rule x¹ = x⁰ + Δt F(½(x⁰ + x¹)) (one-leg θ-rule for ``midpoint_theta`` ≠ ½), design.md §20.
@@ -499,10 +522,14 @@ class SigmaPrimitiveEquations(nn.Module):
             self.midpoint_residual = float(fv.abs().max())
         mid = s.scale(1 - th) + x1.scale(th)
         Fm = F(mid)
-        ps0 = torch.exp(s.lnps)
-        ps1 = (ps0 + dt * torch.exp(mid.lnps) * Fm.lnps).clamp_min(1e3)
+        ps0, psm = torch.exp(s.lnps), torch.exp(mid.lnps)
+        Pm = psm * Fm.lnps
+        ps1 = (ps0 + dt * Pm).clamp_min(1e3)
+        # tracer mass pₛq in the same flux form: ∫[pₛ ∂q/∂t + q ∂pₛ/∂t]_mid dA = 0 exactly
+        Pq = Pm - self.lnps_diffusion_mass(mid)
+        q1 = (ps0.unsqueeze(-2) * s.q + dt * (psm.unsqueeze(-2) * Fm.q + mid.q * Pq.unsqueeze(-2))) / ps1.unsqueeze(-2)
         out = s + Fm.scale(dt)
-        return SigmaState(out.zeta, out.div, out.temp, out.q, torch.log(ps1))
+        return SigmaState(out.zeta, out.div, out.temp, q1, torch.log(ps1))
 
     # ------------------------------------------------------------- IMEX
     def linear_geopotential(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:

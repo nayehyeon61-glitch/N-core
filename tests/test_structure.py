@@ -72,14 +72,22 @@ def test_coboundary_operators_are_exact_on_constants(mesh, ops, ops64):
 
 def test_mass_conserved_without_fixer(flow):
     """Mass-flux continuity: ∫pₛ dA is conserved by the equations and the step, not restored by a fixer."""
+    from ncore.dynamics.structure import invariants
+
     core, s0 = flow
+    lat = torch.as_tensor(core.ops.mesh.lat, dtype=torch.float32)
+    q = 1e-3 * (1 + torch.cos(lat))[None, None] * torch.linspace(0.1, 1, s0.q.shape[1])[None, :, None]
+    s0 = SigmaState(s0.zeta, s0.div, s0.temp, q, s0.lnps)
     m0 = core.total_mass(s0).double()
+    w0 = invariants(core, s0)["tracer"].double()
     with structure(core):
         s1 = core.integrate(s0, 24 * 3600.0, 16)
         s2 = core.integrate(s0, 6 * 3600.0, 4, scheme="midpoint")
         assert float(s1.div.abs().max()) > 1e-7  # the flow over the mountain is not trivial
-        assert float(((core.total_mass(s1).double() - m0) / m0).abs().max()) < 2e-7
-        assert float(((core.total_mass(s2).double() - m0) / m0).abs().max()) < 2e-7
+        for x in (s1, s2):
+            assert float(((core.total_mass(x).double() - m0) / m0).abs().max()) < 2e-7
+            # water mass ∫∫q dm too: flux-form tracer update and mass-weighted ∇⁴
+            assert float(((invariants(core, x)["tracer"].double() - w0) / w0).abs().max()) < 2e-6
 
 
 def test_harmonic_part_of_divergence_is_kept(flow):
