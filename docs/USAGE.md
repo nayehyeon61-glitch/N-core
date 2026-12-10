@@ -64,6 +64,13 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 \
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds core_sp=core+sp --no-blend
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds core_mid=core+sp+mid --no-blend
 
+# Itô 에너지 교환 코어 (design.md §21: ∇⁴ 손실 → 저장고 → dW → 생성). 확률 예보이므로 같은 날짜를 멤버 수만큼
+# 반복하면 앙상블이 됩니다. +ito4 는 인접한 4개가 한 초기 상태의 멤버라는 뜻이고 증분을 중심화합니다(Σ ΔW = 0).
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds ito=core+sp+ito4 \
+    --date 2018-07-01 2018-07-01 2018-07-01 2018-07-01
+# 멤버 하나(중심화 없음)는 +ito, 같은 에너지를 잡음 없이 돌려주는 대조군은 +bs
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds bs=core+sp+bs --no-blend
+
 # 코어 설정을 바꾸기: core:{RiemannianGCM 인자 JSON}. 예: 물리 없는 코어
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --no-blend \
     --worlds bare='core:{"conservation":["mass"]}'
@@ -116,6 +123,13 @@ python -I scripts/kalman_graph_experiment.py --data data/era5_5p625_daily \
 python -I scripts/kalman_graph_refresh.py --reuse runs/kalman_graph --out runs/kalman_graph_v2 \
     --hybrid v4=docs/results/papers/hybrid_v4_daily_checkpoint.pt \
     --core-kw '{"casimir_tau_s":3600,"zeta_hyper_scale":0.5,"conservation":["mass"],"column_physics":{"bl_scalars":false,"convection":false,"condensation":false,"radiation":false,"newtonian":true,"newtonian_ref":"climatology"}}'
+
+# Itô 에너지 교환 (design.md §21): 앙상블 평가(멤버·평균 RMSE, 퍼짐, CRPS, 스펙트럼, 저장고 장부; IC 48 × 멤버 4 약 75분),
+# 단열 코어의 에너지 장부(약 10분), 그림
+python -I scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ito --n-ics 48 --members 4 --ic-batch 6 \
+    --variants base=none ito='{"init":"zero","members":4}' bs='{"init":"zero","coherent":1.0}'
+python -I scripts/ito_budget.py --data data/era5_5p625_daily --out docs/results/ito/budget.json
+python -I scripts/plot_ito.py --result runs/ito/result.json
 
 # 구조 진단 (design.md §20): 항별 불변량 예산, 적분기 드리프트, float32 운영 드리프트(약 10분)
 python -I scripts/state_evolution.py --data data/era5_5p625_daily --out docs/results/structure/budget.json

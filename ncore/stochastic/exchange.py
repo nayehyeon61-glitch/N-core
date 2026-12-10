@@ -1,0 +1,436 @@
+"""Itô energy exchange between the resolved flow and a sub-grid reservoir (design.md §21).
+
+The deterministic core holds one energy equation: what its ∇⁴ terms remove is gone (kinetic energy) or is no longer
+visible in it (available potential energy: an enthalpy-conserving diffusion of T keeps ∫c_pT dm and destroys the
+part of it that could have become motion, Lorenz 1955). Here the state is augmented by a sub-grid energy
+k ≥ 0 (J/kg, one value per layer and vertex), and the loss, the noise and the generation are three faces of one
+exchange:
+
+    loss         dk = (c_v ε_K + c_a ε_A) dt            ε_K: kinetic energy the (Δ+μ₁)² viscosity removes from ζ, δ
+                                                         ε_A: available potential energy the ∇⁴ diffusion of T removes
+    noise        dψ = P(b dW),   b ∝ √k                  a random stream function: the velocity kick ⋆d(dψ) is an
+                                                         exact, divergence-free 1-form (∫dζ dA = 0 by Stokes)
+    generation   dK = ⟨u, ⋆d(dψ)⟩ + ½|d(dψ)|²            Itô's formula for the quadratic K: a martingale, plus the
+                 ∫½|d(dψ)|² dm = (1 − c) ∫k dm dt/τ_b     quadratic-variation 2-form dW·dW = Q dt (the Itô correction),
+                                                         which is the kinetic-energy generation
+
+W is a Q-Wiener process on the Laplace–Beltrami eigenmodes of the mesh, band-limited to total wavenumbers
+``band`` (P projects the modulated increment back onto the band); b is evaluated before the increment is drawn
+(non-anticipating, Euler–Maruyama), so the cross term has zero mean and the Itô term alone carries the generation.
+On every layer the increment is scaled to its quadratic variation (the discrete form of dW·dW = Q dt; the scale is
+even in dW, so the martingale stays one). The reservoir pays for the kick that was actually realised, martingale
+part included, so along every path
+
+    ∫∫ (K + c_p T) dm + ∫ Φₛ pₛ/g dA + ∫∫ k dm      changes only through the core's own ports,
+
+not only in the mean (Egger 2001, "Constrained stochastic forcing": the unresolved energy E_u ≥ 0 limits what the
+forcing may give; Bagaeva et al. 2024 and Jansen & Held 2014 for the prognostic sub-grid energy of ocean models).
+The available-energy part of the loss is taken out of the enthalpy when it is booked (a uniform cooling of the layer,
+~10⁻³ K/day), which is Lorenz's statement that a conversion to motion lowers the total potential energy.
+
+``coherent`` = c sends that fraction of the release through a drift instead: dψ = α P_band ψ dt amplifies the band
+of the flow that is there (a scale-selective negative viscosity, the deterministic backscatter of Jansen & Held), with
+α solved per layer so that it adds exactly c k/τ_b dt. c = 1 is the deterministic control of the experiment: the
+same energy, no noise.
+
+``transport_h`` > 0 lets the same increment also displace the fluid (``lie``, ``transport``): the Stratonovich flow of
+diffeomorphisms of Elworthy (1998) and Ikeda & Watanabe (ch. V), which carries the advected forms.
+
+The numerics of the increments follow the model-error sampling of ensemble data assimilation (Evensen 2009):
+``q = σ √Δt ω`` per step (eq. 8.10); ``memory_h`` > 0 makes the increments red in time, z_k = ρ z_{k−1} +
+√(1 − ρ²) w_k (eq. 11.33, ρ from the decorrelation time as in eq. 12.3), with the per-step quadratic variation
+lowered by (1 − ρ)/(1 + ρ) so that the variance a persistent flow accumulates stays that of the white case (the
+long-run limit of eqs. 12.11–12.13; the rest of the generation is then carried by the cross term, which is no
+longer a martingale: coloured noise is the Wong–Zakai road to the Stratonovich integral); ``members`` = M > 1
+centres the increments over the M members of each initial state (Σ_members ΔW = 0, variance kept by
+√(M/(M−1))), so that the ensemble mean is not kicked by the sampling error of a small ensemble.
+
+Over orography the loss of A is not a cascade loss: a σ layer leaves its pressure surface there, the T contrast
+along it is geometric, and the ∇⁴ diffusion works on it all the time (ERA5: 41 % of ε_A came from the 2.5 % of the
+sphere above 2000 m, a third of it from the lowest layer; ε_K shows nothing of the kind). That part is not fed to
+the reservoir: the booked ε_A is weighted by exp(−(zₛ/H)²), H = ``terrain_km``. What is not booked stays where the
+deterministic core leaves it, in the enthalpy.
+
+The reservoir is not advected, but it spreads: κ_e Δk with κ_e = ℓ²/4τ_b (``spread_km`` = ℓ, the rms distance in
+the time τ_b the energy stays), the transport term of a sub-grid energy budget. Without it the reservoir sits where
+the ∇⁴ terms work hardest, a few cells of the lowest layers over steep orography (1 % of the cells held a third of
+it), and the noise is released there.
+
+The reservoir is state: it lives on the module between calls (``reset()`` before a new forecast).
+"""
+from __future__ import annotations
+
+import numpy as np
+import torch
+from torch import nn
+
+from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA
+
+__all__ = ["ItoEnergyExchange"]
+
+
+class ItoEnergyExchange(nn.Module):
+    def __init__(self, core, tau_b_h: float = 24.0, band: tuple[int, int] = (6, 24), slope: float = 0.0,
+                 coherent: float = 0.0, vertical_coherence: float = 0.75, c_visc: float = 1.0, c_ape: float = 1.0,
+                 c_drag: float = 0.0, tau_heat_h: float | None = None, init: str = "equilibrium",
+                 max_draw: float = 0.5, max_alpha: float = 0.1, transport_h: float = 0.0,
+                 max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
+                 terrain_km: float = 1.0):
+        """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
+        noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
+        amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
+        variance that is the same pattern on every layer. ``c_visc``, ``c_ape``, ``c_drag``: fractions of the
+        kinetic energy lost to the ∇⁴ viscosity, of the available potential energy lost to the ∇⁴ diffusion of T,
+        and of the kinetic energy lost in the column physics (surface drag) that go to the reservoir.
+        ``transport_h``: τ_t (h); > 0 lets the same increment also displace the fluid, x ↦ x + τ_t ξ, a Stratonovich
+        flow of diffeomorphisms that carries the advected forms (potential vorticity, θ, q; see ``lie``);
+        ``max_disp_km`` caps the rms displacement of a layer in one sub-step. ``members``: number of adjacent
+        batch entries that are members of one initial state; their increments are centred. ``memory_h``:
+        decorrelation time of the increments (h; 0 = white in time). ``spread_km``: rms distance ℓ over which the
+        reservoir spreads on its layer during τ_b (0 = it stays in the cell that fed it). ``terrain_km``: height
+        scale H of the weight exp(−(zₛ/H)²) on the booked ε_A (0 = no weight: all of the loss of A is booked).
+        ``tau_heat_h``: time scale of the reservoir's own dissipation to heat (None = none). ``init``:
+        "equilibrium" (k = τ_b × the feed of the first state, no spin-up) or "zero". ``max_draw``: the largest
+        fraction of the reservoir one kick may take (the kick is scaled down beyond it, as Egger's clipping)."""
+        super().__init__()
+        if not 0.0 <= coherent <= 1.0 or not 0.0 <= vertical_coherence <= 1.0:
+            raise ValueError("coherent and vertical_coherence must lie in [0, 1]")
+        if init not in ("equilibrium", "zero"):
+            raise ValueError(f"init must be 'equilibrium' or 'zero', got {init!r}")
+        self.tau_b = float(tau_b_h) * 3600.0
+        self.tau_heat = None if tau_heat_h is None else float(tau_heat_h) * 3600.0
+        self.coherent, self.rho = float(coherent), float(vertical_coherence)
+        self.c_visc, self.c_ape, self.c_drag = float(c_visc), float(c_ape), float(c_drag)
+        self.init, self.max_draw, self.max_alpha = init, float(max_draw), float(max_alpha)
+        self.tau_t = float(transport_h) * 3600.0
+        self.max_disp = float(max_disp_km) * 1e3
+        self.members, self.tau_mem = int(members), float(memory_h) * 3600.0
+        if self.members < 1 or self.tau_mem < 0:
+            raise ValueError("members must be ≥ 1 and memory_h ≥ 0")
+        self.spread = float(spread_km) * 1e3
+        zs = core.orography.double() / GRAVITY
+        wt = torch.exp(-((zs / (float(terrain_km) * 1e3)) ** 2)) if terrain_km > 0 else torch.ones_like(zs)
+        self.register_buffer("terrain", wt.to(core.hm_inv.dtype), persistent=False)
+        self._lam: float | None = None  # largest eigenvalue of −Δ on the mesh (power iteration on first use)
+        self.band = (int(band[0]), int(band[1]))
+        ops = core.ops
+        mu = core.hm_mu.double()
+        a = float(ops.mesh.radius)
+        n = torch.round((-1 + torch.sqrt(1 + 4 * mu * a * a)) / 2)
+        sel = (n >= self.band[0]) & (n <= self.band[1])
+        if not bool(sel.any()):
+            raise ValueError(f"no Laplace–Beltrami mode in the band {band}")
+        nb, mub = n[sel], mu[sel]
+        # energy per total wavenumber ∝ n^(−slope): each of its 2n+1 modes gets ½ q μ ∝ n^(−slope)/(2n+1);
+        # E[area-mean ½|∇W_dt|²] = ½ Σ q μ dt/|M| = dt
+        q = nb ** (-float(slope)) / ((2 * nb + 1) * mub)
+        q = q * 2 * float(ops.mass.double().sum()) / (q * mub).sum()
+        dtype = core.hm_inv.dtype
+        self.register_buffer("sqrt_q", q.sqrt().to(dtype), persistent=False)
+        self.register_buffer("inv_band", core.hm_inv[sel].clone(), persistent=False)  # [modes, V]
+        self.register_buffer("fwd_band", core.hm_fwd[:, sel].clone(), persistent=False)  # [V, modes]
+        # Lorenz's quadratic available potential energy per unit mass, ½ c_p γ T'², γ = κ/(κT̄ − ∂T̄/∂ln σ)
+        # (Boer & Shepherd 1983 eq. 13 on the reference profile; the stability is floored at a fifth of isothermal)
+        t_ref = core.t_ref.double()
+        dT = core.sigma.double() * (core.Ds.double() @ t_ref)
+        gam = KAPPA / torch.maximum(KAPPA * t_ref - dT, 0.2 * KAPPA * t_ref)
+        self.register_buffer("gamma", gam.to(dtype), persistent=False)
+        self.register_buffer("_area", ops.mass.double().clone(), persistent=False)
+        self.generator: torch.Generator | None = None
+        # the reservoir: sub-grid energy of each (layer, vertex) cell per unit area, J/m² (= k pₛΔσ/g). Kept per
+        # area, not per mass, so that the mass the flow moves through a cell does not change what the cell holds
+        # (the reservoir is not advected; its transport by the flow is left out)
+        self.pool: torch.Tensor | None = None
+        self.book: dict[str, torch.Tensor] = {}
+        self._z: torch.Tensor | None = None  # the red-noise state (mode coefficients of the last increment)
+
+    # ------------------------------------------------------------------ state
+    def reset(self):
+        """Forget the reservoir and the budget (call before a new forecast)."""
+        self.pool = None
+        self.book = {}
+        self._z = None
+
+    def _note(self, name: str, val: torch.Tensor):
+        self.book[name] = self.book.get(name, torch.zeros_like(val)) + val
+
+    @staticmethod
+    def _dm(core, s) -> torch.Tensor:
+        """Mass of each (layer, vertex) cell, kg, float64."""
+        return (torch.exp(s.lnps.double()).unsqueeze(-2) * core.dsigma.double()[:, None] * core.ops.mass.double()
+                / GRAVITY)
+
+    @staticmethod
+    def _mpa(core, s) -> torch.Tensor:
+        """Mass per unit area of each layer, pₛΔσ/g (kg/m²), [B, L, V]."""
+        return torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+
+    def energy(self, core=None, s=None) -> torch.Tensor:
+        """∫∫ k dm (J), [B]."""
+        return (self.pool.double() * self._area).sum((-1, -2))
+
+    def specific(self, core, s) -> torch.Tensor:
+        """k (J/kg), [B, L, V]: the reservoir per unit mass of the state ``s``."""
+        return self.pool / self._mpa(core, s)
+
+    def available_energy(self, core, s) -> torch.Tensor:
+        """½ c_p γ (T_bal − layer mean)² per unit mass (J/kg), [B, L, V]: Lorenz's quadratic form on the layers."""
+        tb = core.balanced_temperature(s)
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.ops.mass
+        tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        return 0.5 * CP_DRY * self.gamma[:, None] * tp**2
+
+    @staticmethod
+    def _positive(e: torch.Tensor, w: torch.Tensor, dims) -> torch.Tensor:
+        """The positive part of e, rescaled so that Σ_dims w·out = Σ_dims w·e (0 where that total is ≤ 0): a local
+        rate that is ≥ 0 everywhere and has the exact integral (e also holds the divergence of an energy flux)."""
+        tot = (w * e).sum(dims, keepdim=True)
+        pos = e.clamp(min=0)
+        norm = (w * pos).sum(dims, keepdim=True)
+        ok = (tot > 0) & (norm > 0)
+        return torch.where(ok, pos * tot / torch.where(ok, norm, torch.ones_like(norm)), torch.zeros_like(e))
+
+    def spread_pool(self, core, dt: float):
+        """dk = κ_e Δk dt on every layer, κ_e = ℓ²/4τ_b: explicit steps below the positivity limit of the mesh
+        Laplacian (an M-matrix on the icosahedral mesh), the energy of each layer kept to round-off."""
+        if self.spread <= 0 or self.pool is None:
+            return
+        lap = core.ops.laplacian
+        if self._lam is None:
+            x = torch.randn(1, self.pool.shape[-1], generator=torch.Generator().manual_seed(0)).to(self.pool)
+            for _ in range(40):
+                y = lap(x)
+                lam, x = float(y.norm() / x.norm()), y / y.norm()
+            self._lam = 1.1 * lam
+        kdt = self.spread**2 / (4 * self.tau_b) * dt
+        n = max(1, int(np.ceil(kdt * self._lam)))
+        tot = (self.pool.double() * self._area).sum(-1, keepdim=True)
+        p = self.pool
+        for _ in range(n):
+            p = p + (kdt / n) * lap(p)
+        p = p.clamp_min(0)
+        new = (p.double() * self._area).sum(-1, keepdim=True)
+        self.pool = p * torch.where(new > 0, tot / new.clamp_min(1e-300), torch.ones_like(new)).to(p.dtype)
+
+    def dissipation(self, core, s):
+        """(ε_K, ε_A) ≥ 0 in W/kg, [B, L, V]: kinetic energy the viscosity of ζ, δ removes and available potential
+        energy the ∇⁴ diffusion of T removes, each exact on every layer in the core's own quadratic forms (ε_A
+        before the terrain weight of ``feed``)."""
+        psi, chi = core.streamfunctions(s)
+        f_zeta, f_div, f_temp = core.hyper_forcing(s)
+        eps_k = core.viscous_heating(s, psi, chi, f_zeta, f_div).clamp_min(0)
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.ops.mass
+        tb = core.balanced_temperature(s)
+        tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        # dA/dt = c_p γ T' ∂T_bal/∂t (the first variation of the quadratic A; T_bal is linear in T); on a layer
+        # ∫pₛ T' (p̄/pₛ)∇⁴T dA = p̄ ∫(ΔT)² dA ≥ 0
+        dtb = core.balanced_temperature(type(s)(s.zeta, s.div, f_temp, s.q, s.lnps))
+        eps_a = self._positive(-CP_DRY * self.gamma[:, None] * tp * dtb, w, -1)
+        return eps_k, eps_a
+
+    # ------------------------------------------------------------------ loss → reservoir
+    def feed(self, core, s, dt: float):
+        """Book what the ∇⁴ terms remove during the coming sub-step into the reservoir (rates at its start)."""
+        if core.nu <= 0 or (self.c_visc == 0 and self.c_ape == 0):
+            if self.pool is None or self.pool.shape != s.zeta.shape:
+                self.pool, self.book = torch.zeros_like(s.zeta), {}
+            return s
+        if core.hyper_heating and self.c_visc > 0:
+            raise ValueError("hyper_heating already returns the viscous loss as heat: switch it off with the exchange")
+        eps_k, eps_a = self.dissipation(core, s)
+        eps_a = eps_a * self.terrain
+        rate = self.c_visc * eps_k + self.c_ape * eps_a
+        mpa = self._mpa(core, s)
+        if self.pool is None or self.pool.shape != s.zeta.shape:
+            self.book = {}
+            self.pool = self.tau_b * rate * mpa if self.init == "equilibrium" else torch.zeros_like(rate)
+            self.spread_pool(core, self.tau_b)  # the stationary reservoir of a steady feed is the spread one
+            self._note("initial", self.energy())
+        bad = ~torch.isfinite(self.pool).flatten(1).all(1)
+        if bad.any():  # a sample that blew up (the forecaster carries it on as climatology): empty reservoir
+            self.pool = torch.where(bad[:, None, None], torch.zeros_like(self.pool), self.pool)
+        dm = self._dm(core, s)
+        self.pool = self.pool + rate * dt * mpa
+        self._note("fed_visc", (dm * (self.c_visc * eps_k * dt).double()).sum((-1, -2)))
+        if self.c_ape > 0:
+            # the available energy is still in the enthalpy (the diffusion conserves ∫c_pT dm): move it out by a
+            # uniform cooling of the layer, which leaves the horizontal structure (the remaining A) untouched
+            dep = self.c_ape * eps_a * dt
+            w = torch.exp(s.lnps).unsqueeze(-2) * core.ops.mass
+            cool = (w * dep).sum(-1, keepdim=True) / (CP_DRY * w.sum(-1, keepdim=True))
+            s = type(s)(s.zeta, s.div, s.temp - cool, s.q, s.lnps)
+            self._note("fed_ape", (dm * dep.double()).sum((-1, -2)))
+        self.spread_pool(core, dt)
+        return s
+
+    def feed_column(self, core, s_pre, s_post):
+        """Book a fraction ``c_drag`` of the kinetic energy the column physics removed (surface drag, mixing)."""
+        if self.c_drag <= 0 or self.pool is None:
+            return
+        ke = core.ops.kinetic_energy
+        e = ke(*core.streamfunctions(s_pre)) - ke(*core.streamfunctions(s_post))  # J/kg lost, either sign locally
+        dm = self._dm(core, s_post)
+        dep = self.c_drag * self._positive(e.double(), dm, (-1, -2))
+        self.pool = self.pool + dep.to(self.pool.dtype) * self._mpa(core, s_post)
+        self._note("fed_drag", (dm * dep).sum((-1, -2)))
+
+    # ------------------------------------------------------------------ reservoir → noise → generation
+    def memory_rho(self, dt: float) -> float:
+        """AR(1) coefficient of the increments over a sub-step, exp(−Δt/τ) (to first order the ρ = 1 − Δt/τ of
+        Evensen 2009 eq. 12.3); 0 for white noise."""
+        return float(np.exp(-dt / self.tau_mem)) if self.tau_mem > 0 else 0.0
+
+    def pattern(self, batch: int, layers: int, dt: float, step: float | None = None) -> torch.Tensor:
+        """ΔW [batch, layers, V]: band-limited Q-Wiener increment with E[area-mean ½|∇ΔW|²] = dt on every layer;
+        a share ``vertical_coherence`` of its variance is common to the layers. With ``members`` = M > 1 the
+        increments of the M adjacent members of an initial state sum to zero. ``step`` (s): advance the red-noise
+        state by that time and return it (unit variance at every step) instead of a fresh draw."""
+        dtype, dev = self.inv_band.dtype, self.inv_band.device
+        m = self.sqrt_q.shape[0]
+        zc = torch.randn(batch, 1, m, generator=self.generator, dtype=dtype, device=dev)
+        zl = torch.randn(batch, layers, m, generator=self.generator, dtype=dtype, device=dev)
+        z = self.rho**0.5 * zc + (1 - self.rho) ** 0.5 * zl
+        M = self.members
+        if M > 1 and batch % M == 0:
+            z = z.view(batch // M, M, layers, m)
+            z = ((z - z.mean(1, keepdim=True)) * (M / (M - 1)) ** 0.5).reshape(batch, layers, m)
+        if step is not None and self.tau_mem > 0:
+            r = self.memory_rho(step)
+            if self._z is not None and self._z.shape == z.shape:
+                z = r * self._z + (1 - r * r) ** 0.5 * z
+            self._z = z
+        return (z * (self.sqrt_q * dt**0.5)) @ self.inv_band
+
+    def release(self, core, s, dt: float):
+        """Give the reservoir's share back: dψ = α P_band ψ + b ΔW, and debit the kinetic energy actually added."""
+        if self.pool is None:
+            return s
+        k = self.specific(core, s)  # J/kg
+        temp = s.temp
+        dm = self._dm(core, s)
+        if self.tau_heat is not None:  # the reservoir's own dissipation: sub-grid energy → heat, where it is
+            h = k * min(dt / self.tau_heat, 1.0)
+            temp, k = temp + h / CP_DRY, k - h
+            self._note("heat", (dm * h.double()).sum((-1, -2)))
+        frac = min(dt / self.tau_b, 1.0)
+        R = k * frac  # J/kg due back in this sub-step
+        ke = core.ops.kinetic_energy
+        psi, chi = core.streamfunctions(s)
+        k0 = ke(psi, chi)
+        zero = torch.zeros_like(psi)
+        dpsi = zero
+        if self.coherent > 0:
+            pb = (psi @ self.fwd_band) @ self.inv_band
+            kb = ke(pb, zero)
+            lin = ke(psi + pb, chi) - k0 - kb
+            Kp, B2 = (dm * kb.double()).sum(-1), (dm * lin.double()).sum(-1)  # per layer: α²Kp + αB2 = target
+            tgt = self.coherent * (dm * R.double()).sum(-1)
+            disc = torch.sqrt(B2**2 + 4 * Kp * tgt)
+            alpha = torch.where(B2 >= 0, 2 * tgt / (B2 + disc).clamp_min(1e-300),
+                                (disc - B2) / (2 * Kp).clamp_min(1e-300))
+            alpha = torch.nan_to_num(alpha).clamp(0.0, self.max_alpha)
+            dpsi = dpsi + alpha[..., None].to(psi.dtype) * pb
+        if self.coherent < 1:
+            # b ∝ √k is known before ΔW is drawn (Itô). The modulated increment is projected back onto the band
+            # (a rough b would put the kick at the grid scale, where the viscosity takes it straight back), and each
+            # layer is scaled so that its quadratic variation ½|d(dψ)|² is exactly its share of the release: dW·dW
+            # = Q dt holds on every step, not only in the limit. The scale is even in ΔW, so the cross term
+            # ⟨u, ⋆d(dψ)⟩ keeps its zero mean.
+            w = ((torch.sqrt(k.clamp_min(0)) * self.pattern(psi.shape[0], psi.shape[1], 1.0, step=dt))
+                 @ self.fwd_band) @ self.inv_band
+            Qw = (dm * ke(w, zero).double()).sum(-1)
+            # red increments add up coherently: a persistent flow gains (1 + ρ)/(1 − ρ) times their quadratic
+            # variation, so that is lowered to keep the generation at the release (Evensen 2009 eq. 12.11–12.13)
+            rho_t = self.memory_rho(dt)
+            tgt = (1 - self.coherent) * (1 - rho_t) / (1 + rho_t) * (dm * R.double()).sum(-1)
+            scale = torch.sqrt(tgt / Qw.clamp_min(1e-300))
+            dpsi = dpsi + torch.nan_to_num(scale)[..., None].to(psi.dtype) * w
+        kq = ke(dpsi, zero)  # ½|d(dψ)|²: the quadratic variation
+        lin = ke(psi + dpsi, chi) - k0 - kq  # ⟨u, ⋆d(dψ)⟩
+        Q, Lm = (dm * kq.double()).sum((-1, -2)), (dm * lin.double()).sum((-1, -2))
+        e_pool = (dm * k.double()).sum((-1, -2))
+        cap = self.max_draw * e_pool
+        over = (Lm + Q) > cap
+        if over.any():  # the kick may not take more than the reservoir can pay: scale it, a²Q + a Lm = cap
+            disc = torch.sqrt(Lm**2 + 4 * Q * cap)
+            a = torch.where(Lm >= 0, 2 * cap / (Lm + disc).clamp_min(1e-300), (disc - Lm) / (2 * Q).clamp_min(1e-300))
+            a = torch.where(over, torch.nan_to_num(a).clamp(0.0, 1.0), torch.ones_like(a))
+            dpsi = dpsi * a[:, None, None].to(psi.dtype)
+            Q, Lm = a**2 * Q, a * Lm
+            self._note("limited", over.double())
+        dK = Lm + Q
+        # the reservoir pays what was realised, every cell in proportion to what it holds (k ≥ 0 is kept: dK ≤ cap)
+        r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+        self.pool = k * self._mpa(core, s) * r[:, None, None].to(k.dtype)
+        self._note("expected", (dm * R.double()).sum((-1, -2)))
+        self._note("realised", dK)
+        self._note("quadratic", Q)
+        out = type(s)(s.zeta + core.ops.laplacian(dpsi), s.div, temp, s.q, s.lnps)
+        if self.tau_t > 0:
+            out = self.transport(core, out, psi + dpsi, chi, self.tau_t * dpsi, dm)
+        return out
+
+    # ------------------------------------------------------------------ dW → TₓM → the advected forms
+    def lie(self, core, s, phi):
+        """−£_d of the advected quantities for the displacement field d with pₛ d = p̄ k×∇φ (φ in m², [B, L, V]).
+
+        The noise enters the manifold through X(x): Rᵐ → TₓM, X(x)e_k = the Hamiltonian vector field of the k-th
+        Laplace–Beltrami mode (Elworthy 1998 eq. 1; Ikeda & Watanabe V.1), made mass-consistent on every σ layer:
+        ∇·(pₛ d) = 0. The solution flow is then a diffeomorphism of the layer that keeps its mass 2-form pₛ dA
+        (so pₛ, σ̇ and ω are not touched), and the other advected forms are carried by pull-back:
+            potential vorticity η/pₛ (0-form; η dA is Kelvin's circulation 2-form):   dζ = −J(p̄φ, η/pₛ)
+            potential temperature θ ∝ T pₛ^(−κ) (0-form):                            dT = −pₛ^(κ−1) J(p̄φ, T pₛ^(−κ))
+            specific humidity q (0-form):                                             dq = −J(p̄φ, q)/pₛ
+        ∫dζ dA = 0 and ∫pₛ dq dA = 0 exactly (∫J dA = 0 by Stokes on every triangle)."""
+        J = core.ops.jacobian
+        ps = torch.exp(s.lnps).unsqueeze(-2)
+        Psi = (core.ops.mean(ps[..., 0, :])[..., None, None]) * phi
+        return (-J(Psi, (s.zeta + core.f) / ps), -(ps ** (KAPPA - 1)) * J(Psi, s.temp * ps ** (-KAPPA)),
+                -J(Psi, s.q) / ps)
+
+    def transport(self, core, s, psi, chi, phi, dm):
+        """One Stratonovich step of the stochastic flow, x¹ = x⁰ − ½[£_d x⁰ + £_d(x⁰ − £_d x⁰)] (Heun: the limit of
+        the symmetric sums ½(Y_i + Y_{i+1})ΔW that define the Fisk–Stratonovich integral, Ikeda & Watanabe III.1).
+        Its Itô form holds the correction ½£_d£_d: for the isotropic band noise that is the eddy diffusion
+        ¼E|d|²Δ of the carried forms, balanced on every path by the martingale part (∫pₛq² dA is kept to
+        O(|d|⁴), where an Itô–Euler step would raise it).
+
+        Energy: the rearranged potential vorticity has another kinetic energy; ΔK is exchanged with the reservoir
+        like the kick's (stirring mostly lowers K, so the reservoir mostly receives). θ is carried at fixed pₛ, so
+        no work is done and the enthalpy of a layer must not change: what the pull-back of T leaves is put back by
+        a uniform shift of the layer. The rms displacement of a layer is capped at ``max_disp_km``: the energy
+        the stirring sends to the reservoir comes back as a larger displacement, a loop with gain ~½(ζτ_t)²."""
+        ke = core.ops.kinetic_energy
+        rms = torch.sqrt(2 * core.ops.mean(ke(phi, torch.zeros_like(phi))))  # [B, L] m
+        phi = phi * (self.max_disp / rms.clamp_min(self.max_disp)).unsqueeze(-1)
+        a = self.lie(core, s, phi)
+        pred = type(s)(s.zeta + a[0], s.div, s.temp + a[1], s.q + a[2], s.lnps)
+        b = self.lie(core, pred, phi)
+        dz, dT, dq = (0.5 * (x + y) for x, y in zip(a, b))
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.ops.mass
+        dT = dT - (w * dT).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        dK = (dm * (ke(psi + core.ops.inverse_laplacian(dz), chi) - ke(psi, chi)).double()).sum((-1, -2))
+        e_pool = self.energy()
+        ok = dK <= self.max_draw * e_pool  # the reservoir must be able to pay; otherwise the step is not taken
+        r = torch.where(ok & (e_pool > 0), 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+        self.pool = self.pool * r[:, None, None].to(self.pool.dtype)
+        self._note("transport_k", torch.where(ok, dK, torch.zeros_like(dK)))
+        self._note("transport_skipped", (~ok).double())
+        m = ok[:, None, None]
+        return type(s)(torch.where(m, s.zeta + dz, s.zeta), s.div, torch.where(m, s.temp + dT, s.temp),
+                       torch.where(m, s.q + dq, s.q), s.lnps)
+
+    def budget(self, core, s) -> dict[str, np.ndarray]:
+        """The reservoir's ledger since ``reset`` in J/m² (global means), per sample: initial + fed_* − realised −
+        transport_k − heat = pool. ``expected`` is the release k/τ_b summed over the steps, ``quadratic`` the
+        realised quadratic variation (the Itô term; equal to ``expected`` for white increments), and realised −
+        quadratic the cross term (a martingale for white increments)."""
+        area = float(core.ops.mass.double().sum())
+        counts = {"limited": "limited_steps", "transport_skipped": "transport_skipped_steps"}
+        out = {n: (v / area).cpu().numpy() for n, v in self.book.items() if n not in counts}
+        for n, name in counts.items():
+            if n in self.book and float(self.book[n].sum()) > 0:
+                out[name] = self.book[n].cpu().numpy()
+        if self.pool is not None:
+            out["pool"] = (self.energy() / area).cpu().numpy()
+        return out

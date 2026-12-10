@@ -1,0 +1,222 @@
+"""Itô energy exchange experiment (design.md §21): what the ∇⁴ terms remove → sub-grid reservoir → dW → generation.
+
+Every variant is the structure-preserving E2 core (``core+sp``) with other ``energy_exchange`` kwargs
+(``ncore.stochastic.exchange.ItoEnergyExchange``); ``none`` is the core without the exchange. A variant with noise
+(coherent < 1) runs ``--members`` members per initial state, all from the same state with their own Wiener paths.
+
+    python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ito --n-ics 48 --members 4 \
+        --variants base=none bs='{"coherent": 1.0}' ito='{}' mix='{"coherent": 0.5}'
+
+Per variant and lead day (2018, cos-latitude weights):
+  rmse_member / rmse_mean   RMSE of the members (mean of their MSE) and of the ensemble mean
+  spread, crps              ensemble standard deviation (unbiased) and the fair CRPS (= MAE for one member)
+  ke[level][band], tvar     kinetic energy and ½T'² of the members per total-wavenumber band, relative to ERA5
+  budget                    the reservoir's ledger in W/m² (fed_visc, fed_ape, fed_drag, expected = Itô term,
+                            quadratic = its realisation, realised = with the martingale part, heat) and the pool (J/m²)
+  energy                    total energy of the resolved flow and of flow + reservoir relative to day 0 (W/m² mean rate)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from ncore.forecast import CORE_E2, VARS, Forecaster, from_arr, to_arr  # noqa: E402
+from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
+
+BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-24": (13, 24), "n25-40": (25, 40)}
+HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
+SPEC_LEVELS = (250, 500, 850)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/era5_5p625_daily")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--year", type=int, default=2018)
+    ap.add_argument("--n-ics", type=int, default=48)
+    ap.add_argument("--days", type=int, default=10)
+    ap.add_argument("--members", type=int, default=4)
+    ap.add_argument("--ic-batch", type=int, default=12)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--variants", nargs="+", required=True, metavar="NAME=JSON|none")
+    ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
+
+    def log(msg):
+        stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%H:%M:%S KST")
+        print(f"[{stamp}] {msg}", flush=True)
+
+    variants, specs = {}, {}
+    for v in a.variants:
+        name, _, js = v.partition("=")
+        kw = json.loads(json.dumps(CORE_E2))
+        kw.update(structure_preserving=True, conservation=[])
+        if a.core_kw:
+            kw.update(json.loads(a.core_kw))
+        ex = None if js in ("none", "") else json.loads(js)
+        if ex is not None:
+            kw["energy_exchange"] = ex
+        variants[name] = ex
+        specs[name] = "core:" + json.dumps(kw)
+    fc = Forecaster(a.data, specs)
+    L, lev = fc.L, list(fc.levels)
+    lat = fc.lat
+    w = torch.tensor(np.cos(np.deg2rad(lat)), dtype=torch.float64)[:, None]
+    w = (w / w.mean()).numpy()
+    n_days = 365 - a.days
+    ics = np.linspace(0, n_days - 1, a.n_ics).astype(int)
+    dates = [(dt.date(a.year, 1, 1) + dt.timedelta(days=int(i))).isoformat() for i in ics]
+    ref = next(iter(fc.models.values()))
+    spec = ModalSpectrum(ref.ops)
+    deg = spec.degree
+    bsel = {b: (deg >= lo) & (deg <= hi) for b, (lo, hi) in BANDS.items()}
+    li = [lev.index(p) for p in SPEC_LEVELS]
+    ch = {f"{v}{p}": VARS.index(v) * L + lev.index(p) for v, p in HEAD}
+    ch["sp"] = 5 * L
+
+    def band_energy(arr):
+        """[n, C, H, W] → KE and ½T'² per band at the spectra levels, [n, level, band] each (area means)."""
+        x = from_arr(torch.as_tensor(arr), L)
+        u_xyz = ref.remap.vector_to_mesh(x["u"][:, li], x["v"][:, li])
+        r = ref.ops.unit_xyz
+        zeta, div = ref.ops.vort_div(u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r)
+        k = spec.kinetic(zeta, div).numpy()  # [n, level, n_max+1]
+        t = spec.variance(ref.remap.scalar_to_mesh(x["t"][:, li])).numpy()
+        cnt = np.zeros(spec.n_max + 1)
+        # ModalSpectrum bins by degree: sum the bins of each band
+        nn = np.arange(spec.n_max + 1)
+        sel = {b: (nn >= lo) & (nn <= hi) for b, (lo, hi) in BANDS.items()}
+        del cnt
+        return (np.stack([k[..., s].sum(-1) for s in sel.values()], -1),
+                np.stack([t[..., s].sum(-1) for s in sel.values()], -1))
+
+    D, nb = a.days, len(BANDS)
+    res_path = os.path.join(a.out, "result.json")
+    res = json.load(open(res_path)) if os.path.exists(res_path) else {}
+    res["meta"] = {"year": a.year, "dates": dates, "days": D, "members": a.members, "bands": BANDS,
+                   "spectra_levels": list(SPEC_LEVELS), "variants": variants, "core_kw": a.core_kw}
+    truth_cache = {}
+
+    def truth_of(i0, t0):
+        if i0 not in truth_cache:
+            truth_cache[i0] = fc.truth(t0, D)
+        return truth_cache[i0]
+
+    for name, ex in variants.items():
+        if name in res and res[name].get("done"):
+            log(f"{name}: cached")
+            continue
+        model = fc.models[name]
+        M = a.members if (ex is not None and float(ex.get("coherent", 0.0)) < 1.0) else 1
+        fc_one = Forecaster.__new__(Forecaster)
+        fc_one.__dict__.update(fc.__dict__)
+        fc_one.models, fc_one.specs = {name: model}, {name: specs[name]}
+        se_mem = {c: np.zeros((len(dates), D)) for c in ch}  # per IC: mean over members of the weighted MSE
+        se_mean = {c: np.zeros((len(dates), D)) for c in ch}
+        var = {c: np.zeros((len(dates), D)) for c in ch}
+        crps = {c: np.zeros((len(dates), D)) for c in ch}
+        ke = np.zeros((len(dates), D, len(li), nb))
+        tv = np.zeros((len(dates), D, len(li), nb))
+        ke_t = np.zeros((len(dates), D, len(li), nb))
+        tv_t = np.zeros((len(dates), D, len(li), nb))
+        books, failed = [], 0
+        t_start = time.time()
+        for i0 in range(0, len(dates), a.ic_batch):
+            dd = dates[i0:i0 + a.ic_batch]
+            x0, t0 = fc.initial_state(dd)
+            n = len(dd)
+            xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}  # members of an IC are adjacent
+            tm = t0.repeat_interleave(M, 0)
+            if model.exchange is not None:
+                model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
+            out = fc_one.run(xm, tm, D)[name]  # [n·M, D, C, H, W]
+            failed += fc_one.failed[name]
+            tr = truth_of(i0, t0)
+            if model.exchange is not None:
+                bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
+                    {**from_arr(torch.as_tensor(out[:, -1]), L), "t2m": xm["t2m"]})).items()}
+                books.append(bk)
+            for k in range(D):
+                o = out[:, k].reshape(n, M, *out.shape[2:])
+                kk, tt = band_energy(out[:, k])
+                ke[i0:i0 + n, k] = kk.reshape(n, M, len(li), nb).mean(1)
+                tv[i0:i0 + n, k] = tt.reshape(n, M, len(li), nb).mean(1)
+                kt, ttt = band_energy(tr[:, k])
+                ke_t[i0:i0 + n, k], tv_t[i0:i0 + n, k] = kt, ttt
+                for c, ci in ch.items():
+                    y = tr[:, k, ci].astype(np.float64)  # [n, H, W]
+                    f = o[:, :, ci].astype(np.float64)  # [n, M, H, W]
+                    se_mem[c][i0:i0 + n, k] = (((f - y[:, None]) ** 2).mean(1) * w).mean((-2, -1))
+                    se_mean[c][i0:i0 + n, k] = ((f.mean(1) - y) ** 2 * w).mean((-2, -1))
+                    if M > 1:
+                        var[c][i0:i0 + n, k] = (f.var(1, ddof=1) * w).mean((-2, -1))
+                        pair = np.abs(f[:, :, None] - f[:, None, :]).sum((1, 2)) / (2 * M * (M - 1))
+                    else:
+                        pair = 0.0
+                    crps[c][i0:i0 + n, k] = ((np.abs(f - y[:, None]).mean(1) - pair) * w).mean((-2, -1))
+            log(f"{name}: ICs {i0 + n}/{len(dates)} ({time.time() - t_start:.0f} s) z500 d{D} member "
+                f"{np.sqrt(se_mem['z500'][:i0 + n, -1].mean()):.0f} mean {np.sqrt(se_mean['z500'][:i0 + n, -1].mean()):.0f}")
+        r = {"members": M, "failed": failed, "seconds": round(time.time() - t_start),
+             "rmse_member": {c: np.sqrt(se_mem[c].mean(0)).round(5).tolist() for c in ch},
+             "rmse_mean": {c: np.sqrt(se_mean[c].mean(0)).round(5).tolist() for c in ch},
+             "spread": {c: np.sqrt(var[c].mean(0)).round(5).tolist() for c in ch},
+             "crps": {c: crps[c].mean(0).round(6).tolist() for c in ch},
+             "ke_ratio": {str(p): {b: (ke[:, :, j, bi].mean(0) / ke_t[:, :, j, bi].mean(0)).round(4).tolist()
+                                   for bi, b in enumerate(BANDS)} for j, p in enumerate(SPEC_LEVELS)},
+             "tvar_ratio": {str(p): {b: (tv[:, :, j, bi].mean(0) / tv_t[:, :, j, bi].mean(0)).round(4).tolist()
+                                     for bi, b in enumerate(BANDS)} for j, p in enumerate(SPEC_LEVELS)},
+             "z500_mse_member_ic": se_mem["z500"].round(3).tolist(),
+             "z500_mse_mean_ic": se_mean["z500"].round(3).tolist(),
+             "z500_crps_ic": crps["z500"].round(4).tolist(), "done": True}
+        if books:
+            sec = D * 86400.0
+            counts = ("limited_steps", "transport_skipped_steps")  # only booked by the batches where they occur
+            tot = {k: np.concatenate([b[k] for b in books if k in b]) for k in sorted({k for b in books for k in b})}
+            r["budget_wm2"] = {k: round(float(v.mean() / sec), 5) for k, v in tot.items()
+                               if k not in ("pool", "initial") + counts}
+            r["pool_jm2"] = {"initial": round(float(tot["initial"].mean()), 1) if "initial" in tot else 0.0,
+                             "final": round(float(tot["pool"].mean()), 1)}
+            for c in counts:
+                if c in tot:
+                    r[c] = float(tot[c].sum() / len(tot["pool"]))
+        res[name] = r
+        json.dump(res, open(res_path, "w"), indent=1)
+        log(f"{name}: done in {r['seconds']} s, failed {failed}")
+
+    # paired bootstrap of the day-D z500 MSE differences against the first variant
+    names = [n for n in variants if n in res]
+    base = names[0]
+    rng = np.random.default_rng(0)
+    cmp = {}
+    for n in names[1:]:
+        for key in ("z500_mse_member_ic", "z500_mse_mean_ic", "z500_crps_ic"):
+            x, y = np.asarray(res[n][key]), np.asarray(res[base][key.replace("mean", "member") if res[base]["members"] == 1
+                                                                 else key])
+            for d in sorted({0, 2, 4, D - 1}):
+                f = np.sqrt if "mse" in key else (lambda v: v)
+                idx = rng.integers(0, len(x), (2000, len(x)))
+                diff = f(x[idx, d].mean(1)) - f(y[idx, d].mean(1))
+                cmp[f"{n}-{base}:{key[5:-3]}:d{d + 1}"] = [round(float(f(x[:, d].mean()) - f(y[:, d].mean())), 3),
+                                                           round(float(np.percentile(diff, 2.5)), 3),
+                                                           round(float(np.percentile(diff, 97.5)), 3)]
+    res["paired_vs_" + base] = cmp
+    json.dump(res, open(res_path, "w"), indent=1)
+    for n in names:
+        r = res[n]
+        log(f"{n:>10s} M={r['members']} z500 member {[round(v) for v in r['rmse_member']['z500']][::3]} "
+            f"mean {[round(v) for v in r['rmse_mean']['z500']][::3]} spread {[round(v) for v in r['spread']['z500']][::3]}")
+
+
+if __name__ == "__main__":
+    main()

@@ -85,6 +85,7 @@ class RiemannianGCM(nn.Module):
         hyper_heating: bool = False,
         structure_preserving: bool = False,
         time_scheme: str = "imex",
+        energy_exchange: dict | None = None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -164,6 +165,16 @@ class RiemannianGCM(nn.Module):
         if time_scheme == "midpoint" and vertical != "sigma":
             raise ValueError("time_scheme='midpoint' is implemented for the σ core")
         self.time_scheme = time_scheme
+        # Itô energy exchange with a sub-grid reservoir (design.md §21): the energy the ∇⁴ terms remove is stored and
+        # given back as a random rotational kick (kwargs of ncore.stochastic.exchange.ItoEnergyExchange). The
+        # reservoir is state of the module: call ``self.exchange.reset()`` before a new forecast.
+        self.exchange = None
+        if energy_exchange is not None:
+            if vertical != "sigma":
+                raise ValueError("energy_exchange is implemented for the σ core")
+            from ncore.stochastic.exchange import ItoEnergyExchange
+
+            self.exchange = ItoEnergyExchange(self.core, **dict(energy_exchange))
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
         self.column = None
@@ -338,8 +349,9 @@ class RiemannianGCM(nn.Module):
         column = None
         if self.column is not None:
             column = lambda s, dt: self.column(s, dt, bc)[0]  # noqa: E731
+        kw = {} if self.exchange is None else {"exchange": self.exchange}
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
-                                 scheme=self.time_scheme)
+                                 scheme=self.time_scheme, **kw)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
         y = {k: x[k] + inc[k] for k in self.variables}
         if "t2m" in x:  # boundary condition, persisted

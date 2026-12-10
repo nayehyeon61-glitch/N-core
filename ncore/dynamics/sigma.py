@@ -325,8 +325,8 @@ class SigmaPrimitiveEquations(nn.Module):
         tend = SigmaState(dzeta, ddiv, dT, dq, dlnps)
         if self.nu > 0:
             lap = o.laplacian
-            kil = lambda x: lap(x) + self.mu1 * x  # noqa: E731  (Δ + μ₁): zero on rigid rotations
             hyp = lambda x: lap(lap(x - x.mean(-1, keepdim=True)))  # noqa: E731
+            # (Δ + μ₁)² on ζ, δ (zero on rigid rotations) and ∇⁴ on T_bal: ``hyper_forcing``
             # diffuse departures from the terrain-balanced state, not the raw σ-surface fields (otherwise
             # diffusion of ln pₛ and of T along tilted σ leaves would itself generate circulation over
             # mountains, cf. the orographic correction of horizontal diffusion in IFS):
@@ -334,20 +334,35 @@ class SigmaPrimitiveEquations(nn.Module):
             #   T − (∂T/∂ln σ)(ln pₛ − mean): first-order transfer from σ leaves to pressure surfaces,
             #   ∇_p T = ∇_σ T − (∂T/∂ln p) ∇ln pₛ  (coefficient frozen)
             lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
-            dT_dlnsig = (self.sigma[:, None] * self._vmat(self.Ds, s.temp)).detach()
-            t_bal = s.temp - dT_dlnsig * (s.lnps - s.lnps.mean(-1, keepdim=True)).unsqueeze(-2)
-            f_zeta = -self.zeta_hyper_scale * self.nu * kil(kil(s.zeta))
-            f_div = -self.nu * kil(kil(s.div))
+            f_zeta, f_div, f_temp = self.hyper_forcing(s)
             heat = self.viscous_heating(s, psi, chi, f_zeta, f_div) / CP_DRY if self.hyper_heating else 0.0
             tend = SigmaState(
                 tend.zeta + f_zeta,
                 tend.div + f_div,
-                tend.temp - self.nu * self._mass_weight(s) * hyp(t_bal) + heat,
+                tend.temp + f_temp + heat,
                 tend.q - self.nu * self._mass_weight(s) * hyp(s.q),
                 tend.lnps - self.nu * (self._conservative_lnps_diffusion(s, lnps_bal) if self.flux_continuity
                                        else hyp(lnps_bal)),
             )
         return tend
+
+    def balanced_temperature(self, s: SigmaState) -> torch.Tensor:
+        """T − (∂T/∂ln σ)(ln pₛ − mean): T carried from the σ leaf to the pressure surface of the layer's mean
+        pressure (first order, coefficient frozen). The ∇⁴ diffusion of T and the available potential energy of
+        ``ncore.stochastic.exchange`` act on this field, not on T along the tilted σ leaves."""
+        dT_dlnsig = (self.sigma[:, None] * self._vmat(self.Ds, s.temp)).detach()
+        return s.temp - dT_dlnsig * (s.lnps - s.lnps.mean(-1, keepdim=True)).unsqueeze(-2)
+
+    def hyper_forcing(self, s: SigmaState):
+        """The ∇⁴ terms of ``tendency`` alone: (f_ζ, f_δ, f_T) = (−c_ζν(Δ+μ₁)²ζ, −ν(Δ+μ₁)²δ, −ν(p̄/pₛ)∇⁴T_bal)."""
+        lap = self.ops.laplacian
+        kil = lambda x: lap(x) + self.mu1 * x  # noqa: E731
+        hyp = lambda x: lap(lap(x - x.mean(-1, keepdim=True)))  # noqa: E731
+        t_bal = self.balanced_temperature(s)
+        f_zeta = -self.zeta_hyper_scale * self.nu * kil(kil(s.zeta))
+        f_div = -self.nu * kil(kil(s.div))
+        f_temp = -self.nu * self._mass_weight(s) * hyp(t_bal)
+        return f_zeta, f_div, f_temp
 
     def viscous_heating(self, s: SigmaState, psi, chi, f_zeta, f_div) -> torch.Tensor:
         """Local heating ε ≥ 0 (W/kg) that returns the kinetic energy the viscosity (f_zeta, f_div) removes.
@@ -583,7 +598,7 @@ class SigmaPrimitiveEquations(nn.Module):
         return self.ops.integrate(col)
 
     def integrate(self, s: SigmaState, duration: float, n_steps: int, forcing: SigmaState | None = None,
-                  scheme: str = "imex", noise=None, column=None) -> SigmaState:
+                  scheme: str = "imex", noise=None, column=None, exchange=None) -> SigmaState:
         """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers.
 
         Mass fixer: the ln pₛ form of the continuity equation and the time stepping do not keep ∫pₛ (the pure core
@@ -594,7 +609,10 @@ class SigmaPrimitiveEquations(nn.Module):
         Energy fixer (no forcing only): the total energy the dynamics lose in a sub-step, mostly the kinetic energy
         taken out by the hyperdiffusion, is put back as a uniform warming, as energy fixers in GCMs do.
         ``column(s, dt)``: fibre-wise physics applied after every sub-step (Lie–Trotter splitting; it exchanges
-        energy with the surface and space, so the energy fixer is off when it is given)."""
+        energy with the surface and space, so the energy fixer is off when it is given).
+        ``exchange``: an ``ncore.stochastic.exchange.ItoEnergyExchange`` (design.md §21). Before the sub-step the
+        energy the ∇⁴ terms are about to remove is booked into its sub-grid reservoir; after it the reservoir is
+        released as a random rotational kick whose Itô correction is the mean kinetic-energy generation."""
         dt = duration / n_steps
         if scheme == "imex":
             stepper = self.step_imex_mass if self.flux_continuity else self.step_imex
@@ -604,6 +622,8 @@ class SigmaPrimitiveEquations(nn.Module):
             stepper = self.step
         for _ in range(n_steps):
             dw = noise(s, dt) if noise is not None else None
+            if exchange is not None:
+                s = exchange.feed(self, s, dt)
             if self.mass_fixer:
                 m_target = self.total_mass(s)
                 if forcing is not None and self.mass_fixer != "dry":
@@ -617,7 +637,12 @@ class SigmaPrimitiveEquations(nn.Module):
                 dT = (e0 - self.total_energy(s)) / (CP_DRY * self.total_mass(s))
                 s = SigmaState(s.zeta, s.div, s.temp + dT[..., None, None], s.q, s.lnps)
             if column is not None:
+                s_pre = s
                 s = column(s, dt)
+                if exchange is not None:
+                    exchange.feed_column(self, s_pre, s)
             if dw is not None:
                 s = s + dw
+            if exchange is not None:
+                s = exchange.release(self, s, dt)
         return s

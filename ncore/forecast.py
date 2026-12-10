@@ -36,6 +36,11 @@ CORE_E2 = {"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": ["mas
                               "newtonian": True, "newtonian_ref": "climatology"}}
 
 
+# the Itô energy exchange of design.md §21 (kwargs of ncore.stochastic.exchange.ItoEnergyExchange)
+# the reservoir starts empty: an analysis carries no sub-grid debt, the noise grows as the core starts to lose energy
+EXCHANGE_ITO = {"tau_b_h": 24.0, "band": [6, 24], "init": "zero"}
+
+
 def to_arr(x: dict) -> torch.Tensor:
     """dict of [B, L, H, W] (+ sp [B, H, W]) → [B, C, H, W], C = 5 L + 1."""
     return torch.cat([x[v] for v in VARS] + [x["sp"][:, None]], 1)
@@ -92,11 +97,20 @@ class Forecaster:
         if spec.startswith("core+"):  # E2 with the structure-preserving discretisation (design.md §20)
             kw = json.loads(json.dumps(CORE_E2))
             flags = set(spec.split("+")[1:])
-            if not flags <= {"sp", "mid"}:
-                raise ValueError(f"unknown core flags in {spec!r}: use core+sp or core+sp+mid")
+            members = 1
+            for fl in list(flags):  # +itoM: the batch holds M adjacent members per initial state, centred increments
+                if fl.startswith("ito") and fl[3:].isdigit():
+                    members = int(fl[3:])
+                    flags = (flags - {fl}) | {"ito"}
+            if not flags <= {"sp", "mid", "ito", "bs"} or {"ito", "bs"} <= flags:
+                raise ValueError(f"unknown core flags in {spec!r}: use core+sp, +mid, and +ito, +itoM or +bs")
             kw.update(structure_preserving=True, conservation=[])  # mass is conserved without a fixer
             if "mid" in flags:
                 kw["time_scheme"] = "midpoint"
+            if "ito" in flags:  # Itô energy exchange (design.md §21): ∇⁴ loss → reservoir → dW → generation
+                kw["energy_exchange"] = {**EXCHANGE_ITO, "members": members}
+            if "bs" in flags:  # the same energy given back without noise (deterministic backscatter)
+                kw["energy_exchange"] = {**EXCHANGE_ITO, "coherent": 1.0}
             return self._build(**kw)
         if spec.startswith("core:"):
             return self._build(**json.loads(spec[5:]))
@@ -171,6 +185,9 @@ class Forecaster:
         out = {n: np.zeros((N, days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32) for n in self.specs}
         st = {n: dict(x0) for n in self.models}
         self.failed = {n: 0 for n in self.models}
+        for m in self.models.values():  # the sub-grid reservoir of the Itô exchange is state: start it afresh
+            if getattr(m, "exchange", None) is not None:
+                m.exchange.reset()
         for k in range(1, days + 1):
             cl = self.climatology(times[:, k].tolist())
             f = {"time": times[:, k - 1], "cosz_offsets_h": self.cosz}
