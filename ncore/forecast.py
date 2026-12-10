@@ -11,7 +11,8 @@ them with the Kalman graph's BLUE weights (design.md §12, §19).
 
 World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
 = the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core5"`` /
-``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core:{JSON}"`` = the
+``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core6x4"`` = core v6 of
+§22.10 (+ the Itô exchange), ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
 """
@@ -53,6 +54,21 @@ def core_v5(members: int = 1) -> dict:
     kw = json.loads(json.dumps(CORE_E2))
     kw.update(structure_preserving=True, conservation=[],
               pi_field={"tables": PI_TABLES, "evolution": "flow", "noise": PI_NOISE, "members": int(members)})
+    return kw
+
+
+# core v6 (design.md §22.10): the Itô exchange gives back the numerical ∇⁴ loss first, and the Π field's law is refitted
+# on what the Itô ensemble leaves (its random force = residual covariance − the members' own spread)
+PI_TABLES_V6 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6.pt")
+PI_NOISE_V6 = 1.4762
+
+
+def core_v6(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6: structure-preserving dynamics + Itô energy exchange + Π field."""
+    kw = json.loads(json.dumps(CORE_E2))
+    kw.update(structure_preserving=True, conservation=[],
+              energy_exchange={**EXCHANGE_ITO, "members": int(members)},
+              pi_field={"tables": PI_TABLES_V6, "evolution": "flow", "noise": PI_NOISE_V6, "members": int(members)})
     return kw
 
 
@@ -114,6 +130,9 @@ class Forecaster:
             # core5xM: M adjacent members per initial state (centred random forces)
             members = int(spec[6:]) if spec != "core5" else 1
             return self._build(**core_v5(members))
+        if spec == "core6" or (spec.startswith("core6x") and spec[6:].isdigit()):
+            # core v6 (design.md §22.10): dynamics + Itô exchange + Π field; core6xM: M members per initial state
+            return self._build(**core_v6(int(spec[6:]) if spec != "core6" else 1))
         if spec.startswith("core+"):  # E2 with the structure-preserving discretisation (design.md §20)
             kw = json.loads(json.dumps(CORE_E2))
             flags = set(spec.split("+")[1:])
