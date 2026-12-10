@@ -1,0 +1,276 @@
+"""Π field (design.md §22): the creation–annihilation law is a per-degree Gaussian transition fitted by regression;
+its increment has no net circulation and makes no mass, its random force has the fitted covariance and is centred
+over the members of an initial state."""
+
+import numpy as np
+import pytest
+import torch
+
+from ncore.dynamics.primitive import R_DRY
+from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
+from ncore.manifold import ManifoldOperators, SphereMesh
+from ncore.stochastic.pifield import PiField, degrees, fit_operator, fit_seasonal, season_basis
+
+F64 = torch.float64
+N_MAX = 6
+
+
+@pytest.fixture(scope="module")
+def setup():
+    mesh = SphereMesh.icosahedral(3)
+    ops = ManifoldOperators(mesh, dtype=F64)
+    ops.coboundary_form = True
+    lat, lon = torch.tensor(mesh.lat, dtype=F64), torch.tensor(mesh.lon, dtype=F64)
+    oro = 9.81 * 1500 * torch.exp(-((lat - 0.6) ** 2 + (lon - 1.5) ** 2) / 0.1)
+    core = SigmaPrimitiveEquations(ops, oro)
+    core.flux_continuity = core.exact_harmonic = True
+    L, V = len(core.sigma), ops.mass.shape[0]
+
+    def state(batch, seed=3):
+        g = torch.Generator().manual_seed(seed)
+
+        def smooth():
+            x = ops.inverse_laplacian(ops.inverse_laplacian(torch.randn(batch, L, V, generator=g, dtype=F64)))
+            return x / x.std()
+
+        zeta = 3e-5 * torch.sin(2 * lat)[None, None] + 1e-5 * smooth()
+        temp = core.t_ref[:, None] + 15 * torch.cos(lat)[None, None] + 2 * smooth()
+        z = torch.zeros(batch, L, V, dtype=F64)
+        return SigmaState(zeta, z, temp, z.clone(), (np.log(1e5) - oro / (R_DRY * 280.0))[None].expand(batch, V).clone())
+
+    return mesh, ops, core, state, lat, lon
+
+
+def tables(core, rotation=True, b_scale=0.05, q_scale=1.0, seed=0):
+    """A random law in the layout scripts/pi_field_fit.py writes."""
+    g = torch.Generator().manual_seed(seed)
+    L, V = len(core.sigma), core.ops.mass.shape[0]
+    P = 2 * L + 1
+    R = 2 * P if rotation else P
+    A = torch.randn(N_MAX + 1, P, P, generator=g, dtype=F64)
+    sd = torch.cat([torch.full((L,), 1e-6), torch.full((L,), 0.5), torch.tensor([1e-3])]).to(F64)
+    sx = torch.cat([torch.full((L,), 1e-5), torch.full((L,), 3.0), torch.tensor([5e-3])]).to(F64)
+    if rotation:
+        sx = torch.cat([sx, 2 * sx])
+    return {"n_max": N_MAX, "xbar": torch.zeros(3, P, V, dtype=F64), "src": torch.zeros(3, P, V, dtype=F64),
+            "B": b_scale * torch.randn(N_MAX + 1, P, R, generator=g, dtype=F64),
+            "Q": q_scale * (A @ A.transpose(1, 2) / P + 0.1 * torch.eye(P, dtype=F64)), "sx": sx, "sd": sd}
+
+
+def test_seasonal_fit_recovers_mean_and_first_harmonic():
+    doy = torch.arange(0, 1095) % 365
+    g = torch.Generator().manual_seed(0)
+    coef = torch.randn(3, 4, 5, generator=g, dtype=F64)
+    x = torch.einsum("ns,spv->npv", season_basis(doy), coef)
+    assert torch.allclose(fit_seasonal(x, doy), coef, atol=1e-10)
+
+
+def test_fit_recovers_the_operator_and_the_noise_covariance():
+    """d = B_n x + y with y ~ N(0, Q_n): the regression per degree returns B_n and Q_n within sampling error."""
+    g = torch.Generator().manual_seed(1)
+    deg = torch.cat([torch.full((2 * n + 1,), n) for n in range(0, 5)])
+    T, R, P, M = 600, 6, 3, len(deg)
+    B = 0.3 * torch.randn(5, P, R, generator=g, dtype=F64)
+    A = torch.randn(5, P, P, generator=g, dtype=F64)
+    Q = A @ A.transpose(1, 2) + 0.2 * torch.eye(P, dtype=F64)
+    xh = torch.randn(T, R, M, generator=g, dtype=F64)
+    z = torch.randn(T, P, M, generator=g, dtype=F64)
+    C = torch.linalg.cholesky(Q)
+    dh = torch.einsum("mpr,trm->tpm", B[deg], xh) + torch.einsum("mpq,tqm->tpm", C[deg], z)
+    Bf, Qf, r2 = fit_operator(xh, dh, deg, 4, ridge=1e-8)
+    assert Bf[0].abs().max() == 0 and Qf[0].abs().max() == 0  # the n = 0 mode is not part of the law
+    for n in range(1, 5):
+        se = 4 * float(Q[n].diagonal().max().sqrt()) / np.sqrt(T * (2 * n + 1))
+        assert (Bf[n] - B[n]).abs().max() < se
+        assert (Qf[n] - Q[n]).abs().max() < 0.15 * Q[n].abs().max()
+    assert (r2[1:] > 0).all() and (r2[1:] < 1).all()
+
+
+def test_rotation_regressor_is_the_longitude_derivative(setup):
+    """J(x, a² sin φ) = ∂x/∂λ: the generator of rotations about the polar axis, O(h²) on the mesh."""
+    mesh, ops, core, state, lat, lon = setup
+    pi = PiField(core, tables(core))
+    for m, f, df in ((1, torch.cos(lat) * torch.cos(lon), -torch.cos(lat) * torch.sin(lon)),
+                     (3, torch.cos(lat) ** 3 * torch.cos(3 * lon), -3 * torch.cos(lat) ** 3 * torch.sin(3 * lon))):
+        err = (pi.rotate(core, f[None]) - df[None]).square().mean().sqrt() / df.square().mean().sqrt()
+        assert err < 0.03 * m, (m, float(err))
+    # a zonal field does not turn: exactly for sin φ itself (J(b, b) = 0), to O(h²) for another function of latitude
+    assert pi.rotate(core, torch.sin(lat)[None]).abs().max() < 1e-12
+    assert pi.rotate(core, torch.sin(lat)[None] ** 2).abs().max() < 0.02
+
+
+def test_drift_is_the_law_applied_degree_by_degree(setup):
+    """With B_n = −c 1 (and no rotation columns) the drift is −c times the part of the anomaly in degrees 1 … N,
+    the mean (n = 0) is left alone; with only rotation columns it is c ∂_λ of that part."""
+    mesh, ops, core, state, lat, lon = setup
+    L = len(core.sigma)
+    P = 2 * L + 1
+    s = state(2)
+    tb = tables(core, rotation=False)
+    tb["B"] = -0.2 * torch.eye(P, dtype=F64).expand(N_MAX + 1, P, P).clone()
+    tb["B"][0] = 0  # as fit_operator leaves it
+    tb["sx"], tb["sd"] = torch.ones(P, dtype=F64), torch.ones(P, dtype=F64)
+    pi = PiField(core, tb, noise=0.0)
+    x = PiField.pack(s)
+    low = (x @ pi.fwd) @ pi.inv  # degrees 0 … N
+    mean0 = ops.mean(x)[..., None]
+    d = pi.drift(core, s, torch.tensor([10, 200]))
+    assert torch.allclose(d, -0.2 * (low - mean0), rtol=1e-9, atol=1e-12 * float(x.abs().max()))
+    assert ops.integrate(d).abs().max() < 1e-9 * ops.integrate(d.abs()).max()
+    tb2 = tables(core, rotation=True)
+    tb2["B"] = torch.cat([torch.zeros(N_MAX + 1, P, P, dtype=F64),
+                          0.1 * torch.eye(P, dtype=F64).expand(N_MAX + 1, P, P)], -1)
+    tb2["B"][0] = 0
+    tb2["sx"], tb2["sd"] = torch.ones(2 * P, dtype=F64), torch.ones(P, dtype=F64)
+    pi2 = PiField(core, tb2, noise=0.0)
+    rot = pi2.rotate(core, x)
+    want = 0.1 * ((rot @ pi2.fwd) @ pi2.inv - ops.mean(rot)[..., None])
+    got = pi2.drift(core, s, torch.tensor([10, 200]))
+    assert ((got - want).abs().amax(-1) < 1e-9 * want.abs().amax(-1)).all()
+
+
+def test_source_follows_the_season(setup):
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core)
+    tb["B"] = torch.zeros_like(tb["B"])
+    g = torch.Generator().manual_seed(4)
+    tb["src"] = torch.randn(tb["src"].shape, generator=g, dtype=F64)
+    pi = PiField(core, tb, noise=0.0, source=0.5)
+    doy = torch.tensor([0, 91])
+    d = pi.drift(core, state(2), doy)
+    a = 2 * np.pi * doy.double() / 365.25
+    want = 0.5 * (tb["src"][0][None] + torch.cos(a)[:, None, None] * tb["src"][1] + torch.sin(a)[:, None, None] * tb["src"][2])
+    assert torch.allclose(d, want, atol=1e-12)
+
+
+def test_random_force_has_the_fitted_covariance_and_is_centred(setup):
+    """Spontaneous creation: y ~ N(0, Q_n) on every mode of degree n (in the units of the fit); the members of one
+    initial state get forces that sum to zero and keep that variance."""
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core)
+    pi = PiField(core, tb, members=1)
+    pi.generator = torch.Generator().manual_seed(5)
+    y = pi.sample(300)
+    c = (y @ pi.fwd) / tb["sd"][None, :, None]  # [batch, P, M] in the units of the fit
+    assert c[:, :, pi.deg == 0].abs().max() < 1e-12
+    for n in (1, 3, N_MAX):
+        cn = c[:, :, pi.deg == n].permute(0, 2, 1).reshape(-1, c.shape[1])
+        cov = cn.T @ cn / cn.shape[0]
+        assert (cov - tb["Q"][n]).abs().max() < 0.2 * tb["Q"][n].abs().max(), n
+    pi4 = PiField(core, tb, members=4)
+    pi4.generator = torch.Generator().manual_seed(6)
+    y4 = pi4.sample(400)
+    assert y4.view(100, 4, *y4.shape[1:]).sum(1).abs().max() < 1e-12 * y4.abs().max() * 1e3
+    c4 = (y4 @ pi4.fwd) / tb["sd"][None, :, None]
+    cn = c4[:, :, pi4.deg == 3].permute(0, 2, 1).reshape(-1, c4.shape[1])
+    assert abs(float((cn.T @ cn / cn.shape[0]).trace() / tb["Q"][3].trace()) - 1) < 0.1
+
+
+def test_forcing_makes_no_mass_and_no_net_circulation(setup):
+    """The pressure part is ∂pₛ/∂t with zero integral and the ζ part has no n = 0 mode: one day of the forced
+    structure-preserving core keeps ∫pₛ dA to round-off, and a short step moves the state by the increment."""
+    mesh, ops, core, state, lat, lon = setup
+    s = state(2)
+    pi = PiField(core, tables(core), members=2)
+    pi.generator = torch.Generator().manual_seed(7)
+    doy = torch.tensor([30, 30])
+    f = pi.forcing(core, s, doy, 86400.0, 48)
+    t = f(s)
+    assert ops.integrate(t.zeta).abs().max() < 1e-10 * ops.integrate(t.zeta.abs()).max()
+    assert ops.integrate(torch.exp(s.lnps) * t.lnps).abs().max() < 1e-10 * ops.integrate((torch.exp(s.lnps) * t.lnps).abs()).max()
+    assert t.div.abs().max() == 0 and t.q.abs().max() == 0
+    m0 = core.total_mass(s)
+    s1 = core.integrate(s, 86400.0, 48, forcing=f)
+    assert torch.isfinite(s1.zeta).all()
+    assert ((core.total_mass(s1) - m0) / m0).abs().max() < 1e-12
+    assert {"kinetic", "energy", "kinetic_random", "energy_random"} <= set(pi.book) and pi.book["energy"].shape == (2,)
+    assert pi.book["seconds"] == pytest.approx(86400.0)
+    # a 60 s step: forced − free = the increment × 60/86400 (the dynamics have no time to act on it)
+    free = core.integrate(s, 60.0, 1)
+    forced = core.integrate(s, 60.0, 1, forcing=f)
+    dz = (forced.zeta - free.zeta) * 86400.0 / 60.0
+    want = t.zeta * 86400.0
+    assert (dz - want).square().mean().sqrt() < 0.05 * want.square().mean().sqrt()
+
+
+def test_degrees_from_the_mesh_eigenvalues(setup):
+    mesh, ops, core, state, lat, lon = setup
+    deg = degrees(core.hm_mu, float(mesh.radius))
+    for n in range(0, 8):
+        assert int((deg == n).sum()) == 2 * n + 1
+
+
+def test_flow_form_acts_on_the_current_state(setup):
+    """evolution="flow": the generator is applied to the state of every sub-step. With A_n = −c 1 and no random force
+    the forcing after ``begin_step`` on another state is −c/T times that state's anomaly in degrees 1 … N."""
+    mesh, ops, core, state, lat, lon = setup
+    L = len(core.sigma)
+    P = 2 * L + 1
+    tb = tables(core, rotation=False)
+    tb["B"] = -0.3 * torch.eye(P, dtype=F64).expand(N_MAX + 1, P, P).clone()
+    tb["sx"], tb["sd"] = torch.ones(P, dtype=F64), torch.ones(P, dtype=F64)
+    s_a, s_b = state(1, seed=3), state(1, seed=9)
+    doy = torch.tensor([100])
+    for evolution, later in (("day", s_a), ("flow", s_b)):
+        pi = PiField(core, tb, noise=0.0, evolution=evolution, ledger_every=0)
+        f = pi.forcing(core, s_a, doy, 86400.0, 16)
+        f.begin_step(core, s_a, 5400.0)
+        f.begin_step(core, s_b, 5400.0)  # the state has moved on
+        x = PiField.pack(later)
+        want = -0.3 * ((x @ pi.fwd) @ pi.inv - ops.mean(x)[..., None])[:, :L] / 86400.0
+        assert torch.allclose(f(s_b).zeta, want, rtol=1e-9, atol=1e-25), evolution
+
+
+def test_random_force_of_the_flow_form_keeps_the_day_statistics(setup):
+    """The sub-step process is AR(1) with the lifetime that gives the fitted day-to-day correlation, and its
+    one-day mean has the fitted covariance Q_n; with lag1 = 0 it is white in time."""
+    mesh, ops, core, state, lat, lon = setup
+    K = 8
+    rho = torch.tensor([0.0, 0.3, 0.9], dtype=F64)
+    var, corr = PiField.day_mean_statistics(rho, K)
+    assert var[0] == pytest.approx(1 / K) and corr[0] == 0
+    # brute force: the covariance matrix of 2K AR(1) values
+    idx = torch.arange(2 * K, dtype=F64)
+    for r, v, c in zip(rho[1:], var[1:], corr[1:]):
+        C = r ** (idx[:, None] - idx[None, :]).abs()
+        w1 = torch.cat([torch.ones(K), torch.zeros(K)]).to(F64) / K
+        w2 = torch.cat([torch.zeros(K), torch.ones(K)]).to(F64) / K
+        assert v == pytest.approx(float(w1 @ C @ w1), rel=1e-12)
+        assert c == pytest.approx(float(w1 @ C @ w2) / float(w1 @ C @ w1), rel=1e-9)
+    tb = tables(core)
+    tb["lag1"] = torch.full((N_MAX + 1,), 0.3, dtype=F64)
+    pi = PiField(core, tb, evolution="flow")
+    pi.generator = torch.Generator().manual_seed(11)
+    rho_m, amp, rho_n = pi.lifetime(K, 86400.0 / K)
+    assert PiField.day_mean_statistics(rho_n, K)[1][1:] == pytest.approx(0.3, abs=1e-6)
+    days = []
+    for _ in range(2):
+        days.append(torch.stack([pi.advance(400, K, 86400.0 / K) for _ in range(K)]).mean(0))
+    c = [(d @ pi.fwd) / tb["sd"][None, :, None] for d in days]
+    sel = pi.deg == 4
+    c0, c1 = (x[:, :, sel].permute(0, 2, 1).reshape(-1, x.shape[1]) for x in c)
+    assert abs(float((c0.T @ c0 / c0.shape[0]).trace() / tb["Q"][4].trace()) - 1) < 0.1
+    lag = float((c0 * c1).sum() / ((c0**2).sum() * (c1**2).sum()).sqrt())
+    assert abs(lag - 0.3) < 0.06
+    white = PiField(core, tables(core), evolution="flow")  # no lag1 in the tables: white in time
+    assert white.lifetime(K, 10800.0)[2].abs().max() == 0
+
+
+def test_ledger_is_the_work_done_on_the_flow(setup):
+    """Booked work = energy of the forced run − energy of the free run over a few short sub-steps (the dissipation
+    of the two runs differs only at second order)."""
+    mesh, ops, core, state, lat, lon = setup
+    s = state(2)
+    tb = tables(core, b_scale=0.3)
+    area = float(ops.mass.sum())
+    for evolution in ("day", "flow"):
+        pi = PiField(core, tb, members=2, evolution=evolution, ledger_every=1)
+        pi.generator = torch.Generator().manual_seed(8)
+        f = pi.forcing(core, s, torch.tensor([30, 30]), 86400.0, 144)
+        forced = core.integrate(s, 2400.0, 4, forcing=f)
+        free = core.integrate(s, 2400.0, 4)
+        for name, i in (("kinetic", 0), ("energy", 1)):
+            got = pi.book[name]
+            want = (pi.energies(core, forced)[i] - pi.energies(core, free)[i]) / area
+            assert ((got - want).abs() < 0.1 * want.abs()).all(), (evolution, name, got, want)
+        assert pi.book["seconds"] == pytest.approx(2400.0)

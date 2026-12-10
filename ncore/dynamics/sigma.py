@@ -429,7 +429,7 @@ class SigmaPrimitiveEquations(nn.Module):
 
         def F(x):
             t = self.explicit_terms(x)
-            return t if forcing is None else t + forcing
+            return t if forcing is None else t + (forcing(x) if callable(forcing) else forcing)
 
         G = self.implicit_terms
         ps0 = torch.exp(s.lnps)
@@ -483,7 +483,7 @@ class SigmaPrimitiveEquations(nn.Module):
 
         def F(x):
             t = self.tendency(x)
-            return t if forcing is None else t + forcing
+            return t if forcing is None else t + (forcing(x) if callable(forcing) else forcing)
 
         th = self.midpoint_theta
         names = ("zeta", "div", "temp", "q", "lnps")
@@ -599,7 +599,9 @@ class SigmaPrimitiveEquations(nn.Module):
 
     def integrate(self, s: SigmaState, duration: float, n_steps: int, forcing: SigmaState | None = None,
                   scheme: str = "imex", noise=None, column=None, exchange=None) -> SigmaState:
-        """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers.
+        """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers. ``forcing`` is a
+        tendency state held over the call or a callable x ↦ tendency state evaluated at every stage (the Π field's
+        pressure tendency is given as ∂pₛ/∂t, so its ln pₛ tendency depends on the stage's pₛ: design.md §22).
 
         Mass fixer: the ln pₛ form of the continuity equation and the time stepping do not keep ∫pₛ (the pure core
         gained 1.8 % of its mass in 10 days from ERA5 states). After every sub-step ln pₛ is shifted uniformly so
@@ -622,12 +624,15 @@ class SigmaPrimitiveEquations(nn.Module):
             stepper = self.step
         for _ in range(n_steps):
             dw = noise(s, dt) if noise is not None else None
+            if hasattr(forcing, "begin_step"):  # a forcing with its own time evolution and ledger (Π field, §22)
+                forcing.begin_step(self, s, dt)
             if exchange is not None:
                 s = exchange.feed(self, s, dt)
             if self.mass_fixer:
                 m_target = self.total_mass(s)
                 if forcing is not None and self.mass_fixer != "dry":
-                    m_target = m_target + dt * self.ops.integrate(torch.exp(s.lnps) * forcing.lnps) / GRAVITY
+                    f_now = forcing(s) if callable(forcing) else forcing
+                    m_target = m_target + dt * self.ops.integrate(torch.exp(s.lnps) * f_now.lnps) / GRAVITY
             e0 = self.total_energy(s) if (self.energy_fixer and forcing is None and column is None) else None
             s = stepper(s, dt, forcing)
             if self.mass_fixer:

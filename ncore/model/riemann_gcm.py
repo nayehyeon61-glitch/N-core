@@ -86,6 +86,7 @@ class RiemannianGCM(nn.Module):
         structure_preserving: bool = False,
         time_scheme: str = "imex",
         energy_exchange: dict | None = None,
+        pi_field: dict | None = None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -175,6 +176,16 @@ class RiemannianGCM(nn.Module):
             from ncore.stochastic.exchange import ItoEnergyExchange
 
             self.exchange = ItoEnergyExchange(self.core, **dict(energy_exchange))
+        # Π field (design.md §22): creation and annihilation of ζ, T, ln pₛ anomalies as a Gaussian transition law
+        # fitted to the core's past one-day residuals (kwargs of ncore.stochastic.pifield.PiField, ``tables`` = the
+        # file written by scripts/pi_field_fit.py); applied over each step as a forcing. Needs forcings["time"].
+        self.pi = None
+        if pi_field is not None:
+            if vertical != "sigma":
+                raise ValueError("pi_field is implemented for the σ core")
+            from ncore.stochastic.pifield import PiField
+
+            self.pi = PiField(self.core, **dict(pi_field))
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
         self.column = None
@@ -341,6 +352,11 @@ class RiemannianGCM(nn.Module):
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
+        if self.pi is not None:
+            if forcings is None or "time" not in forcings:
+                raise ValueError("pi_field needs forcings['time'] (the season of its source)")
+            tend = self.pi.forcing(self.core, s0, day_of_year(forcings["time"]), self.step_seconds, self.n_substeps,
+                                   extra=tend)
         noise = None
         if self.noise is not None and self.physics is not None:
             tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}

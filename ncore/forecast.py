@@ -188,6 +188,8 @@ class Forecaster:
         for m in self.models.values():  # the sub-grid reservoir of the Itô exchange is state: start it afresh
             if getattr(m, "exchange", None) is not None:
                 m.exchange.reset()
+            if getattr(m, "pi", None) is not None:
+                m.pi.reset()
         for k in range(1, days + 1):
             cl = self.climatology(times[:, k].tolist())
             f = {"time": times[:, k - 1], "cosz_offsets_h": self.cosz}

@@ -245,7 +245,7 @@ class PressurePrimitiveEquations(nn.Module):
 
         def F(x):
             t = self.explicit_terms(x)
-            return t if forcing is None else t + forcing
+            return t if forcing is None else t + (forcing(x) if callable(forcing) else forcing)
 
         G = self.implicit_terms
         f, g = [F(s)], [G(s)]
@@ -273,7 +273,7 @@ class PressurePrimitiveEquations(nn.Module):
 
         def F(x: CoreState) -> CoreState:
             t = self.tendency(x)
-            return t if forcing is None else t + forcing
+            return t if forcing is None else t + (forcing(x) if callable(forcing) else forcing)
 
         k1 = F(s)
         k2 = F(s + k1.scale(dt / 2))

@@ -3,6 +3,8 @@
 Every variant is the structure-preserving E2 core (``core+sp``) with other ``energy_exchange`` kwargs
 (``ncore.stochastic.exchange.ItoEnergyExchange``); ``none`` is the core without the exchange. A variant with noise
 (coherent < 1) runs ``--members`` members per initial state, all from the same state with their own Wiener paths.
+A variant whose JSON has the key ``pi_field`` (and optionally ``energy_exchange``) is read as model kwargs: the Π
+field of design.md §22, e.g. pi='{"pi_field": {"tables": "docs/results/pifield/pi_field.pt"}}'.
 
     python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ito --n-ics 48 --members 4 \
         --variants base=none bs='{"coherent": 1.0}' ito='{}' mix='{"coherent": 0.5}'
@@ -65,7 +67,12 @@ def main():
         if a.core_kw:
             kw.update(json.loads(a.core_kw))
         ex = None if js in ("none", "") else json.loads(js)
-        if ex is not None:
+        if ex is not None and ("pi_field" in ex or "energy_exchange" in ex):  # model kwargs (Π field, design.md §22)
+            pk = ex.get("pi_field")
+            if pk is not None and float(pk.get("noise", 1.0)) > 0:
+                pk.setdefault("members", a.members)  # the members of an initial state get centred random forces
+            kw.update(ex)
+        elif ex is not None:
             kw["energy_exchange"] = ex
         variants[name] = ex
         specs[name] = "core:" + json.dumps(kw)
@@ -118,7 +125,9 @@ def main():
             log(f"{name}: cached")
             continue
         model = fc.models[name]
-        M = a.members if (ex is not None and float(ex.get("coherent", 0.0)) < 1.0) else 1
+        xk = None if model.exchange is None else (ex.get("energy_exchange", ex) if "pi_field" in ex else ex)
+        noisy = (xk is not None and float(xk.get("coherent", 0.0)) < 1.0) or (model.pi is not None and model.pi.noise > 0)
+        M = a.members if noisy else 1
         fc_one = Forecaster.__new__(Forecaster)
         fc_one.__dict__.update(fc.__dict__)
         fc_one.models, fc_one.specs = {name: model}, {name: specs[name]}
@@ -130,7 +139,7 @@ def main():
         tv = np.zeros((len(dates), D, len(li), nb))
         ke_t = np.zeros((len(dates), D, len(li), nb))
         tv_t = np.zeros((len(dates), D, len(li), nb))
-        books, failed = [], 0
+        books, pi_books, failed = [], [], 0
         t_start = time.time()
         for i0 in range(0, len(dates), a.ic_batch):
             dd = dates[i0:i0 + a.ic_batch]
@@ -140,8 +149,12 @@ def main():
             tm = t0.repeat_interleave(M, 0)
             if model.exchange is not None:
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
+            if model.pi is not None:
+                model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
             out = fc_one.run(xm, tm, D)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
+            if model.pi is not None and model.pi.book:
+                pi_books.append({k: v.numpy() for k, v in model.pi.book.items() if k != "seconds"})
             tr = truth_of(i0, t0)
             if model.exchange is not None:
                 bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
@@ -190,6 +203,11 @@ def main():
             for c in counts:
                 if c in tot:
                     r[c] = float(tot[c].sum() / len(tot["pool"]))
+        if pi_books:  # energy the Π field's increments added, W/m² (finite samples only)
+            r["pi_wm2"] = {}
+            for k in pi_books[0]:
+                v = np.concatenate([b[k] for b in pi_books])
+                r["pi_wm2"][k] = round(float(np.nanmean(np.where(np.isfinite(v), v, np.nan)) / (D * 86400.0)), 5)
         res[name] = r
         json.dump(res, open(res_path, "w"), indent=1)
         log(f"{name}: done in {r['seconds']} s, failed {failed}")
