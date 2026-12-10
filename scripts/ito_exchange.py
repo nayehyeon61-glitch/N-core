@@ -54,6 +54,9 @@ def main():
     ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
     ap.add_argument("--verbose", action="store_true", help="log every forecast day")
     ap.add_argument("--hybrid", default=None, help="a hybrid checkpoint: the variants run on it instead of the pure core")
+    ap.add_argument("--no-save-mean", action="store_true",
+                    help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
+                         "(kept by default: a Kalman graph world, design.md §19)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
@@ -153,7 +156,17 @@ def main():
         part_path = os.path.join(a.out, f"{name}.partial.pt")
         tag = {"dates": dates, "members": M, "days": D, "ic_batch": a.ic_batch, "seed": a.seed, "spec": specs[name]}
         start = 0
-        if os.path.exists(part_path):
+        mean_path = os.path.join(a.out, f"{name}.mean.npy")
+        resumable = True
+        if a.no_save_mean:
+            mean_arr = None
+        elif os.path.exists(part_path) and os.path.exists(mean_path):
+            mean_arr = np.load(mean_path, mmap_mode="r+")
+        else:  # a new mean file: the earlier batches of a partial run are not in it, so start again
+            mean_arr = np.lib.format.open_memmap(mean_path, mode="w+", dtype=np.float32,
+                                                 shape=(len(dates), D, 5 * L + 1, len(lat), len(fc.lon)))
+            resumable = False
+        if os.path.exists(part_path) and resumable:
             part = torch.load(part_path, weights_only=False)
             if part["tag"] == tag:
                 se_mem, se_mean, var, crps = part["se_mem"], part["se_mean"], part["var"], part["crps"]
@@ -173,14 +186,23 @@ def main():
                 model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
             if model.pi is not None and ex.get("warm_start"):
                 # the Π field's past: what its deterministic part left unexplained of yesterday's one-day forecast
+                # an initial date whose day before is not in the data directory (1 January of its first year)
+                # starts cold: zero past residual
                 prev = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in dd]
-                xp, tp = fc.initial_state(prev)
+                have = [os.path.exists(os.path.join(a.data, d[:4], "t.npy")) for d in prev]
+                sel = [j for j, h in enumerate(have) if h]
                 keep = (model.pi.noise, model.pi.ledger_every, model.exchange)
                 model.pi.noise, model.pi.ledger_every, model.exchange = 0.0, 0, None  # the deterministic one-day forecast
                 model.pi.reset()
                 with torch.no_grad():
-                    yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
-                    y_prev = PiField.pack(model.encode(x0)) - PiField.pack(model.encode(yp))
+                    x_now = PiField.pack(model.encode(x0))
+                    y_prev = torch.zeros_like(x_now)
+                    if sel:
+                        xp, tp = fc.initial_state([prev[j] for j in sel])
+                        yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
+                        y_prev[sel] = x_now[sel] - PiField.pack(model.encode(yp))
+                    if len(sel) < len(dd):
+                        log(f"{name}: {len(dd) - len(sel)} initial date(s) without the day before start cold")
                 model.pi.noise, model.pi.ledger_every, model.exchange = keep
                 model.pi.warm_start(y_prev.repeat_interleave(M, 0))
             t_b = time.time()
@@ -194,6 +216,9 @@ def main():
                 bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
                     {**from_arr(torch.as_tensor(out[:, -1]), L), "t2m": xm["t2m"]})).items()}
                 books.append(bk)
+            if mean_arr is not None:
+                mean_arr[i0:i0 + n] = out.reshape(n, M, *out.shape[1:]).mean(1)
+                mean_arr.flush()
             for k in range(D):
                 o = out[:, k].reshape(n, M, *out.shape[2:])
                 kk, tt = band_energy(out[:, k])

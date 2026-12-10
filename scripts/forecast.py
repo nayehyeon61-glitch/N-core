@@ -49,18 +49,24 @@ def main():
     if a.worlds:
         specs = dict(w.split("=", 1) for w in a.worlds)
     elif kg is not None:  # the blend file's worlds, checkpoint paths relative to the repository
-        specs = {n: (s if s in ("core", "clim") or s.startswith("core:") or os.path.isabs(s) else os.path.join(ROOT, s))
-                 for n, s in kg.specs.items()}
+        def resolve(s):  # a checkpoint path (optionally "|{JSON}") relative to the repository; other specs as they are
+            path, bar, extra = s.partition("|")
+            return os.path.join(ROOT, path) + bar + extra if path.endswith(".pt") and not os.path.isabs(path) else s
+        specs = {n: resolve(s) for n, s in kg.specs.items()}
     else:
         ap.error("--no-blend needs --worlds")
     t0 = time.time()
     fc = Forecaster(a.data, specs)
     print(f"worlds {list(specs)} built in {time.time() - t0:.0f}s", flush=True)
     x0, ts = fc.initial_state(a.date)
-    warm = fc.pi_warm_start(x0, ts)  # the Π field starts from yesterday's residual where the day before is on disk
+    # an ensemble world (core5x4, a hybrid with "members" in its Π field, ...) runs its members per date and gives
+    # their mean; the Π field starts from yesterday's residual where the day before is on disk
+    warm = fc.pi_warm_start(x0, ts, ensemble=True)
     if warm:
         print(f"Π field of {warm} started from yesterday's residual", flush=True)
-    worlds = fc.run(x0, ts, a.days, log=lambda s: print(s, f"{time.time() - t0:.0f}s", flush=True))
+    worlds = fc.run(x0, ts, a.days, log=lambda s: print(s, f"{time.time() - t0:.0f}s", flush=True), ensemble=True)
+    if fc.members_out:
+        print("ensemble means of", {n: m.shape[1] for n, m in fc.members_out.items()}, "members", flush=True)
     if any(fc.failed.values()):
         print("blown-up samples continued as climatology:", fc.failed)
     if kg is not None:

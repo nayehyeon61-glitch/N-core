@@ -28,3 +28,37 @@ def test_day_of_year():
     assert day_of_year(1514764800.0) == 0  # 2018-01-01 00 UTC
     assert day_of_year(1546214400.0) == 364  # 2018-12-31
     assert day_of_year(1483142400.0) == 364  # 2016-12-31 (leap year, capped)
+
+
+def test_forecaster_runs_ensemble_worlds_and_returns_their_mean():
+    """An ensemble world (M centred members per date) runs every date M times and gives the members' mean."""
+    from types import SimpleNamespace
+
+    from ncore.forecast import Forecaster
+
+    N, M, H, W, D = 2, 3, 4, 8, 2
+
+    class Members(torch.nn.Module):  # each member walks off by its own centred offset every day
+        pi = SimpleNamespace(noise=1.0, members=M, reset=lambda: None)
+        exchange = None
+
+        def forward(self, x, f):
+            off = (torch.arange(x["t"].shape[0]) % M - (M - 1) / 2).float()[:, None, None, None]
+            return {k: (v + off if v.dim() == 4 else v) for k, v in x.items()}
+
+    fc = Forecaster.__new__(Forecaster)
+    fc.L, fc.lat, fc.lon, fc.cosz = 1, np.linspace(-60, 60, H), np.arange(W) * 45.0, (0.0,)
+    fc._clim = torch.zeros(365, 6, H, W)
+    fc.models, fc.specs = {"ens": Members()}, {"ens": "x", "cl": "clim"}
+    g = torch.Generator().manual_seed(0)
+    x0 = {v: torch.randn(N, 1, H, W, generator=g) for v in ("u", "v", "t", "z", "q")}
+    x0["sp"], x0["t2m"] = torch.randn(N, H, W, generator=g), torch.randn(N, H, W, generator=g)
+    t0 = torch.tensor([1514764800.0, 1514851200.0], dtype=torch.float64)
+    out = fc.run(x0, t0, D, ensemble=True)
+    assert fc.members_of("ens") == M and fc.members_of("cl") == 1
+    assert out["ens"].shape == (N, D, 6, H, W) and fc.members_out["ens"].shape == (N, M, D, 6, H, W)
+    np.testing.assert_allclose(out["ens"][:, -1, 2], x0["t"][:, 0].numpy(), atol=1e-5)  # centred: mean stays
+    spread = fc.members_out["ens"][:, :, -1, 2].std(1)
+    assert np.allclose(spread, np.std([-D, 0.0, D]), atol=1e-5)  # members D·offset apart after D days
+    out1 = fc.run(x0, t0, D)  # without ensemble the batch is taken as it is
+    assert out1["ens"].shape == (N, D, 6, H, W) and not fc.members_out

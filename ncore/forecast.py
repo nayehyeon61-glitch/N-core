@@ -205,12 +205,21 @@ class Forecaster:
             out.append(np.stack(seq))
         return np.stack(out)
 
+    def members_of(self, name: str) -> int:
+        """Members per initial state of a world: M of its centred random forces (Π field, Itô exchange), else 1."""
+        m = self.models.get(name)
+        if m is None:
+            return 1
+        ks = [int(getattr(m.pi, "members", 1)) if getattr(m, "pi", None) is not None and m.pi.noise > 0 else 1,
+              int(getattr(m.exchange, "members", 1)) if getattr(m, "exchange", None) is not None else 1]
+        return max(ks)
+
     @torch.no_grad()
-    def pi_warm_start(self, x0: dict, t0: torch.Tensor) -> list[str]:
+    def pi_warm_start(self, x0: dict, t0: torch.Tensor, ensemble: bool = False) -> list[str]:
         """Give the Π field of every world that has one (flow form, with its random force) its past (design.md
         §22.3): what its deterministic part leaves unexplained of yesterday's one-day forecast. Needs the day before
         each initial date in the data directory. Returns the names of the worlds that were started warm; call it
-        before ``run``."""
+        before ``run`` (with the same ``ensemble``: then every member of an initial state gets its residual)."""
         models = {n: m for n, m in self.models.items()
                   if getattr(m, "pi", None) is not None and m.pi.evolution == "flow" and m.pi.noise > 0}
         if not models:
@@ -226,18 +235,27 @@ class Forecaster:
             m.pi.reset()
             yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
             m.pi.noise, m.pi.ledger_every, m.exchange = keep
-            m.pi.warm_start(m.pi.pack(m.encode(x0)) - m.pi.pack(m.encode(yp)))
+            y = m.pi.pack(m.encode(x0)) - m.pi.pack(m.encode(yp))
+            names = [n for n, mm in models.items() if mm is m]
+            M = self.members_of(names[0]) if ensemble else 1
+            m.pi.warm_start(y.repeat_interleave(M, 0))
         return list(models)
 
     # ------------------------------------------------------------------ run
     @torch.no_grad()
-    def run(self, x0: dict, t0: torch.Tensor, days: int = 10, log=None) -> dict[str, np.ndarray]:
+    def run(self, x0: dict, t0: torch.Tensor, days: int = 10, log=None, ensemble: bool = False) -> dict[str, np.ndarray]:
         """Free runs of every world, {name: [N, D, C, H, W]} in physical units. A sample that blows up goes on as
-        climatology (its count is in ``self.failed``)."""
+        climatology (its count is in ``self.failed``). ``ensemble``: a world with M members per initial state
+        (``members_of``) runs every initial state M times and returns the ensemble mean; the members are kept in
+        ``self.members_out[name]`` [N, M, D, C, H, W]. Without it the batch is taken as it is (the caller has
+        already repeated the initial states)."""
         N = t0.shape[0]
         times = torch.stack([t0 + 86400.0 * k for k in range(days + 1)], 1)  # [N, D+1]
         out = {n: np.zeros((N, days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32) for n in self.specs}
-        st = {n: dict(x0) for n in self.models}
+        M = {n: self.members_of(n) if ensemble else 1 for n in self.models}
+        mem = {n: np.zeros((N * M[n], days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32)
+               for n in self.models if M[n] > 1}
+        st = {n: {k: v.repeat_interleave(M[n], 0) for k, v in x0.items()} for n in self.models}
         self.failed = {n: 0 for n in self.models}
         for m in self.models.values():  # the sub-grid reservoir of the Itô exchange is state: start it afresh
             if getattr(m, "exchange", None) is not None:
@@ -246,23 +264,29 @@ class Forecaster:
                 m.pi.reset()
         for k in range(1, days + 1):
             cl = self.climatology(times[:, k].tolist())
-            f = {"time": times[:, k - 1], "cosz_offsets_h": self.cosz}
             for n, m in self.models.items():
+                r = M[n]
+                f = {"time": times[:, k - 1].repeat_interleave(r, 0), "cosz_offsets_h": self.cosz}
                 y = m(st[n], f)
-                y.setdefault("sp", x0["sp"])
+                y.setdefault("sp", x0["sp"].repeat_interleave(r, 0))
                 arr = to_arr(y)
                 bad = ~torch.isfinite(arr).flatten(1).all(1)
                 if bad.any():
                     self.failed[n] += int(bad.sum())
-                    arr[bad] = cl[bad]
-                    y = {**from_arr(arr, self.L), "t2m": x0["t2m"]}
-                out[n][:, k - 1] = arr.numpy()
+                    arr[bad] = cl.repeat_interleave(r, 0)[bad]
+                    y = {**from_arr(arr, self.L), "t2m": x0["t2m"].repeat_interleave(r, 0)}
+                if r > 1:
+                    mem[n][:, k - 1] = arr.numpy()
+                    out[n][:, k - 1] = arr.reshape(N, r, *arr.shape[1:]).mean(1).numpy()
+                else:
+                    out[n][:, k - 1] = arr.numpy()
                 st[n] = y
             for n, s in self.specs.items():
                 if s == "clim":
                     out[n][:, k - 1] = cl.numpy()
             if log:
                 log(f"day {k}/{days}")
+        self.members_out = {n: a.reshape(N, M[n], *a.shape[1:]) for n, a in mem.items()}
         return out
 
 

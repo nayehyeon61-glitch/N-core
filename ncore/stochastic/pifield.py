@@ -46,6 +46,7 @@ Wiener increments of the Itô exchange (§21.4).
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from torch import nn
@@ -115,6 +116,10 @@ class PiField(nn.Module):
         ``ledger_every``: the work is sampled every that many sub-steps (0 = no ledger)."""
         super().__init__()
         if isinstance(tables, str):
+            if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
+                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                if os.path.exists(os.path.join(root, tables)):
+                    tables = os.path.join(root, tables)
             tables = torch.load(tables, map_location="cpu", weights_only=False)
         if evolution not in ("day", "flow"):
             raise ValueError(f"evolution must be 'day' or 'flow', got {evolution!r}")
