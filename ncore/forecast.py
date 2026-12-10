@@ -9,8 +9,9 @@ them with the Kalman graph's BLUE weights (design.md §12, §19).
     kg = KalmanBlend.load("docs/results/kalman_graph_v2/kalman_blend.pt")
     best = kg(worlds)                                     # [N, D, C, H, W]
 
-World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core:{JSON}"`` = the pure core
-with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
+World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
+= the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core:{JSON}"`` = the
+pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
 """
 from __future__ import annotations
@@ -88,6 +89,15 @@ class Forecaster:
     def _build_world(self, spec: str):
         if spec == "core":
             return self._build(**json.loads(json.dumps(CORE_E2)))
+        if spec.startswith("core+"):  # E2 with the structure-preserving discretisation (design.md §20)
+            kw = json.loads(json.dumps(CORE_E2))
+            flags = set(spec.split("+")[1:])
+            if not flags <= {"sp", "mid"}:
+                raise ValueError(f"unknown core flags in {spec!r}: use core+sp or core+sp+mid")
+            kw.update(structure_preserving=True, conservation=[])  # mass is conserved without a fixer
+            if "mid" in flags:
+                kw["time_scheme"] = "midpoint"
+            return self._build(**kw)
         if spec.startswith("core:"):
             return self._build(**json.loads(spec[5:]))
         ck = torch.load(spec, map_location="cpu", weights_only=False)

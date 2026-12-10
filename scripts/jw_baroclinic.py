@@ -68,7 +68,7 @@ def eastward_wind(core, ops, mesh, s):
     return (uxyz * east).sum(-1)  # [L, V]
 
 
-def run(case, level, orientation, days, substeps, tau_h, mass_fixer=False):
+def run(case, level, orientation, days, substeps, tau_h, mass_fixer=False, structure=False, scheme="imex"):
     rot = polar_rotation() if orientation == "pole_vertex" else None
     mesh = SphereMesh.icosahedral(level, rotation=rot)
     ops = ManifoldOperators(mesh)
@@ -76,6 +76,8 @@ def run(case, level, orientation, days, substeps, tau_h, mass_fixer=False):
     s, phis, u0 = jw_state(ops, mesh, probe.sigma.numpy(), case == "wave")
     core = SigmaPrimitiveEquations(ops, phis, hyperdiffusion_tau_s=tau_h * 3600)
     core.mass_fixer = mass_fixer  # Noether fixer: global dry mass is a Casimir of the continuous bracket
+    # structure-preserving discretisation (design.md §20): coboundary operators, mass-flux continuity, exact δ mean
+    ops.coboundary_form = core.flux_continuity = core.exact_harmonic = structure
     area = ops.mass.double() / ops.mass.double().sum()
     nh = torch.as_tensor(mesh.lat) > 0
     k850 = int(np.argmin(np.abs(core.sigma.numpy() - 0.85)))
@@ -85,7 +87,7 @@ def run(case, level, orientation, days, substeps, tau_h, mass_fixer=False):
     t0 = time.time()
     with torch.no_grad():
         for d in range(1, days + 1):
-            s = core.integrate(s, 86400.0, substeps)
+            s = core.integrate(s, 86400.0, substeps, scheme=scheme)
             ps = torch.exp(s.lnps)[0]
             u = eastward_wind(core, ops, mesh, s)
             out["day"].append(d)
@@ -109,20 +111,23 @@ def main():
     ap.add_argument("--tau-h", type=float, default=3.0)
     ap.add_argument("--out", default="docs/results/jw2006")
     ap.add_argument("--mass-fixer", action="store_true")
+    ap.add_argument("--structure", action="store_true", help="structure-preserving discretisation (design.md §20)")
+    ap.add_argument("--scheme", default="imex", choices=["imex", "midpoint"])
     a = ap.parse_args()
+    tag = ("_mf" if a.mass_fixer else "") + ("_sp" if a.structure else "") + ("_mid" if a.scheme == "midpoint" else "")
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
     os.makedirs(a.out, exist_ok=True)
     res = {}
     for case, orient in (("wave", "default"), ("steady", "default"), ("steady", "pole_vertex")):
-        r, snaps, mesh = run(case, a.level, orient, a.days, a.substeps, a.tau_h, a.mass_fixer)
+        r, snaps, mesh = run(case, a.level, orient, a.days, a.substeps, a.tau_h, a.mass_fixer, a.structure, a.scheme)
         res[f"{case}_{orient}"] = r
         print(case, orient, "ps_min", [round(x, 1) for x in r["ps_min_hpa"]], "u_l2", [round(x, 3) for x in r["u_l2"]],
               "ps_mean", [round(x, 1) for x in r["ps_mean_hpa"]],
               f"{r['seconds']:.0f}s", flush=True)
         if case == "wave":
-            np.savez(os.path.join(a.out, f"jw_wave_L{a.level}{'_mf' if a.mass_fixer else ''}_ps.npz"), lat=mesh.lat, lon=mesh.lon,
+            np.savez(os.path.join(a.out, f"jw_wave_L{a.level}{tag}_ps.npz"), lat=mesh.lat, lon=mesh.lon,
                      **{f"day{d}": v for d, v in snaps.items()})
-    json.dump(res, open(os.path.join(a.out, f"jw_L{a.level}{'_mf' if a.mass_fixer else ''}.json"), "w"), indent=1)
+    json.dump(res, open(os.path.join(a.out, f"jw_L{a.level}{tag}.json"), "w"), indent=1)
 
 
 if __name__ == "__main__":

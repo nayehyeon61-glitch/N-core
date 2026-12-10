@@ -91,6 +91,15 @@ class SigmaPrimitiveEquations(nn.Module):
         # return the kinetic energy that the ∇⁴ viscosity of ζ and δ removes as local heat (design.md §18.5): the
         # metriplectic condition M∇H = 0 of the dissipative bracket (Morrison 1986; Gay-Balmaz–Yoshimura 2019)
         self.hyper_heating = False
+        # continuity and ω from one conservative mass flux pₛu (design.md §20); False = advective u·∇ln pₛ (v1–v4)
+        self.flux_continuity = False
+        self.ln_p0 = float(np.log(1e5))
+        self.midpoint_iters = 5  # quasi-Newton iterations of scheme="midpoint"
+        self.midpoint_theta = 0.5  # one-leg θ: F at (1−θ)xⁿ + θxⁿ⁺¹; 0.5 = implicit midpoint (symplectic)
+        self.midpoint_anderson = 3  # Anderson-mixing depth of the midpoint solver (0 = plain quasi-Newton)
+        # keep the harmonic (constant) part of δ exactly: δ = Δχ is an exact 2-form, but the float32 eigenbasis of
+        # the Helmholtz solve leaks ~1e−10 s⁻¹ per call into the global mean of δ, which ω/p sees (design.md §20.3)
+        self.exact_harmonic = False
         if vertical_scheme == "sb81":
             bnd = np.asarray(boundaries, dtype=np.float64)
             assert np.isclose(bnd[0], 0) and np.isclose(bnd[-1], 1) and np.all(np.diff(bnd) > 0)
@@ -249,8 +258,15 @@ class SigmaPrimitiveEquations(nn.Module):
     def vertical(self, s: SigmaState, psi, chi):
         """G, σ̇ (full levels for "legacy", the L−1 internal boundaries for "sb81"), ω/p, ∂ln pₛ/∂t."""
         lnps = s.lnps.unsqueeze(-2).expand_as(s.div)
-        u_grad = self.ops.jacobian(psi, lnps) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
-        G = s.div + u_grad
+        if self.flux_continuity:
+            # mass flux form (design.md §20): pₛG = ∇·(pₛu) = D(pₛ, χ) + J(ψ, pₛ), the conservative DEC divergence of
+            # one discrete mass flux, so ∫ ∂pₛ/∂t dA = 0 exactly and ω, σ̇ come from the same flux
+            ps = torch.exp(lnps - self.ln_p0)
+            G = (self.ops.div_flux(ps, chi) + self.ops.jacobian(psi, ps)) / ps
+            u_grad = G - s.div
+        else:
+            u_grad = self.ops.jacobian(psi, lnps) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
+            G = s.div + u_grad
         dlnps = -(G * self.dsigma[:, None]).sum(-2)
         if self.vertical_scheme == "sb81":
             sdot = self._vmat(self.Wm, G)
@@ -328,7 +344,8 @@ class SigmaPrimitiveEquations(nn.Module):
                 tend.div + f_div,
                 tend.temp - self.nu * hyp(t_bal) + heat,
                 tend.q - self.nu * hyp(s.q),
-                tend.lnps - self.nu * hyp(lnps_bal),
+                tend.lnps - self.nu * (self._conservative_lnps_diffusion(s, lnps_bal) if self.flux_continuity
+                                       else hyp(lnps_bal)),
             )
         return tend
 
@@ -350,6 +367,142 @@ class SigmaPrimitiveEquations(nn.Module):
         norm = (w * pos).sum(-1, keepdim=True)
         ok = (loss > 0) & (norm > 0)
         return torch.where(ok, pos * loss / torch.where(ok, norm, torch.ones_like(norm)), e)
+
+    def _conservative_lnps_diffusion(self, s: SigmaState, lnps_bal: torch.Tensor) -> torch.Tensor:
+        """∇⁴ diffusion of the balanced surface pressure in mass form: pₛ ∂ln pₛ/∂t = −ν∇⁴(p̄ ln pₛ_bal) with the
+        global-mean p̄, so the diffusion moves mass but never creates it (∫∇⁴x dA = 0 exactly)."""
+        lap = self.ops.laplacian
+        ps = torch.exp(s.lnps)
+        pbar = (self.ops.integrate(ps) / self.ops.integrate(torch.ones_like(ps)))[..., None]
+        x = pbar * (lnps_bal - lnps_bal.mean(-1, keepdim=True))
+        return lap(lap(x)) / ps
+
+    def mass_tendency(self, x: SigmaState, tend: SigmaState) -> torch.Tensor:
+        """∂pₛ/∂t = pₛ ∂ln pₛ/∂t: with ``flux_continuity`` the dynamical part is the conservative divergence of the
+        mass flux, so its global integral is zero to round-off."""
+        return torch.exp(x.lnps) * tend.lnps
+
+    # ------------------------------------------------------------- mass-conserving and geometric time steps
+    def step_imex_mass(self, s: SigmaState, dt: float, forcing: SigmaState | None = None) -> SigmaState:
+        """SIL3 IMEX step whose surface pressure is advanced in mass form (design.md §20): the stages are those of
+        ``step_imex``; the new pₛ = pₛⁿ + Δt Σ_j [b_j^ex (P_j − L_j) + b_j^im L_j], with P_j = pₛ ∂ln pₛ/∂t at stage j
+        (the conservative mass-flux divergence) and L_j = −Σ_k Δσ_k ∇·(pₛⁿ ∇χ_j,k) its stiff (gravity-wave) part.
+        Both are divergences, so ∫pₛ dA changes only by what ``forcing`` adds: mass is conserved by the equations
+        and the step, not restored afterwards. Also removes the float32 round-off drift of advancing ln pₛ."""
+        a_ex = [[1 / 3], [1 / 6, 1 / 2], [1 / 2, -1 / 2, 1]]
+        a_im = [[1 / 6, 1 / 6], [1 / 3, 0, 1 / 3], [3 / 8, 0, 3 / 8, 1 / 4]]
+        b_ex = [1 / 2, -1 / 2, 1, 0]
+        b_im = [3 / 8, 0, 3 / 8, 1 / 4]
+
+        def F(x):
+            t = self.explicit_terms(x)
+            return t if forcing is None else t + forcing
+
+        G = self.implicit_terms
+        ps0 = torch.exp(s.lnps)
+        ys, f, g = [s], [F(s)], [G(s)]
+        for i in range(1, 4):
+            y = s
+            for j in range(i):
+                if a_ex[i - 1][j]:
+                    y = y + f[j].scale(dt * a_ex[i - 1][j])
+                if a_im[i - 1][j]:
+                    y = y + g[j].scale(dt * a_im[i - 1][j])
+            y = self.implicit_inverse(y, dt * a_im[i - 1][i])
+            ys.append(y)
+            f.append(F(y) if (i < 3 and any(a_ex[k][i] for k in range(i, 3))) or b_ex[i] else None)
+            g.append(G(y))
+        out = s
+        dps = torch.zeros_like(ps0)
+        for j in range(4):
+            if b_ex[j]:
+                out = out + f[j].scale(dt * b_ex[j])
+            if b_im[j]:
+                out = out + g[j].scale(dt * b_im[j])
+            psi_j, chi_j = self.streamfunctions(ys[j])
+            L_j = -(self.ops.div_flux(ps0.unsqueeze(-2), chi_j) * self.dsigma[:, None]).sum(-2)
+            if b_ex[j]:
+                P_j = torch.exp(ys[j].lnps) * (f[j].lnps + g[j].lnps)
+                dps = dps + b_ex[j] * (P_j - L_j)
+            if b_im[j]:
+                dps = dps + b_im[j] * L_j
+        ps1 = (ps0 + dt * dps).clamp_min(1e3)
+        return SigmaState(out.zeta, out.div, out.temp, out.q, torch.log(ps1))
+
+    def step_midpoint(self, s: SigmaState, dt: float, forcing: SigmaState | None = None) -> SigmaState:
+        """Implicit midpoint rule x¹ = x⁰ + Δt F(½(x⁰ + x¹)) (one-leg θ-rule for ``midpoint_theta`` ≠ ½), design.md §20.
+
+        The implicit midpoint rule is symplectic for canonical systems, a Poisson integrator for linear Poisson
+        structures, and keeps every quadratic invariant of the semi-discrete flow, among them the energy and the
+        potential enstrophy of the 2-D Lie–Poisson part (Cotter 2023 §7.5; Hairer–Lubich–Wanner VI.4). It neither damps
+        nor amplifies gravity waves, so its stability relies on solving the implicit equation, not on numerical
+        damping. Solver: ``midpoint_iters`` quasi-Newton iterations x ← x + P⁻¹r(x) preconditioned by the gravity-wave
+        operator P = I − θΔt L (ENDGame / LFRic SIQN; Cotter 2023 §5.4), accelerated by Anderson mixing of depth
+        ``midpoint_anderson`` (a secant update of the Jacobian on the iterates): L is linearised about T_ref(σ), and
+        where the actual static stability is much larger (polar stratosphere of JW2006) the plain iteration contracts
+        only by ≈0.7 per sweep at Δt = 90 min and three sweeps let a grid-scale error grow (design.md §20.4).
+        pₛ is advanced in mass form with the midpoint mass flux, so ∫pₛ is conserved exactly."""
+
+        def F(x):
+            t = self.tendency(x)
+            return t if forcing is None else t + forcing
+
+        th = self.midpoint_theta
+        names = ("zeta", "div", "temp", "q", "lnps")
+
+        def flat(x: SigmaState, w) -> torch.Tensor:
+            return torch.cat([(getattr(x, n) * wi).reshape(x.lnps.shape[0], -1) for n, wi in zip(names, w)], 1).double()
+
+        def unflat(v: torch.Tensor, w) -> SigmaState:
+            out, i = [], 0
+            for n, wi in zip(names, w):
+                ref = getattr(s, n)
+                k = ref[0].numel()
+                out.append((v[:, i:i + k].reshape(ref.shape) / wi).to(ref.dtype))
+                i += k
+            return SigmaState(*out)
+
+        x1 = s
+        hist_x, hist_f, w = [], [], None
+        m = self.midpoint_anderson
+        self.midpoint_residual = None
+        for it in range(self.midpoint_iters):
+            mid = s.scale(1 - th) + x1.scale(th)
+            r = s + F(mid).scale(dt) + x1.scale(-1.0)  # residual of the midpoint equation
+            dx = self.implicit_inverse(r, th * dt)  # P⁻¹ r: quasi-Newton increment
+            if m <= 0:
+                x1 = x1 + dx
+                continue
+            if w is None:  # per-field weights: the first increment sets the scale of each field
+                w = []
+                for n in names:
+                    a = getattr(dx, n)
+                    sc = float(a.abs().max())
+                    w.append(1.0 / sc if sc > 0 else 1.0)
+            xv, fv = flat(x1, w), flat(dx, w)
+            hist_x.append(xv)
+            hist_f.append(fv)
+            if len(hist_x) > m + 1:
+                hist_x.pop(0)
+                hist_f.pop(0)
+            if len(hist_x) == 1:
+                x1 = x1 + dx
+                continue
+            dX = torch.stack([hist_x[j + 1] - hist_x[j] for j in range(len(hist_x) - 1)], -1)  # [B, N, k]
+            dF = torch.stack([hist_f[j + 1] - hist_f[j] for j in range(len(hist_f) - 1)], -1)
+            # γ = argmin ‖f − ΔF γ‖ (per sample, Tikhonov-regularised normal equations)
+            A = dF.transpose(1, 2) @ dF
+            A = A + 1e-10 * torch.diagonal(A, dim1=1, dim2=2).mean(-1)[:, None, None] * torch.eye(A.shape[-1], dtype=A.dtype)
+            gam = torch.linalg.solve(A, (dF.transpose(1, 2) @ fv[..., None]))[..., 0]
+            xn = xv + fv - ((dX + dF) @ gam[..., None])[..., 0]
+            x1 = unflat(xn, w)
+            self.midpoint_residual = float(fv.abs().max())
+        mid = s.scale(1 - th) + x1.scale(th)
+        Fm = F(mid)
+        ps0 = torch.exp(s.lnps)
+        ps1 = (ps0 + dt * torch.exp(mid.lnps) * Fm.lnps).clamp_min(1e3)
+        out = s + Fm.scale(dt)
+        return SigmaState(out.zeta, out.div, out.temp, out.q, torch.log(ps1))
 
     # ------------------------------------------------------------- IMEX
     def linear_geopotential(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
@@ -374,6 +527,10 @@ class SigmaPrimitiveEquations(nn.Module):
         r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd
         r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
         div = self._vmat(self.vm_E, r @ self.hm_inv)
+        if self.exact_harmonic:
+            # the Helmholtz operator is the identity on the harmonic 2-form (constant), so the area mean of δ must pass
+            # through unchanged; restore it exactly (the eigenbasis is only float32-accurate)
+            div = div - self.ops.mean(div)[..., None] + self.ops.mean(s.div)[..., None]
         temp = s.temp + gamma * self._vmat(self.A_lin, div)
         lnps = s.lnps + gamma * (div * self.b_lin[:, None]).sum(-2)
         return SigmaState(s.zeta, div, temp, s.q, lnps)
@@ -412,7 +569,12 @@ class SigmaPrimitiveEquations(nn.Module):
         ``column(s, dt)``: fibre-wise physics applied after every sub-step (Lie–Trotter splitting; it exchanges
         energy with the surface and space, so the energy fixer is off when it is given)."""
         dt = duration / n_steps
-        stepper = self.step_imex if scheme == "imex" else self.step
+        if scheme == "imex":
+            stepper = self.step_imex_mass if self.flux_continuity else self.step_imex
+        elif scheme == "midpoint":
+            stepper = self.step_midpoint
+        else:
+            stepper = self.step
         for _ in range(n_steps):
             dw = noise(s, dt) if noise is not None else None
             if self.mass_fixer:

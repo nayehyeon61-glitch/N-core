@@ -83,6 +83,8 @@ class RiemannianGCM(nn.Module):
         init_diabatic: str | None = None,
         t_clim=None,
         hyper_heating: bool = False,
+        structure_preserving: bool = False,
+        time_scheme: str = "imex",
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -147,6 +149,21 @@ class RiemannianGCM(nn.Module):
             if vertical != "sigma":
                 raise ValueError("hyper_heating is implemented for the σ core")
             self.core.hyper_heating = True  # ∇⁴ viscosity's kinetic-energy loss returned as heat (design.md §18.5)
+        # structure-preserving discretisation (design.md §20): DEC operators in coboundary form (exact on constants),
+        # continuity in mass-flux form, exact harmonic part of δ; the σ core then conserves mass to round-off and
+        # energy to the viscous loss without fixers
+        self.structure_preserving = bool(structure_preserving)
+        if structure_preserving:
+            if vertical != "sigma":
+                raise ValueError("structure_preserving is implemented for the σ core")
+            self.ops.coboundary_form = True
+            self.core.flux_continuity = True
+            self.core.exact_harmonic = True
+        if time_scheme not in ("imex", "midpoint", "rk4"):
+            raise ValueError(f"time_scheme must be 'imex', 'midpoint' or 'rk4', got {time_scheme!r}")
+        if time_scheme == "midpoint" and vertical != "sigma":
+            raise ValueError("time_scheme='midpoint' is implemented for the σ core")
+        self.time_scheme = time_scheme
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
         self.column = None
@@ -321,7 +338,8 @@ class RiemannianGCM(nn.Module):
         column = None
         if self.column is not None:
             column = lambda s, dt: self.column(s, dt, bc)[0]  # noqa: E731
-        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column)
+        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
+                                 scheme=self.time_scheme)
         inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
         y = {k: x[k] + inc[k] for k in self.variables}
         if "t2m" in x:  # boundary condition, persisted

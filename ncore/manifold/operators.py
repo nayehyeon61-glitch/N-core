@@ -63,6 +63,16 @@ class ManifoldOperators(nn.Module):
             ks = torch.as_tensor(K).to_sparse_csr()
         self.register_buffer("K_dense", torch.as_tensor(K, dtype=dtype), persistent=False)
         self._K_sparse = ks.to(dtype)
+        # the same stiffness as the coboundary chain dᵀ ⋆₁ d on the unique edges (i < j, weight w_ij = −K_ij):
+        # (Kx)_i = Σ_j w_ij (x_i − x_j) annihilates constants exactly in floating point (d·1 = 0) and its global
+        # sum cancels edge by edge, so ∫Δx dA = 0 to the round-off of the differences, not of the field itself
+        iu, ju = np.nonzero(np.triu(K, 1))
+        self.register_buffer("edge_i", torch.as_tensor(iu, dtype=torch.long), persistent=False)
+        self.register_buffer("edge_j", torch.as_tensor(ju, dtype=torch.long), persistent=False)
+        self.register_buffer("edge_w", torch.as_tensor(-K[iu, ju], dtype=dtype), persistent=False)
+        # True: K and the per-face S act on differences (exact on constants); False: the assembled matrices of v1–v4
+        # (kept as default so that trained hybrids reproduce; RiemannianGCM(structure_preserving=True) switches it on)
+        self.coboundary_form = False
         east, north = mesh.tangent_frames()
         self.register_buffer("east", torch.as_tensor(east, dtype=dtype), persistent=False)
         self.register_buffer("north", torch.as_tensor(north, dtype=dtype), persistent=False)
@@ -110,11 +120,21 @@ class ManifoldOperators(nn.Module):
         return self._to_vertices(w3, w3, w3)
 
     def _S_apply(self, b0, b1, b2):
+        """Per-face S b in coboundary form: (Sb)_a = Σ_{c≠a} S_ac (b_c − b_a), since the rows of S sum to zero.
+        Exactly zero for a constant b in floating point (the assembled form leaked S's float32 row-sum error times
+        the field's offset, e.g. ln pₛ ≈ 11.5 or Φ ≈ 1e5 m²/s², into the global means; design.md §20.3)."""
         S = self.S
+        if not self.coboundary_form:
+            return (
+                S[:, 0, 0, None] * b0 + S[:, 0, 1, None] * b1 + S[:, 0, 2, None] * b2,
+                S[:, 1, 0, None] * b0 + S[:, 1, 1, None] * b1 + S[:, 1, 2, None] * b2,
+                S[:, 2, 0, None] * b0 + S[:, 2, 1, None] * b1 + S[:, 2, 2, None] * b2,
+            )
+        d10, d20, d21 = b1 - b0, b2 - b0, b2 - b1
         return (
-            S[:, 0, 0, None] * b0 + S[:, 0, 1, None] * b1 + S[:, 0, 2, None] * b2,
-            S[:, 1, 0, None] * b0 + S[:, 1, 1, None] * b1 + S[:, 1, 2, None] * b2,
-            S[:, 2, 0, None] * b0 + S[:, 2, 1, None] * b1 + S[:, 2, 2, None] * b2,
+            S[:, 0, 1, None] * d10 + S[:, 0, 2, None] * d20,
+            -S[:, 1, 0, None] * d10 + S[:, 1, 2, None] * d21,
+            -S[:, 2, 0, None] * d20 - S[:, 2, 1, None] * d21,
         )
 
     @staticmethod
@@ -134,6 +154,13 @@ class ManifoldOperators(nn.Module):
         """K x, K_ij = ∫∇φ_i·∇φ_j (sparse cotangent matrix)."""
         shp = x.shape
         flat = x.reshape(-1, shp[-1])
+        if self.coboundary_form:
+            xv = flat.T  # [V, N]
+            d = (xv.index_select(0, self.edge_i) - xv.index_select(0, self.edge_j)) * self.edge_w.to(x.dtype)[:, None]
+            y = xv.new_zeros(xv.shape)
+            y.index_add_(0, self.edge_i, d)
+            y.index_add_(0, self.edge_j, -d)
+            return y.T.reshape(shp)
         if self._K_sparse.device == x.device and self._K_sparse.dtype == x.dtype:
             y = torch.sparse.mm(self._K_sparse, flat.T).T
         else:

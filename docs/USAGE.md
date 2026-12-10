@@ -60,6 +60,10 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --w
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 \
     --worlds v4=docs/results/papers/hybrid_v4_daily_checkpoint.pt --no-blend
 
+# 구조 보존 코어 (design.md §20: 공경계 연산자 + 질량 플럭스, 질량 fixer 없이 질량 보존; +mid = implicit midpoint)
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds core_sp=core+sp --no-blend
+python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds core_mid=core+sp+mid --no-blend
+
 # 코어 설정을 바꾸기: core:{RiemannianGCM 인자 JSON}. 예: 물리 없는 코어
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --no-blend \
     --worlds bare='core:{"conservation":["mass"]}'
@@ -112,6 +116,14 @@ python -I scripts/kalman_graph_experiment.py --data data/era5_5p625_daily \
 python -I scripts/kalman_graph_refresh.py --reuse runs/kalman_graph --out runs/kalman_graph_v2 \
     --hybrid v4=docs/results/papers/hybrid_v4_daily_checkpoint.pt \
     --core-kw '{"casimir_tau_s":3600,"zeta_hyper_scale":0.5,"conservation":["mass"],"column_physics":{"bl_scalars":false,"convection":false,"condensation":false,"radiation":false,"newtonian":true,"newtonian_ref":"climatology"}}'
+
+# 구조 진단 (design.md §20): 항별 불변량 예산, 적분기 드리프트, float32 운영 드리프트(약 10분)
+python -I scripts/state_evolution.py --data data/era5_5p625_daily --out docs/results/structure/budget.json
+# Jacobi 항등식: su(N) 정확 Lie–Poisson vs DEC 괄호, 비점성 순압 30일 Casimir 드리프트(약 2분)
+python -I scripts/jacobi_casimir.py --data data/era5_5p625_daily --out docs/results/structure/jacobi_casimir.json
+# JW2006 벤치마크를 구조 보존 코어로 (--scheme midpoint 가능)
+python -I scripts/jw_baroclinic.py --structure --out docs/results/structure
+python -I scripts/plot_structure.py
 ```
 
 ## 6. 하이브리드 학습 (일 단위)
