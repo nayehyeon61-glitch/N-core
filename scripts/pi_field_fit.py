@@ -58,13 +58,22 @@ def collect(a):
     days = []
     for y in a.years:
         n = (dt.date(y + 1, 1, 1) - dt.date(y, 1, 1)).days
-        days += [dt.date(y, 1, 1) + dt.timedelta(days=i) for i in range(0, n, a.stride)]
+        # --paired: pairs of consecutive days every 2·stride days (the same number of samples as --stride, and the
+        # day-to-day correlation of the random force can still be measured)
+        idx = [i for i in range(n) if i % (2 * a.stride) < 2] if a.paired and a.stride > 1 else range(0, n, a.stride)
+        days += [dt.date(y, 1, 1) + dt.timedelta(days=i) for i in idx]
     last = dt.date(a.years[-1], 12, 31)
     days = [d for d in days if d < last]  # the day after the last one belongs to the test year
     if a.limit:
         days = days[:a.limit]
     path = os.path.join(a.out, "samples.pt")
     done = torch.load(path, weights_only=False) if os.path.exists(path) else {"dates": [], "X": [], "D": [], "F": [], "t": []}
+    M = a.members
+    if M > 1:  # an ensemble world (Itô exchange): residuals against the ensemble mean, member deviations kept in modes
+        done.setdefault("E", [])
+        done["members"] = M
+        deg = degrees(model.core.hm_mu, float(model.core.ops.mesh.radius))
+        fwd = model.core.hm_fwd[:, deg <= a.n_max]
     have = set(done["dates"])
     todo = [d for d in days if d.isoformat() not in have]
     log(f"{len(days)} initial days, {len(todo)} to run")
@@ -73,10 +82,20 @@ def collect(a):
         dd = todo[i0:i0 + a.batch]
         x0, t0 = fc.initial_state([d.isoformat() for d in dd])
         x1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in dd])
-        y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
+        if M > 1:
+            if getattr(model, "exchange", None) is not None:
+                model.exchange.reset()
+                model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
+            xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}
+            ym = model(xm, {"time": t0.repeat_interleave(M, 0), "cosz_offsets_h": fc.cosz})
+            Fm = PiField.pack(model.encode(ym)).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
+            F = Fm.mean(1)
+            E = (Fm - F[:, None]) @ fwd  # [n, M, P, modes]: the members' deviations from their mean
+        else:
+            y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
+            F = PiField.pack(model.encode(y))  # the forecast, as the next day's step will read it
         s0 = model.balance(model.encode(x0))
         X = PiField.pack(s0)
-        F = PiField.pack(model.encode(y))  # the forecast, as the next day's step will read it
         D = PiField.pack(model.encode(x1)) - F
         ok = torch.isfinite(D).flatten(1).all(1)
         done["dates"] += [d.isoformat() for d, k in zip(dd, ok.tolist()) if k]
@@ -84,6 +103,8 @@ def collect(a):
         done["D"].append(D[ok].float())
         done["F"].append(F[ok].float())
         done["t"].append(t0[ok])
+        if M > 1:
+            done["E"].append(E[ok].float())
         log(f"{i0 + len(dd)}/{len(todo)} ({time.time() - t_start:.0f} s), failed {int((~ok).sum())}, "
             f"rms d: ζ500 {float(D[ok][:, 6].square().mean().sqrt()):.2e} lnps {float(D[ok][:, -1].square().mean().sqrt()):.2e}")
         if (i0 // a.batch) % 4 == 3 or i0 + a.batch >= len(todo):
@@ -263,6 +284,22 @@ def fit(a):
     xbar0, src = law.mean_fields(X, D, doy)
     tables = {"n_max": a.n_max, "xbar": xbar0.float(), "src": src.float(), "years": sorted(set(year.tolist())),
               "core": core_spec()}
+    # an ensemble world (core v6: the Itô exchange makes its own spread): covariance of the members about their mean
+    # per degree, physical units [n_max+1, P, P]. The Π field's random force then has to supply only the rest:
+    # Var(analysis − mean of M) = model error + C/M, and a member's spread is C + Q_Π, so Q_Π = Q − (1 + 1/M) C
+    C_ens, Mm = None, int(smp.get("members", 1))
+    if "E" in smp and Mm > 1:
+        C_ens = torch.zeros(a.n_max + 1, P, P, dtype=torch.float64)
+        cnt = torch.zeros(a.n_max + 1, dtype=torch.float64)
+        for Eb in smp["E"]:
+            Eb = Eb.double()  # [n, M, P, modes]
+            for n in range(1, a.n_max + 1):
+                sel = law.deg == n
+                e = Eb[..., sel].permute(0, 1, 3, 2).reshape(-1, P)
+                C_ens[n] += e.T @ e
+                cnt[n] += Eb.shape[0] * (Mm - 1) * int(sel.sum())
+        C_ens[1:] /= cnt[1:, None, None]
+        report["ensemble_members"] = Mm
     keep = {}
     for form, S in states.items():
         rotation, ridge = chosen[form]["rotation"], chosen[form]["ridge"]
@@ -275,6 +312,17 @@ def fit(a):
         y = residual(law, B, xh, dh)
         lag1 = lag1_per_degree(law, y, t)
         tables[form] = {"B": B, "Q": Q, "sx": sx, "sd": sd, "lag1": lag1, "rotation": rotation, "ridge": ridge}
+        if C_ens is not None:
+            Cf = C_ens / torch.outer(sd, sd)[None]  # in the units of the fit
+            Qp = torch.zeros_like(Q)
+            share = []
+            for n in range(1, a.n_max + 1):
+                ev, U = torch.linalg.eigh(Q[n] - (1 + 1 / Mm) * Cf[n])
+                Qp[n] = (U * ev.clamp_min(0.02 * float(ev.clamp_min(0).mean()) if bool((ev > 0).any()) else 0.0)) @ U.T
+                share.append(round(float(((1 + 1 / Mm) * Cf[n]).trace() / Q[n].trace()), 4))
+            tables[form].update(Q=Qp, Q_residual=Q, C_ensemble=Cf)
+            report[f"{form}_ensemble_share_of_residual"] = share  # per degree 1 … n_max
+            Q = Qp
         report[form] = {
             "train_r2": {g: [round(float(v), 4) for v in r2[:, r].mean(1)] for g, r in groups.items()},
             "lag1": [round(float(v), 4) for v in lag1],
@@ -301,8 +349,15 @@ def fit(a):
     wk[nz] = a2 / (law.deg[nz].double() * (law.deg[nz].double() + 1)) / 2
     Wk = dm[:, None] * wk[None, :] / law.area / 86400.0  # ζ coefficient² → W/m² [L, M]
     Wt = core.dsigma.double()[:, None] * torch.ones(len(law.deg), dtype=torch.float64)[None, :] / law.area  # T² → K²/day
-    acc = {m: {k: torch.zeros(len(law.deg), dtype=torch.float64) for k in ("deficit", "source", "state", "y2", "level")}
-           for m in ("kinetic", "temp")}
+    acc = {m: {k: torch.zeros(len(law.deg), dtype=torch.float64)
+               for k in ("deficit", "source", "state", "y2", "level", "spread", "y2_pi")} for m in ("kinetic", "temp")}
+    if C_ens is not None:  # per sample: what the members' spread holds (a member's energy above that of the mean) and
+        for n in range(1, a.n_max + 1):  # what the Π field's own random force supplies, Σ_l C_ll W_lk over the modes k
+            sel = law.deg == n
+            for m, rows, W in (("kinetic", slice(0, L), Wk), ("temp", slice(L, 2 * L), Wt)):
+                acc[m]["spread"][sel] = len(X) * (C_ens[n].diagonal()[rows, None] * W[:, sel]).sum(0)
+                qp = Q[n].diagonal() * sd**2
+                acc[m]["y2_pi"][sel] = len(X) * (qp[rows, None] * W[:, sel]).sum(0)
     for i in range(0, len(X), 128):
         sl = slice(i, i + 128)
         fh = F[sl].double() @ law.fwd
@@ -329,12 +384,18 @@ def fit(a):
                       "spontaneous": round(v["y2"], 5),
                       "cross": round(v["deficit"] - v["source"] - v["state"] - v["y2"], 5),
                       "level": round(v["level"] * (86400.0 if m == "kinetic" else 1.0), 3)}
+            if C_ens is not None:  # the deficit of a member (= of the mean − the spread) and the Π field's supply
+                out[b].update(ensemble_spread=round(v["spread"], 5), deficit_member=round(v["deficit"] - v["spread"], 5),
+                              spontaneous_pi=round(v["y2_pi"], 5))
         report[f"{m}_{unit}"] = out
     report["level_units"] = {"kinetic": "J/m² of the forecast in the band", "temp": "K² (σ-mean variance)"}
     # the random force scaled so that creation supplies the cross term too: then source + state part + creation equals
     # the measured one-day kinetic-energy deficit of the core (``PiField(noise=...)``, design.md §22.6)
     kt = report["kinetic_wm2"]["total"]
     report["energy_closing_noise"] = round(math.sqrt(max(kt["spontaneous"] + kt["cross"], 0.0) / kt["spontaneous"]), 4)
+    if C_ens is not None:  # with an ensemble world the Π field closes only what a member still lacks
+        need = kt["deficit_member"] - kt["source"] - kt["state"]
+        report["energy_closing_noise"] = round(math.sqrt(max(need, 0.0) / max(kt["spontaneous_pi"], 1e-12)), 4)
     # Onsager check (day form, physical units): kinetic matrix γ_n = −B_n C_n (ẋ = −γ X, X = C⁻¹x): the share of its
     # antisymmetric part (non-dissipative: rotation, waves) and the share of damping in its symmetric part
     ons = []
@@ -364,6 +425,10 @@ def main():
     c.add_argument("--stride", type=int, default=1)
     c.add_argument("--batch", type=int, default=24)
     c.add_argument("--limit", type=int, default=0)
+    c.add_argument("--paired", action="store_true", help="with --stride k: pairs of consecutive days every 2k days")
+    c.add_argument("--members", type=int, default=1, help="members per initial day (a world with noise)")
+    c.add_argument("--n-max", type=int, default=30, help="degrees kept for the member deviations")
+    c.add_argument("--seed", type=int, default=0)
     c.add_argument("--world", default=None, help="forecast world spec instead of the pure core (e.g. a hybrid checkpoint)")
     f = sub.add_parser("fit")
     f.add_argument("--data", default="data/era5_5p625_daily")

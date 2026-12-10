@@ -175,13 +175,13 @@ def main():
                 # the Π field's past: what its deterministic part left unexplained of yesterday's one-day forecast
                 prev = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in dd]
                 xp, tp = fc.initial_state(prev)
-                keep = (model.pi.noise, model.pi.ledger_every)
-                model.pi.noise, model.pi.ledger_every = 0.0, 0
+                keep = (model.pi.noise, model.pi.ledger_every, model.exchange)
+                model.pi.noise, model.pi.ledger_every, model.exchange = 0.0, 0, None  # the deterministic one-day forecast
                 model.pi.reset()
                 with torch.no_grad():
                     yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
                     y_prev = PiField.pack(model.encode(x0)) - PiField.pack(model.encode(yp))
-                model.pi.noise, model.pi.ledger_every = keep
+                model.pi.noise, model.pi.ledger_every, model.exchange = keep
                 model.pi.warm_start(y_prev.repeat_interleave(M, 0))
             t_b = time.time()
             out = fc_one.run(xm, tm, D, log=lambda m: log(f"{name}: ICs {i0}+ {m} ({time.time() - t_b:.0f} s)")

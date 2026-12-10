@@ -221,11 +221,11 @@ class Forecaster:
         except (OSError, IndexError, KeyError, ValueError):
             return []
         for m in models.values():
-            keep = (m.pi.noise, m.pi.ledger_every)
-            m.pi.noise, m.pi.ledger_every = 0.0, 0
+            keep = (m.pi.noise, m.pi.ledger_every, m.exchange)
+            m.pi.noise, m.pi.ledger_every, m.exchange = 0.0, 0, None  # yesterday's deterministic one-day forecast
             m.pi.reset()
             yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
-            m.pi.noise, m.pi.ledger_every = keep
+            m.pi.noise, m.pi.ledger_every, m.exchange = keep
             m.pi.warm_start(m.pi.pack(m.encode(x0)) - m.pi.pack(m.encode(yp)))
         return list(models)
 
