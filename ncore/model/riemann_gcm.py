@@ -87,6 +87,8 @@ class RiemannianGCM(nn.Module):
         time_scheme: str = "imex",
         energy_exchange: dict | None = None,
         pi_field: dict | None = None,
+        heat_field: dict | None = None,
+        commutator: dict | None = None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -205,6 +207,27 @@ class RiemannianGCM(nn.Module):
             elif self.column.opt.newtonian and self.column.opt.newtonian_ref == "climatology":
                 raise ValueError("newtonian_ref='climatology' needs t_clim [365, levels, H, W]")
             self.register_buffer("mesh_lat", torch.as_tensor(self.mesh.lat, dtype=torch.float32), persistent=False)
+        # heat field (design.md §23): the eddies' diabatic heating that rides on their vertical motion, applied after
+        # every sub-step with the column physics
+        self.heat = None
+        if heat_field is not None:
+            if vertical != "sigma":
+                raise ValueError("heat_field is implemented for the σ core")
+            from ncore.physics.heat import HeatField
+            if self.column is not None:
+                land = self.column.land
+            elif lsm is not None:
+                land = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(lsm), dtype=torch.float32))
+            else:
+                raise ValueError("heat_field needs the land–sea mask `lsm` [H, W]")
+            self.heat = HeatField(self.core, self.mesh.lat, land, remap=self.remap, **dict(heat_field))
+        # commutator neural operator (design.md §23.4): the eddies' transport J(ψ*, T) and mixing ∇·(K∇T) of heat
+        self.commutator = None
+        if commutator is not None:
+            if vertical != "sigma":
+                raise ValueError("commutator is implemented for the σ core")
+            from ncore.physics.commutator import CommutatorClosure
+            self.commutator = CommutatorClosure(self.core, self.mesh.lat, **dict(commutator))
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics
@@ -370,6 +393,14 @@ class RiemannianGCM(nn.Module):
         column = None
         if self.column is not None:
             column = lambda s, dt: self.column(s, dt, bc)[0]  # noqa: E731
+        if self.heat is not None:
+            if forcings is not None and "time" in forcings:
+                self.heat.set_day(day_of_year(forcings["time"]))
+            base = column
+            column = lambda s, dt: self.heat(self.core, base(s, dt) if base is not None else s, dt)  # noqa: E731
+        if self.commutator is not None:
+            base2 = column
+            column = lambda s, dt: self.commutator(self.core, base2(s, dt) if base2 is not None else s, dt)  # noqa: E731
         kw = {} if self.exchange is None else {"exchange": self.exchange}
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
                                  scheme=self.time_scheme, doy=doy, **kw)

@@ -12,7 +12,8 @@ them with the Kalman graph's BLUE weights (design.md §12, §19).
 World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
 = the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core5"`` /
 ``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core6x4"`` = core v6 of
-§22.10 (+ the Itô exchange), ``"core:{JSON}"`` = the
+§22.10 (+ the Itô exchange), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4),
+``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
 """
@@ -69,6 +70,18 @@ def core_v6(members: int = 1) -> dict:
     kw.update(structure_preserving=True, conservation=[],
               energy_exchange={**EXCHANGE_ITO, "members": int(members)},
               pi_field={"tables": PI_TABLES_V6, "evolution": "flow", "noise": PI_NOISE_V6, "members": int(members)})
+    return kw
+
+
+# the commutator neural operator of design.md §23.4 (horizontal J(ψ*, T) + ∇·(K∇T) and vertical exchange of heat),
+# fitted on core v6's one-day temperature residuals of 2015–2016 by scripts/commutator_fit.py
+COMMUTATOR = os.path.join(os.path.dirname(PI_TABLES), "..", "heat", "commutator_v.pt")
+
+
+def core_v6c(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 + the commutator neural operator of the heat flow (design.md §23.4)."""
+    kw = core_v6(members)
+    kw["commutator"] = {"weights": os.path.normpath(COMMUTATOR), "gain": 1.0}
     return kw
 
 
@@ -130,6 +143,9 @@ class Forecaster:
             # core5xM: M adjacent members per initial state (centred random forces)
             members = int(spec[6:]) if spec != "core5" else 1
             return self._build(**core_v5(members))
+        if spec == "core6c" or (spec.startswith("core6cx") and spec[7:].isdigit()):
+            # core v6 + commutator neural operator of the heat flow (design.md §23.4); core6cxM: M members
+            return self._build(**core_v6c(int(spec[7:]) if spec != "core6c" else 1))
         if spec == "core6" or (spec.startswith("core6x") and spec[6:].isdigit()):
             # core v6 (design.md §22.10): dynamics + Itô exchange + Π field; core6xM: M members per initial state
             return self._build(**core_v6(int(spec[6:]) if spec != "core6" else 1))

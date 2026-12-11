@@ -78,6 +78,16 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --w
 python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v5=core5x4 --date 2018-07-01
 # 코어 v6 (design.md §22.10: + Itô 교환, Π 법칙은 Itô 앙상블이 남긴 잔차로 맞춤). 2018 z500 10일 평균 787
 python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6=core6x4 --date 2018-07-01
+# 코어 v6 + 바람–열 교환자 신경 연산자 (design.md §23.4–23.6: C(T) = J(ψ*, T) + ∇·(K∇T) − ΔF/Δσ, 가중치
+# docs/results/heat/commutator_v.pt). 2018 t850 3일 2.32 → 2.26 K, 10일 3.27 → 3.23 K, z500 10일 785
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6c=core6cx4 --date 2018-07-01
+# 교환자 다시 학습: 코어 v6 결정론 부분의 하루 온도 잔차 수집(2015–2017 격일, 약 12분) → 학습(약 4분, 2017 검증)
+W='core:{"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": [], "column_physics": {"bl_scalars": false, "convection": false, "condensation": false, "radiation": false, "newtonian": true, "newtonian_ref": "climatology"}, "structure_preserving": true, "pi_field": {"tables": "docs/results/pifield/pi_field_v6.pt", "evolution": "flow", "noise": 0.0}}'
+python scripts/commutator_fit.py collect --data data/era5_5p625_daily --world "$W" --out runs/commutator
+python scripts/commutator_fit.py fit --data data/era5_5p625_daily --world "$W" --out runs/commutator --vertical \
+    --weights docs/results/heat/commutator_v.pt
+# 온도 흐름·인과 진단 (design.md §23.1): ERA5 연도 또는 저장한 멤버 배열에서 열 수지, 온도풍, 에디 열수송, Liang 정보 흐름
+python -I scripts/heat_flow.py era5 --years 2018 --out runs/heat/diag/era5_2018.npz
 # 같은 것을 플래그로: +pi4 / +pi (멤버 하나), +pidet = 무작위 힘 없이 원천과 소멸 부분만
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --worlds pidet=core+sp+pidet --no-blend
 # 법칙을 다시 맞추기: 훈련 연도의 하루 예측 잔차 수집(약 30분) → 맞춤(약 2분). 표는 docs/results/pifield/pi_field.pt

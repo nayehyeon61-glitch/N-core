@@ -50,6 +50,7 @@ VON_KARMAN = 0.4
 class ColumnOptions:
     surface: bool = True  # bulk surface fluxes + boundary-layer diffusion
     bl_scalars: bool = True  # also exchange heat and water with the surface and mix them (False: momentum only)
+    bl_water: bool = True  # with bl_scalars: also the water flux (False: sensible heat only, q is only mixed)
     # "mixed": the surface heat and water fluxes decrease linearly to zero at the mixed-layer top h, so they warm
     # and moisten the whole layer uniformly (Satoh 15.4; the daytime convective layer that a daily mean averages);
     # "diffusive": they enter the lowest layer and spread only by the (stability-limited) K diffusion
@@ -233,7 +234,7 @@ class ColumnPhysics(nn.Module):
         if o.bl_scalars and o.flux_profile == "mixed":
             # bulk fluxes from the current lowest layer (explicit: the mixed layer's relaxation time is ~1 day)
             fs = ds * (s_srf - s_dry[:, -1])
-            fq = ds * beta * (q_srf - q[:, -1])
+            fq = ds * beta * (q_srf - q[:, -1]) if o.bl_water else torch.zeros_like(ds)
             # F(z) = F_s (1 − z/h)₊ on the layer boundaries; layer k gets F(z_{k+½}) − F(z_{k−½})
             zh = torch.cat([zb, torch.zeros_like(zb[:, :1])], 1)  # lower boundary height of each layer
             zt = torch.cat([z[:, :1] * 2, zb], 1)  # upper boundary height (top layer: generous)
@@ -245,9 +246,9 @@ class ColumnPhysics(nn.Module):
             out["sensible"], out["evaporation"] = fs, fq
         elif o.bl_scalars:
             s_new = solve(s_dry, ds, s_srf)
-            q_new = solve(q, ds * beta, q_srf)
+            q_new = solve(q, ds * beta if o.bl_water else torch.zeros_like(ds), q_srf)
             out["sensible"] = ds * (s_srf - s_new[:, -1])  # W/m² into the atmosphere
-            out["evaporation"] = ds * beta * (q_srf - q_new[:, -1])  # kg/m²/s
+            out["evaporation"] = ds * beta * (q_srf - q_new[:, -1]) if o.bl_water else torch.zeros_like(ds)
         else:
             s_new, q_new = s_dry, q
             out["sensible"] = torch.zeros_like(ds)
