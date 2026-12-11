@@ -162,7 +162,7 @@ def main():
                 rp, rm = resp[(eps, 1.0)], resp[(eps, -1.0)]
                 by_h = {}
                 for i, k in enumerate(keep):
-                    if k not in (1, 4, 8, 16):
+                    if k not in {max(1, round(h * nsub / 24.0)) for h in (1.5, 6.0, 12.0, 24.0)}:
                         continue
                     odd = {f: 0.5 * (rp[i][f] + rm[i][f]) for f in rp[i]}  # per-K responses: (R₊ − R₋)/2ε
                     even = {f: 0.5 * (rp[i][f] - rm[i][f]) for f in rp[i]}  # (R₊ + R₋)/2ε: non-linear part

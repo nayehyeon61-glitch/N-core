@@ -64,7 +64,8 @@ def q_sat_mixed(t: torch.Tensor, p: torch.Tensor):
 class CondensationField:
     def __init__(self, core, rh_crit: float = 0.85, tau_h: float = 3.0, ascent_only: bool = True,
                  top_hpa: float = 100.0, gain: float = 1.0, scheme: str = "relax", omega_sd: str | None = None,
-                 omega_sd_scale: float = 1.0, mesh_lat=None, heat_min_degree: int = 0, heat_clim: str | None = None):
+                 omega_sd_scale: float = 1.0, mesh_lat=None, heat_min_degree: int = 0, heat_clim: str | None = None,
+                 heat_clim_max_degree: int | None = None, heat_clim_lead: list | None = None):
         """``rh_crit``: relative humidity at which the grid box starts to condense (sub-grid saturation);
         ``tau_h``: condensation time scale; ``ascent_only``: condense only where ω < 0; levels above ``top_hpa`` are
         left alone; ``gain`` scales the increments (0: off, with the same bookkeeping)."""
@@ -103,11 +104,34 @@ class CondensationField:
         # ``heat_clim`` only the departure Q(x) − Q̄(season) heats the column. The Newtonian relaxation towards the
         # climatological temperature already holds the mean latent heating (T_clim is the balance of all mean heating),
         # so the mean is not added twice; the moisture sink stays whole.
+        #
+        # Residual closure (design.md §25, Research Note 02): instead of cutting the planetary heating state by state,
+        # the relaxation gives up only the part it was standing in for, its conditional mean,
+        #     F_clim^res = F_clim − E[P_clim F_c | season],      F_heat = F_c(x) + F_clim^res,
+        # with the mean taken from the model's own forecasts of the training years (scripts/condensation_clim.py
+        # --world) and P_clim the projection on degrees n ≤ ``heat_clim_max_degree`` (None: all). The state-dependent
+        # heating stays whole at every scale, and condensation keeps m = c_p T + L q exactly.
         self.clim, self.doy = None, None
         if heat_clim is not None:
             import numpy as np
             z = np.load(heat_clim)
-            self.clim = torch.as_tensor(z["coef"], dtype=core.sigma.dtype)  # [5, L, V] K/s: 1, cos, sin, cos 2, sin 2
+            coef = torch.as_tensor(z["coef"], dtype=torch.float64)  # [5, L, V] K/s: 1, cos, sin, cos 2, sin 2
+            if heat_clim_max_degree is not None:
+                from ncore.stochastic.pifield import degrees
+                deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
+                keep = deg <= int(heat_clim_max_degree)
+                coef = (coef @ core.hm_fwd[:, keep].double()) @ core.hm_inv[keep, :].double()
+            self.clim = coef.to(core.sigma.dtype)
+        # The model's own mean heating depends on the lead: day 1 condenses less (43 W/m² in the training years) than
+        # the pooled mean the table holds (58). ``heat_clim_lead`` scales the closure per forecast day (index lead − 1,
+        # the last value held), so it follows E[P_clim F_c | season, lead]. ``lead`` counts the days since the
+        # forecast started: the driver sets ``lead = 0`` at the start (Forecaster.run does); without factors it is unused.
+        self.lead_factor = None if heat_clim_lead is None else [float(v) for v in heat_clim_lead]
+        self.lead = 0
+        # with ``collect`` the module sums the heating rate of its own scheme (before the cut and the closure) per
+        # column and level, for the conditional mean of the residual closure
+        self.collect = False
+        self.full_sum, self.full_n = None, 0
         self.mode = "free"  # "free" | "record" | "replay"
         self.tape: list = []
         self.k = 0
@@ -175,14 +199,26 @@ class CondensationField:
             self.k += 1
         else:
             dT, dq = self.increments(core, s, dt)
+            if self.collect:
+                r = (dT / dt).detach().double()
+                self.full_sum = r if self.full_sum is None else self.full_sum + r
+                self.full_n += 1
+            dT_full = dT
             if self.clim is not None and self.doy is not None:
-                dT = dT - self.clim_rate(self.doy).to(dT.dtype) * dt
+                dT = dT - self.clim_rate(self.doy).to(dT.dtype) * (dt * self.lead_scale())
             if self.lo_fwd is not None:
                 dT = dT - (dT @ self.lo_fwd.to(dT.dtype)) @ self.lo_inv.to(dT.dtype)
             if self.mode == "record":
                 self.tape.append((dT.detach().clone(), dq.detach().clone()))
         self.last_rate = dT / dt
         ps = torch.exp(s.lnps)
+        if self.mode != "replay":
+            # moist enthalpy the module makes, c_p ΔT + L Δq per column (W/m²): zero for the scheme itself; the cut and
+            # the residual closure show here as what the relaxation's share takes out
+            dm = ((CP_DRY * dT + LATENT_HEAT * dq) * self.dsigma[:, None]).sum(-2) * ps / GRAVITY / dt
+            self._note("m_made_W_m2", dm.mean().item())
+            self._note("closure_W_m2", ((CP_DRY * (dT - dT_full) * self.dsigma[:, None]).sum(-2) * ps / GRAVITY
+                                        / dt).mean().item())
         # precipitation kg/m²/s = −Σ Δq pₛ Δσ / (g dt); column heating W/m² = c_p Σ ΔT pₛ Δσ / (g dt)
         col = (dq * self.dsigma[:, None]).sum(-2) * ps / GRAVITY
         pr = (-col / dt * 86400.0).detach()
@@ -193,7 +229,14 @@ class CondensationField:
         return type(s)(s.zeta, s.div, s.temp + dT, q_new, s.lnps)
 
     def set_day(self, doy):
+        """Called once per forecast day (by RiemannianGCM.forward): the season of the closure, and one more day of lead."""
         self.doy = None if doy is None else torch.as_tensor(doy, dtype=torch.float64).reshape(-1)
+        self.lead += 1
+
+    def lead_scale(self) -> float:
+        if self.lead_factor is None:
+            return 1.0
+        return self.lead_factor[min(max(self.lead, 1), len(self.lead_factor)) - 1]
 
     def clim_rate(self, doy):
         """Seasonal mean heating (K/s) [B, L, V] on day(s) of year ``doy`` [B]."""

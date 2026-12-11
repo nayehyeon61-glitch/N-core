@@ -102,6 +102,21 @@ python -I scripts/omega_ident.py --data data/era5_5p625_daily --world moist="$W"
 python -I scripts/plot_omega.py --help
 # 응결의 계절 평균 가열(ERA5 2015–2017 상태에서 진단, 약 1분) → docs/results/moist/heating_clim.npz
 python -I scripts/condensation_clim.py --data data/era5_5p625_daily --years 2015 2016 2017
+# 코어 v7 (design.md §25: 화살표 하나에 담당 하나): v6 + 교환자(T와 q를 같은 맴돌이 흐름으로 수송) + 지면 플럭스 +
+# 상태 의존 응결의 잔차 closure(모델 자신의 계절 평균 가열 n ≤ 12만 완화에 돌려줌) + 그 코어의 잔차로 다시 맞춘 Π 표(pi_field_v7.pt)
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v7=core7x4 --date 2018-07-01
+# 코어 v7.1 (§25.8): 잔차 closure가 리드를 따라감(heat_clim_lead), 10일 온난 표류 없음 — 권장
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v71=core71x4 --date 2018-07-01
+# 연산자 중복 진단 (design.md §25.2): 각 연산자의 경향을 습윤 총에너지 노름의 Gram 행렬로(규모 띠별 ρ, 이상 수지, m 생성)
+python -I scripts/operator_gram.py --data data/era5_5p625_daily --world core7 --out runs/operators/gram_v7.json
+# 모델 자신의 응결 가열 기후값(훈련 연도 자유 예보, 36개 초기일 × 10일, 약 16분) → heat_clim: "model" 표
+python -I scripts/condensation_clim.py --data data/era5_5p625_daily --years 2015 2016 2017 --world core6m --n-ics 36 --days 10 \
+    --out docs/results/moist/heating_clim_model.npz
+# 응결 설정 키: "heat_clim": "model" | "era5" | 경로, "heat_clim_max_degree": 12 (n ≤ 12만 빼기). 교환자 q 수송: core:{"commutator": {..., "carry_q": true}}
+# 두 저장 앙상블 평균 배열의 초기일별 짝 비교(부트스트랩): 
+python -I scripts/paired_eval.py --data data/era5_5p625_daily --a runs/operators/final/v7.mean.npy --b runs/heat/final/v6cv.mean.npy --out runs/operators/paired.json
+# 그림 (영문 라벨)
+python -I scripts/plot_operators.py --help
 # ERA5 연직 속도·24시간 강수 내려받기(검증용; 기본 변수 대신 --extra 만 받음)
 python -m ncore.data.wb2_download --out data/era5_5p625_6h --years 2017 2018 --extra vertical_velocity=w total_precipitation_24hr=tp24
 python -m ncore.data.daily_mean --src data/era5_5p625_6h --out data/era5_5p625_daily --years 2017 2018 --vars w

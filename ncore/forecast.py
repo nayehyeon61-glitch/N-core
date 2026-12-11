@@ -92,6 +92,46 @@ def core_v6c(members: int = 1) -> dict:
 CONDENSATION = {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0, "heat_min_degree": 6}
 
 
+# core v7 (design.md §25): one owner per arrow of the dynamics' system diagram. Latent heating belongs to the condensation
+# alone (the relaxation gives back only the model's own seasonal mean of it on n ≤ 12: residual closure), one eddy flow
+# of the commutator carries T and q (moist enthalpy), and the Π law is refitted on the one-day residuals this core
+# leaves (the statistical closure owns only what the physical operators do not)
+CONDENSATION_V7 = {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0, "heat_clim": "model", "heat_clim_max_degree": 12}
+PI_TABLES_V7 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v7.pt")
+
+
+def pi_noise_v7() -> float:
+    """Amplitude of the v7 law's random force that closes the core's one-day kinetic-energy deficit (fit_v7.json)."""
+    return float(json.load(open(os.path.join(os.path.dirname(PI_TABLES), "fit_v7.json")))["energy_closing_noise"])
+
+
+def closure_lead_factors() -> list[float]:
+    """Per-lead scale of the residual closure (design.md §25.7): f(L) = (h(L) + h̄ − h(1)) / h̄ with h(L) the model's own
+    column condensation heating on forecast day L (training years) and h̄ the pooled mean the table holds. Day 1 is the
+    closure the Π law was fitted against (f = 1); later days keep the same gap between closure and condensation."""
+    j = json.load(open(os.path.join(os.path.dirname(os.path.dirname(PI_TABLES)), "moist", "heating_clim_model.json")))
+    h = [float(v) for _, v in sorted(j["column_heating_W_m2_by_lead"].items(), key=lambda kv: int(kv[0]))]
+    hbar = sum(h) / len(h)
+    return [round((x + hbar - h[0]) / hbar, 4) for x in h]
+
+
+def core_v71(members: int = 1) -> dict:
+    """core v7 with the lead-dependent residual closure (design.md §25.7)."""
+    kw = core_v7(members)
+    kw["condensation"]["heat_clim_lead"] = closure_lead_factors()
+    return kw
+
+
+def core_v7(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v7 (design.md §25)."""
+    kw = core_v6c(members)
+    kw["commutator"]["carry_q"] = True
+    kw["column_physics"]["bl_scalars"] = True
+    kw["condensation"] = dict(CONDENSATION_V7)
+    kw["pi_field"] = {"tables": PI_TABLES_V7, "evolution": "flow", "noise": pi_noise_v7(), "members": int(members)}
+    return kw
+
+
 def core_v6m(members: int = 1) -> dict:
     """RiemannianGCM kwargs of core v6 + commutator + state-dependent condensation (design.md §24.4)."""
     kw = core_v6c(members)
@@ -143,7 +183,8 @@ class Forecaster:
         if col and col.get("newtonian") and col.get("newtonian_ref") == "climatology":
             kw["t_clim"] = self.climatology_of("t")
         return RiemannianGCM(
-            self.levels, self.lat, self.lon, step_hours=24.0, n_substeps=meta.get("substeps", self.substeps),
+            self.levels, self.lat, self.lon, step_hours=24.0,
+            n_substeps=int(kw.pop("n_substeps", meta.get("substeps", self.substeps))),
             t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else self.t_ref, physics=physics, vertical="sigma",
             orography=self.orog, initialization=meta.get("initialization", "nnmi"),
             vertical_scheme=meta.get("vertical_scheme", "sb81"), saturation_adjustment=physics is not None,
@@ -158,6 +199,12 @@ class Forecaster:
             # core5xM: M adjacent members per initial state (centred random forces)
             members = int(spec[6:]) if spec != "core5" else 1
             return self._build(**core_v5(members))
+        if spec == "core71" or (spec.startswith("core71x") and spec[7:].isdigit()):
+            # core v7.1 (design.md §25.7): v7 with the residual closure following the lead
+            return self._build(**core_v71(int(spec[7:]) if spec != "core71" else 1))
+        if spec == "core7" or (spec.startswith("core7x") and spec[6:].isdigit()):
+            # core v7 (design.md §25): one owner per arrow; core7xM: M members per initial state
+            return self._build(**core_v7(int(spec[6:]) if spec != "core7" else 1))
         if spec == "core6m" or (spec.startswith("core6mx") and spec[7:].isdigit()):
             # core v6 + commutator + state-dependent condensation (design.md §24.4); core6mxM: M members
             return self._build(**core_v6m(int(spec[7:]) if spec != "core6m" else 1))
@@ -321,6 +368,8 @@ class Forecaster:
                 m.exchange.reset()
             if getattr(m, "pi", None) is not None:
                 m.pi.reset()
+            if getattr(m, "condensation", None) is not None:  # lead of the residual closure
+                m.condensation.lead = 0
         for k in range(1, days + 1):
             cl = self.climatology(times[:, k].tolist())
             for n, m in self.models.items():

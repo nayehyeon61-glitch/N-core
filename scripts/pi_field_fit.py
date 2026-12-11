@@ -82,6 +82,8 @@ def collect(a):
         dd = todo[i0:i0 + a.batch]
         x0, t0 = fc.initial_state([d.isoformat() for d in dd])
         x1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in dd])
+        if getattr(model, "condensation", None) is not None:  # one-day forecasts: lead 1 for the residual closure
+            model.condensation.lead = 0
         if M > 1:
             if getattr(model, "exchange", None) is not None:
                 model.exchange.reset()

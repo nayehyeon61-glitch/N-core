@@ -111,3 +111,53 @@ def test_seasonal_mean_heating_is_left_to_the_relaxation(setup, tmp_path):
     assert torch.allclose(a.temp - b.temp, torch.full_like(a.temp, 1.2e-5 * 5400.0), atol=1e-6)
     anom.set_day(None)  # no date given: nothing is subtracted
     assert torch.equal(anom(core, s, 5400.0).temp, a.temp)
+
+
+def test_residual_closure_keeps_state_dependence_and_books_moist_enthalpy(setup, tmp_path):
+    """§25 residual closure: only the projection of the conditional mean on n ≤ N is given back to the relaxation;
+    the scheme alone makes no moist enthalpy (c_p ΔT + L Δq = 0), the n < 6 cut destroys some."""
+    from ncore.stochastic.pifield import degrees
+    core, s = setup
+    L, V = s.temp.shape[-2:]
+    g = torch.Generator().manual_seed(5)
+    coef = np.zeros((5, L, V), dtype=np.float32)
+    coef[0] = 1e-5 * torch.randn(L, V, generator=g, dtype=F64).numpy()
+    path = tmp_path / "clim_model.npz"
+    np.savez(path, coef=coef)
+    full = CondensationField(core, scheme="ascent", rh_crit=0.3)
+    res = CondensationField(core, scheme="ascent", rh_crit=0.3, heat_clim=str(path), heat_clim_max_degree=5)
+    res.set_day(torch.zeros(s.temp.shape[0]))
+    a, b = full(core, s, 5400.0), res(core, s, 5400.0)
+    assert torch.equal(a.q, b.q)
+    deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
+    d = (a.temp - b.temp) @ core.hm_fwd  # what the closure took out, by mode
+    want = torch.as_tensor(coef[0], dtype=F64) @ core.hm_fwd * 5400.0
+    tol = 1e-5 * want.abs().max().item()  # the eigenbasis is held in single precision
+    assert d[..., deg > 5].abs().max() < tol
+    assert torch.allclose(d[..., deg <= 5], want[..., deg <= 5].expand_as(d[..., deg <= 5]), atol=tol)
+    assert abs(full.ledger()["m_made_W_m2"]) < 1e-6
+    cut = CondensationField(core, scheme="ascent", rh_crit=0.3, heat_min_degree=6)
+    cut(core, s, 5400.0)
+    assert cut.ledger()["m_made_W_m2"] < -1e-3
+
+
+def test_residual_closure_follows_the_lead(setup, tmp_path):
+    """§25.7: ``heat_clim_lead`` scales the closure by forecast day (lead counted by set_day, reset by the driver)."""
+    core, s = setup
+    L, V = s.temp.shape[-2:]
+    coef = np.zeros((5, L, V), dtype=np.float32)
+    coef[0] = 1e-5
+    path = tmp_path / "clim_lead.npz"
+    np.savez(path, coef=coef)
+    full = CondensationField(core, scheme="ascent", rh_crit=0.3)
+    one = CondensationField(core, scheme="ascent", rh_crit=0.3, heat_clim=str(path))
+    led = CondensationField(core, scheme="ascent", rh_crit=0.3, heat_clim=str(path), heat_clim_lead=[1.0, 1.5])
+    a = full(core, s, 3600.0).temp
+    d0 = a - (one.set_day(torch.zeros(s.temp.shape[0])) or one(core, s, 3600.0)).temp
+    for lead, f in ((1, 1.0), (2, 1.5), (3, 1.5)):  # the last factor is held
+        led.set_day(torch.zeros(s.temp.shape[0]))
+        assert led.lead == lead
+        assert torch.allclose(a - led(core, s, 3600.0).temp, f * d0, rtol=1e-6, atol=1e-12)
+    led.lead = 0  # a new forecast
+    led.set_day(torch.zeros(s.temp.shape[0]))
+    assert led.lead_scale() == 1.0

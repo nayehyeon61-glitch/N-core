@@ -146,3 +146,24 @@ def test_vertical_exchange_keeps_every_column_heat(setup):
     Cv = closure_tendency(Net(), core, s, (fwd, inv, deg), lat, norm)
     colv = (Cv * core.dsigma[None, :, None]).sum(1)
     assert colv.abs().max() <= 1e-10 * Cv.abs().max()
+
+
+def test_commutator_carries_vapour_with_the_same_eddy_flow(setup):
+    """carry_q (§25): J(ψ*, q) + ∇·(K∇q) with the T closure's own ψ* and K keeps ∫q on every layer and leaves C(T)
+    unchanged, so c_p C(T) + L C(q) is the transport of the moist enthalpy by one eddy flow."""
+    from ncore.physics.commutator import CommutatorOperator, closure_basis, closure_tendency
+    mesh, core, s, land = setup
+    torch.manual_seed(1)
+    net = CommutatorOperator(width=8, depth=1, n_max=6, vertical=True)
+    for p in net.proj[-1].parameters():
+        torch.nn.init.normal_(p, std=0.5)
+    basis = closure_basis(core, 6)
+    lat = torch.tensor(mesh.lat, dtype=F64)
+    s = type(s)(s.zeta, s.div, s.temp, 1e-3 * (1 + 0.5 * torch.cos(lat))[None, None].expand_as(s.temp).clone()
+                + 1e-4 * torch.sin(3 * lat)[None, None], s.lnps)
+    tT = closure_tendency(net, core, s, basis, lat.float(), None)
+    tT2, tq = closure_tendency(net, core, s, basis, lat.float(), None, carry_q=True)
+    assert torch.equal(tT, tT2)
+    m = core.ops.mass
+    assert tq.abs().max() > 0
+    assert ((tq * m).sum(-1).abs() <= 1e-10 * (tq.abs() * m).sum(-1)).all()

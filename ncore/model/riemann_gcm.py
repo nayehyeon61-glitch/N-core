@@ -238,9 +238,13 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("condensation is implemented for the σ core")
             from ncore.physics.moist import CondensationField
             ckw = dict(condensation)
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             if ckw.get("heat_clim") == "era5":
-                ckw["heat_clim"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                                                "docs", "results", "moist", "heating_clim.npz")
+                ckw["heat_clim"] = os.path.join(root, "docs", "results", "moist", "heating_clim.npz")
+            elif ckw.get("heat_clim") == "model":  # the model's own conditional mean (design.md §25)
+                ckw["heat_clim"] = os.path.join(root, "docs", "results", "moist", "heating_clim_model.npz")
+            elif ckw.get("heat_clim") and not os.path.isabs(ckw["heat_clim"]) and not os.path.exists(ckw["heat_clim"]):
+                ckw["heat_clim"] = os.path.join(root, ckw["heat_clim"])
             if ckw.get("omega_sd") == "era5":
                 ckw["omega_sd"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                                "docs", "results", "moist", "sigma_omega_2017.npz")

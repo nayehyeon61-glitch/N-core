@@ -73,7 +73,7 @@ class CommutatorClosure:
     K0 = 2e5  # m²/s
     F_SCALE = 1e-7  # K/s: scale of the vertical exchange flux F (σ units)
 
-    def __init__(self, core, mesh_lat, weights, gain: float = 1.0, every: int = 1):
+    def __init__(self, core, mesh_lat, weights, gain: float = 1.0, every: int = 1, carry_q: bool = False):
         if isinstance(weights, str):
             if not os.path.exists(weights):
                 weights = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -86,20 +86,33 @@ class CommutatorClosure:
         self.norm = {k: torch.as_tensor(v, dtype=torch.float32) for k, v in weights["norm"].items()}
         self.gain = float(gain)
         self.every = int(every)
+        # the eddy flow ψ* and the mixing K move every colour the air carries, not only T (design.md §25): with
+        # ``carry_q`` the same J(ψ*, q) + ∇·(K∇q) moves the vapour, so the moist enthalpy m = c_p T + L q is carried
+        # consistently, c_p C(T) + L C(q) = C(m), and the relative humidity is not changed by moving T alone (which
+        # makes condensation where no air has risen). The vertical exchange flux was fitted for heat: T only.
+        self.carry_q = bool(carry_q)
         self.basis = closure_basis(core, cfg["n_max"])
         self.lat = torch.as_tensor(mesh_lat, dtype=torch.float32)
         self.book = {}
         self.k = 0
 
     def tendency(self, core, s):
+        """C(T) in K/s [B, L, V]."""
+        return self.tendencies(core, s)[0]
+
+    def tendencies(self, core, s):
+        """(C(T) K/s, C(q) kg/kg/s or None without ``carry_q``)."""
         with torch.no_grad():
-            return closure_tendency(self.net, core, s, self.basis, self.lat, self.norm)
+            out = closure_tendency(self.net, core, s, self.basis, self.lat, self.norm, carry_q=self.carry_q)
+        return out if self.carry_q else (out, None)
 
     def __call__(self, core, s, dt: float):
-        tend = self.tendency(core, s).to(s.temp.dtype)
+        tend, tq = self.tendencies(core, s)
+        tend = tend.to(s.temp.dtype)
         w = core.ops.mass
         self._note("rms_K_per_day", torch.sqrt((tend ** 2 * w).sum(-1).mean(0) / w.sum()) * 86400.0)
-        return type(s)(s.zeta, s.div, s.temp + self.gain * dt * tend, s.q, s.lnps)
+        q = s.q if tq is None else s.q + self.gain * dt * tq.to(s.q.dtype)
+        return type(s)(s.zeta, s.div, s.temp + self.gain * dt * tend, q, s.lnps)
 
     def _note(self, k, v):
         v = v.detach().double()
@@ -145,8 +158,9 @@ def features(core, s, lat, norm=None):
     return f
 
 
-def closure_tendency(net, core, s, basis, lat, norm):
-    """C(T) [B, L, V] in K/s from the network's (s, k) fields."""
+def closure_tendency(net, core, s, basis, lat, norm, carry_q: bool = False):
+    """C(T) [B, L, V] in K/s from the network's (s, k) fields; with ``carry_q`` also the horizontal part applied to
+    the vapour, (C(T), J(ψ*, q) + ∇·(K∇q))."""
     fwd, inv, deg = basis
     B, L, V = s.temp.shape
     out = net(features(core, s, lat, norm), fwd, inv, deg).reshape(B, L, -1, V)
@@ -165,4 +179,7 @@ def closure_tendency(net, core, s, basis, lat, norm):
         z = torch.zeros_like(F[:, :1])
         Fh = torch.cat([z, F, z], 1)
         tend = tend - (Fh[:, 1:] - Fh[:, :-1]) / core.dsigma.to(dtype)[None, :, None]
+    if carry_q:
+        q = s.q.to(dtype)
+        return tend, ops.jacobian(psi_star, q) + ops.div_flux(K.to(dtype), q)
     return tend
