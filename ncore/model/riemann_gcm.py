@@ -28,6 +28,8 @@ Two vertical coordinates:
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import torch
 from torch import nn
@@ -89,6 +91,7 @@ class RiemannianGCM(nn.Module):
         pi_field: dict | None = None,
         heat_field: dict | None = None,
         commutator: dict | None = None,
+        condensation: dict | None = None,
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -228,6 +231,20 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("commutator is implemented for the σ core")
             from ncore.physics.commutator import CommutatorClosure
             self.commutator = CommutatorClosure(self.core, self.mesh.lat, **dict(commutator))
+        # state-dependent condensation q → T (design.md §24): the phase operator G_phase = (0, 0, L C/c_p, −C, 0)
+        self.condensation = None
+        if condensation is not None:
+            if vertical != "sigma":
+                raise ValueError("condensation is implemented for the σ core")
+            from ncore.physics.moist import CondensationField
+            ckw = dict(condensation)
+            if ckw.get("heat_clim") == "era5":
+                ckw["heat_clim"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                                "docs", "results", "moist", "heating_clim.npz")
+            if ckw.get("omega_sd") == "era5":
+                ckw["omega_sd"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                               "docs", "results", "moist", "sigma_omega_2017.npz")
+            self.condensation = CondensationField(self.core, mesh_lat=self.mesh.lat, **ckw)
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics
@@ -401,6 +418,11 @@ class RiemannianGCM(nn.Module):
         if self.commutator is not None:
             base2 = column
             column = lambda s, dt: self.commutator(self.core, base2(s, dt) if base2 is not None else s, dt)  # noqa: E731
+        if self.condensation is not None:
+            if forcings is not None and "time" in forcings:
+                self.condensation.set_day(day_of_year(forcings["time"]))
+            base3 = column
+            column = lambda s, dt: self.condensation(self.core, base3(s, dt) if base3 is not None else s, dt)  # noqa: E731
         kw = {} if self.exchange is None else {"exchange": self.exchange}
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
                                  scheme=self.time_scheme, doy=doy, **kw)

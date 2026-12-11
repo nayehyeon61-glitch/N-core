@@ -12,7 +12,8 @@ them with the Kalman graph's BLUE weights (design.md §12, §19).
 World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
 = the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core5"`` /
 ``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core6x4"`` = core v6 of
-§22.10 (+ the Itô exchange), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4),
+§22.10 (+ the Itô exchange), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4), ``"core6mx4"`` = that + the
+state-dependent condensation of §24.4,
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -85,6 +86,20 @@ def core_v6c(members: int = 1) -> dict:
     return kw
 
 
+# state-dependent condensation of design.md §24 (moist ascent, sub-grid cloudy fraction from RH_c 0.3; the planetary
+# n < 6 part of its heating is left to the Newtonian relaxation, whose climatological T already holds the mean latent
+# heating), with surface evaporation and sensible heat switched on to close the water budget
+CONDENSATION = {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0, "heat_min_degree": 6}
+
+
+def core_v6m(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 + commutator + state-dependent condensation (design.md §24.4)."""
+    kw = core_v6c(members)
+    kw["column_physics"]["bl_scalars"] = True
+    kw["condensation"] = dict(CONDENSATION)
+    return kw
+
+
 def to_arr(x: dict) -> torch.Tensor:
     """dict of [B, L, H, W] (+ sp [B, H, W]) → [B, C, H, W], C = 5 L + 1."""
     return torch.cat([x[v] for v in VARS] + [x["sp"][:, None]], 1)
@@ -143,6 +158,9 @@ class Forecaster:
             # core5xM: M adjacent members per initial state (centred random forces)
             members = int(spec[6:]) if spec != "core5" else 1
             return self._build(**core_v5(members))
+        if spec == "core6m" or (spec.startswith("core6mx") and spec[7:].isdigit()):
+            # core v6 + commutator + state-dependent condensation (design.md §24.4); core6mxM: M members
+            return self._build(**core_v6m(int(spec[7:]) if spec != "core6m" else 1))
         if spec == "core6c" or (spec.startswith("core6cx") and spec[7:].isdigit()):
             # core v6 + commutator neural operator of the heat flow (design.md §23.4); core6cxM: M members
             return self._build(**core_v6c(int(spec[7:]) if spec != "core6c" else 1))

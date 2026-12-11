@@ -95,6 +95,8 @@ def main() -> None:
     ap.add_argument("--out", default=os.environ.get("NCORE_ERA5_ROOT", "data/era5_5p625_6h"))
     ap.add_argument("--years", type=int, nargs="+", default=[2015, 2016, 2017, 2018])
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--extra", nargs="*", default=[], metavar="WB2_NAME=SHORT",
+                    help="more variables of the store, e.g. vertical_velocity=w (the default set is skipped when given)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     meta = _meta()
@@ -112,7 +114,8 @@ def main() -> None:
         ydir = os.path.join(a.out, str(year))
         os.makedirs(ydir, exist_ok=True)
         i0, i1 = _time_index(meta, year)
-        for var, short in {**LEVEL_VARS, **SURFACE_VARS}.items():
+        wanted = dict(x.split("=", 1) for x in a.extra) if a.extra else {**LEVEL_VARS, **SURFACE_VARS}
+        for var, short in wanted.items():
             path = os.path.join(ydir, f"{short}.npy")
             if os.path.exists(path):
                 continue

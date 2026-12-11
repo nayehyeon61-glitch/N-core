@@ -1,0 +1,395 @@
+{
+ "dates": [
+  "2018-01-01",
+  "2018-03-02",
+  "2018-05-01",
+  "2018-06-30",
+  "2018-08-30",
+  "2018-10-29"
+ ],
+ "eps_K": 0.5,
+ "keep_substeps": [
+  1,
+  4,
+  16
+ ],
+ "worlds": {
+  "E0dry": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": false, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.9033149243607862,
+     "rms_dPhi": 162.2555678818104,
+     "rms_ddiv_1e6": 0.19881026013612618,
+     "rms_dzeta_1e6": 3.080420380590957,
+     "rms_domega": 0.00682617041191656,
+     "rms_domega_qg": 0.006802949470496733,
+     "slope_vs_qg": 0.5450927536040466,
+     "corr_vs_qg": 0.5432384830341652,
+     "rms_omega_base": 0.04905776133098508,
+     "base_slope_vs_qg": 1.2530769853575119,
+     "base_corr_vs_qg": 0.8527892962898265
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8825342912231358,
+     "rms_dPhi": 158.73290889674578,
+     "rms_ddiv_1e6": 0.39202453731483855,
+     "rms_dzeta_1e6": 2.9909539688037263,
+     "rms_domega": 0.013413769579402927,
+     "rms_domega_qg": 0.006129654549601233,
+     "slope_vs_qg": 1.7201127109578263,
+     "corr_vs_qg": 0.7860353230414496,
+     "rms_omega_base": 0.0349159850774721,
+     "base_slope_vs_qg": 0.9164221614636173,
+     "base_corr_vs_qg": 0.8552101884113728
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.7711522045029681,
+     "rms_dPhi": 140.01554027142808,
+     "rms_ddiv_1e6": 0.3164043051793558,
+     "rms_dzeta_1e6": 2.9097002403629655,
+     "rms_domega": 0.009924435950422552,
+     "rms_domega_qg": 0.006606832137672026,
+     "slope_vs_qg": 1.1161419483155532,
+     "corr_vs_qg": 0.7430308917476662,
+     "rms_omega_base": 0.03299546073656161,
+     "base_slope_vs_qg": 0.96412993315392,
+     "base_corr_vs_qg": 0.8598231844096916
+    }
+   }
+  },
+  "E0sdry": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": true, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.9033149243607862,
+     "rms_dPhi": 162.2555678818104,
+     "rms_ddiv_1e6": 0.19881026013612618,
+     "rms_dzeta_1e6": 3.080420380590957,
+     "rms_domega": 0.00682617041191656,
+     "rms_domega_qg": 0.006802949470496733,
+     "slope_vs_qg": 0.5450927536040466,
+     "corr_vs_qg": 0.5432384830341652,
+     "rms_omega_base": 0.04905776133098508,
+     "base_slope_vs_qg": 1.2530769853575119,
+     "base_corr_vs_qg": 0.8527892962898265
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8827763135270981,
+     "rms_dPhi": 158.55076717949476,
+     "rms_ddiv_1e6": 0.39211799869237396,
+     "rms_dzeta_1e6": 2.990263149301079,
+     "rms_domega": 0.013418169576999473,
+     "rms_domega_qg": 0.006126284525630663,
+     "slope_vs_qg": 1.721529314243663,
+     "corr_vs_qg": 0.7859923320948902,
+     "rms_omega_base": 0.03485846129043715,
+     "base_slope_vs_qg": 0.9158168685113316,
+     "base_corr_vs_qg": 0.8552861925020226
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.7716911865616399,
+     "rms_dPhi": 138.58198525428472,
+     "rms_ddiv_1e6": 0.3157906490760663,
+     "rms_dzeta_1e6": 2.9004813150579323,
+     "rms_domega": 0.009903615711157634,
+     "rms_domega_qg": 0.006560528616908098,
+     "slope_vs_qg": 1.118514641982555,
+     "corr_vs_qg": 0.7409462898373632,
+     "rms_omega_base": 0.032766653789810585,
+     "base_slope_vs_qg": 0.9626153836238106,
+     "base_corr_vs_qg": 0.8583614822560437
+    }
+   }
+  },
+  "E1adry": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": true, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true, \"condensation\": {\"scheme\": \"ascent\", \"rh_crit\": 0.5, \"omega_sd\": \"era5\", \"omega_sd_scale\": 3.0}}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.9033149243607862,
+     "rms_dPhi": 162.2555678818104,
+     "rms_ddiv_1e6": 0.19881026013612618,
+     "rms_dzeta_1e6": 3.080420380590957,
+     "rms_domega": 0.00682617041191656,
+     "rms_domega_qg": 0.006802949470496733,
+     "slope_vs_qg": 0.5450927536040466,
+     "corr_vs_qg": 0.5432384830341652,
+     "rms_omega_base": 0.04905776133098508,
+     "base_slope_vs_qg": 1.2530769853575119,
+     "base_corr_vs_qg": 0.8527892962898265,
+     "rms_domega_direct": 0.00682617041191656,
+     "rms_domega_indirect": 0.0,
+     "share_direct": 1.0,
+     "share_indirect": 0.0
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8666097004174261,
+     "rms_dPhi": 155.6231675291644,
+     "rms_ddiv_1e6": 0.3956327648799787,
+     "rms_dzeta_1e6": 2.9749425627529007,
+     "rms_domega": 0.013589263975395015,
+     "rms_domega_qg": 0.006098761521019755,
+     "slope_vs_qg": 1.751441265075959,
+     "corr_vs_qg": 0.7860339318679639,
+     "rms_omega_base": 0.037460895933405014,
+     "base_slope_vs_qg": 0.9828405868930137,
+     "base_corr_vs_qg": 0.8553234366097857,
+     "rms_domega_direct": 0.013441043597437485,
+     "rms_domega_indirect": 0.0009632060145211611,
+     "share_direct": 0.9866439953445838,
+     "share_indirect": 0.013265223114904771
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.732283383056607,
+     "rms_dPhi": 131.53721221534428,
+     "rms_ddiv_1e6": 0.31392335773113983,
+     "rms_dzeta_1e6": 2.867061516053353,
+     "rms_domega": 0.010180033971534334,
+     "rms_domega_qg": 0.006571162146081084,
+     "slope_vs_qg": 1.177505905303132,
+     "corr_vs_qg": 0.7600743036173455,
+     "rms_omega_base": 0.035437483258163094,
+     "base_slope_vs_qg": 1.016760512341934,
+     "base_corr_vs_qg": 0.8576095460853848,
+     "rms_domega_direct": 0.010022997211929948,
+     "rms_domega_indirect": 0.001160599691687098,
+     "share_direct": 0.9782178583233558,
+     "share_indirect": 0.02195557117074032
+    }
+   }
+  },
+  "E1bdry": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": true, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true, \"condensation\": {\"scheme\": \"ascent\", \"rh_crit\": 0.3, \"omega_sd\": \"era5\", \"omega_sd_scale\": 3.0}}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.9033149243607862,
+     "rms_dPhi": 162.2555678818104,
+     "rms_ddiv_1e6": 0.19881026013612618,
+     "rms_dzeta_1e6": 3.080420380590957,
+     "rms_domega": 0.00682617041191656,
+     "rms_domega_qg": 0.006802949470496733,
+     "slope_vs_qg": 0.5450927536040466,
+     "corr_vs_qg": 0.5432384830341652,
+     "rms_omega_base": 0.04905776133098508,
+     "base_slope_vs_qg": 1.2530769853575119,
+     "base_corr_vs_qg": 0.8527892962898265,
+     "rms_domega_direct": 0.00682617041191656,
+     "rms_domega_indirect": 0.0,
+     "share_direct": 1.0,
+     "share_indirect": 0.0
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8708518825703513,
+     "rms_dPhi": 156.34387079255123,
+     "rms_ddiv_1e6": 0.40007473848755976,
+     "rms_dzeta_1e6": 2.979025806007209,
+     "rms_domega": 0.0137884046574349,
+     "rms_domega_qg": 0.006116552047866568,
+     "slope_vs_qg": 1.7607171290399841,
+     "corr_vs_qg": 0.7810561286026796,
+     "rms_omega_base": 0.03848314862243812,
+     "base_slope_vs_qg": 1.002592663419854,
+     "base_corr_vs_qg": 0.8509278152779881,
+     "rms_domega_direct": 0.013453271402770655,
+     "rms_domega_indirect": 0.0008547948177973937,
+     "share_direct": 0.9740703907478515,
+     "share_indirect": 0.02589403096568186
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.7399413841369319,
+     "rms_dPhi": 132.99057828939175,
+     "rms_ddiv_1e6": 0.31796125711604295,
+     "rms_dzeta_1e6": 2.880853942438027,
+     "rms_domega": 0.010349779425158061,
+     "rms_domega_qg": 0.006671942732803227,
+     "slope_vs_qg": 1.1842336801300146,
+     "corr_vs_qg": 0.7634113705726252,
+     "rms_omega_base": 0.03639367120043908,
+     "base_slope_vs_qg": 1.028571040048977,
+     "base_corr_vs_qg": 0.8559146409388723,
+     "rms_domega_direct": 0.010083102401141113,
+     "rms_domega_indirect": 0.0013047890623969609,
+     "share_direct": 0.9666765751198928,
+     "share_indirect": 0.033580317360680366
+    }
+   }
+  },
+  "E0": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": false, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true, \"pi_field\": {\"tables\": \"/home/user/N-core/docs/results/pifield/pi_field_v6.pt\", \"evolution\": \"flow\", \"noise\": 0.0}, \"commutator\": {\"weights\": \"/home/user/N-core/docs/results/heat/commutator_v.pt\", \"gain\": 1.0}}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.8980513508164844,
+     "rms_dPhi": 161.09799061707477,
+     "rms_ddiv_1e6": 0.19870058675318936,
+     "rms_dzeta_1e6": 3.062656915839262,
+     "rms_domega": 0.006850792085586458,
+     "rms_domega_qg": 0.006763594478073068,
+     "slope_vs_qg": 0.5606227442928928,
+     "corr_vs_qg": 0.553487078605011,
+     "rms_omega_base": 0.04949771354371392,
+     "base_slope_vs_qg": 1.267554670890235,
+     "base_corr_vs_qg": 0.8517744183264052
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8613966834483129,
+     "rms_dPhi": 154.24580107679247,
+     "rms_ddiv_1e6": 0.3933726793973759,
+     "rms_dzeta_1e6": 2.9167473410735476,
+     "rms_domega": 0.01356878524194825,
+     "rms_domega_qg": 0.00592727776942412,
+     "slope_vs_qg": 1.793291180536637,
+     "corr_vs_qg": 0.7833667317276334,
+     "rms_omega_base": 0.037126720090171476,
+     "base_slope_vs_qg": 0.9869543616813755,
+     "base_corr_vs_qg": 0.8475058467586062
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.7043732464924405,
+     "rms_dPhi": 125.93737538406577,
+     "rms_ddiv_1e6": 0.29950341473042247,
+     "rms_dzeta_1e6": 2.6503765908618004,
+     "rms_domega": 0.009241811581415285,
+     "rms_domega_qg": 0.00587091358600422,
+     "slope_vs_qg": 1.13308316439871,
+     "corr_vs_qg": 0.7197975510903373,
+     "rms_omega_base": 0.033213090285374114,
+     "base_slope_vs_qg": 1.0187247237204444,
+     "base_corr_vs_qg": 0.8404486393572905
+    }
+   }
+  },
+  "E1a": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": true, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true, \"pi_field\": {\"tables\": \"/home/user/N-core/docs/results/pifield/pi_field_v6.pt\", \"evolution\": \"flow\", \"noise\": 0.0}, \"commutator\": {\"weights\": \"/home/user/N-core/docs/results/heat/commutator_v.pt\", \"gain\": 1.0}, \"condensation\": {\"scheme\": \"ascent\", \"rh_crit\": 0.5, \"omega_sd\": \"era5\", \"omega_sd_scale\": 3.0}}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.8980513508164844,
+     "rms_dPhi": 161.09799061707477,
+     "rms_ddiv_1e6": 0.19870058675318936,
+     "rms_dzeta_1e6": 3.062656915839262,
+     "rms_domega": 0.006850792085586458,
+     "rms_domega_qg": 0.006763594478073068,
+     "slope_vs_qg": 0.5606227442928928,
+     "corr_vs_qg": 0.553487078605011,
+     "rms_omega_base": 0.04949771354371392,
+     "base_slope_vs_qg": 1.267554670890235,
+     "base_corr_vs_qg": 0.8517744183264052,
+     "rms_domega_direct": 0.006850792085586458,
+     "rms_domega_indirect": 0.0,
+     "share_direct": 1.0,
+     "share_indirect": 0.0
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8460404307654489,
+     "rms_dPhi": 151.29128556807188,
+     "rms_ddiv_1e6": 0.3975003893903491,
+     "rms_dzeta_1e6": 2.9013832261362547,
+     "rms_domega": 0.013762766387928678,
+     "rms_domega_qg": 0.005898327630835617,
+     "slope_vs_qg": 1.8272864659788544,
+     "corr_vs_qg": 0.7831226621116208,
+     "rms_omega_base": 0.039727217253422334,
+     "base_slope_vs_qg": 1.0556931771684297,
+     "base_corr_vs_qg": 0.8479629100089267,
+     "rms_domega_direct": 0.013596066831638604,
+     "rms_domega_indirect": 0.0009419607903916529,
+     "share_direct": 0.985618976114234,
+     "share_indirect": 0.014352214508110073
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.6734216589466954,
+     "rms_dPhi": 119.20880525837346,
+     "rms_ddiv_1e6": 0.29881846987878,
+     "rms_dzeta_1e6": 2.6215017910859513,
+     "rms_domega": 0.009503009069566394,
+     "rms_domega_qg": 0.005860477083849083,
+     "slope_vs_qg": 1.1993580875694259,
+     "corr_vs_qg": 0.7396405218679218,
+     "rms_omega_base": 0.0361380195758972,
+     "base_slope_vs_qg": 1.0774965437584738,
+     "base_corr_vs_qg": 0.8340078275567184,
+     "rms_domega_direct": 0.009336301070418827,
+     "rms_domega_indirect": 0.001102071052043186,
+     "share_direct": 0.9759255560497097,
+     "share_indirect": 0.02401963229790095
+    }
+   }
+  },
+  "E1b": {
+   "spec": "core:{\"casimir_tau_s\": 3600, \"zeta_hyper_scale\": 0.5, \"conservation\": [], \"column_physics\": {\"bl_scalars\": true, \"convection\": false, \"condensation\": false, \"radiation\": false, \"newtonian\": true, \"newtonian_ref\": \"climatology\"}, \"structure_preserving\": true, \"pi_field\": {\"tables\": \"/home/user/N-core/docs/results/pifield/pi_field_v6.pt\", \"evolution\": \"flow\", \"noise\": 0.0}, \"commutator\": {\"weights\": \"/home/user/N-core/docs/results/heat/commutator_v.pt\", \"gain\": 1.0}, \"condensation\": {\"scheme\": \"ascent\", \"rh_crit\": 0.3, \"omega_sd\": \"era5\", \"omega_sd_scale\": 3.0}}",
+   "response": {
+    "1.5h": {
+     "hours": 1.5,
+     "rms_dT": 0.8980513508164844,
+     "rms_dPhi": 161.09799061707477,
+     "rms_ddiv_1e6": 0.19870058675318936,
+     "rms_dzeta_1e6": 3.062656915839262,
+     "rms_domega": 0.006850792085586458,
+     "rms_domega_qg": 0.006763594478073068,
+     "slope_vs_qg": 0.5606227442928928,
+     "corr_vs_qg": 0.553487078605011,
+     "rms_omega_base": 0.04949771354371392,
+     "base_slope_vs_qg": 1.267554670890235,
+     "base_corr_vs_qg": 0.8517744183264052,
+     "rms_domega_direct": 0.006850792085586458,
+     "rms_domega_indirect": 0.0,
+     "share_direct": 1.0,
+     "share_indirect": 0.0
+    },
+    "6h": {
+     "hours": 6.0,
+     "rms_dT": 0.8500864267617962,
+     "rms_dPhi": 151.9738809962861,
+     "rms_ddiv_1e6": 0.40173528971315203,
+     "rms_dzeta_1e6": 2.9053037631736554,
+     "rms_domega": 0.01395534596644718,
+     "rms_domega_qg": 0.0059153638935503785,
+     "slope_vs_qg": 1.8366882443471995,
+     "corr_vs_qg": 0.7785317075221062,
+     "rms_omega_base": 0.0407542962000897,
+     "base_slope_vs_qg": 1.0756227641471936,
+     "base_corr_vs_qg": 0.8437691801625063,
+     "rms_domega_direct": 0.013607934028604714,
+     "rms_domega_indirect": 0.0008424893290149521,
+     "share_direct": 0.9735936017312223,
+     "share_indirect": 0.026361960148863522
+    },
+    "24h": {
+     "hours": 24.0,
+     "rms_dT": 0.6795279342021897,
+     "rms_dPhi": 120.38572542521733,
+     "rms_ddiv_1e6": 0.30241578805269964,
+     "rms_dzeta_1e6": 2.6330896096871528,
+     "rms_domega": 0.009662665366052418,
+     "rms_domega_qg": 0.00594859689000674,
+     "slope_vs_qg": 1.2083751913659257,
+     "corr_vs_qg": 0.7439082937275808,
+     "rms_omega_base": 0.037161151829073584,
+     "base_slope_vs_qg": 1.0897787732388833,
+     "base_corr_vs_qg": 0.8307869094101277,
+     "rms_domega_direct": 0.009395576459207688,
+     "rms_domega_indirect": 0.001240841793820892,
+     "share_direct": 0.9645341725997317,
+     "share_indirect": 0.03557020976543923
+    }
+   }
+  }
+ }
+}

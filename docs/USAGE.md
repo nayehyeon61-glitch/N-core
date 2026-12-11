@@ -86,6 +86,25 @@ W='core:{"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": [], "co
 python scripts/commutator_fit.py collect --data data/era5_5p625_daily --world "$W" --out runs/commutator
 python scripts/commutator_fit.py fit --data data/era5_5p625_daily --world "$W" --out runs/commutator --vertical \
     --weights docs/results/heat/commutator_v.pt
+# 코어 v6 + 교환자 + 상태 의존 응결 (design.md §24.4: 상승 응결 RH_c 0.3, 행성 규모 n < 6 가열은 기후값 완화에 맡김,
+# 지면 증발·현열 켬). 다른 응결 설정은 core:{...} 의 "condensation": {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0,
+# "heat_min_degree": 6} 로 바꿉니다("omega_sd": "era5" = 일 내 ω 변동, "heat_clim": "era5" = 계절 평균 가열 빼기)
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6m=core6mx4 --date 2018-07-01
+# T→ω 인과 (design.md §24): QG ω 방정식 정적 진단(ERA5 연도 또는 멤버 배열), do(T) 개입 실험과 응결 매개 분해
+python -I scripts/omega_causal.py static --data data/era5_5p625_daily --era5 2018 --out runs/omega/era5_2018.json
+python -I scripts/omega_causal.py static --data data/era5_5p625_daily --members runs/heat/members/v6cv.npy --out runs/omega/v6cv.json
+W='core:{"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": [], "structure_preserving": true, "column_physics": {"bl_scalars": true, "convection": false, "condensation": false, "radiation": false, "newtonian": true, "newtonian_ref": "climatology"}, "condensation": {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0, "heat_min_degree": 6}}'
+python -I scripts/omega_causal.py do --data data/era5_5p625_daily --world moist="$W" --n-ics 6 --out runs/omega/do.json
+# 닫힌 고리 식별 (design.md §24.6, Ljung §13.5 간접 방식): 패턴 3 × 진폭 3 × 부호 2의 do(T), 1.5시간 부분 단계마다
+# 대상 T→ω(δω 대 δω_QG)와 되먹임 ω→Q(λ)를 분리 (세계 둘, 6개 초기일 약 20분)
+python -I scripts/omega_ident.py --data data/era5_5p625_daily --world moist="$W" --n-ics 6 --out runs/omega/ident.json
+# 그림 (영문 라벨): 정적 기울기, 개입 매개 몫, 10일 시험, 2018 RMSE, 되먹임 λ, 종관 전환
+python -I scripts/plot_omega.py --help
+# 응결의 계절 평균 가열(ERA5 2015–2017 상태에서 진단, 약 1분) → docs/results/moist/heating_clim.npz
+python -I scripts/condensation_clim.py --data data/era5_5p625_daily --years 2015 2016 2017
+# ERA5 연직 속도·24시간 강수 내려받기(검증용; 기본 변수 대신 --extra 만 받음)
+python -m ncore.data.wb2_download --out data/era5_5p625_6h --years 2017 2018 --extra vertical_velocity=w total_precipitation_24hr=tp24
+python -m ncore.data.daily_mean --src data/era5_5p625_6h --out data/era5_5p625_daily --years 2017 2018 --vars w
 # 온도 흐름·인과 진단 (design.md §23.1): ERA5 연도 또는 저장한 멤버 배열에서 열 수지, 온도풍, 에디 열수송, Liang 정보 흐름
 python -I scripts/heat_flow.py era5 --years 2018 --out runs/heat/diag/era5_2018.npz
 # 같은 것을 플래그로: +pi4 / +pi (멤버 하나), +pidet = 무작위 힘 없이 원천과 소멸 부분만
