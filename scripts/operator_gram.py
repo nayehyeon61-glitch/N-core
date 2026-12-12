@@ -137,7 +137,7 @@ def operators(model, s, bc, doy):
     t1, _ = col.newtonian(s.temp, s.lnps, dt, bc)
     clim_T = (t1.double() - s.temp.double()) / dt
     cond = model.condensation
-    if cond.clim is not None:  # residual closure: the relaxation gives back the conditional mean of the heating
+    if cond is not None and cond.clim is not None:  # residual closure: the relaxation gives back the conditional mean of the heating
         clim_T = clim_T - cond.clim_rate(doy).double() * cond.lead_scale()
     out["clim"] = tangent(s, temp=clim_T)
     newt = col.opt.newtonian
@@ -147,8 +147,11 @@ def operators(model, s, bc, doy):
     finally:
         col.opt.newtonian = newt
     out["surf"] = diff(s_bl, s, dt)
-    tT, tq = model.commutator.tendencies(core, s)
-    out["comm"] = tangent(s, temp=tT.double()) if tq is None else tangent(s, temp=tT.double(), q=tq.double())
+    if model.commutator is not None:
+        tT, tq = model.commutator.tendencies(core, s)
+        out["comm"] = tangent(s, temp=tT.double()) if tq is None else tangent(s, temp=tT.double(), q=tq.double())
+    else:
+        out["comm"] = tangent(s)
     pi = model.pi
     xbar = pi.seasonal(pi.xbar, doy)
     L = pi.L
@@ -160,6 +163,10 @@ def operators(model, s, bc, doy):
                        lnps=dps / torch.exp(s.lnps.double()) / 86400.0)
     out["pi_src"] = rates(pi.source * pi.seasonal(pi.src, doy))
     out["pi_state"] = rates(pi.gain * pi.law(core, pi.pack(s) - xbar))
+    if cond is None:  # a world without condensation: zero vectors (their ρ is meaningless)
+        out["cond"] = out["cond_cut"] = tangent(s)
+        anom = pi.pack(s).double() - xbar.double()
+        return out, tangent(s, zeta=anom[:, :L], temp=anom[:, L:2 * L], lnps=anom[:, -1])
     dT, dq = cond.increments(core, s, dt)
     out["cond"] = tangent(s, temp=dT / dt, q=dq / dt)
     lo = (degrees(core.hm_mu, float(core.ops.mesh.radius)) < 6)
@@ -218,7 +225,8 @@ def main():
            "init_dates": init_dates, "groups": {}}
     for gname, (arr, lead) in groups.items():
         # the closure acting on the next day: an analysis starts day 1, a forecast state after day L starts day L + 1
-        model.condensation.lead = 1 if gname.startswith("ERA5") else lead + 1
+        if model.condensation is not None:
+            model.condensation.lead = 1 if gname.startswith("ERA5") else lead + 1
         G = torch.zeros(nb, no, no, dtype=torch.float64)
         budget = torch.zeros(nb, no, dtype=torch.float64)
         m_mean = torch.zeros(no, dtype=torch.float64)

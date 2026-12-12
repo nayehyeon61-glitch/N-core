@@ -40,6 +40,10 @@ HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
 SPEC_LEVELS = (250, 500, 850)
 
 
+# variant keys that are RiemannianGCM kwargs; a variant with none of them is the kwargs of the Itô exchange alone
+MODEL_KEYS = ("pi_field", "energy_exchange", "commutator", "column_physics", "condensation", "heat_field")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/era5_5p625_daily")
@@ -74,7 +78,7 @@ def main():
         if a.core_kw:
             kw.update(json.loads(a.core_kw))
         ex = None if js in ("none", "") else json.loads(js)
-        if ex is not None and ("pi_field" in ex or "energy_exchange" in ex):  # model kwargs (Π field, design.md §22)
+        if ex is not None and any(k in ex for k in MODEL_KEYS):  # model kwargs (Π field, commutator, physics)
             pk = ex.get("pi_field")
             if pk is not None and float(pk.get("noise", 1.0)) > 0:
                 pk.setdefault("members", a.members)  # the members of an initial state get centred random forces
@@ -85,7 +89,7 @@ def main():
         specs[name] = "core:" + json.dumps(kw)
         if a.hybrid:  # the trained hybrid as it is, plus the variant's kwargs
             add = {} if ex is None else ({k: v for k, v in ex.items() if k != "warm_start"}
-                                         if ("pi_field" in ex or "energy_exchange" in ex) else {"energy_exchange": ex})
+                                         if any(k in ex for k in MODEL_KEYS) else {"energy_exchange": ex})
             specs[name] = a.hybrid + ("|" + json.dumps(add) if add else "")
     fc = Forecaster(a.data, specs)
     L, lev = fc.L, list(fc.levels)
