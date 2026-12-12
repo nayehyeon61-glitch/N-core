@@ -1,0 +1,470 @@
+"""Forecast front end: run the Riemannian core, the hybrids and climatology from a daily-mean ERA5 state, and blend
+them with the Kalman graph's BLUE weights (design.md §12, §19).
+
+    from ncore.forecast import Forecaster, KalmanBlend
+    fc = Forecaster("data/era5_5p625_daily", {"v3": "docs/results/hybrid_v3_daily_checkpoint.pt", "core": "core",
+                                              "clim": "clim"})
+    x0, t0 = fc.initial_state("2018-07-01")
+    worlds = fc.run(x0, t0, days=10)                      # {name: [N, D, C, H, W]}
+    kg = KalmanBlend.load("docs/results/kalman_graph_v2/kalman_blend.pt")
+    best = kg(worlds)                                     # [N, D, C, H, W]
+
+World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
+= the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core5"`` /
+``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core6x4"`` = core v6 of
+§22.10 (+ the Itô exchange), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4), ``"core6mx4"`` = that + the
+state-dependent condensation of §24.4,
+``"core:{JSON}"`` = the
+pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
+day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+
+import numpy as np
+import torch
+
+from ncore.assimilation import WorldLevels, blend, blue_weights, error_covariance
+from ncore.data.era5 import ERA5Pairs
+from ncore.hybrid import ManifoldPhysics
+from ncore.model.riemann_gcm import RiemannianGCM
+
+VARS = ("u", "v", "t", "z", "q")
+# the pure core of design.md §18.2 (E2): surface drag and momentum mixing, Casimir dissipation, Noether mass fixer,
+# Newtonian relaxation to the day-of-year climatology of T (open thermodynamic port)
+CORE_E2 = {"casimir_tau_s": 3600, "zeta_hyper_scale": 0.5, "conservation": ["mass"],
+           "column_physics": {"bl_scalars": False, "convection": False, "condensation": False, "radiation": False,
+                              "newtonian": True, "newtonian_ref": "climatology"}}
+
+
+# the Itô energy exchange of design.md §21 (kwargs of ncore.stochastic.exchange.ItoEnergyExchange)
+# the reservoir starts empty: an analysis carries no sub-grid debt, the noise grows as the core starts to lose energy
+EXCHANGE_ITO = {"tau_b_h": 24.0, "band": [6, 24], "init": "zero"}
+# the Π field's law fitted on 2015–2017 by scripts/pi_field_fit.py (design.md §22)
+PI_TABLES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "results", "pifield",
+                         "pi_field.pt")
+# amplitude of its random force that closes the core's one-day kinetic-energy deficit (fit.json: energy_closing_noise)
+PI_NOISE = 1.32
+
+
+def core_v5(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v5 (design.md §22.7): the E2 core, structure-preserving, with its Π field
+    (flow form, energy-closing random force)."""
+    kw = json.loads(json.dumps(CORE_E2))
+    kw.update(structure_preserving=True, conservation=[],
+              pi_field={"tables": PI_TABLES, "evolution": "flow", "noise": PI_NOISE, "members": int(members)})
+    return kw
+
+
+# core v6 (design.md §22.10): the Itô exchange gives back the numerical ∇⁴ loss first, and the Π field's law is refitted
+# on what the Itô ensemble leaves (its random force = residual covariance − the members' own spread)
+PI_TABLES_V6 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6.pt")
+PI_NOISE_V6 = 1.4762
+
+
+def core_v6(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6: structure-preserving dynamics + Itô energy exchange + Π field."""
+    kw = json.loads(json.dumps(CORE_E2))
+    kw.update(structure_preserving=True, conservation=[],
+              energy_exchange={**EXCHANGE_ITO, "members": int(members)},
+              pi_field={"tables": PI_TABLES_V6, "evolution": "flow", "noise": PI_NOISE_V6, "members": int(members)})
+    return kw
+
+
+# the commutator neural operator of design.md §23.4 (horizontal J(ψ*, T) + ∇·(K∇T) and vertical exchange of heat),
+# fitted on core v6's one-day temperature residuals of 2015–2016 by scripts/commutator_fit.py
+COMMUTATOR = os.path.join(os.path.dirname(PI_TABLES), "..", "heat", "commutator_v.pt")
+
+
+def core_v6c(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 + the commutator neural operator of the heat flow (design.md §23.4)."""
+    kw = core_v6(members)
+    kw["commutator"] = {"weights": os.path.normpath(COMMUTATOR), "gain": 1.0}
+    return kw
+
+
+# state-dependent condensation of design.md §24 (moist ascent, sub-grid cloudy fraction from RH_c 0.3; the planetary
+# n < 6 part of its heating is left to the Newtonian relaxation, whose climatological T already holds the mean latent
+# heating), with surface evaporation and sensible heat switched on to close the water budget
+CONDENSATION = {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0, "heat_min_degree": 6}
+
+
+# core v7 (design.md §25): one owner per arrow of the dynamics' system diagram. Latent heating belongs to the condensation
+# alone (the relaxation gives back only the model's own seasonal mean of it on n ≤ 12: residual closure), one eddy flow
+# of the commutator carries T and q (moist enthalpy), and the Π law is refitted on the one-day residuals this core
+# leaves (the statistical closure owns only what the physical operators do not)
+CONDENSATION_V7 = {"scheme": "ascent", "rh_crit": 0.3, "gain": 1.0, "heat_clim": "model", "heat_clim_max_degree": 12}
+PI_TABLES_V7 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v7.pt")
+
+
+def pi_noise_v7() -> float:
+    """Amplitude of the v7 law's random force that closes the core's one-day kinetic-energy deficit (fit_v7.json)."""
+    return float(json.load(open(os.path.join(os.path.dirname(PI_TABLES), "fit_v7.json")))["energy_closing_noise"])
+
+
+def closure_lead_factors() -> list[float]:
+    """Per-lead scale of the residual closure (design.md §25.7): f(L) = (h(L) + h̄ − h(1)) / h̄ with h(L) the model's own
+    column condensation heating on forecast day L (training years) and h̄ the pooled mean the table holds. Day 1 is the
+    closure the Π law was fitted against (f = 1); later days keep the same gap between closure and condensation."""
+    j = json.load(open(os.path.join(os.path.dirname(os.path.dirname(PI_TABLES)), "moist", "heating_clim_model.json")))
+    h = [float(v) for _, v in sorted(j["column_heating_W_m2_by_lead"].items(), key=lambda kv: int(kv[0]))]
+    hbar = sum(h) / len(h)
+    return [round((x + hbar - h[0]) / hbar, 4) for x in h]
+
+
+def core_v71(members: int = 1) -> dict:
+    """core v7 with the lead-dependent residual closure (design.md §25.7)."""
+    kw = core_v7(members)
+    kw["condensation"]["heat_clim_lead"] = closure_lead_factors()
+    return kw
+
+
+def core_v7(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v7 (design.md §25)."""
+    kw = core_v6c(members)
+    kw["commutator"]["carry_q"] = True
+    kw["column_physics"]["bl_scalars"] = True
+    kw["condensation"] = dict(CONDENSATION_V7)
+    kw["pi_field"] = {"tables": PI_TABLES_V7, "evolution": "flow", "noise": pi_noise_v7(), "members": int(members)}
+    return kw
+
+
+# core v8 (design.md §27): the operators of v7.1, and the Π law in its Lagrangian form on all five fields (ζ, δ, T, q,
+# ln pₛ): ½(ẋ − F)ᵀQ⁻¹(ẋ − F), F = J(t) + B_n[x′, ∂_λx′], read in the moist total-energy metric as conversion (Ω),
+# generation/dissipation (Γ) and the work of the external (solar) field J, refitted on the residuals of those operators
+PI_TABLES_V8 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v8.pt")
+
+
+def pi_noise_v8() -> float:
+    """Amplitude of the v8 law's random force that closes the core's one-day kinetic-energy deficit (fit_v8.json)."""
+    return float(json.load(open(os.path.join(os.path.dirname(PI_TABLES), "fit_v8.json")))["energy_closing_noise"])
+
+
+def core_v8(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v8 (design.md §27)."""
+    kw = core_v71(members)
+    kw["pi_field"] = {"tables": PI_TABLES_V8, "evolution": "flow", "noise": pi_noise_v8(), "members": int(members)}
+    return kw
+
+
+def core_v6m(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 + commutator + state-dependent condensation (design.md §24.4)."""
+    kw = core_v6c(members)
+    kw["column_physics"]["bl_scalars"] = True
+    kw["condensation"] = dict(CONDENSATION)
+    return kw
+
+
+def to_arr(x: dict) -> torch.Tensor:
+    """dict of [B, L, H, W] (+ sp [B, H, W]) → [B, C, H, W], C = 5 L + 1."""
+    return torch.cat([x[v] for v in VARS] + [x["sp"][:, None]], 1)
+
+
+def from_arr(a: torch.Tensor, L: int) -> dict:
+    out = {v: a[:, i * L:(i + 1) * L] for i, v in enumerate(VARS)}
+    out["sp"] = a[:, 5 * L]
+    return out
+
+
+def day_of_year(t: float) -> int:
+    """0-based day of year of a unix time (UTC), capped at 364 (the climatology has 365 days)."""
+    return min(dt.datetime.fromtimestamp(float(t), dt.timezone.utc).timetuple().tm_yday - 1, 364)
+
+
+class Forecaster:
+    """Builds the worlds once and runs them free from daily-mean initial states (one step = one day)."""
+
+    def __init__(self, data: str, worlds: dict[str, str], clim_years=(2015, 2016, 2017), substeps: int = 16):
+        self.data, self.clim_years = data, list(clim_years)
+        st = np.load(os.path.join(data, "static.npz"))
+        self.lat, self.lon, self.levels = st["lat"], st["lon"], [int(p) for p in st["levels"]]
+        self.orog, self.lsm = st["geopotential_at_surface"], st["land_sea_mask"]
+        self.L = len(self.levels)
+        self.cosz = tuple(float(h) for h in range(0, 24, 6))
+        self.q_max = np.max([np.load(os.path.join(data, str(y), "q.npy"), mmap_mode="r").max(axis=(0, 2, 3))
+                             for y in self.clim_years], axis=0)
+        self.t_ref = np.load(os.path.join(data, str(self.clim_years[0]), "t.npy"), mmap_mode="r")[::40].mean(axis=(0, 2, 3))
+        self.substeps = substeps
+        self._clim = None
+        self.specs = dict(worlds)
+        self.models = {n: self._build_world(s) for n, s in worlds.items() if s != "clim"}
+
+    # ------------------------------------------------------------------ worlds
+    def _build(self, physics=None, meta=None, **kw):
+        meta = meta or {}
+        col = kw.pop("column_physics", None)
+        if "conservation" in kw:
+            kw["conservation"] = tuple(kw["conservation"])
+        if col and col.get("newtonian") and col.get("newtonian_ref") == "climatology":
+            kw["t_clim"] = self.climatology_of("t")
+        return RiemannianGCM(
+            self.levels, self.lat, self.lon, step_hours=24.0,
+            n_substeps=int(kw.pop("n_substeps", meta.get("substeps", self.substeps))),
+            t_ref=np.array(meta["t_ref"]) if "t_ref" in meta else self.t_ref, physics=physics, vertical="sigma",
+            orography=self.orog, initialization=meta.get("initialization", "nnmi"),
+            vertical_scheme=meta.get("vertical_scheme", "sb81"), saturation_adjustment=physics is not None,
+            q_max=self.q_max if physics is not None else None, column_physics=col,
+            lsm=self.lsm if col is not None else None, **kw).eval()
+
+    def _build_world(self, spec: str):
+        if spec == "core":
+            return self._build(**json.loads(json.dumps(CORE_E2)))
+        if spec == "core5" or (spec.startswith("core5x") and spec[6:].isdigit()):
+            # core v5 (design.md §22.7): structure-preserving dynamics + Π field, dx = [Dyn(x) + Π(x, t)] dt;
+            # core5xM: M adjacent members per initial state (centred random forces)
+            members = int(spec[6:]) if spec != "core5" else 1
+            return self._build(**core_v5(members))
+        if spec == "core8" or (spec.startswith("core8x") and spec[6:].isdigit()):
+            # core v8: v7.1's operators + the Lagrangian Π law on ζ, δ, T, q, ln pₛ (design.md §27)
+            return self._build(**core_v8(int(spec[6:]) if spec != "core8" else 1))
+        if spec == "core71" or (spec.startswith("core71x") and spec[7:].isdigit()):
+            # core v7.1 (design.md §25.7): v7 with the residual closure following the lead
+            return self._build(**core_v71(int(spec[7:]) if spec != "core71" else 1))
+        if spec == "core7" or (spec.startswith("core7x") and spec[6:].isdigit()):
+            # core v7 (design.md §25): one owner per arrow; core7xM: M members per initial state
+            return self._build(**core_v7(int(spec[6:]) if spec != "core7" else 1))
+        if spec == "core6m" or (spec.startswith("core6mx") and spec[7:].isdigit()):
+            # core v6 + commutator + state-dependent condensation (design.md §24.4); core6mxM: M members
+            return self._build(**core_v6m(int(spec[7:]) if spec != "core6m" else 1))
+        if spec == "core6c" or (spec.startswith("core6cx") and spec[7:].isdigit()):
+            # core v6 + commutator neural operator of the heat flow (design.md §23.4); core6cxM: M members
+            return self._build(**core_v6c(int(spec[7:]) if spec != "core6c" else 1))
+        if spec == "core6" or (spec.startswith("core6x") and spec[6:].isdigit()):
+            # core v6 (design.md §22.10): dynamics + Itô exchange + Π field; core6xM: M members per initial state
+            return self._build(**core_v6(int(spec[6:]) if spec != "core6" else 1))
+        if spec.startswith("core+"):  # E2 with the structure-preserving discretisation (design.md §20)
+            kw = json.loads(json.dumps(CORE_E2))
+            flags = set(spec.split("+")[1:])
+            members = 1
+            for fl in list(flags):  # +itoM: the batch holds M adjacent members per initial state, centred increments
+                if fl.startswith("ito") and fl[3:].isdigit():
+                    members = int(fl[3:])
+                    flags = (flags - {fl}) | {"ito"}
+            pi_members = 1
+            for fl in list(flags):  # +piM: M adjacent members per initial state, centred random forces of the Π field
+                if fl.startswith("pi") and fl[2:].isdigit():
+                    pi_members = int(fl[2:])
+                    flags = (flags - {fl}) | {"pi"}
+            if not flags <= {"sp", "mid", "ito", "bs", "pi", "pidet"} or {"ito", "bs"} <= flags or {"pi", "pidet"} <= flags:
+                raise ValueError(f"unknown core flags in {spec!r}: use core+sp, +mid, +ito, +itoM or +bs, +pi, +piM or +pidet")
+            kw.update(structure_preserving=True, conservation=[])  # mass is conserved without a fixer
+            if "mid" in flags:
+                kw["time_scheme"] = "midpoint"
+            if "ito" in flags:  # Itô energy exchange (design.md §21): ∇⁴ loss → reservoir → dW → generation
+                kw["energy_exchange"] = {**EXCHANGE_ITO, "members": members}
+            if "bs" in flags:  # the same energy given back without noise (deterministic backscatter)
+                kw["energy_exchange"] = {**EXCHANGE_ITO, "coherent": 1.0}
+            if "pi" in flags:  # Π field (design.md §22): creation–annihilation law of the past residuals, flow form
+                kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "noise": PI_NOISE, "members": pi_members}
+            if "pidet" in flags:  # its deterministic part alone (source and annihilation, no random force)
+                kw["pi_field"] = {"tables": PI_TABLES, "evolution": "flow", "noise": 0.0}
+            return self._build(**kw)
+        if spec.startswith("core:"):
+            return self._build(**json.loads(spec[5:]))
+        spec, _, extra = spec.partition("|")  # "checkpoint.pt|{JSON}": the hybrid with further RiemannianGCM kwargs
+        ck = torch.load(spec, map_location="cpu", weights_only=False)
+        meta = ck["meta"]
+        if meta.get("step_hours") != 24.0:
+            raise ValueError(f"{spec}: forecasts run on daily steps, the checkpoint has {meta.get('step_hours')} h")
+        phys = ManifoldPhysics(self.L, hidden=meta["hidden"], input_clip=meta.get("input_clip") or None)
+        m = self._build(phys, meta, **{**dict(meta.get("model_kw") or {}), **(json.loads(extra) if extra else {})})
+        statics = np.stack([(self.orog - self.orog.mean()) / self.orog.std(), self.lsm])
+        phys.set_statics(m.remap.scalar_to_mesh(torch.tensor(statics, dtype=torch.float32)))
+        missing, unexpected = phys.load_state_dict(ck["physics"], strict=False)
+        assert not unexpected and set(missing) <= {"initialized"}, (missing, unexpected)
+        return m
+
+    def climatology_of(self, v: str) -> np.ndarray:
+        """Day-of-year mean of the climatology years, ±15-day running mean (365, ...): as scripts/evaluate.py."""
+        m = np.mean([np.asarray(np.load(os.path.join(self.data, str(y), f"{v}.npy"), mmap_mode="r")[:365],
+                                dtype=np.float64) for y in self.clim_years], 0)
+        pad = np.concatenate([m[-15:], m, m[:15]])
+        cs = np.cumsum(pad, 0)
+        return ((cs[30:] - np.concatenate([np.zeros_like(cs[:1]), cs[:-31]])) / 31)[:365].astype(np.float32)
+
+    def climatology(self, times) -> torch.Tensor:
+        """[N, C, H, W] climatology at the given valid times (unix s)."""
+        if self._clim is None:
+            self._clim = torch.cat([torch.tensor(self.climatology_of(v)).reshape(365, -1, len(self.lat), len(self.lon))
+                                    for v in (*VARS, "sp")], 1)
+        return self._clim[[day_of_year(t) for t in times]]
+
+    # ------------------------------------------------------------------ states
+    def initial_state(self, dates) -> tuple[dict, torch.Tensor]:
+        """Daily-mean ERA5 states of the given dates ('YYYY-MM-DD', one or a list) from the data directory."""
+        dates = [dates] if isinstance(dates, str) else list(dates)
+        xs, ts = [], []
+        for d in dates:
+            day = dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+            ds = ERA5Pairs(self.data, [day.year], horizon=0, extra=("sp", "t2m"))
+            i = (day - dt.datetime(day.year, 1, 1, tzinfo=dt.timezone.utc)).days
+            s = ds[i]
+            xs.append({v: s[v][0] for v in (*VARS, "sp", "t2m")})
+            ts.append(float(s["time"][0]))
+        x0 = {v: torch.stack([x[v] for x in xs]) for v in xs[0]}
+        return x0, torch.tensor(ts, dtype=torch.float64)
+
+    def truth(self, t0: torch.Tensor, days: int) -> np.ndarray | None:
+        """ERA5 at the valid times [N, D, C, H, W], or None when the data directory does not reach them."""
+        out = []
+        for t in t0.tolist():
+            seq = []
+            for k in range(1, days + 1):
+                day = dt.datetime.fromtimestamp(t + 86400 * k, dt.timezone.utc)
+                p = os.path.join(self.data, str(day.year), "t.npy")
+                if not os.path.exists(p):
+                    return None
+                ds = ERA5Pairs(self.data, [day.year], horizon=0, extra=("sp",))
+                j = (day - dt.datetime(day.year, 1, 1, tzinfo=dt.timezone.utc)).days
+                if j >= len(ds):
+                    return None
+                s = ds[j]
+                seq.append(to_arr({v: s[v] for v in (*VARS, "sp")}).numpy()[0])
+            out.append(np.stack(seq))
+        return np.stack(out)
+
+    def members_of(self, name: str) -> int:
+        """Members per initial state of a world: M of its centred random forces (Π field, Itô exchange), else 1."""
+        m = self.models.get(name)
+        if m is None:
+            return 1
+        ks = [int(getattr(m.pi, "members", 1)) if getattr(m, "pi", None) is not None and m.pi.noise > 0 else 1,
+              int(getattr(m.exchange, "members", 1)) if getattr(m, "exchange", None) is not None else 1]
+        return max(ks)
+
+    @torch.no_grad()
+    def pi_warm_start(self, x0: dict, t0: torch.Tensor, ensemble: bool = False) -> list[str]:
+        """Give the Π field of every world that has one (flow form, with its random force) its past (design.md
+        §22.3): what its deterministic part leaves unexplained of yesterday's one-day forecast. Needs the day before
+        each initial date in the data directory. Returns the names of the worlds that were started warm; call it
+        before ``run`` (with the same ``ensemble``: then every member of an initial state gets its residual)."""
+        models = {n: m for n, m in self.models.items()
+                  if getattr(m, "pi", None) is not None and m.pi.evolution == "flow" and m.pi.noise > 0}
+        if not models:
+            return []
+        # a date whose day before is not in the data directory starts cold (zero past residual)
+        prev = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
+        sel = [j for j, d in enumerate(prev) if os.path.exists(os.path.join(self.data, d[:4], "t.npy"))]
+        if not sel:
+            return []
+        try:
+            xp, tp = self.initial_state([prev[j] for j in sel])
+        except (OSError, IndexError, KeyError, ValueError):
+            return []
+        for m in models.values():
+            keep = (m.pi.noise, m.pi.ledger_every, m.exchange)
+            m.pi.noise, m.pi.ledger_every, m.exchange = 0.0, 0, None  # yesterday's deterministic one-day forecast
+            m.pi.reset()
+            yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
+            m.pi.noise, m.pi.ledger_every, m.exchange = keep
+            x_now = m.pi.pack_state(m.encode(x0))
+            y = torch.zeros_like(x_now)
+            y[sel] = x_now[sel] - m.pi.pack_state(m.encode(yp))
+            names = [n for n, mm in models.items() if mm is m]
+            M = self.members_of(names[0]) if ensemble else 1
+            m.pi.warm_start(y.repeat_interleave(M, 0))
+        return list(models)
+
+    # ------------------------------------------------------------------ run
+    @torch.no_grad()
+    def run(self, x0: dict, t0: torch.Tensor, days: int = 10, log=None, ensemble: bool = False) -> dict[str, np.ndarray]:
+        """Free runs of every world, {name: [N, D, C, H, W]} in physical units. A sample that blows up goes on as
+        climatology (its count is in ``self.failed``). ``ensemble``: a world with M members per initial state
+        (``members_of``) runs every initial state M times and returns the ensemble mean; the members are kept in
+        ``self.members_out[name]`` [N, M, D, C, H, W]. Without it the batch is taken as it is (the caller has
+        already repeated the initial states)."""
+        N = t0.shape[0]
+        times = torch.stack([t0 + 86400.0 * k for k in range(days + 1)], 1)  # [N, D+1]
+        out = {n: np.zeros((N, days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32) for n in self.specs}
+        M = {n: self.members_of(n) if ensemble else 1 for n in self.models}
+        mem = {n: np.zeros((N * M[n], days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32)
+               for n in self.models if M[n] > 1}
+        st = {n: {k: v.repeat_interleave(M[n], 0) for k, v in x0.items()} for n in self.models}
+        self.failed = {n: 0 for n in self.models}
+        for m in self.models.values():  # the sub-grid reservoir of the Itô exchange is state: start it afresh
+            if getattr(m, "exchange", None) is not None:
+                m.exchange.reset()
+            if getattr(m, "pi", None) is not None:
+                m.pi.reset()
+            if getattr(m, "condensation", None) is not None:  # lead of the residual closure
+                m.condensation.lead = 0
+        for k in range(1, days + 1):
+            cl = self.climatology(times[:, k].tolist())
+            for n, m in self.models.items():
+                r = M[n]
+                f = {"time": times[:, k - 1].repeat_interleave(r, 0), "cosz_offsets_h": self.cosz}
+                y = m(st[n], f)
+                y.setdefault("sp", x0["sp"].repeat_interleave(r, 0))
+                arr = to_arr(y)
+                bad = ~torch.isfinite(arr).flatten(1).all(1)
+                if bad.any():
+                    self.failed[n] += int(bad.sum())
+                    arr[bad] = cl.repeat_interleave(r, 0)[bad]
+                    y = {**from_arr(arr, self.L), "t2m": x0["t2m"].repeat_interleave(r, 0)}
+                if r > 1:
+                    mem[n][:, k - 1] = arr.numpy()
+                    out[n][:, k - 1] = arr.reshape(N, r, *arr.shape[1:]).mean(1).numpy()
+                else:
+                    out[n][:, k - 1] = arr.numpy()
+                st[n] = y
+            for n, s in self.specs.items():
+                if s == "clim":
+                    out[n][:, k - 1] = cl.numpy()
+            if log:
+                log(f"day {k}/{days}")
+        self.members_out = {n: a.reshape(N, M[n], *a.shape[1:]) for n, a in mem.items()}
+        return out
+
+
+class KalmanBlend:
+    """BLUE weights of the Kalman graph's free blend: per lead d, spherical-harmonic band j of the V levels, channel c,
+    and world k (``S [D, J, C, K]``), fitted on a fit year's free runs (ncore.assimilation.kalman_graph)."""
+
+    def __init__(self, S: torch.Tensor, names: list[str], lat: np.ndarray, vnet: int = 3, specs: dict | None = None,
+                 info: dict | None = None):
+        self.S, self.names, self.lat, self.vnet = S.float(), list(names), np.asarray(lat), vnet
+        self.specs, self.info = dict(specs or {}), dict(info or {})
+        self.levels = WorldLevels(torch.tensor(np.sin(np.deg2rad(self.lat))), torch.tensor(np.cos(np.deg2rad(self.lat))),
+                                  vnet)
+
+    @classmethod
+    def fit(cls, worlds: dict[str, np.ndarray], truth: np.ndarray, lat, vnet: int = 3, ridge: float = 0.05,
+            specs: dict | None = None, info: dict | None = None) -> "KalmanBlend":
+        names = list(worlds)
+        w = torch.tensor(np.cos(np.deg2rad(lat)), dtype=torch.float32)[:, None]
+        w = w / w.mean()
+        levels = WorldLevels(torch.tensor(np.sin(np.deg2rad(lat))), torch.tensor(np.cos(np.deg2rad(lat))), vnet)
+        P = error_covariance([torch.tensor(np.asarray(worlds[n])) for n in names], torch.tensor(np.asarray(truth)),
+                             levels, w, chunk=1)
+        return cls(blue_weights(P, ridge), names, lat, vnet, specs, {**(info or {}), "ridge": ridge})
+
+    def save(self, path: str):
+        torch.save({"S": self.S, "names": self.names, "lat": self.lat, "vnet": self.vnet, "specs": self.specs,
+                    "info": self.info}, path)
+
+    @classmethod
+    def load(cls, path: str) -> "KalmanBlend":
+        d = torch.load(path, map_location="cpu", weights_only=False)
+        return cls(d["S"], d["names"], d["lat"], d["vnet"], d.get("specs"), d.get("info"))
+
+    def __call__(self, worlds: dict[str, np.ndarray]) -> np.ndarray:
+        """Blend of the worlds (same names as the fit) [N, D, C, H, W]; D ≤ the fitted leads."""
+        missing = [n for n in self.names if n not in worlds]
+        if missing:
+            raise KeyError(f"the blend needs the worlds {missing}")
+        N, D = worlds[self.names[0]].shape[:2]
+        if D > self.S.shape[0]:
+            raise ValueError(f"the weights cover {self.S.shape[0]} days, the forecast has {D}")
+        S = self.S[:D]
+        return np.concatenate([blend([torch.tensor(np.asarray(worlds[n][i:i + 2])) for n in self.names], S,
+                                     self.levels).numpy() for i in range(0, N, 2)])
+
+
+def rmse(pred: np.ndarray, truth: np.ndarray, lat) -> np.ndarray:
+    """Latitude-weighted RMSE [D, C] of [N, D, C, H, W] fields."""
+    w = np.cos(np.deg2rad(np.asarray(lat)))[:, None]
+    w = w / w.mean()
+    return np.sqrt(((np.asarray(pred) - truth) ** 2 * w).mean(axis=(0, -2, -1)))

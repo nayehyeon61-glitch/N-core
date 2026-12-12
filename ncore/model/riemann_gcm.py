@@ -1,0 +1,455 @@
+"""The hybrid model: ERA5 lat-lon ⇄ manifold encoder/decoder around the Riemannian dynamical core,
+plus learned physics tendencies (NeuralGCM-style), one 6-hour step at a time.
+
+    x_t (lat-lon, ERA5 pressure levels: u, v, t, z, q)
+      │ encode: remap to mesh, (u,v) → (ζ, δ) by the weak exterior derivative
+      ▼
+    S_t ── core: IMEX-integrate ∂S/∂t = Dyn(S) + Phys_θ(S, forcings) over 6 h ──▶ S_{t+6h}
+      │ decode: (ψ,χ) = Δ⁻¹(ζ,δ), u = k×∇ψ + ∇χ, Φ hydrostatic
+      ▼
+    x_{t+6h} = x_t + R[ decode(S_{t+6h}) − decode(S_t) ]
+
+Only increments are remapped back, so the smoothing of the lat-lon → mesh → lat-lon round trip
+does not enter the prediction (it would otherwise dominate a 6-hour error).
+
+``initialization="nnmi"`` projects S_t onto the slow manifold (Machenhauer iteration, see
+``ncore.dynamics.initialization``) before integrating; the increment is then taken from the balanced
+state, decode(S_{t+6h}) − decode(S_t^bal), so the removed gravity-wave noise is not added to x_t.
+
+Two vertical coordinates:
+
+* ``vertical="isobaric"`` (v1): the ERA5 pressure levels themselves, flat lower boundary at 1000 hPa.
+  Input/output: u, v, t, z, q.
+* ``vertical="sigma"`` (v2): terrain-following σ = p/pₛ with orography Φₛ as the lower boundary and
+  prognostic surface pressure. ERA5 pressure-level columns are interpolated (in ln p) to σ levels on
+  encode and back on decode. Input/output: u, v, t, z, q **and sp** (surface pressure, Pa, [B, H, W]);
+  ``orography`` (surface geopotential, m²/s², [H, W]) is required at construction.
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+import torch
+from torch import nn
+
+from ncore.dynamics import CoreState, PressurePrimitiveEquations
+from ncore.dynamics.initialization import machenhauer
+from ncore.dynamics.moisture import saturation_adjustment
+from ncore.dynamics.primitive import GRAVITY, R_DRY
+from ncore.dynamics.sigma import DEFAULT_BOUNDARIES, DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
+from ncore.dynamics.vertical import interp_fixed_source
+from ncore.manifold import ManifoldOperators, SphereMesh
+from ncore.manifold.remap import LatLonRemap
+from ncore.manifold.symmetry import polar_rotation
+from ncore.physics import ColumnPhysics, daily_insolation
+
+VARS = ("u", "v", "t", "z", "q")
+LAPSE = 0.0065  # K/m, standard-atmosphere extrapolation below the lowest level
+_EXP = R_DRY * LAPSE / GRAVITY
+
+
+class RiemannianGCM(nn.Module):
+    def __init__(
+        self,
+        levels_hpa,
+        lat_deg,
+        lon_deg,
+        mesh_level: int = 4,
+        step_hours: float = 6.0,
+        n_substeps: int = 8,
+        t_ref=None,
+        hyperdiffusion_tau_h: float = 3.0,
+        physics: nn.Module | None = None,
+        stochastic: bool = False,
+        vertical: str = "isobaric",
+        orography=None,
+        sigma_levels=DEFAULT_SIGMA,
+        vertical_scheme: str = "sb81",
+        sigma_boundaries=DEFAULT_BOUNDARIES,
+        initialization: str | None = None,
+        init_iters: int = 3,
+        init_cutoff_h: float | None = None,
+        init_method: str = "auto",
+        noise_fields: tuple[str, ...] | None = None,
+        saturation_adjustment: bool = False,
+        q_max=None,
+        conservation: tuple[str, ...] = (),
+        mesh_orientation: str = "default",
+        column_physics: dict | None = None,
+        lsm=None,
+        casimir_tau_s: float = 0.0,
+        casimir_grid_tau_h: float | None = 3.0,
+        zeta_hyper_scale: float = 1.0,
+        init_diabatic: str | None = None,
+        t_clim=None,
+        hyper_heating: bool = False,
+        structure_preserving: bool = False,
+        time_scheme: str = "imex",
+        energy_exchange: dict | None = None,
+        pi_field: dict | None = None,
+        heat_field: dict | None = None,
+        commutator: dict | None = None,
+        condensation: dict | None = None,
+    ):
+        super().__init__()
+        if initialization not in (None, "none", "nnmi"):
+            raise ValueError(f"initialization must be None or 'nnmi', got {initialization!r}")
+        self.initialization = None if initialization == "none" else initialization
+        self.init_iters = init_iters
+        self.init_cutoff_h = init_cutoff_h
+        self.init_method = init_method
+        # diabatic (moist) NNMI (design.md §17, Smith & Stechmann 2017): None = adiabatic; "column" = the slow
+        # manifold of the core forced by the column physics (latent heating); "all" = also the learned physics
+        if init_diabatic not in (None, "none", "column", "all"):
+            raise ValueError(f"init_diabatic must be None, 'column' or 'all', got {init_diabatic!r}")
+        self.init_diabatic = None if init_diabatic == "none" else init_diabatic
+        if mesh_orientation not in ("default", "pole_vertex"):
+            raise ValueError(f"mesh_orientation must be 'default' or 'pole_vertex', got {mesh_orientation!r}")
+        # "pole_vertex": an icosahedron vertex on the Earth's axis, so the mesh keeps the 5-fold subgroup C5 of the
+        # SO(2) that the Coriolis term leaves (the default orientation keeps only C2; design.md §13)
+        rot = polar_rotation() if mesh_orientation == "pole_vertex" else None
+        self.mesh = SphereMesh.icosahedral(mesh_level, rotation=rot)
+        self.ops = ManifoldOperators(self.mesh)
+        self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
+        self.vertical = vertical
+        if vertical == "isobaric":
+            self.core = PressurePrimitiveEquations(
+                self.ops, np.asarray(levels_hpa), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600, t_ref=t_ref
+            )
+        elif vertical == "sigma":
+            if orography is None:
+                raise ValueError("vertical='sigma' needs the surface geopotential `orography` [H, W]")
+            oro = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(orography), dtype=torch.float32))
+            n_sigma = len(sigma_boundaries) - 1 if vertical_scheme == "sb81" else len(sigma_levels)
+            if t_ref is not None and len(t_ref) != n_sigma:
+                t_ref = None
+            self.core = SigmaPrimitiveEquations(
+                self.ops, oro, sigma=np.asarray(sigma_levels), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600,
+                t_ref=t_ref, vertical_scheme=vertical_scheme, boundaries=np.asarray(sigma_boundaries),
+            )
+            self.register_buffer("ln_p_levels", torch.log(torch.as_tensor(np.asarray(levels_hpa) * 100.0,
+                                                                          dtype=torch.float32)), persistent=False)
+            self.register_buffer("ln_sigma", torch.log(self.core.sigma), persistent=False)
+        else:
+            raise ValueError(vertical)
+        # Noether fixers of the σ core ("mass", "dry_mass", "energy"; ncore.dynamics.sigma.integrate). "mass" keeps
+        # the global mass change of the forcing, "dry_mass" lets the forcing only redistribute mass.
+        unknown = set(conservation) - {"mass", "dry_mass", "energy"}
+        if unknown or (conservation and vertical != "sigma") or {"mass", "dry_mass"} <= set(conservation):
+            raise ValueError(f"conservation must be a subset of ('mass' | 'dry_mass', 'energy') for the σ core, "
+                             f"got {conservation}")
+        self.conservation = tuple(conservation)
+        if vertical == "sigma":
+            self.core.mass_fixer = "dry" if "dry_mass" in conservation else ("mass" in conservation)
+            self.core.energy_fixer = "energy" in conservation
+        if casimir_tau_s > 0 or zeta_hyper_scale != 1.0:
+            if vertical != "sigma":
+                raise ValueError("Casimir dissipation is implemented for the σ core")
+            self.core.casimir_tau = float(casimir_tau_s)
+            # K_max: the along-stream diffusivity whose damping time at the grid scale (λ_max) is casimir_grid_tau_h
+            self.core.casimir_kmax = (None if casimir_grid_tau_h is None
+                                      else 1.0 / (casimir_grid_tau_h * 3600 * self.ops.lambda_max))
+            self.core.zeta_hyper_scale = float(zeta_hyper_scale)
+        if hyper_heating:
+            if vertical != "sigma":
+                raise ValueError("hyper_heating is implemented for the σ core")
+            self.core.hyper_heating = True  # ∇⁴ viscosity's kinetic-energy loss returned as heat (design.md §18.5)
+        # structure-preserving discretisation (design.md §20): DEC operators in coboundary form (exact on constants),
+        # continuity in mass-flux form, exact harmonic part of δ; the σ core then conserves mass to round-off and
+        # energy to the viscous loss without fixers
+        self.structure_preserving = bool(structure_preserving)
+        if structure_preserving:
+            if vertical != "sigma":
+                raise ValueError("structure_preserving is implemented for the σ core")
+            self.ops.coboundary_form = True
+            self.core.flux_continuity = True
+            self.core.exact_harmonic = True
+        if time_scheme not in ("imex", "midpoint", "rk4"):
+            raise ValueError(f"time_scheme must be 'imex', 'midpoint' or 'rk4', got {time_scheme!r}")
+        if time_scheme == "midpoint" and vertical != "sigma":
+            raise ValueError("time_scheme='midpoint' is implemented for the σ core")
+        self.time_scheme = time_scheme
+        # Itô energy exchange with a sub-grid reservoir (design.md §21): the energy the ∇⁴ terms remove is stored and
+        # given back as a random rotational kick (kwargs of ncore.stochastic.exchange.ItoEnergyExchange). The
+        # reservoir is state of the module: call ``self.exchange.reset()`` before a new forecast.
+        self.exchange = None
+        if energy_exchange is not None:
+            if vertical != "sigma":
+                raise ValueError("energy_exchange is implemented for the σ core")
+            from ncore.stochastic.exchange import ItoEnergyExchange
+
+            self.exchange = ItoEnergyExchange(self.core, **dict(energy_exchange))
+        # Π field (design.md §22): creation and annihilation of ζ, T, ln pₛ anomalies as a Gaussian transition law
+        # fitted to the core's past one-day residuals (kwargs of ncore.stochastic.pifield.PiField, ``tables`` = the
+        # file written by scripts/pi_field_fit.py). It is part of the core (``self.core.pi``, core v5 of §22.7): the
+        # core integrates dx = [Dyn(x) + Π(x, t)] dt. Needs forcings["time"].
+        if pi_field is not None:
+            if vertical != "sigma":
+                raise ValueError("pi_field is implemented for the σ core")
+            from ncore.stochastic.pifield import PiField
+
+            self.core.pi = PiField(self.core, **dict(pi_field))
+        # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
+        # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
+        self.column = None
+        if column_physics is not None:
+            if vertical != "sigma" or vertical_scheme != "sb81":
+                raise ValueError("column_physics needs vertical='sigma' with vertical_scheme='sb81'")
+            if lsm is None:
+                raise ValueError("column_physics needs the land–sea mask `lsm` [H, W]")
+            lsm_m = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(lsm), dtype=torch.float32))
+            self.column = ColumnPhysics(self.core, lsm_m, column_physics)
+            # day-of-year climatological temperature [365, Lp, H, W] of the training years for the open
+            # thermodynamic port ColumnOptions(newtonian_ref="climatology"), kept on the mesh
+            self.t_clim_mesh = None
+            if t_clim is not None:
+                tc = torch.as_tensor(np.asarray(t_clim), dtype=torch.float32)
+                self.t_clim_mesh = torch.cat([self.remap.scalar_to_mesh(tc[i:i + 32]) for i in range(0, len(tc), 32)])
+            elif self.column.opt.newtonian and self.column.opt.newtonian_ref == "climatology":
+                raise ValueError("newtonian_ref='climatology' needs t_clim [365, levels, H, W]")
+            self.register_buffer("mesh_lat", torch.as_tensor(self.mesh.lat, dtype=torch.float32), persistent=False)
+        # heat field (design.md §23): the eddies' diabatic heating that rides on their vertical motion, applied after
+        # every sub-step with the column physics
+        self.heat = None
+        if heat_field is not None:
+            if vertical != "sigma":
+                raise ValueError("heat_field is implemented for the σ core")
+            from ncore.physics.heat import HeatField
+            if self.column is not None:
+                land = self.column.land
+            elif lsm is not None:
+                land = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(lsm), dtype=torch.float32))
+            else:
+                raise ValueError("heat_field needs the land–sea mask `lsm` [H, W]")
+            self.heat = HeatField(self.core, self.mesh.lat, land, remap=self.remap, **dict(heat_field))
+        # commutator neural operator (design.md §23.4): the eddies' transport J(ψ*, T) and mixing ∇·(K∇T) of heat
+        self.commutator = None
+        if commutator is not None:
+            if vertical != "sigma":
+                raise ValueError("commutator is implemented for the σ core")
+            from ncore.physics.commutator import CommutatorClosure
+            self.commutator = CommutatorClosure(self.core, self.mesh.lat, **dict(commutator))
+        # state-dependent condensation q → T (design.md §24): the phase operator G_phase = (0, 0, L C/c_p, −C, 0)
+        self.condensation = None
+        if condensation is not None:
+            if vertical != "sigma":
+                raise ValueError("condensation is implemented for the σ core")
+            from ncore.physics.moist import CondensationField
+            ckw = dict(condensation)
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            if ckw.get("heat_clim") == "era5":
+                ckw["heat_clim"] = os.path.join(root, "docs", "results", "moist", "heating_clim.npz")
+            elif ckw.get("heat_clim") == "model":  # the model's own conditional mean (design.md §25)
+                ckw["heat_clim"] = os.path.join(root, "docs", "results", "moist", "heating_clim_model.npz")
+            elif ckw.get("heat_clim") and not os.path.isabs(ckw["heat_clim"]) and not os.path.exists(ckw["heat_clim"]):
+                ckw["heat_clim"] = os.path.join(root, ckw["heat_clim"])
+            if ckw.get("omega_sd") == "era5":
+                ckw["omega_sd"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                               "docs", "results", "moist", "sigma_omega_2017.npz")
+            self.condensation = CondensationField(self.core, mesh_lat=self.mesh.lat, **ckw)
+        self.step_seconds = step_hours * 3600.0
+        self.n_substeps = n_substeps
+        self.physics = physics
+        self.levels = np.asarray(levels_hpa)
+        # large-scale condensation of supersaturated vapour after each step (see ncore.dynamics.moisture)
+        self.saturation_adjustment = saturation_adjustment
+        self.register_buffer("p_levels", torch.as_tensor(self.levels * 100.0, dtype=torch.float32)[:, None, None],
+                             persistent=False)
+        # per pressure level upper bound of q (the training years' maximum): the stratospheric cold trap
+        self.register_buffer("q_max", None if q_max is None else
+                             torch.as_tensor(np.asarray(q_max), dtype=torch.float32)[:, None, None], persistent=False)
+        self.noise = None
+        if stochastic:
+            from ncore.stochastic import StochasticForcing
+
+            kw = {} if noise_fields is None else {"fields": tuple(noise_fields)}
+            self.noise = StochasticForcing(self.core, len(self.levels), **kw)
+
+    @property
+    def pi(self):
+        """The core's Π field (design.md §22), or None."""
+        return getattr(self.core, "pi", None)
+
+    @property
+    def variables(self) -> tuple[str, ...]:
+        return VARS + (("sp",) if self.vertical == "sigma" else ())
+
+    # ------------------------------------------------------------------ encode / decode
+    def encode(self, x: dict[str, torch.Tensor]):
+        if self.vertical == "sigma":
+            return self._encode_sigma(x)
+        return self._encode_isobaric(x)
+
+    def diagnose(self, s) -> dict[str, torch.Tensor]:
+        if self.vertical == "sigma":
+            return self._diagnose_sigma(s)
+        return self._diagnose_isobaric(s)
+
+    def _encode_sigma(self, x: dict[str, torch.Tensor]) -> SigmaState:
+        """Pressure-level columns → σ levels at p = σ pₛ (linear in ln p; lapse-rate T below 1000 hPa)."""
+        lnps = torch.log(self.remap.scalar_to_mesh(x["sp"]))
+        tgt = (self.ln_sigma[:, None] + lnps.unsqueeze(-2))  # [B, Lσ, V] ln p of the σ levels
+        src = self.ln_p_levels
+
+        def col(f):  # f: [B, Lp, V]
+            val, _, _ = interp_fixed_source(f, src, tgt)
+            return val
+
+        t_p = self.remap.scalar_to_mesh(x["t"])
+        temp, _, below = interp_fixed_source(t_p, src, tgt)
+        temp = torch.where(below, t_p[..., -1:, :] * torch.exp(_EXP * (tgt - src[-1])), temp)  # p > 1000 hPa
+        q = col(self.remap.scalar_to_mesh(x["q"]))
+        u_p = self.remap.vector_to_mesh(x["u"], x["v"])  # [B, Lp, V, 3]
+        u_xyz = torch.stack([col(u_p[..., i]) for i in range(3)], -1)
+        r = self.ops.unit_xyz
+        u_xyz = u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r
+        zeta, div = self.ops.vort_div(u_xyz)
+        return SigmaState(zeta, div, temp, q, lnps)
+
+    def _diagnose_sigma(self, s: SigmaState) -> dict[str, torch.Tensor]:
+        """σ levels → ERA5 pressure levels (u, v, t, z, q) and sp, on the mesh."""
+        psi, chi = self.core.streamfunctions(s)
+        u_xyz = self.ops.velocity_xyz(psi, chi)
+        phi = self.core.geopotential(s.temp, s.q)
+        tv = self.core.virtual_temperature(s.temp, s.q)
+        src = self.ln_sigma
+        tgt = self.ln_p_levels[:, None] - s.lnps.unsqueeze(-2)  # ln σ of each pressure level, [B, Lp, V]
+
+        def col(f):
+            val, _, _ = interp_fixed_source(f, src, tgt)
+            return val
+
+        t, above, below = interp_fixed_source(s.temp, src, tgt)  # above: P < p_1 ; below: P > p_L
+        phi_p = col(phi)
+        TL, TvL, phiL = s.temp[..., -1:, :], tv[..., -1:, :], phi[..., -1:, :]
+        ratio = torch.exp(_EXP * (tgt - src[-1]))  # (P/p_L)^{RΓ/g}
+        t = torch.where(below, TL * ratio, t)
+        phi_p = torch.where(below, phiL + (GRAVITY * TvL / LAPSE) * (1 - ratio), phi_p)
+        phi_p = torch.where(above, phi[..., :1, :] + R_DRY * tv[..., :1, :] * (src[0] - tgt), phi_p)
+        q = col(s.q)
+        u = torch.stack([col(u_xyz[..., i]) for i in range(3)], -1)
+        return {"u_xyz": u, "t": t, "q": q, "z": phi_p, "sp": torch.exp(s.lnps)}
+
+    def _encode_isobaric(self, x: dict[str, torch.Tensor]) -> CoreState:
+        """x: u, v, t, z (geopotential, m²/s²), q, each [B, L, H, W] in physical units."""
+        u_xyz = self.remap.vector_to_mesh(x["u"], x["v"])
+        r = self.ops.unit_xyz
+        u_xyz = u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r  # tangent projection
+        zeta, div = self.ops.vort_div(u_xyz)
+        temp = self.remap.scalar_to_mesh(x["t"])
+        q = self.remap.scalar_to_mesh(x["q"])
+        phib = self.remap.scalar_to_mesh(x["z"][:, -1])
+        return CoreState(zeta, div, temp, q, phib)
+
+    def _diagnose_isobaric(self, s: CoreState) -> dict[str, torch.Tensor]:
+        psi, chi = self.core.streamfunctions(s)
+        return {
+            "u_xyz": self.ops.velocity_xyz(psi, chi),
+            "t": s.temp,
+            "q": s.q,
+            "z": self.core.geopotential(s.temp, s.phib),
+        }
+
+    def to_grid_increment(self, d0: dict, d1: dict) -> dict[str, torch.Tensor]:
+        du, dv = self.remap.vector_to_grid(d1["u_xyz"] - d0["u_xyz"])
+        out = {"u": du, "v": dv}
+        for k in ("t", "z", "q", "sp"):
+            if k in d0:
+                out[k] = self.remap.scalar_to_grid(d1[k] - d0[k])
+        return out
+
+    # ------------------------------------------------------------------ one step
+    def balance(self, s, forcing=None):
+        """Slow-manifold initialisation of a core state (identity unless ``initialization='nnmi'``); ``forcing``
+        (s ↦ tendency) makes it diabatic."""
+        if self.initialization != "nnmi":
+            return s
+        if forcing is not None:  # the forced iteration overshoots at full step: half steps, twice as many
+            return machenhauer(self.core, s, n_iter=2 * self.init_iters, period_cutoff_h=self.init_cutoff_h,
+                               method=self.init_method, relax=0.5, forcing=forcing)
+        return machenhauer(self.core, s, n_iter=self.init_iters, period_cutoff_h=self.init_cutoff_h,
+                           method=self.init_method)
+
+    def _diabatic_forcing(self, bc, forcings):
+        """Tendency s ↦ (column(s, dt) − s)/dt (+ learned physics) for the diabatic NNMI, dt = one sub-step."""
+        dt = self.step_seconds / self.n_substeps
+
+        def f(s):
+            q = s.map(torch.zeros_like)
+            if self.column is not None and bc is not None:
+                q = self.column(s, dt, bc)[0].map(lambda a, b: (a - b) / dt, s)
+            if self.init_diabatic == "all" and self.physics is not None:
+                q = q + self.physics(s, self, forcings)
+            return q
+
+        return f
+
+    def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
+        bc = None
+        if self.column is not None:
+            if "t2m" not in x or forcings is None or "time" not in forcings:
+                raise ValueError("column physics needs x['t2m'] (surface temperature) and forcings['time']")
+            bc = {"ts": self.column.surface_temperature(self.remap.scalar_to_mesh(x["t2m"])),
+                  "insolation": daily_insolation(self.mesh_lat, forcings["time"])}
+            if self.t_clim_mesh is not None:
+                bc["t_ref_p"] = self.t_clim_mesh[day_of_year(forcings["time"]).to(self.t_clim_mesh.device)]
+                bc["ln_p"] = self.ln_p_levels
+        s0 = self.encode(x)
+        s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
+        tend = None
+        if self.physics is not None:
+            tend = self.physics(s0, self, forcings)
+        doy = None
+        if self.pi is not None:
+            if forcings is None or "time" not in forcings:
+                raise ValueError("pi_field needs forcings['time'] (the season of its source)")
+            doy = day_of_year(forcings["time"])
+        noise = None
+        if self.noise is not None and self.physics is not None:
+            tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
+            tscale["surface"] = tscale.pop("phib")
+            noise = lambda s, dt: self.noise.increment(s, dt, self.step_seconds, tscale)  # noqa: E731
+        column = None
+        if self.column is not None:
+            column = lambda s, dt: self.column(s, dt, bc)[0]  # noqa: E731
+        if self.heat is not None:
+            if forcings is not None and "time" in forcings:
+                self.heat.set_day(day_of_year(forcings["time"]))
+            base = column
+            column = lambda s, dt: self.heat(self.core, base(s, dt) if base is not None else s, dt)  # noqa: E731
+        if self.commutator is not None:
+            base2 = column
+            column = lambda s, dt: self.commutator(self.core, base2(s, dt) if base2 is not None else s, dt)  # noqa: E731
+        if self.condensation is not None:
+            if forcings is not None and "time" in forcings:
+                self.condensation.set_day(day_of_year(forcings["time"]))
+            base3 = column
+            column = lambda s, dt: self.condensation(self.core, base3(s, dt) if base3 is not None else s, dt)  # noqa: E731
+        kw = {} if self.exchange is None else {"exchange": self.exchange}
+        s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
+                                 scheme=self.time_scheme, doy=doy, **kw)
+        inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
+        y = {k: x[k] + inc[k] for k in self.variables}
+        if "t2m" in x:  # boundary condition, persisted
+            y["t2m"] = x["t2m"]
+        y["q"] = y["q"].clamp_min(0)
+        if self.saturation_adjustment:
+            y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
+        return y
+
+
+def day_of_year(t) -> torch.Tensor:
+    """0-based day of year (≤ 364) of UTC unix times, the middle of a daily-mean record."""
+    import datetime as _dt
+
+    out = []
+    for v in torch.as_tensor(t, dtype=torch.float64).reshape(-1).tolist():
+        d = _dt.datetime.fromtimestamp(v + 43200, tz=_dt.timezone.utc)
+        out.append(min(d.timetuple().tm_yday - 1, 364))
+    return torch.tensor(out, dtype=torch.long)
+
+
+def z_to_height(z: torch.Tensor) -> torch.Tensor:
+    return z / GRAVITY

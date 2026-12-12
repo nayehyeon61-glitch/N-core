@@ -1,0 +1,5 @@
+base: _master.yaml
+mesh_level: 3
+n_substeps: 4
+hidden: 32
+n_blocks: 1

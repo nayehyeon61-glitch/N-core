@@ -1,0 +1,309 @@
+"""Itô energy exchange experiment (design.md §21): what the ∇⁴ terms remove → sub-grid reservoir → dW → generation.
+
+Every variant is the structure-preserving E2 core (``core+sp``) with other ``energy_exchange`` kwargs
+(``ncore.stochastic.exchange.ItoEnergyExchange``); ``none`` is the core without the exchange. A variant with noise
+(coherent < 1) runs ``--members`` members per initial state, all from the same state with their own Wiener paths.
+A variant whose JSON has the key ``pi_field`` (and optionally ``energy_exchange``) is read as model kwargs: the Π
+field of design.md §22, e.g. pi='{"pi_field": {"tables": "docs/results/pifield/pi_field.pt"}}'.
+
+    python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ito --n-ics 48 --members 4 \
+        --variants base=none bs='{"coherent": 1.0}' ito='{}' mix='{"coherent": 0.5}'
+
+Per variant and lead day (2018, cos-latitude weights):
+  rmse_member / rmse_mean   RMSE of the members (mean of their MSE) and of the ensemble mean
+  spread, crps              ensemble standard deviation (unbiased) and the fair CRPS (= MAE for one member)
+  ke[level][band], tvar     kinetic energy and ½T'² of the members per total-wavenumber band, relative to ERA5
+  budget                    the reservoir's ledger in W/m² (fed_visc, fed_ape, fed_drag, expected = Itô term,
+                            quadratic = its realisation, realised = with the martingale part, heat) and the pool (J/m²)
+  energy                    total energy of the resolved flow and of flow + reservoir relative to day 0 (W/m² mean rate)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from ncore.forecast import CORE_E2, VARS, Forecaster, from_arr, to_arr  # noqa: E402
+from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
+from ncore.stochastic.pifield import PiField  # noqa: E402
+
+BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-24": (13, 24), "n25-40": (25, 40)}
+HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
+SPEC_LEVELS = (250, 500, 850)
+
+
+# variant keys that are RiemannianGCM kwargs; a variant with none of them is the kwargs of the Itô exchange alone
+MODEL_KEYS = ("pi_field", "energy_exchange", "commutator", "column_physics", "condensation", "heat_field")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/era5_5p625_daily")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--year", type=int, default=2018)
+    ap.add_argument("--n-ics", type=int, default=48)
+    ap.add_argument("--days", type=int, default=10)
+    ap.add_argument("--members", type=int, default=4)
+    ap.add_argument("--ic-batch", type=int, default=12)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--variants", nargs="+", required=True, metavar="NAME=JSON|none")
+    ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
+    ap.add_argument("--verbose", action="store_true", help="log every forecast day")
+    ap.add_argument("--hybrid", default=None, help="a hybrid checkpoint: the variants run on it instead of the pure core")
+    ap.add_argument("--no-save-mean", action="store_true",
+                    help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
+                         "(kept by default: a Kalman graph world, design.md §19)")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
+    torch.set_flush_denormal(True)  # a member near its limits can fill the arrays with subnormals and crawl
+
+    def log(msg):
+        stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%H:%M:%S KST")
+        print(f"[{stamp}] {msg}", flush=True)
+
+    variants, specs = {}, {}
+    for v in a.variants:
+        name, _, js = v.partition("=")
+        kw = json.loads(json.dumps(CORE_E2))
+        kw.update(structure_preserving=True, conservation=[])
+        if a.core_kw:
+            kw.update(json.loads(a.core_kw))
+        ex = None if js in ("none", "") else json.loads(js)
+        if ex is not None and any(k in ex for k in MODEL_KEYS):  # model kwargs (Π field, commutator, physics)
+            pk = ex.get("pi_field")
+            if pk is not None and float(pk.get("noise", 1.0)) > 0:
+                pk.setdefault("members", a.members)  # the members of an initial state get centred random forces
+            kw.update({k: v for k, v in ex.items() if k != "warm_start"})
+        elif ex is not None:
+            kw["energy_exchange"] = ex
+        variants[name] = ex
+        specs[name] = "core:" + json.dumps(kw)
+        if a.hybrid:  # the trained hybrid as it is, plus the variant's kwargs
+            add = {} if ex is None else ({k: v for k, v in ex.items() if k != "warm_start"}
+                                         if any(k in ex for k in MODEL_KEYS) else {"energy_exchange": ex})
+            specs[name] = a.hybrid + ("|" + json.dumps(add) if add else "")
+    fc = Forecaster(a.data, specs)
+    L, lev = fc.L, list(fc.levels)
+    lat = fc.lat
+    w = torch.tensor(np.cos(np.deg2rad(lat)), dtype=torch.float64)[:, None]
+    w = (w / w.mean()).numpy()
+    n_days = 365 - a.days
+    ics = np.linspace(0, n_days - 1, a.n_ics).astype(int)
+    dates = [(dt.date(a.year, 1, 1) + dt.timedelta(days=int(i))).isoformat() for i in ics]
+    ref = next(iter(fc.models.values()))
+    spec = ModalSpectrum(ref.ops)
+    deg = spec.degree
+    bsel = {b: (deg >= lo) & (deg <= hi) for b, (lo, hi) in BANDS.items()}
+    li = [lev.index(p) for p in SPEC_LEVELS]
+    ch = {f"{v}{p}": VARS.index(v) * L + lev.index(p) for v, p in HEAD}
+    ch["sp"] = 5 * L
+
+    def band_energy(arr):
+        """[n, C, H, W] → KE and ½T'² per band at the spectra levels, [n, level, band] each (area means)."""
+        x = from_arr(torch.as_tensor(arr), L)
+        u_xyz = ref.remap.vector_to_mesh(x["u"][:, li], x["v"][:, li])
+        r = ref.ops.unit_xyz
+        zeta, div = ref.ops.vort_div(u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r)
+        k = spec.kinetic(zeta, div).numpy()  # [n, level, n_max+1]
+        t = spec.variance(ref.remap.scalar_to_mesh(x["t"][:, li])).numpy()
+        cnt = np.zeros(spec.n_max + 1)
+        # ModalSpectrum bins by degree: sum the bins of each band
+        nn = np.arange(spec.n_max + 1)
+        sel = {b: (nn >= lo) & (nn <= hi) for b, (lo, hi) in BANDS.items()}
+        del cnt
+        return (np.stack([k[..., s].sum(-1) for s in sel.values()], -1),
+                np.stack([t[..., s].sum(-1) for s in sel.values()], -1))
+
+    D, nb = a.days, len(BANDS)
+    res_path = os.path.join(a.out, "result.json")
+    res = json.load(open(res_path)) if os.path.exists(res_path) else {}
+    res["meta"] = {"year": a.year, "dates": dates, "days": D, "members": a.members, "bands": BANDS,
+                   "spectra_levels": list(SPEC_LEVELS), "variants": variants, "core_kw": a.core_kw}
+    truth_cache = {}
+
+    def truth_of(i0, t0):
+        if i0 not in truth_cache:
+            truth_cache[i0] = fc.truth(t0, D)
+        return truth_cache[i0]
+
+    for name, ex in variants.items():
+        if name in res and res[name].get("done"):
+            log(f"{name}: cached")
+            continue
+        model = fc.models[name]
+        xk = None if model.exchange is None else (ex.get("energy_exchange", ex) if "pi_field" in ex else ex)
+        noisy = (xk is not None and float(xk.get("coherent", 0.0)) < 1.0) or (model.pi is not None and model.pi.noise > 0)
+        M = a.members if noisy else 1
+        fc_one = Forecaster.__new__(Forecaster)
+        fc_one.__dict__.update(fc.__dict__)
+        fc_one.models, fc_one.specs = {name: model}, {name: specs[name]}
+        se_mem = {c: np.zeros((len(dates), D)) for c in ch}  # per IC: mean over members of the weighted MSE
+        se_mean = {c: np.zeros((len(dates), D)) for c in ch}
+        var = {c: np.zeros((len(dates), D)) for c in ch}
+        crps = {c: np.zeros((len(dates), D)) for c in ch}
+        ke = np.zeros((len(dates), D, len(li), nb))
+        tv = np.zeros((len(dates), D, len(li), nb))
+        ke_t = np.zeros((len(dates), D, len(li), nb))
+        tv_t = np.zeros((len(dates), D, len(li), nb))
+        books, pi_books, failed = [], [], 0
+        t_start = time.time()
+        # the environment may restart during a long variant: every batch is saved and a rerun goes on after it
+        part_path = os.path.join(a.out, f"{name}.partial.pt")
+        tag = {"dates": dates, "members": M, "days": D, "ic_batch": a.ic_batch, "seed": a.seed, "spec": specs[name]}
+        start = 0
+        mean_path = os.path.join(a.out, f"{name}.mean.npy")
+        resumable = True
+        if a.no_save_mean:
+            mean_arr = None
+        elif os.path.exists(part_path) and os.path.exists(mean_path):
+            mean_arr = np.load(mean_path, mmap_mode="r+")
+        else:  # a new mean file: the earlier batches of a partial run are not in it, so start again
+            mean_arr = np.lib.format.open_memmap(mean_path, mode="w+", dtype=np.float32,
+                                                 shape=(len(dates), D, 5 * L + 1, len(lat), len(fc.lon)))
+            resumable = False
+        if os.path.exists(part_path) and resumable:
+            part = torch.load(part_path, weights_only=False)
+            if part["tag"] == tag:
+                se_mem, se_mean, var, crps = part["se_mem"], part["se_mean"], part["var"], part["crps"]
+                ke, tv, ke_t, tv_t = part["ke"], part["tv"], part["ke_t"], part["tv_t"]
+                books, pi_books, failed, start = part["books"], part["pi_books"], part["failed"], part["next"]
+                t_start -= part["seconds"]
+                log(f"{name}: resuming at IC {start}")
+        for i0 in range(start, len(dates), a.ic_batch):
+            dd = dates[i0:i0 + a.ic_batch]
+            x0, t0 = fc.initial_state(dd)
+            n = len(dd)
+            xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}  # members of an IC are adjacent
+            tm = t0.repeat_interleave(M, 0)
+            if model.exchange is not None:
+                model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
+            if model.pi is not None:
+                model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
+            if model.pi is not None and ex.get("warm_start"):
+                # the Π field's past: what its deterministic part left unexplained of yesterday's one-day forecast
+                # an initial date whose day before is not in the data directory (1 January of its first year)
+                # starts cold: zero past residual
+                prev = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in dd]
+                have = [os.path.exists(os.path.join(a.data, d[:4], "t.npy")) for d in prev]
+                sel = [j for j, h in enumerate(have) if h]
+                keep = (model.pi.noise, model.pi.ledger_every, model.exchange)
+                model.pi.noise, model.pi.ledger_every, model.exchange = 0.0, 0, None  # the deterministic one-day forecast
+                model.pi.reset()
+                with torch.no_grad():
+                    x_now = model.pi.pack_state(model.encode(x0))
+                    y_prev = torch.zeros_like(x_now)
+                    if sel:
+                        xp, tp = fc.initial_state([prev[j] for j in sel])
+                        yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
+                        y_prev[sel] = x_now[sel] - model.pi.pack_state(model.encode(yp))
+                    if len(sel) < len(dd):
+                        log(f"{name}: {len(dd) - len(sel)} initial date(s) without the day before start cold")
+                model.pi.noise, model.pi.ledger_every, model.exchange = keep
+                model.pi.warm_start(y_prev.repeat_interleave(M, 0))
+            t_b = time.time()
+            out = fc_one.run(xm, tm, D, log=lambda m: log(f"{name}: ICs {i0}+ {m} ({time.time() - t_b:.0f} s)")
+                             if a.verbose else None)[name]  # [n·M, D, C, H, W]
+            failed += fc_one.failed[name]
+            if model.pi is not None and model.pi.book:
+                pi_books.append({k: v.numpy() for k, v in model.pi.book.items() if k != "seconds"})
+            tr = truth_of(i0, t0)
+            if model.exchange is not None:
+                bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
+                    {**from_arr(torch.as_tensor(out[:, -1]), L), "t2m": xm["t2m"]})).items()}
+                books.append(bk)
+            if mean_arr is not None:
+                mean_arr[i0:i0 + n] = out.reshape(n, M, *out.shape[1:]).mean(1)
+                mean_arr.flush()
+            for k in range(D):
+                o = out[:, k].reshape(n, M, *out.shape[2:])
+                kk, tt = band_energy(out[:, k])
+                ke[i0:i0 + n, k] = kk.reshape(n, M, len(li), nb).mean(1)
+                tv[i0:i0 + n, k] = tt.reshape(n, M, len(li), nb).mean(1)
+                kt, ttt = band_energy(tr[:, k])
+                ke_t[i0:i0 + n, k], tv_t[i0:i0 + n, k] = kt, ttt
+                for c, ci in ch.items():
+                    y = tr[:, k, ci].astype(np.float64)  # [n, H, W]
+                    f = o[:, :, ci].astype(np.float64)  # [n, M, H, W]
+                    se_mem[c][i0:i0 + n, k] = (((f - y[:, None]) ** 2).mean(1) * w).mean((-2, -1))
+                    se_mean[c][i0:i0 + n, k] = ((f.mean(1) - y) ** 2 * w).mean((-2, -1))
+                    if M > 1:
+                        var[c][i0:i0 + n, k] = (f.var(1, ddof=1) * w).mean((-2, -1))
+                        pair = np.abs(f[:, :, None] - f[:, None, :]).sum((1, 2)) / (2 * M * (M - 1))
+                    else:
+                        pair = 0.0
+                    crps[c][i0:i0 + n, k] = ((np.abs(f - y[:, None]).mean(1) - pair) * w).mean((-2, -1))
+            log(f"{name}: ICs {i0 + n}/{len(dates)} ({time.time() - t_start:.0f} s) z500 d{D} member "
+                f"{np.sqrt(se_mem['z500'][:i0 + n, -1].mean()):.0f} mean {np.sqrt(se_mean['z500'][:i0 + n, -1].mean()):.0f}")
+            torch.save({"tag": tag, "se_mem": se_mem, "se_mean": se_mean, "var": var, "crps": crps, "ke": ke, "tv": tv,
+                        "ke_t": ke_t, "tv_t": tv_t, "books": books, "pi_books": pi_books, "failed": failed,
+                        "next": i0 + n, "seconds": time.time() - t_start}, part_path + ".tmp")
+            os.replace(part_path + ".tmp", part_path)
+        r = {"members": M, "failed": failed, "seconds": round(time.time() - t_start),
+             "rmse_member": {c: np.sqrt(se_mem[c].mean(0)).round(5).tolist() for c in ch},
+             "rmse_mean": {c: np.sqrt(se_mean[c].mean(0)).round(5).tolist() for c in ch},
+             "spread": {c: np.sqrt(var[c].mean(0)).round(5).tolist() for c in ch},
+             "crps": {c: crps[c].mean(0).round(6).tolist() for c in ch},
+             "ke_ratio": {str(p): {b: (ke[:, :, j, bi].mean(0) / ke_t[:, :, j, bi].mean(0)).round(4).tolist()
+                                   for bi, b in enumerate(BANDS)} for j, p in enumerate(SPEC_LEVELS)},
+             "tvar_ratio": {str(p): {b: (tv[:, :, j, bi].mean(0) / tv_t[:, :, j, bi].mean(0)).round(4).tolist()
+                                     for bi, b in enumerate(BANDS)} for j, p in enumerate(SPEC_LEVELS)},
+             "z500_mse_member_ic": se_mem["z500"].round(3).tolist(),
+             "z500_mse_mean_ic": se_mean["z500"].round(3).tolist(),
+             "z500_crps_ic": crps["z500"].round(4).tolist(), "done": True}
+        if books:
+            sec = D * 86400.0
+            counts = ("limited_steps", "transport_skipped_steps")  # only booked by the batches where they occur
+            tot = {k: np.concatenate([b[k] for b in books if k in b]) for k in sorted({k for b in books for k in b})}
+            r["budget_wm2"] = {k: round(float(v.mean() / sec), 5) for k, v in tot.items()
+                               if k not in ("pool", "initial") + counts}
+            r["pool_jm2"] = {"initial": round(float(tot["initial"].mean()), 1) if "initial" in tot else 0.0,
+                             "final": round(float(tot["pool"].mean()), 1)}
+            for c in counts:
+                if c in tot:
+                    r[c] = float(tot[c].sum() / len(tot["pool"]))
+        if pi_books:  # energy the Π field's increments added, W/m² (finite samples only)
+            r["pi_wm2"] = {}
+            for k in pi_books[0]:
+                v = np.concatenate([b[k] for b in pi_books])
+                r["pi_wm2"][k] = round(float(np.nanmean(np.where(np.isfinite(v), v, np.nan)) / (D * 86400.0)), 5)
+        res[name] = r
+        json.dump(res, open(res_path, "w"), indent=1)
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        log(f"{name}: done in {r['seconds']} s, failed {failed}")
+
+    # paired bootstrap of the day-D z500 MSE differences against the first variant
+    names = [n for n in variants if n in res]
+    base = names[0]
+    rng = np.random.default_rng(0)
+    cmp = {}
+    for n in names[1:]:
+        for key in ("z500_mse_member_ic", "z500_mse_mean_ic", "z500_crps_ic"):
+            x, y = np.asarray(res[n][key]), np.asarray(res[base][key.replace("mean", "member") if res[base]["members"] == 1
+                                                                 else key])
+            for d in sorted({0, 2, 4, D - 1}):
+                f = np.sqrt if "mse" in key else (lambda v: v)
+                idx = rng.integers(0, len(x), (2000, len(x)))
+                diff = f(x[idx, d].mean(1)) - f(y[idx, d].mean(1))
+                cmp[f"{n}-{base}:{key[5:-3]}:d{d + 1}"] = [round(float(f(x[:, d].mean()) - f(y[:, d].mean())), 3),
+                                                           round(float(np.percentile(diff, 2.5)), 3),
+                                                           round(float(np.percentile(diff, 97.5)), 3)]
+    res["paired_vs_" + base] = cmp
+    json.dump(res, open(res_path, "w"), indent=1)
+    for n in names:
+        r = res[n]
+        log(f"{n:>10s} M={r['members']} z500 member {[round(v) for v in r['rmse_member']['z500']][::3]} "
+            f"mean {[round(v) for v in r['rmse_mean']['z500']][::3]} spread {[round(v) for v in r['spread']['z500']][::3]}")
+
+
+if __name__ == "__main__":
+    main()
