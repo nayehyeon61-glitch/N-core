@@ -157,7 +157,8 @@ def main():
     if pr is not None:
         d = np.arange(1, len(pr["z500"]["diff"]) + 1)
         for k, col, sc, lab in (("z500", C_V71, 1 / 789.0, "z500"), ("t850", C_V8, 1 / 3.32, "t850"),
-                                ("q700", "#00b894", 1 / 0.0021, "q700"), ("u250", "#8e5cd9", 1 / 11.0, "u250")):
+                                ("t500", "#d94c8a", 1 / 3.08, "t500"), ("q700", "#00b894", 1 / 0.0021, "q700"),
+                                ("u850", "#8e5cd9", 1 / 5.65, "u850")):
             if k not in pr:
                 continue
             dd, lo, hi = (np.array(pr[k][s]) for s in ("diff", "lo", "hi"))

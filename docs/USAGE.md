@@ -128,6 +128,22 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --w
 python scripts/pi_field_fit.py collect --data data/era5_5p625_daily --out runs/pifield
 python scripts/pi_field_fit.py fit --data data/era5_5p625_daily --out runs/pifield --tables docs/results/pifield/pi_field.pt
 
+# 코어 v8 (design.md §27): v7.1의 연산자 + 5개 장(ζ, δ, T, q, ln pₛ)의 라그랑지안 Π 법칙(pi_field_v8.pt).
+# q700이 v7.1보다 24 % 좋고 바람·t500도 좋지만 t850과 z500 8–10일은 나쁨(§27.7)
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v8=core8x4 --date 2018-07-01
+# 에너지 전환 진단 (§27.3): 연산자마다 저장고(KE_rot, KE_div, APE, LE, PS) × 규모 × 동서평균/에디에 한 일, ERA5 APE→KE 전환
+python -I scripts/energy_conversion.py --world core71 --out runs/lagrangian/conversion_core71.json
+# 5개 장 잔차 수집과 맞춤 (전환 Ω, 생성 Γ, 자발 생성, 원천이 평균에 한 일을 fit.json의 conversion_* 에 기록)
+# (수집 세계 = v7.1의 연산자, Π 없음, 저장고 평형 시작: docs/results/lagrangian/world_collect.txt; 549일 약 100분)
+python scripts/pi_field_fit.py collect --data data/era5_5p625_daily --out runs/pifield_v8 --fields zeta,div,temp,q,lnps \
+    --world "$(cat docs/results/lagrangian/world_collect.txt)" --members 4 --stride 2 --paired --batch 6
+python scripts/pi_field_fit.py fit --data data/era5_5p625_daily --out runs/pifield_v8 --tables docs/results/pifield/pi_field_v8.pt
+# 접촉기하 검사 (§27.4): T–q 교환이 dm = 0(m = c_pT + Lq) 방향인가
+python -I scripts/contact_check.py --samples runs/pifield_v8 --tables docs/results/pifield/pi_field_v8.pt --out runs/lagrangian/contact.json
+# 그림 (영문 라벨)
+python scripts/plot_lagrangian.py --help
+# Π 법칙 키: "write": ["zeta", "temp", "lnps"] (쓰는 장만 고름), "latent": "convert" (법칙의 물 변화를 응결·증발 열로 함께; 시험용, §27.7)
+
 # 코어 설정을 바꾸기: core:{RiemannianGCM 인자 JSON}. 예: 물리 없는 코어
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --no-blend \
     --worlds bare='core:{"conservation":["mass"]}'

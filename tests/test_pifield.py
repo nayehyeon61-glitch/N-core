@@ -360,3 +360,23 @@ def test_five_field_law_writes_divergence_and_water_without_mass_or_negative_wat
     assert torch.isfinite(s1.temp).all() and torch.isfinite(s1.q).all()
     assert ((core.total_mass(s1) - m0) / m0).abs().max() < 1e-12
     assert {"kinetic", "energy", "latent"} <= set(pi.book)
+
+
+def test_latent_convert_moves_the_laws_water_along_constant_moist_enthalpy(setup):
+    """§27.7: with latent="convert" every change of q the law makes comes with −(L/c_p) δq of temperature (after the
+    water limiter), so the law's own water action leaves m = c_p T + L q unchanged; "remove" is the fitted law."""
+    from ncore.dynamics.sigma import CP_DRY
+    from ncore.stochastic.pifield import LATENT
+    mesh, ops, core, state, lat, lon = setup
+    s = state(2)
+    s = SigmaState(s.zeta, s.div, s.temp, 1e-3 * (1 + torch.sin(lat))[None, None].expand_as(s.temp).clone(), s.lnps)
+    out = {}
+    for mode in ("remove", "convert"):
+        pi = PiField(core, tables5(core), noise=0.0, latent=mode)
+        out[mode] = pi.forcing(core, s, torch.tensor([100, 100]), 86400.0, 24)(s)
+    assert out["remove"].q.abs().max() > 0
+    assert torch.equal(out["remove"].q, out["convert"].q) and torch.equal(out["remove"].zeta, out["convert"].zeta)
+    dm = CP_DRY * (out["convert"].temp - out["remove"].temp) + LATENT * out["convert"].q
+    assert dm.abs().max() < 1e-9 * (LATENT * out["convert"].q).abs().max()
+    with pytest.raises(ValueError):
+        PiField(core, tables5(core), latent="convert", write=["zeta", "temp", "lnps"])

@@ -119,7 +119,7 @@ def fit_operator(xh: torch.Tensor, dh: torch.Tensor, deg: torch.Tensor, n_max: i
 class PiField(nn.Module):
     def __init__(self, core, tables: dict | str, gain: float = 1.0, noise: float = 1.0, source: float = 1.0,
                  members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
-                 write: list | tuple | None = None):
+                 write: list | tuple | None = None, latent: str = "remove"):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -129,7 +129,11 @@ class PiField(nn.Module):
         one initial state (centred random forces). ``evolution``: "day" or "flow" (module docstring). ``tau_h``:
         lifetime of the random force in hours for "flow" instead of the fitted one (0 = white in time).
         ``ledger_every``: the work is sampled every that many sub-steps (0 = no ledger). ``write``: the fields the
-        forcing acts on (default all the law holds; the others are read as regressors only)."""
+        forcing acts on (default all the law holds; the others are read as regressors only). ``latent``: what the
+        law's water tendency does to moist enthalpy m = c_p T + L q: "remove" (as fitted: water is added or taken
+        away, m changes) or "convert" (each change of q comes with −(L/c_p) δq of temperature, a move along dm = 0 on
+        the contact manifold of moist thermodynamics: the water the law takes away condenses and heats, design.md
+        §27.7)."""
         super().__init__()
         if isinstance(tables, str):
             if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
@@ -155,6 +159,11 @@ class PiField(nn.Module):
         self.rows = layout(self.fields, self.L)
         self.P = self.rows["lnps"].stop
         self.write = tuple(self.fields if write is None else write)
+        if latent not in ("remove", "convert"):
+            raise ValueError(f"latent must be 'remove' or 'convert', got {latent!r}")
+        if latent == "convert" and not {"q", "temp"} <= set(self.write):
+            raise ValueError("latent='convert' needs the law to write both q and temp")
+        self.latent = latent
         reg = lambda name, v: self.register_buffer(name, torch.as_tensor(v).to(dtype), persistent=False)  # noqa: E731
         self.register_buffer("deg", deg[sel].clone(), persistent=False)
         reg("fwd", core.hm_fwd[:, sel])  # [V, M]
@@ -391,6 +400,9 @@ class PiForcing:
         fq = f.get("q")
         if fq is not None:  # the law may dry a layer only as far as the water it holds (within a sub-step)
             fq = torch.maximum(fq, -x.q.clamp_min(0) * (self.n_steps / self.seconds))
-        t = self.cls(self._get(f, "zeta", self.zero), self._get(f, "div", self.zero), self._get(f, "temp", self.zero),
+        ft = self._get(f, "temp", self.zero)
+        if self.pi.latent == "convert":  # the law's water change condenses / evaporates: c_p δT + L δq = 0
+            ft = ft - (LATENT / CP_DRY) * fq
+        t = self.cls(self._get(f, "zeta", self.zero), self._get(f, "div", self.zero), ft,
                      self.zero if fq is None else fq, f["ps"] / torch.exp(x.lnps))
         return t if self.extra is None else t + self.extra
