@@ -156,26 +156,28 @@ def operators(model, s, bc, doy):
     xbar = pi.seasonal(pi.xbar, doy)
     L = pi.L
 
+    rows = getattr(pi, "rows", {"zeta": slice(0, L), "temp": slice(L, 2 * L), "lnps": slice(2 * L, 2 * L + 1)})
+
     def rates(d):
         dps = torch.exp(s.lnps.double()) * d[:, -1].double()
         dps = dps - core.ops.mean(dps)[..., None]
-        return tangent(s, zeta=d[:, :L] / 86400.0, temp=d[:, L:2 * L] / 86400.0,
-                       lnps=dps / torch.exp(s.lnps.double()) / 86400.0)
+        return tangent(s, lnps=dps / torch.exp(s.lnps.double()) / 86400.0,
+                       **{f: d[:, r] / 86400.0 for f, r in rows.items() if f != "lnps"})
+
+    def as_anomaly(anom):
+        return tangent(s, lnps=anom[:, -1], **{f: anom[:, r] for f, r in rows.items() if f != "lnps"})
     out["pi_src"] = rates(pi.source * pi.seasonal(pi.src, doy))
-    out["pi_state"] = rates(pi.gain * pi.law(core, pi.pack(s) - xbar))
+    out["pi_state"] = rates(pi.gain * pi.law(core, pi.pack_state(s) - xbar))
     if cond is None:  # a world without condensation: zero vectors (their ρ is meaningless)
         out["cond"] = out["cond_cut"] = tangent(s)
-        anom = pi.pack(s).double() - xbar.double()
-        return out, tangent(s, zeta=anom[:, :L], temp=anom[:, L:2 * L], lnps=anom[:, -1])
+        return out, as_anomaly(pi.pack_state(s).double() - xbar.double())
     dT, dq = cond.increments(core, s, dt)
     out["cond"] = tangent(s, temp=dT / dt, q=dq / dt)
     lo = (degrees(core.hm_mu, float(core.ops.mesh.radius)) < 6)
     fwd, inv = core.hm_fwd[:, lo].double(), core.hm_inv[lo, :].double()
     dTc = dT.double() - (dT.double() @ fwd) @ inv
     out["cond_cut"] = tangent(s, temp=dTc / dt, q=dq / dt)
-    anom = pi.pack(s).double() - xbar.double()
-    xprime = tangent(s, zeta=anom[:, :L], temp=anom[:, L:2 * L], lnps=anom[:, -1])
-    return out, xprime
+    return out, as_anomaly(pi.pack_state(s).double() - xbar.double())
 
 
 def main():

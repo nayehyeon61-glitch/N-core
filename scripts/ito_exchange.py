@@ -199,12 +199,12 @@ def main():
                 model.pi.noise, model.pi.ledger_every, model.exchange = 0.0, 0, None  # the deterministic one-day forecast
                 model.pi.reset()
                 with torch.no_grad():
-                    x_now = PiField.pack(model.encode(x0))
+                    x_now = model.pi.pack_state(model.encode(x0))
                     y_prev = torch.zeros_like(x_now)
                     if sel:
                         xp, tp = fc.initial_state([prev[j] for j in sel])
                         yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
-                        y_prev[sel] = x_now[sel] - PiField.pack(model.encode(yp))
+                        y_prev[sel] = x_now[sel] - model.pi.pack_state(model.encode(yp))
                     if len(sel) < len(dd):
                         log(f"{name}: {len(dd) - len(sel)} initial date(s) without the day before start cold")
                 model.pi.noise, model.pi.ledger_every, model.exchange = keep

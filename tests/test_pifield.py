@@ -317,3 +317,46 @@ def test_core_integrates_its_pi_field(setup):
     free = core.integrate(s, 7200.0, 4)
     assert torch.equal(plain.zeta, free.zeta)
     assert (got.zeta - free.zeta).abs().max() > 0
+
+
+def tables5(core, b_scale=0.05, seed=1):
+    """A random law on all five fields (ζ, δ, T, q, ln pₛ) in the layout of design.md §27."""
+    g = torch.Generator().manual_seed(seed)
+    L, V = len(core.sigma), core.ops.mass.shape[0]
+    P = 4 * L + 1
+    A = torch.randn(N_MAX + 1, P, P, generator=g, dtype=F64)
+    sd = torch.cat([torch.full((L,), 1e-6), torch.full((L,), 1e-6), torch.full((L,), 0.5), torch.full((L,), 3e-4),
+                    torch.tensor([1e-3])]).to(F64)
+    sx = torch.cat([torch.full((L,), 1e-5), torch.full((L,), 3e-6), torch.full((L,), 3.0), torch.full((L,), 1e-3),
+                    torch.tensor([5e-3])]).to(F64)
+    return {"n_max": N_MAX, "fields": ["zeta", "div", "temp", "q", "lnps"], "xbar": torch.zeros(3, P, V, dtype=F64),
+            "src": torch.zeros(3, P, V, dtype=F64), "B": b_scale * torch.randn(N_MAX + 1, P, 2 * P, generator=g, dtype=F64),
+            "Q": A @ A.transpose(1, 2) / P + 0.1 * torch.eye(P, dtype=F64), "sx": torch.cat([sx, 2 * sx]), "sd": sd}
+
+
+def test_five_field_law_writes_divergence_and_water_without_mass_or_negative_water(setup):
+    """§27: the Lagrangian law reads and writes ζ, δ, T, q and ln pₛ. Its δ part has no n = 0 mode (no net
+    divergence), its pressure part makes no mass, and its q tendency never dries a layer below zero within a
+    sub-step; the packed layout is the law's own."""
+    mesh, ops, core, state, lat, lon = setup
+    s = state(2)
+    s = SigmaState(s.zeta, 1e-6 * torch.sin(lat)[None, None].expand_as(s.zeta).clone(), s.temp,
+                   1e-3 * torch.ones_like(s.temp), s.lnps)
+    pi = PiField(core, tables5(core), noise=1.0)
+    pi.generator = torch.Generator().manual_seed(3)
+    L = len(core.sigma)
+    assert pi.P == 4 * L + 1 and pi.rows["q"] == slice(3 * L, 4 * L)
+    x = pi.pack_state(s)
+    assert x.shape[1] == pi.P and torch.equal(x[:, pi.rows["div"]], s.div) and torch.equal(x[:, pi.rows["q"]], s.q)
+    f = pi.forcing(core, s, torch.tensor([100, 100]), 86400.0, 24)
+    t = f(s)
+    assert t.div.abs().max() > 0 and t.q.abs().max() > 0
+    assert ops.integrate(t.div).abs().max() < 1e-10 * ops.integrate(t.div.abs()).max()
+    assert ops.integrate(torch.exp(s.lnps) * t.lnps).abs().max() < 1e-10 * ops.integrate((torch.exp(s.lnps) * t.lnps).abs()).max()
+    dry = SigmaState(s.zeta, s.div, s.temp, torch.zeros_like(s.q), s.lnps)
+    assert f(dry).q.min() >= 0  # no water to take: the law can only add
+    m0 = core.total_mass(s)
+    s1 = core.integrate(s, 86400.0, 24, forcing=f)
+    assert torch.isfinite(s1.temp).all() and torch.isfinite(s1.q).all()
+    assert ((core.total_mass(s1) - m0) / m0).abs().max() < 1e-12
+    assert {"kinetic", "energy", "latent"} <= set(pi.book)

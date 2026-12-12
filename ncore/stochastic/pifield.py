@@ -53,9 +53,23 @@ from torch import nn
 
 from ncore.dynamics.sigma import CP_DRY, GRAVITY
 
-__all__ = ["PiField", "PiForcing", "season_basis", "fit_seasonal", "fit_operator", "degrees"]
+__all__ = ["PiField", "PiForcing", "season_basis", "fit_seasonal", "fit_operator", "degrees", "FIELDS", "ALL_FIELDS"]
 
 YEAR_DAYS = 365.25
+# the components of the state the law reads and writes: layered fields in this order, then ln pₛ (always last)
+FIELDS = ("zeta", "temp", "lnps")  # §22: vorticity, temperature, surface pressure
+ALL_FIELDS = ("zeta", "div", "temp", "q", "lnps")  # §27: + divergence and water vapour (the Lagrangian law)
+LATENT = 2.501e6  # J/kg, latent heat of vaporisation (the ledger's latent energy)
+
+
+def layout(fields, L: int) -> dict:
+    """Row slices of every field in the packed vector [P]: layered fields take L rows each, ln pₛ one row."""
+    out, i = {}, 0
+    for f in fields:
+        n = 1 if f == "lnps" else L
+        out[f] = slice(i, i + n)
+        i += n
+    return out
 
 
 def season_basis(doy) -> torch.Tensor:
@@ -104,7 +118,8 @@ def fit_operator(xh: torch.Tensor, dh: torch.Tensor, deg: torch.Tensor, n_max: i
 
 class PiField(nn.Module):
     def __init__(self, core, tables: dict | str, gain: float = 1.0, noise: float = 1.0, source: float = 1.0,
-                 members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4):
+                 members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
+                 write: list | tuple | None = None):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -113,7 +128,8 @@ class PiField(nn.Module):
         source (noise = 0: the deterministic part alone). ``members``: adjacent batch entries that are members of
         one initial state (centred random forces). ``evolution``: "day" or "flow" (module docstring). ``tau_h``:
         lifetime of the random force in hours for "flow" instead of the fitted one (0 = white in time).
-        ``ledger_every``: the work is sampled every that many sub-steps (0 = no ledger)."""
+        ``ledger_every``: the work is sampled every that many sub-steps (0 = no ledger). ``write``: the fields the
+        forcing acts on (default all the law holds; the others are read as regressors only)."""
         super().__init__()
         if isinstance(tables, str):
             if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
@@ -129,11 +145,16 @@ class PiField(nn.Module):
         self.gain, self.noise, self.source, self.members = float(gain), float(noise), float(source), int(members)
         self.evolution, self.tau_h, self.ledger_every = evolution, tau_h, int(ledger_every)
         self.n_max = int(tables["n_max"])
+        self.fields = tuple(tables.get("fields", FIELDS))
+        if self.fields[-1] != "lnps" or not set(self.fields) <= set(ALL_FIELDS):
+            raise ValueError(f"unknown field layout {self.fields}")
         dtype = core.hm_inv.dtype
         deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
         sel = deg <= self.n_max
         self.L = core.sigma.shape[0]
-        self.P = 2 * self.L + 1
+        self.rows = layout(self.fields, self.L)
+        self.P = self.rows["lnps"].stop
+        self.write = tuple(self.fields if write is None else write)
         reg = lambda name, v: self.register_buffer(name, torch.as_tensor(v).to(dtype), persistent=False)  # noqa: E731
         self.register_buffer("deg", deg[sel].clone(), persistent=False)
         reg("fwd", core.hm_fwd[:, sel])  # [V, M]
@@ -165,9 +186,13 @@ class PiField(nn.Module):
 
     # ------------------------------------------------------------------ the state as the fit sees it
     @staticmethod
-    def pack(s) -> torch.Tensor:
-        """[B, P, V]: ζ and T on the layers, ln pₛ."""
-        return torch.cat([s.zeta, s.temp, s.lnps.unsqueeze(-2)], -2)
+    def pack(s, fields=FIELDS) -> torch.Tensor:
+        """[B, P, V]: the layered ``fields`` of the state (default ζ and T) and ln pₛ."""
+        return torch.cat([getattr(s, f) for f in fields if f != "lnps"] + [s.lnps.unsqueeze(-2)], -2)
+
+    def pack_state(self, s) -> torch.Tensor:
+        """The state as this law reads it (its own field layout)."""
+        return self.pack(s, self.fields)
 
     def seasonal(self, coef: torch.Tensor, doy) -> torch.Tensor:
         """[N, P, V]: the seasonal field of coefficients [3, P, V] at the days of year."""
@@ -191,7 +216,7 @@ class PiField(nn.Module):
 
     def drift(self, core, s, doy) -> torch.Tensor:
         """One-day increment [B, P, V] of the state-dependent part and the source: J + B_n[x′, ∂_λx′]."""
-        xa = self.pack(s) - self.seasonal(self.xbar, doy)
+        xa = self.pack_state(s) - self.seasonal(self.xbar, doy)
         return self.gain * self.law(core, xa) + self.source * self.seasonal(self.src, doy)
 
     def _z(self, batch: int) -> torch.Tensor:
@@ -278,13 +303,14 @@ class PiField(nn.Module):
 
     @staticmethod
     def energies(core, s):
-        """Kinetic and total energy (J) of a state, as ``core.total_energy``."""
+        """Kinetic, total and latent energy (J) of a state (the first two as ``core.total_energy``)."""
         psi, chi = core.streamfunctions(s)
         ps = torch.exp(s.lnps)
         dm = ps.unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
         k = core.ops.integrate((dm * core.ops.kinetic_energy(psi, chi)).sum(-2))
         h = core.ops.integrate((dm * CP_DRY * s.temp).sum(-2) + core.orography * ps / GRAVITY)
-        return k, k + h
+        lat = core.ops.integrate((dm * LATENT * s.q).sum(-2))
+        return k, k + h, lat
 
 
 class PiForcing:
@@ -303,22 +329,25 @@ class PiForcing:
         self.fresh = True
         self.rand = None
         if pi.evolution == "day":  # the transition law of the day: from its first state, one draw
-            self.det = pi.gain * pi.law(core, pi.pack(s) - self.xbar) + self.src
+            self.det = pi.gain * pi.law(core, pi.pack_state(s) - self.xbar) + self.src
             if pi.noise > 0:
                 self.rand = pi.noise * pi.sample(self.det.shape[0])
         self._refresh(core, s)
 
     def _rates(self, core, s, d):
-        """One-day increment [B, P, V] → tendencies of ζ, T (per second) and of pₛ (Pa/s, zero area mean)."""
-        L = self.pi.L
+        """One-day increment [B, P, V] → tendencies per second of the layered fields it holds (dict; the others are
+        zero) and of pₛ (Pa/s, zero area mean) under "ps"."""
+        rows = self.pi.rows
         dps = torch.exp(s.lnps) * d[:, -1]
         dps = dps - core.ops.mean(dps)[..., None]
-        return d[:, :L] / self.seconds, d[:, L:2 * L] / self.seconds, dps / self.seconds
+        out = {f: d[:, r] / self.seconds for f, r in rows.items() if f != "lnps" and f in self.pi.write}
+        out["ps"] = dps / self.seconds if "lnps" in self.pi.write else torch.zeros_like(dps)
+        return out
 
     def _refresh(self, core, s):
         pi = self.pi
         if pi.evolution == "flow":  # the generator acts on what is there now; the random force lives on
-            self.det = pi.gain * pi.law(core, pi.pack(s) - self.xbar) + self.src
+            self.det = pi.gain * pi.law(core, pi.pack_state(s) - self.xbar) + self.src
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)
         self.f = self._rates(core, s, self.det if self.rand is None else self.det + self.rand)
@@ -335,23 +364,33 @@ class PiForcing:
             self._book(core, s, dt)
         self.k += 1
 
+    def _get(self, f, name, like):
+        return f[name] if name in f else torch.zeros_like(like)
+
     def _moved(self, s, f, dt):
-        return self.cls(s.zeta + dt * f[0], s.div, s.temp + dt * f[1], s.q, torch.log(torch.exp(s.lnps) + dt * f[2]))
+        g = lambda n, x: x + dt * f[n] if n in f else x  # noqa: E731
+        return self.cls(g("zeta", s.zeta), g("div", s.div), g("temp", s.temp), (g("q", s.q)).clamp_min(0),
+                        torch.log(torch.exp(s.lnps) + dt * f["ps"]))
 
     def _book(self, core, s, dt):
         """Work of the forcing over the sub-step, E(x + Δt F) − E(x), scaled to the sub-steps it stands for."""
         pi = self.pi
         w = pi.ledger_every / float(core.ops.mass.sum())
-        k0, e0 = pi.energies(core, s)
-        k1, e1 = pi.energies(core, self._moved(s, self.f, dt))
-        parts = {"kinetic": k1 - k0, "energy": e1 - e0}
+        k0, e0, l0 = pi.energies(core, s)
+        k1, e1, l1 = pi.energies(core, self._moved(s, self.f, dt))
+        parts = {"kinetic": k1 - k0, "energy": e1 - e0, "latent": l1 - l0}
         if self.f_rand is not None:
-            k2, e2 = pi.energies(core, self._moved(s, self.f_rand, dt))
-            parts.update(kinetic_random=k2 - k0, energy_random=e2 - e0)
+            k2, e2, l2 = pi.energies(core, self._moved(s, self.f_rand, dt))
+            parts.update(kinetic_random=k2 - k0, energy_random=e2 - e0, latent_random=l2 - l0)
         for name, v in parts.items():
             pi.book[name] = pi.book.get(name, 0.0) + w * v.double()
         pi.book["seconds"] = pi.book.get("seconds", 0.0) + dt * pi.ledger_every
 
     def __call__(self, x):
-        t = self.cls(self.f[0], self.zero, self.f[1], self.zero, self.f[2] / torch.exp(x.lnps))
+        f = self.f
+        fq = f.get("q")
+        if fq is not None:  # the law may dry a layer only as far as the water it holds (within a sub-step)
+            fq = torch.maximum(fq, -x.q.clamp_min(0) * (self.n_steps / self.seconds))
+        t = self.cls(self._get(f, "zeta", self.zero), self._get(f, "div", self.zero), self._get(f, "temp", self.zero),
+                     self.zero if fq is None else fq, f["ps"] / torch.exp(x.lnps))
         return t if self.extra is None else t + self.extra

@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ncore.dynamics.primitive import GRAVITY  # noqa: E402
 from ncore.forecast import CORE_E2, Forecaster  # noqa: E402
-from ncore.stochastic.pifield import PiField, degrees, fit_operator, fit_seasonal, season_basis  # noqa: E402
+from ncore.stochastic.pifield import FIELDS, PiField, degrees, fit_operator, fit_seasonal, layout, season_basis  # noqa: E402
 
 KST = dt.timezone(dt.timedelta(hours=9))
 
@@ -67,7 +67,11 @@ def collect(a):
     if a.limit:
         days = days[:a.limit]
     path = os.path.join(a.out, "samples.pt")
+    fields = tuple(a.fields.split(","))
     done = torch.load(path, weights_only=False) if os.path.exists(path) else {"dates": [], "X": [], "D": [], "F": [], "t": []}
+    if tuple(done.setdefault("fields", list(fields))) != fields:
+        raise ValueError(f"{path} holds the fields {done['fields']}, not {fields}")
+    pack = lambda st: PiField.pack(st, fields)  # noqa: E731
     M = a.members
     if M > 1:  # an ensemble world (Itô exchange): residuals against the ensemble mean, member deviations kept in modes
         done.setdefault("E", [])
@@ -90,15 +94,15 @@ def collect(a):
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}
             ym = model(xm, {"time": t0.repeat_interleave(M, 0), "cosz_offsets_h": fc.cosz})
-            Fm = PiField.pack(model.encode(ym)).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
+            Fm = pack(model.encode(ym)).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
             F = Fm.mean(1)
             E = (Fm - F[:, None]) @ fwd  # [n, M, P, modes]: the members' deviations from their mean
         else:
             y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
-            F = PiField.pack(model.encode(y))  # the forecast, as the next day's step will read it
+            F = pack(model.encode(y))  # the forecast, as the next day's step will read it
         s0 = model.balance(model.encode(x0))
-        X = PiField.pack(s0)
-        D = PiField.pack(model.encode(x1)) - F
+        X = pack(s0)
+        D = pack(model.encode(x1)) - F
         ok = torch.isfinite(D).flatten(1).all(1)
         done["dates"] += [d.isoformat() for d, k in zip(dd, ok.tolist()) if k]
         done["X"].append(X[ok].float())
@@ -131,10 +135,12 @@ def seasonal(coef, doy):
 class Law:
     """The pieces of the fit on one set of samples (the mesh quantities come from the core)."""
 
-    def __init__(self, core, n_max: int):
+    def __init__(self, core, n_max: int, fields=FIELDS):
         self.core, self.n_max = core, n_max
         self.L = core.sigma.shape[0]
-        self.P = 2 * self.L + 1
+        self.fields = tuple(fields)
+        self.rows = layout(self.fields, self.L)
+        self.P = self.rows["lnps"].stop
         deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
         sel = deg <= n_max
         self.deg = deg[sel]
@@ -153,7 +159,9 @@ class Law:
 
     def mean_fields(self, X, D, doy):
         keep = torch.zeros(self.P)
-        keep[self.L:2 * self.L] = 1  # the global mean exists for T only: ∫ζ dA = 0, and the law makes no mass
+        for f in ("temp", "q"):  # the global mean exists for T and q only: ∫ζ dA = ∫δ dA = 0, and the law makes no mass
+            if f in self.rows:
+                keep[self.rows[f]] = 1
         return fit_seasonal(X, doy), self.truncate(fit_seasonal(D, doy), keep)
 
     def anomalies(self, X, D, doy, xbar, src, rotation):
@@ -225,18 +233,97 @@ def growth(law, B, sx, sd):
     return {"max_real_per_day": round(best[0], 4), "n": best[1], "m": best[2]}
 
 
+T_REF, P_REF = 280.0, 1.0e5
+RESERVOIR = {"zeta": "KE_rot", "div": "KE_div", "temp": "APE", "q": "LE", "lnps": "PS"}
+
+
+def energy_weights(law, n: int) -> torch.Tensor:
+    """[P]: the moist total-energy metric (Ehrendorfer, Errico & Raeder 1999; the g of design.md §25) on the mode
+    coefficients of degree n, E = ½ Σ W_a x_a² (J/m² × area): KE a²/(n(n+1)) Δm for ζ and δ, c_p/T_r Δm for T,
+    L²/(c_p T_r) Δm for q, R T_r p_r/g for ln pₛ."""
+    from ncore.dynamics.moisture import LATENT_HEAT
+    from ncore.dynamics.primitive import CP_DRY, R_DRY
+    dm = law.core.dsigma.double() * P_REF / GRAVITY
+    a2 = float(law.core.ops.mesh.radius) ** 2
+    w = torch.zeros(law.P, dtype=torch.float64)
+    for f, r in law.rows.items():
+        w[r] = {"zeta": dm * a2 / (n * (n + 1)), "div": dm * a2 / (n * (n + 1)), "temp": dm * CP_DRY / T_REF,
+                "q": dm * LATENT_HEAT**2 / (CP_DRY * T_REF), "lnps": torch.tensor([R_DRY * T_REF * P_REF / GRAVITY])}[f]
+    return w
+
+
+def conversion_structure(law, B, Q, sx, sd, xh, xbar, src):
+    """The law in the energy metric (design.md §27): Lagrangian ½(ẋ − F)ᵀQ⁻¹(ẋ − F), F = J + B[x′, ∂_λx′].
+
+    For each band, the rate (W/m²) at which the state-dependent part moves anomaly energy into reservoir i
+    (KE_rot, KE_div, APE, LE, PS) out of the regressors of reservoir j: b_ij = E Σ_{a∈i, c∈j} W_a B_ac x_a r_c, its
+    antisymmetric part (b − bᵀ)/2 = conversion (energy moved between reservoirs, none made: the Ω of
+    F = (Ω − Γ)∂H/∂x) and its symmetric part = generation (+) or dissipation (−) (the Γ). Also the spontaneous
+    creation of the random force ½ Σ W_a Q_aa per reservoir (noise amplitude 1) and the work of the source J on the
+    seasonal mean state, ⟨x̄, W J⟩ (n ≥ 1: differential heating that maintains the mean gradients, the external field)."""
+    res = list(dict.fromkeys(RESERVOIR[f] for f in law.fields))
+    ridx = {r: i for i, r in enumerate(res)}
+    of_row = torch.tensor([ridx[RESERVOIR[f]] for f, r in law.rows.items() for _ in range(r.stop - r.start)])
+    P, R = law.P, B.shape[-1]
+    of_col = torch.cat([of_row, of_row]) if R == 2 * P else of_row
+    nres = len(res)
+    bands = {**BANDS, "total": (1, 99)}
+    out = {b: {"budget": torch.zeros(nres, nres, dtype=torch.float64), "noise": torch.zeros(nres, dtype=torch.float64),
+               "mean_work": torch.zeros(nres, dtype=torch.float64)} for b in bands}
+    day = 86400.0
+    doy = torch.arange(0, 365, 15)
+    xb = seasonal(xbar, doy).double() @ law.fwd  # [K, P, M]
+    jb = seasonal(src, doy).double() @ law.fwd
+    for n in range(1, law.n_max + 1):
+        sel = law.deg == n
+        if not bool(sel.any()):
+            continue
+        W = energy_weights(law, n)
+        r = xh[:, :, sel].double() * sx[None, :, None]  # physical regressors [T, R, m]
+        Cxr = torch.einsum("tam,tcm->ac", r[:, :P], r) / r.shape[0]  # [P, R], summed over the modes of degree n
+        Bp = sd[:, None] * B[n].double() / sx[None, :]  # per day
+        contrib = W[:, None] * Bp * Cxr / law.area / day  # W/m²
+        blk = torch.zeros(nres, nres, dtype=torch.float64)
+        blk.index_put_((of_row[:, None].expand(P, R), of_col[None, :].expand(P, R)), contrib, accumulate=True)
+        qn = 0.5 * W * Q[n].diagonal().double() * sd**2 * int(sel.sum()) / law.area / day
+        nz = torch.zeros(nres, dtype=torch.float64).index_add_(0, of_row, qn)
+        mw = (W[None, :, None] * xb[:, :, sel] * jb[:, :, sel]).sum(-1).mean(0) / law.area / day
+        mwr = torch.zeros(nres, dtype=torch.float64).index_add_(0, of_row, mw)
+        for b, (lo, hi) in bands.items():
+            if lo <= n <= hi:
+                out[b]["budget"] += blk
+                out[b]["noise"] += nz
+                out[b]["mean_work"] += mwr
+    rep = {"reservoirs": res, "units": "W/m²; budget[i][j] = energy into reservoir i from the regressors of reservoir j"}
+    for b, v in out.items():
+        bud = v["budget"]
+        rep[b] = {"budget": [[round(float(x), 5) for x in row] for row in bud],
+                  "conversion": [[round(float(x), 5) for x in row] for row in (bud - bud.T) / 2],
+                  "into": {r: round(float(bud[i].sum()), 5) for r, i in ridx.items()},
+                  "via_conversion": {r: round(float(((bud - bud.T) / 2)[i].sum()), 5) for r, i in ridx.items()},
+                  "via_generation": {r: round(float(((bud + bud.T) / 2)[i].sum()), 5) for r, i in ridx.items()},
+                  "noise_creation": {r: round(float(v["noise"][i]), 5) for r, i in ridx.items()},
+                  "source_work_on_mean": {r: round(float(v["mean_work"][i]), 5) for r, i in ridx.items()}}
+    return rep
+
+
 def fit(a):
     smp = torch.load(os.path.join(a.out, "samples.pt"), weights_only=False)
     X, D, F, t = torch.cat(smp["X"]), torch.cat(smp["D"]), torch.cat(smp["F"]), torch.cat(smp["t"])
+    if a.every > 1:  # a thinned fit (tests): every k-th sample
+        X, D, F, t = X[::a.every], D[::a.every], F[::a.every], t[::a.every]
+        smp["dates"] = smp["dates"][::a.every]
+        smp.pop("E", None)
     doy = day_of_year(t)
     year = torch.tensor([int(d[:4]) for d in smp["dates"]])
     log(f"{len(X)} samples, years {sorted(set(year.tolist()))}")
     fc = Forecaster(a.data, {"base": core_spec()})
     core = fc.models["base"].core
-    law = Law(core, a.n_max)
+    fields = tuple(smp.get("fields", FIELDS))
+    law = Law(core, a.n_max, fields)
     L, P = law.L, law.P
-    groups = {"zeta": slice(0, L), "temp": slice(L, 2 * L), "lnps": slice(2 * L, P)}
-    report = {"samples": len(X), "n_max": a.n_max, "components": P}
+    groups = dict(law.rows)
+    report = {"samples": len(X), "n_max": a.n_max, "components": P, "fields": list(fields)}
     # the state each form is regressed on: the first state of the day, or the mean state of the day
     states = {"day": X, "flow": (X + F) / 2}
 
@@ -285,7 +372,7 @@ def fit(a):
     # ---- the laws from all years
     xbar0, src = law.mean_fields(X, D, doy)
     tables = {"n_max": a.n_max, "xbar": xbar0.float(), "src": src.float(), "years": sorted(set(year.tolist())),
-              "core": core_spec()}
+              "core": core_spec(), "fields": list(fields)}
     # an ensemble world (core v6: the Itô exchange makes its own spread): covariance of the members about their mean
     # per degree, physical units [n_max+1, P, P]. The Π field's random force then has to supply only the rest:
     # Var(analysis − mean of M) = model error + C/M, and a member's spread is C + Q_Π, so Q_Π = Q − (1 + 1/M) C
@@ -294,7 +381,7 @@ def fit(a):
         C_ens = torch.zeros(a.n_max + 1, P, P, dtype=torch.float64)
         cnt = torch.zeros(a.n_max + 1, dtype=torch.float64)
         for Eb in smp["E"]:
-            Eb = Eb.double()  # [n, M, P, modes]
+            Eb = Eb.double()[..., :len(law.deg)]  # [n, M, P, modes]; modes sorted by degree (a fit with fewer degrees)
             for n in range(1, a.n_max + 1):
                 sel = law.deg == n
                 e = Eb[..., sel].permute(0, 1, 3, 2).reshape(-1, P)
@@ -331,7 +418,7 @@ def fit(a):
             "growth": growth(law, B, sx, sd),
         }
         log(f"{form}: growth {report[form]['growth']}, lag-1 of the random force n=1,5,10,20,{a.n_max}: "
-            f"{[round(float(lag1[n]), 3) for n in (1, 5, 10, 20, a.n_max)]}")
+            f"{[round(float(lag1[n]), 3) for n in (1, 5, 10, 20, a.n_max) if n <= a.n_max]}")
         keep[form] = (B, Q, sx, sd, xh)
         del dh, y
     os.makedirs(os.path.dirname(os.path.abspath(a.tables)), exist_ok=True)
@@ -351,15 +438,19 @@ def fit(a):
     wk[nz] = a2 / (law.deg[nz].double() * (law.deg[nz].double() + 1)) / 2
     Wk = dm[:, None] * wk[None, :] / law.area / 86400.0  # ζ coefficient² → W/m² [L, M]
     Wt = core.dsigma.double()[:, None] * torch.ones(len(law.deg), dtype=torch.float64)[None, :] / law.area  # T² → K²/day
+    Wq = Wt * 1e6  # q² → (g/kg)²/day
+    kin = [law.rows[f] for f in ("zeta", "div") if f in law.rows]
+    parts = [("kinetic", kin, Wk), ("temp", [law.rows["temp"]], Wt)] + ([("q", [law.rows["q"]], Wq)] if "q" in law.rows else [])
     acc = {m: {k: torch.zeros(len(law.deg), dtype=torch.float64)
-               for k in ("deficit", "source", "state", "y2", "level", "spread", "y2_pi")} for m in ("kinetic", "temp")}
+               for k in ("deficit", "source", "state", "y2", "level", "spread", "y2_pi")} for m, _, _ in parts}
     if C_ens is not None:  # per sample: what the members' spread holds (a member's energy above that of the mean) and
         for n in range(1, a.n_max + 1):  # what the Π field's own random force supplies, Σ_l C_ll W_lk over the modes k
             sel = law.deg == n
-            for m, rows, W in (("kinetic", slice(0, L), Wk), ("temp", slice(L, 2 * L), Wt)):
-                acc[m]["spread"][sel] = len(X) * (C_ens[n].diagonal()[rows, None] * W[:, sel]).sum(0)
+            for m, rl, W in parts:
                 qp = Q[n].diagonal() * sd**2
-                acc[m]["y2_pi"][sel] = len(X) * (qp[rows, None] * W[:, sel]).sum(0)
+                for rows in rl:
+                    acc[m]["spread"][sel] += len(X) * (C_ens[n].diagonal()[rows, None] * W[:, sel]).sum(0)
+                    acc[m]["y2_pi"][sel] += len(X) * (qp[rows, None] * W[:, sel]).sum(0)
     for i in range(0, len(X), 128):
         sl = slice(i, i + 128)
         fh = F[sl].double() @ law.fwd
@@ -370,14 +461,14 @@ def fit(a):
             sel = law.deg == n
             bx[:, :, sel] = torch.einsum("pr,trm->tpm", B[n], xh[sl][:, :, sel].double()) * sd[None, :, None]
         yh = dh_p - jh - bx
-        for m, rows, W in (("kinetic", slice(0, L), Wk), ("temp", slice(L, 2 * L), Wt)):
-            e = lambda c: ((c[:, rows] ** 2) * W[None]).sum((0, 1))  # noqa: E731
+        for m, rl, W in parts:
+            e = lambda c: sum(((c[:, rows] ** 2) * W[None]).sum((0, 1)) for rows in rl)  # noqa: E731
             acc[m]["level"] += e(fh)
             acc[m]["deficit"] += e(fh + dh_p) - e(fh)
             acc[m]["source"] += e(fh + jh) - e(fh)
             acc[m]["state"] += e(fh + jh + bx) - e(fh + jh)
             acc[m]["y2"] += e(yh)
-    for m, unit in (("kinetic", "wm2"), ("temp", "k2_day")):
+    for m, unit in [("kinetic", "wm2"), ("temp", "k2_day")] + ([("q", "g2kg2_day")] if "q" in law.rows else []):
         out = {}
         for b, (lo, hi) in {**BANDS, "total": (1, 99)}.items():
             ms = (law.deg >= lo) & (law.deg <= hi)
@@ -390,7 +481,8 @@ def fit(a):
                 out[b].update(ensemble_spread=round(v["spread"], 5), deficit_member=round(v["deficit"] - v["spread"], 5),
                               spontaneous_pi=round(v["y2_pi"], 5))
         report[f"{m}_{unit}"] = out
-    report["level_units"] = {"kinetic": "J/m² of the forecast in the band", "temp": "K² (σ-mean variance)"}
+    report["level_units"] = {"kinetic": "J/m² of the forecast in the band", "temp": "K² (σ-mean variance)",
+                             "q": "(g/kg)² (σ-mean variance)"}
     # the random force scaled so that creation supplies the cross term too: then source + state part + creation equals
     # the measured one-day kinetic-energy deficit of the core (``PiField(noise=...)``, design.md §22.6)
     kt = report["kinetic_wm2"]["total"]
@@ -412,6 +504,12 @@ def fit(a):
         ons.append({"n": n, "antisym_share": round(float(ga.norm() ** 2 / (ga.norm() ** 2 + gs.norm() ** 2)), 4),
                     "damping_share": round(float(ev.clamp_min(0).sum() / ev.abs().sum()), 4)})
     report["onsager"] = ons
+    for form in keep:
+        B_, Q_, sx_, sd_, xh_ = keep[form]
+        report[f"conversion_{form}"] = conversion_structure(law, B_, Q_, sx_, sd_, xh_, xbar0, src)
+        cv = report[f"conversion_{form}"]["total"]
+        log(f"{form} law, all bands (W/m²): into {cv['into']}, by conversion {cv['via_conversion']}, "
+            f"by generation {cv['via_generation']}, source work on the mean {cv['source_work_on_mean']}")
     json.dump(report, open(os.path.join(a.out, "fit.json"), "w"), indent=1)
     log(f"kinetic (W/m²): {report['kinetic_wm2']}")
     log(f"temperature variance (K²/day): {report['temp_k2_day']['total']}")
@@ -432,11 +530,14 @@ def main():
     c.add_argument("--n-max", type=int, default=30, help="degrees kept for the member deviations")
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--world", default=None, help="forecast world spec instead of the pure core (e.g. a hybrid checkpoint)")
+    c.add_argument("--fields", default=",".join(FIELDS),
+                   help="state components of the law, layered fields then lnps (all: zeta,div,temp,q,lnps)")
     f = sub.add_parser("fit")
     f.add_argument("--data", default="data/era5_5p625_daily")
     f.add_argument("--out", required=True)
     f.add_argument("--tables", required=True)
     f.add_argument("--n-max", type=int, default=30)
+    f.add_argument("--every", type=int, default=1, help="use every k-th sample only (a quick test)")
     f.add_argument("--ridges", type=float, nargs="+", default=[0.01, 0.05, 0.2, 1.0])
     f.add_argument("--ridge", type=float, default=None, help="override the ridge chosen on the test year")
     f.add_argument("--rotation", type=int, default=None, help="override: 1/0 with/without the ∂_λ regressors")

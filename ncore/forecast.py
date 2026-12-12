@@ -132,6 +132,24 @@ def core_v7(members: int = 1) -> dict:
     return kw
 
 
+# core v8 (design.md §27): the operators of v7.1, and the Π law in its Lagrangian form on all five fields (ζ, δ, T, q,
+# ln pₛ): ½(ẋ − F)ᵀQ⁻¹(ẋ − F), F = J(t) + B_n[x′, ∂_λx′], read in the moist total-energy metric as conversion (Ω),
+# generation/dissipation (Γ) and the work of the external (solar) field J, refitted on the residuals of those operators
+PI_TABLES_V8 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v8.pt")
+
+
+def pi_noise_v8() -> float:
+    """Amplitude of the v8 law's random force that closes the core's one-day kinetic-energy deficit (fit_v8.json)."""
+    return float(json.load(open(os.path.join(os.path.dirname(PI_TABLES), "fit_v8.json")))["energy_closing_noise"])
+
+
+def core_v8(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v8 (design.md §27)."""
+    kw = core_v71(members)
+    kw["pi_field"] = {"tables": PI_TABLES_V8, "evolution": "flow", "noise": pi_noise_v8(), "members": int(members)}
+    return kw
+
+
 def core_v6m(members: int = 1) -> dict:
     """RiemannianGCM kwargs of core v6 + commutator + state-dependent condensation (design.md §24.4)."""
     kw = core_v6c(members)
@@ -199,6 +217,9 @@ class Forecaster:
             # core5xM: M adjacent members per initial state (centred random forces)
             members = int(spec[6:]) if spec != "core5" else 1
             return self._build(**core_v5(members))
+        if spec == "core8" or (spec.startswith("core8x") and spec[6:].isdigit()):
+            # core v8: v7.1's operators + the Lagrangian Π law on ζ, δ, T, q, ln pₛ (design.md §27)
+            return self._build(**core_v8(int(spec[6:]) if spec != "core8" else 1))
         if spec == "core71" or (spec.startswith("core71x") and spec[7:].isdigit()):
             # core v7.1 (design.md §25.7): v7 with the residual closure following the lead
             return self._build(**core_v71(int(spec[7:]) if spec != "core71" else 1))
@@ -339,9 +360,9 @@ class Forecaster:
             m.pi.reset()
             yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
             m.pi.noise, m.pi.ledger_every, m.exchange = keep
-            x_now = m.pi.pack(m.encode(x0))
+            x_now = m.pi.pack_state(m.encode(x0))
             y = torch.zeros_like(x_now)
-            y[sel] = x_now[sel] - m.pi.pack(m.encode(yp))
+            y[sel] = x_now[sel] - m.pi.pack_state(m.encode(yp))
             names = [n for n, mm in models.items() if mm is m]
             M = self.members_of(names[0]) if ensemble else 1
             m.pi.warm_start(y.repeat_interleave(M, 0))
