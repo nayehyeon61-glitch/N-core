@@ -34,7 +34,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ncore.dynamics.primitive import GRAVITY  # noqa: E402
 from ncore.forecast import CORE_E2, Forecaster  # noqa: E402
-from ncore.stochastic.pifield import FIELDS, PiField, degrees, fit_operator, fit_seasonal, layout, season_basis  # noqa: E402
+from ncore.stochastic.kahler import P_REF, T_REF  # noqa: E402,F401
+from ncore.stochastic.kahler import energy_weights as _energy_weights  # noqa: E402
+from ncore.stochastic.pifield import (FIELDS, PiField, day_mean_momentum, degrees, fit_operator, fit_seasonal,  # noqa: E402
+                                      layout, past_momentum, season_basis)
 
 KST = dt.timezone(dt.timedelta(hours=9))
 
@@ -164,11 +167,40 @@ class Law:
                 keep[self.rows[f]] = 1
         return fit_seasonal(X, doy), self.truncate(fit_seasonal(D, doy), keep)
 
-    def anomalies(self, X, D, doy, xbar, src, rotation):
+    def anomalies(self, X, D, doy, xbar, src, rotation, v=None, c=None):
+        """Regressors [T, R, V] and targets of the law. ``rotation``: False/True (x′ alone or with ∂_λx′) or the
+        tuple of regressor kinds (x, dx, ddx, v, dv, c, dc; ``v`` [T, P, V] is the conjugate momentum and ``c`` the
+        anomaly of the core's own one-day change, design.md §28)."""
+        kinds = rotation if isinstance(rotation, (tuple, list)) else (("x", "dx") if rotation else ("x",))
         xa = X - seasonal(xbar, doy)
         da = D - seasonal(src, doy)
-        reg = torch.cat([xa, self.rotate(xa)], 1) if rotation else xa
-        return reg, da
+        return self.pieces(xa, kinds, v, c), da
+
+    def pieces(self, xa, kinds, v=None, c=None):
+        out = {"x": xa}
+        ones = torch.ones(self.P)
+        for k in kinds[1:]:
+            if k == "dx":
+                out[k] = self.rotate(xa)
+            elif k == "ddx":  # the rotation of the truncated rotation, as the model takes it (PiField.regressors)
+                out[k] = self.rotate(self.truncate(out["dx"], ones))
+            elif k == "v":
+                out[k] = v
+            elif k == "dv":
+                out[k] = self.rotate(self.truncate(v, ones))
+            elif k == "c":
+                out[k] = c
+            elif k == "dc":
+                out[k] = self.rotate(self.truncate(c, ones))
+            else:
+                raise ValueError(f"unknown regressor {k!r}")
+        return torch.cat([out[k] for k in kinds], 1) if len(kinds) > 1 else xa
+
+    def momentum(self, X, F, lags, doy, xbar, tau):
+        """The conjugate momentum of the flow form: its mean over the day of the one-day forecast X → F, started
+        from the analyses of the days before (``lags`` {j: packed states of day d − j})."""
+        v0 = past_momentum([X] + [lags[j] for j in sorted(lags)], xbar, doy, tau)
+        return day_mean_momentum(v0, F - X, tau).to(X.dtype)
 
     def scales(self, reg, da):
         w = (self.core.ops.mass / self.core.ops.mass.sum()).to(reg)
@@ -218,38 +250,34 @@ def residual(law, B, xh, dh):
     return y
 
 
-def growth(law, B, sx, sd):
-    """Largest real part of the eigenvalues of the law in physical units, B_x + i m B_∂λ for the zonal wavenumbers
-    m ≤ n of each degree (per day): > 0 is stimulated creation that feeds on itself."""
+def growth(law, B, sx, sd, kinds=None):
+    """Largest real part of the eigenvalues of the law in physical units on the state, B_x + i m B_∂λ − m² B_∂λ²
+    for the zonal wavenumbers m ≤ n of each degree (per day): > 0 is stimulated creation that feeds on itself.
+    (The momentum blocks are driven by the core's tendency, not by the law: they close no loop of their own.)"""
     P = law.P
+    kinds = kinds or (("x", "dx") if B.shape[-1] == 2 * P else ("x",))
+    blk = lambda n, k: ((B[n][:, kinds.index(k) * P:(kinds.index(k) + 1) * P]  # noqa: E731
+                         * (sd[:, None] / sx[None, kinds.index(k) * P:(kinds.index(k) + 1) * P])).to(torch.complex128))
     best = (-1e9, 0, 0)
     for n in range(1, law.n_max + 1):
-        Bx = (B[n][:, :P] * (sd[:, None] / sx[None, :P])).to(torch.complex128)
-        Br = (B[n][:, P:] * (sd[:, None] / sx[None, P:])).to(torch.complex128) if B.shape[-1] > P else None
         for m in range(0, n + 1):
-            ev = torch.linalg.eigvals(Bx if Br is None else Bx + 1j * m * Br)
+            G = blk(n, "x")
+            if "dx" in kinds:
+                G = G + 1j * m * blk(n, "dx")
+            if "ddx" in kinds:
+                G = G - m * m * blk(n, "ddx")
+            ev = torch.linalg.eigvals(G)
             if float(ev.real.max()) > best[0]:
                 best = (float(ev.real.max()), n, m)
     return {"max_real_per_day": round(best[0], 4), "n": best[1], "m": best[2]}
 
 
-T_REF, P_REF = 280.0, 1.0e5
 RESERVOIR = {"zeta": "KE_rot", "div": "KE_div", "temp": "APE", "q": "LE", "lnps": "PS"}
 
 
 def energy_weights(law, n: int) -> torch.Tensor:
-    """[P]: the moist total-energy metric (Ehrendorfer, Errico & Raeder 1999; the g of design.md §25) on the mode
-    coefficients of degree n, E = ½ Σ W_a x_a² (J/m² × area): KE a²/(n(n+1)) Δm for ζ and δ, c_p/T_r Δm for T,
-    L²/(c_p T_r) Δm for q, R T_r p_r/g for ln pₛ."""
-    from ncore.dynamics.moisture import LATENT_HEAT
-    from ncore.dynamics.primitive import CP_DRY, R_DRY
-    dm = law.core.dsigma.double() * P_REF / GRAVITY
-    a2 = float(law.core.ops.mesh.radius) ** 2
-    w = torch.zeros(law.P, dtype=torch.float64)
-    for f, r in law.rows.items():
-        w[r] = {"zeta": dm * a2 / (n * (n + 1)), "div": dm * a2 / (n * (n + 1)), "temp": dm * CP_DRY / T_REF,
-                "q": dm * LATENT_HEAT**2 / (CP_DRY * T_REF), "lnps": torch.tensor([R_DRY * T_REF * P_REF / GRAVITY])}[f]
-    return w
+    """[P]: the moist total-energy metric on the mode coefficients of degree n (``ncore.stochastic.kahler``)."""
+    return _energy_weights(law.core, law.rows, n)
 
 
 def conversion_structure(law, B, Q, sx, sd, xh, xbar, src):
@@ -265,7 +293,7 @@ def conversion_structure(law, B, Q, sx, sd, xh, xbar, src):
     ridx = {r: i for i, r in enumerate(res)}
     of_row = torch.tensor([ridx[RESERVOIR[f]] for f, r in law.rows.items() for _ in range(r.stop - r.start)])
     P, R = law.P, B.shape[-1]
-    of_col = torch.cat([of_row, of_row]) if R == 2 * P else of_row
+    of_col = of_row.repeat(R // P)  # every regressor block has the layout of the state
     nres = len(res)
     bands = {**BANDS, "total": (1, 99)}
     out = {b: {"budget": torch.zeros(nres, nres, dtype=torch.float64), "noise": torch.zeros(nres, dtype=torch.float64),
@@ -307,6 +335,31 @@ def conversion_structure(law, B, Q, sx, sd, xh, xbar, src):
     return rep
 
 
+def past_states(a, dates, fields, n_back: int = 3) -> dict:
+    """{j: packed states [T, P, V] of the day d − j} for the sample dates (cached in OUT/lags.pt): the analyses as
+    the collection read them (encoded and balanced by the world of the samples)."""
+    path = os.path.join(a.out, "lags.pt")
+    if os.path.exists(path):
+        lg = torch.load(path, weights_only=False)
+        if lg.get("dates") == list(dates) and set(lg["lags"]) >= set(range(1, n_back + 1)):
+            return {j: lg["lags"][j] for j in range(1, n_back + 1)}
+    wpath = os.path.join(a.out, "world_collect.txt")
+    world = a.world or (open(wpath).read().strip() if os.path.exists(wpath) else core_spec())
+    fc = Forecaster(a.data, {"base": world})
+    model = fc.models["base"]
+    lags = {}
+    for j in range(1, n_back + 1):
+        out = []
+        for i in range(0, len(dates), 32):
+            dd = [(dt.date.fromisoformat(d) - dt.timedelta(days=j)).isoformat() for d in dates[i:i + 32]]
+            x0, _ = fc.initial_state(dd)
+            out.append(PiField.pack(model.balance(model.encode(x0)), fields).float())
+        lags[j] = torch.cat(out)
+        log(f"analyses of day d − {j}: {tuple(lags[j].shape)}")
+    torch.save({"dates": list(dates), "lags": lags}, path)
+    return lags
+
+
 def fit(a):
     smp = torch.load(os.path.join(a.out, "samples.pt"), weights_only=False)
     X, D, F, t = torch.cat(smp["X"]), torch.cat(smp["D"]), torch.cat(smp["F"]), torch.cat(smp["t"])
@@ -342,29 +395,52 @@ def fit(a):
     del d_te, res_src
     report["operator_explained_test"] = {}
     chosen = {}
+    # the regressor sets compared (default: x′ alone and with its rotation ∂_λx′; --sets adds ∂_λ²x′ and the conjugate
+    # momentum Π with its rotation, design.md §28) and, for the sets with Π, its lifetimes
+    sets = [tuple(v.split(",")) for v in (a.sets or ["x", "x,dx"])]
+    if a.rotation is not None:
+        sets = [("x", "dx") if a.rotation else ("x",)]
+    uses_v = lambda kinds: "v" in kinds or "dv" in kinds  # noqa: E731
+    uses_c = lambda kinds: "c" in kinds or "dc" in kinds  # noqa: E731
+    # the core's own one-day change as an anomaly about its seasonal mean (its drift): the regressor of the metric part
+    change = lambda rows: (F - X) - seasonal(fit_seasonal((F - X)[rows], doy[rows]), doy)  # noqa: E731
+    lags = None
+    if any(uses_v(k) for k in sets):
+        lags = past_states(a, smp["dates"], fields)
+        if a.every > 1:
+            raise ValueError("--every with the conjugate momentum is not supported (the lags follow the samples)")
     for form, S in states.items():
         best = None
         xbar, _ = law.mean_fields(S[tr], D[tr], doy[tr])
-        for rotation in (False, True):
-            reg, da = law.anomalies(S[tr], D[tr], doy[tr], xbar, src, rotation)
-            sx, sd = law.scales(reg, da)
-            xh, dh = law.modes(reg, sx), law.modes(da, sd)
-            reg_te, da_te = law.anomalies(S[te], D[te], doy[te], xbar, src, rotation)
-            xh_te, dh_te = law.modes(reg_te, sx), law.modes(da_te, sd)
-            del reg, da, reg_te, da_te
-            for ridge in a.ridges:
-                B, Q, r2 = fit_operator(xh, dh, law.deg, a.n_max, ridge)
-                ex = explained(law, B, xh_te, dh_te, groups)
-                score = float(np.mean([ex[g]["all"] for g in groups]))
-                key = f"{form},rotation={int(rotation)},ridge={ridge}"
-                report["operator_explained_test"][key] = {**ex, "train_r2": {g: round(float(r2[1:, r].mean()), 4)
-                                                                             for g, r in groups.items()}}
-                log(f"{key}: test {({g: ex[g]['all'] for g in groups})} train "
-                    f"{report['operator_explained_test'][key]['train_r2']}")
-                if best is None or score > best[0]:
-                    best = (score, rotation, ridge)
-            del xh, dh, xh_te, dh_te
-        chosen[form] = {"rotation": bool(best[1]) if a.rotation is None else bool(a.rotation),
+        # the momentum lives during the day: the flow form only. The day form is offered the same sets without it
+        cand = sets if form == "flow" else list(dict.fromkeys(
+            tuple(k for k in ks if k not in ("v", "dv", "c", "dc")) for ks in sets))
+        for kinds in cand:
+            cc = change(tr) if uses_c(kinds) else None
+            for tau in (a.tau_p if uses_v(kinds) else [None]):
+                v = law.momentum(X, F, lags, doy, xbar, tau) if tau is not None else None
+                sub = lambda z, rows: None if z is None else z[rows]  # noqa: E731
+                reg, da = law.anomalies(S[tr], D[tr], doy[tr], xbar, src, kinds, sub(v, tr), sub(cc, tr))
+                sx, sd = law.scales(reg, da)
+                xh, dh = law.modes(reg, sx), law.modes(da, sd)
+                reg_te, da_te = law.anomalies(S[te], D[te], doy[te], xbar, src, kinds, sub(v, te), sub(cc, te))
+                xh_te, dh_te = law.modes(reg_te, sx), law.modes(da_te, sd)
+                del reg, da, reg_te, da_te, v
+                for ridge in a.ridges:
+                    B, Q, r2 = fit_operator(xh, dh, law.deg, a.n_max, ridge)
+                    ex = explained(law, B, xh_te, dh_te, groups)
+                    score = float(np.mean([ex[g]["all"] for g in groups]))
+                    old_key = kinds in (("x",), ("x", "dx"))  # the keys of the earlier reports
+                    key = (f"{form},rotation={int(len(kinds) > 1)},ridge={ridge}" if old_key else
+                           f"{form},{'+'.join(kinds)}" + (f",tau={tau}" if tau is not None else "") + f",ridge={ridge}")
+                    report["operator_explained_test"][key] = {**ex, "train_r2": {g: round(float(r2[1:, r].mean()), 4)
+                                                                                 for g, r in groups.items()}}
+                    log(f"{key}: test {({g: ex[g]['all'] for g in groups})} train "
+                        f"{report['operator_explained_test'][key]['train_r2']}")
+                    if best is None or score > best[0]:
+                        best = (score, kinds, ridge, tau)
+                del xh, dh, xh_te, dh_te
+        chosen[form] = {"regressors": list(best[1]), "rotation": "dx" in best[1], "tau_p": best[3],
                         "ridge": best[2] if a.ridge is None else a.ridge, "test_score": round(best[0], 4)}
     report["chosen"] = chosen
     log(f"chosen: {chosen}")
@@ -391,16 +467,24 @@ def fit(a):
         report["ensemble_members"] = Mm
     keep = {}
     for form, S in states.items():
-        rotation, ridge = chosen[form]["rotation"], chosen[form]["ridge"]
+        kinds, ridge, tau = tuple(chosen[form]["regressors"]), chosen[form]["ridge"], chosen[form]["tau_p"]
+        rotation = "dx" in kinds
         # one seasonal mean for both forms: the forecast reads the anomaly of its current state from ``xbar``
-        reg, da = law.anomalies(S, D, doy, xbar0, src, rotation)
+        v = law.momentum(X, F, lags, doy, xbar0, tau) if tau is not None else None
+        cc = None
+        if uses_c(kinds):  # the metric part: the model reads the anomaly of its own change about this drift
+            tables["drift"] = fit_seasonal(F - X, doy).float()
+            cc = (F - X) - seasonal(tables["drift"].to(X), doy)
+        reg, da = law.anomalies(S, D, doy, xbar0, src, kinds, v, cc)
+        del v, cc
         sx, sd = law.scales(reg, da)
         xh, dh = law.modes(reg, sx), law.modes(da, sd)
         del reg, da
         B, Q, r2 = fit_operator(xh, dh, law.deg, a.n_max, ridge)
         y = residual(law, B, xh, dh)
         lag1 = lag1_per_degree(law, y, t)
-        tables[form] = {"B": B, "Q": Q, "sx": sx, "sd": sd, "lag1": lag1, "rotation": rotation, "ridge": ridge}
+        tables[form] = {"B": B, "Q": Q, "sx": sx, "sd": sd, "lag1": lag1, "rotation": rotation, "ridge": ridge,
+                        "regressors": list(kinds), "tau_p": tau}
         if C_ens is not None:
             Cf = C_ens / torch.outer(sd, sd)[None]  # in the units of the fit
             Qp = torch.zeros_like(Q)
@@ -415,7 +499,7 @@ def fit(a):
         report[form] = {
             "train_r2": {g: [round(float(v), 4) for v in r2[:, r].mean(1)] for g, r in groups.items()},
             "lag1": [round(float(v), 4) for v in lag1],
-            "growth": growth(law, B, sx, sd),
+            "growth": growth(law, B, sx, sd, kinds),
         }
         log(f"{form}: growth {report[form]['growth']}, lag-1 of the random force n=1,5,10,20,{a.n_max}: "
             f"{[round(float(lag1[n]), 3) for n in (1, 5, 10, 20, a.n_max) if n <= a.n_max]}")
@@ -510,7 +594,7 @@ def fit(a):
         cv = report[f"conversion_{form}"]["total"]
         log(f"{form} law, all bands (W/m²): into {cv['into']}, by conversion {cv['via_conversion']}, "
             f"by generation {cv['via_generation']}, source work on the mean {cv['source_work_on_mean']}")
-    json.dump(report, open(os.path.join(a.out, "fit.json"), "w"), indent=1)
+    json.dump(report, open(a.report or os.path.join(a.out, "fit.json"), "w"), indent=1)
     log(f"kinetic (W/m²): {report['kinetic_wm2']}")
     log(f"temperature variance (K²/day): {report['temp_k2_day']['total']}")
 
@@ -541,6 +625,14 @@ def main():
     f.add_argument("--ridges", type=float, nargs="+", default=[0.01, 0.05, 0.2, 1.0])
     f.add_argument("--ridge", type=float, default=None, help="override the ridge chosen on the test year")
     f.add_argument("--rotation", type=int, default=None, help="override: 1/0 with/without the ∂_λ regressors")
+    f.add_argument("--sets", nargs="+", default=None, metavar="KINDS",
+                   help="regressor sets to compare on the test year, each a comma list of x, dx (∂_λx′), ddx (∂_λ²x′), "
+                        "c, dc (the core's own one-day change and its rotation: the metric part, flow form only), "
+                        "v (the conjugate momentum Π), dv (∂_λΠ); default: x and x,dx (design.md §28)")
+    f.add_argument("--tau-p", nargs="+", type=float, default=[0.5], help="lifetimes of Π (days) to compare")
+    f.add_argument("--report", default=None, help="where the report goes (default OUT/fit.json)")
+    f.add_argument("--world", default=None, help="the world of the samples (for the analyses of the days before); "
+                                                  "default OUT/world_collect.txt")
     a = ap.parse_args()
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
     {"collect": collect, "fit": fit}[a.cmd](a)

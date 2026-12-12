@@ -53,7 +53,8 @@ from torch import nn
 
 from ncore.dynamics.sigma import CP_DRY, GRAVITY
 
-__all__ = ["PiField", "PiForcing", "season_basis", "fit_seasonal", "fit_operator", "degrees", "FIELDS", "ALL_FIELDS"]
+__all__ = ["PiField", "PiForcing", "season_basis", "fit_seasonal", "fit_operator", "degrees", "FIELDS", "ALL_FIELDS",
+           "past_momentum", "day_mean_momentum", "LEDGER_BANDS"]
 
 YEAR_DAYS = 365.25
 # the components of the state the law reads and writes: layered fields in this order, then ln pₛ (always last)
@@ -76,6 +77,35 @@ def season_basis(doy) -> torch.Tensor:
     """[N, 3]: 1, cos, sin of the annual cycle at the 0-based days of year ``doy``."""
     a = 2 * math.pi * torch.as_tensor(doy, dtype=torch.float64).reshape(-1) / YEAR_DAYS
     return torch.stack([torch.ones_like(a), torch.cos(a), torch.sin(a)], -1)
+
+
+LEDGER_BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13+": (13, 10**6)}  # the scales of the Kähler ledger (§28)
+
+
+def past_momentum(hist, xbar: torch.Tensor, doy, tau_p: float) -> torch.Tensor:
+    """The conjugate momentum Π at the start of a day from the analyses before it (design.md §28.3).
+
+    Π is the leaky integral of the tendency, Π(t) = ∫ e^{−(t−s)/τ} ẋ(s) ds. With the state changing at a constant
+    rate within each past day, the day from d − j − 1 to d − j gives τ(1 − a) aʲ [x′(d − j) − x′(d − j − 1)],
+    a = e^{−1/τ}. ``hist``: the packed states [N, P, V] of the days d, d − 1, d − 2, … (newest first, at least two);
+    ``xbar`` [3, P, V] the seasonal mean state (the anomalies are taken about it); ``doy`` [N] the day of year of d;
+    ``tau_p`` the lifetime in days."""
+    a = math.exp(-1.0 / tau_p)
+    doy = torch.as_tensor(doy).reshape(-1)
+    g = lambda j: torch.einsum("ns,spv->npv", season_basis((doy - j) % 365).to(xbar), xbar)  # noqa: E731
+    anom = [h - g(j).to(h) for j, h in enumerate(hist)]
+    out = torch.zeros_like(anom[0])
+    for j in range(len(anom) - 1):
+        out = out + tau_p * (1 - a) * a**j * (anom[j] - anom[j + 1])
+    return out
+
+
+def day_mean_momentum(v0: torch.Tensor, change: torch.Tensor, tau_p: float) -> torch.Tensor:
+    """The mean over a day of Π when it starts from ``v0`` and the core changes the state by ``change`` in that day
+    at a constant rate: Π̇ = ẋ_core − Π/τ gives mean = τ[1 − τ(1 − a)] change + τ(1 − a) v0, a = e^{−1/τ} (the
+    regressor of the flow form, which is fitted on the mean state of the day)."""
+    a = math.exp(-1.0 / tau_p)
+    return tau_p * (1 - tau_p * (1 - a)) * change + tau_p * (1 - a) * v0
 
 
 def fit_seasonal(x: torch.Tensor, doy) -> torch.Tensor:
@@ -119,7 +149,9 @@ def fit_operator(xh: torch.Tensor, dh: torch.Tensor, deg: torch.Tensor, n_max: i
 class PiField(nn.Module):
     def __init__(self, core, tables: dict | str, gain: float = 1.0, noise: float = 1.0, source: float = 1.0,
                  members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
-                 write: list | tuple | None = None, latent: str = "remove"):
+                 write: list | tuple | None = None, latent: str = "remove", metric: str = "full",
+                 metric_gain: float = 1.0, metric_fields: list | tuple | None = None,
+                 metric_bounds: list | tuple = (0.5, 2.0)):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -133,7 +165,16 @@ class PiField(nn.Module):
         law's water tendency does to moist enthalpy m = c_p T + L q: "remove" (as fitted: water is added or taken
         away, m changes) or "convert" (each change of q comes with −(L/c_p) δq of temperature, a move along dm = 0 on
         the contact manifold of moist thermodynamics: the water the law takes away condenses and heats, design.md
-        §27.7)."""
+        §27.7). ``metric``: how a law with the regressors "c", "dc" (the core's own change of the sub-step and its
+        rotation: a deformation of the Kähler metric, design.md §28) is applied: "full" (as fitted), "hermitian"
+        (only the Hermitian part M − 1 = sym(K̃) + i m anti(Ẽ)), "kahler" (the Hermitian part made a metric: the
+        eigenvalues of 1 + sym(K̃) are kept inside ``metric_bounds`` = (lo, hi) and the rotation part is scaled so
+        that M(m) ≥ lo / 2 for every zonal wavenumber m ≤ n; only then is g′ = g M⁻¹ a positive metric, the scaled
+        core conserves the deformed energy ⟨x̃, M⁻¹ x̃⟩ and no direction of the core's change is reversed), "trace" (only
+        its trace, the u(1) part: every component of a degree moves by the same factor 1 + κ_n, a change of the
+        clock rate of the degree that keeps the energy itself) or "off";
+        ``metric_gain`` scales it; ``metric_fields`` keeps only the block of K and E on these fields (a principal
+        block of a Hermitian deformation is one again: the other fields move by the core alone)."""
         super().__init__()
         if isinstance(tables, str):
             if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
@@ -171,9 +212,31 @@ class PiField(nn.Module):
         reg("xbar", tables["xbar"])
         reg("src", tables["src"])
         B = torch.as_tensor(law["B"]).double()
-        self.rotation = B.shape[-1] == 2 * self.P
-        if B.shape[1] != self.P or B.shape[-1] not in (self.P, 2 * self.P):
-            raise ValueError(f"tables are for P = {B.shape[1]}, the core has P = {self.P}")
+        # what the law is regressed on, in the order of its columns: the anomaly x′, its rotations ∂_λx′, ∂_λ²x′
+        # (the law as a polynomial of the generator of the planet's rotation) and the conjugate momentum Π with its
+        # rotation ("v", "dv": design.md §28). Older tables: x′ alone or with ∂_λx′.
+        kinds = law.get("regressors") or (("x", "dx") if B.shape[-1] == 2 * B.shape[1] else ("x",))
+        self.kinds = tuple(kinds)
+        if self.kinds[0] != "x" or not set(self.kinds) <= {"x", "dx", "ddx", "v", "dv", "c", "dc"}:
+            raise ValueError(f"unknown regressors {self.kinds}")
+        if "ddx" in self.kinds and "dx" not in self.kinds:
+            raise ValueError("the regressor ddx needs dx")
+        self.rotation = "dx" in self.kinds
+        self.momentum = "v" in self.kinds or "dv" in self.kinds
+        self.tau_p = float(law.get("tau_p") or 1.0)  # lifetime of the conjugate momentum, days
+        if metric not in ("full", "hermitian", "kahler", "trace", "off"):
+            raise ValueError(f"metric must be 'full', 'hermitian', 'kahler', 'trace' or 'off', got {metric!r}")
+        lo, hi = (float(v) for v in metric_bounds)
+        if not 0 < lo <= 1 <= hi:
+            raise ValueError(f"metric_bounds must satisfy 0 < lo <= 1 <= hi, got {metric_bounds!r}")
+        # the metric part: the core's own change of every sub-step, scaled at once (no delay)
+        self.metric = ("c" in self.kinds or "dc" in self.kinds) and metric != "off" and metric_gain != 0
+        self.metric_mode, self.metric_gain = metric, float(metric_gain)
+        if (self.momentum or "c" in self.kinds or "dc" in self.kinds) and evolution != "flow":
+            raise ValueError("a law with the conjugate momentum or the metric part needs evolution='flow'")
+        if B.shape[1] != self.P or B.shape[-1] != len(self.kinds) * self.P:
+            raise ValueError(f"tables are for P = {B.shape[1]} and {B.shape[-1] // max(B.shape[1], 1)} regressor "
+                             f"blocks, the core has P = {self.P} and the law {len(self.kinds)}")
         sx, sd = torch.as_tensor(law["sx"]).double(), torch.as_tensor(law["sd"]).double()
         # the law in physical units, one matrix per mode: d = Bm x, y = Cm z
         Bp = sd[None, :, None] * B / sx[None, None, :]
@@ -183,6 +246,54 @@ class PiField(nn.Module):
         chol = torch.stack([torch.linalg.cholesky(q + 1e-10 * (q.diagonal().mean() + 1e-30) * eye) for q in Qs])
         chol[0] = 0
         reg("Bm", Bp[self.deg])  # [M, P, R]
+        # the Kähler ledger (design.md §28): the law split, in the energy metric, into conversion (energy-conserving),
+        # annihilation, stimulated creation, the wavenumber-odd part and the momentum part; W_n^½ per mode
+        from ncore.stochastic.kahler import PARTS, energy_weights, kahler_parts, metric_parts
+        hw = torch.zeros(self.n_max + 1, self.P, dtype=torch.float64)
+        parts = torch.zeros(len(PARTS), self.n_max + 1, self.P, Bp.shape[-1], dtype=torch.float64)
+        Kn = torch.zeros(self.n_max + 1, self.P, self.P, dtype=torch.float64)
+        En = torch.zeros_like(Kn)
+        keep = None
+        self.metric_fields = None if metric_fields is None else tuple(metric_fields)
+        if self.metric_fields is not None:
+            if not set(self.metric_fields) <= set(self.fields):
+                raise ValueError(f"metric_fields {self.metric_fields} are not among the law's fields {self.fields}")
+            keep = torch.zeros(self.P, dtype=torch.float64)
+            for f in self.metric_fields:
+                keep[self.rows[f]] = 1.0
+        for n in range(1, self.n_max + 1):
+            hw[n] = energy_weights(core, self.rows, n).sqrt()
+            kp = kahler_parts(Bp[n], self.kinds, hw[n])
+            for i, name in enumerate(PARTS):
+                parts[i, n] = kp[name]
+            if self.metric:
+                mp = metric_parts(Bp[n], self.kinds, hw[n])
+                Kn[n], En[n] = mp["hermitian"]
+                if metric == "full":
+                    Kn[n], En[n] = Kn[n] + mp["rest"][0], En[n] + mp["rest"][1]
+                elif metric == "kahler":  # a positive metric: bounded clock rates, bounded rotation part
+                    to = lambda g: hw[n][:, None] * g / hw[n][None, :]  # noqa: E731
+                    back = lambda g: g / hw[n][:, None] * hw[n][None, :]  # noqa: E731
+                    kt, et = to(Kn[n]), to(En[n])
+                    ev, U = torch.linalg.eigh((kt + kt.T) / 2)
+                    kt = (U * ((1 + ev).clamp(lo, hi) - 1)) @ U.T
+                    room = (lo / 2) / max(n * float(torch.linalg.matrix_norm(et, 2)), 1e-30)
+                    Kn[n], En[n] = back(kt), back(et) * min(1.0, room)
+                elif metric == "trace":  # the u(1) part: one clock rate for all components of the degree
+                    Kn[n], En[n] = Kn[n].diagonal().mean() * torch.eye(self.P, dtype=torch.float64), 0 * En[n]
+                if keep is not None:
+                    Kn[n], En[n] = Kn[n] * keep[:, None] * keep[None, :], En[n] * keep[:, None] * keep[None, :]
+        if self.metric:
+            reg("Km", self.metric_gain * Kn[self.deg])  # [M, P, P]: the core's own change c ↦ K c + E ∂_λc
+            reg("Em", self.metric_gain * En[self.deg])
+            self.metric_rotation = "dc" in self.kinds and bool(En.abs().max() > 0)
+            # the seasonal mean of the core's own one-day change (its drift): the law reads the anomaly of the change
+            reg("cdrift", tables["drift"] if "drift" in tables else torch.zeros_like(torch.as_tensor(tables["xbar"])))
+        reg("hm", hw[self.deg].T)  # [P, M]
+        reg("Bparts", parts[:, self.deg])  # [parts, M, P, R]
+        band = torch.stack([(self.deg >= lo) & (self.deg <= hi) for lo, hi in LEDGER_BANDS.values()], -1)
+        reg("band", band)  # [M, bands]
+        self.area = float(core.ops.mass.sum())
         reg("Cm", (sd[None, :, None] * chol)[self.deg])  # [M, P, P]
         reg("lam", (float(core.ops.mesh.radius) ** 2) * core.ops.unit_xyz[:, 2])  # a² sin φ
         lag1 = torch.as_tensor(law["lag1"]).double() if "lag1" in law else torch.zeros(self.n_max + 1, dtype=torch.float64)
@@ -191,6 +302,11 @@ class PiField(nn.Module):
         self.book: dict = {}
         self.ar: torch.Tensor | None = None  # the random force of "flow" in mode space [B, P, M], a state of the module
         self._warm: torch.Tensor | None = None  # yesterday's day mean of it, if known (``warm_start``)
+        # the conjugate momentum Π in mode space [B, P, M], a state of the module: Π̇ = ẋ_core − Π/τ_p
+        self.mom: torch.Tensor | None = None
+        self._mom0: torch.Tensor | None = None  # its value at the start of the forecast, if known (``momentum_start``)
+        self._c_last: torch.Tensor | None = None  # the state (modes) at the last sub-step and what the Π field itself
+        self._d_last: torch.Tensor | None = None  # was doing to it then (the core's own change is the difference)
         self._ar_par: dict = {}
 
     # ------------------------------------------------------------------ the state as the fit sees it
@@ -211,12 +327,49 @@ class PiField(nn.Module):
         """∂x/∂λ = J(x, a² sin φ): the generator of rotations about the Earth's axis on the mesh."""
         return core.ops.jacobian(x, self.lam)
 
-    def regressors(self, core, xa: torch.Tensor) -> torch.Tensor:
-        """Mode coefficients [B, R, M] of the anomaly xa [B, P, V] (and of its rotation)."""
-        c = xa @ self.fwd
-        if self.rotation:
-            c = torch.cat([c, self.rotate(core, xa) @ self.fwd], -2)
-        return c
+    def regressors(self, core, xa: torch.Tensor, cx: torch.Tensor | None = None) -> torch.Tensor:
+        """Mode coefficients [B, R, M] of what the law reads: the anomaly xa [B, P, V], its rotations and the
+        conjugate momentum (``self.kinds``). ``cx``: the mode coefficients of xa if already known."""
+        out = {"x": xa @ self.fwd if cx is None else cx}
+        for k in self.kinds[1:]:
+            if k == "dx":
+                out[k] = self.rotate(core, xa) @ self.fwd
+            elif k == "ddx":  # the rotation of the (truncated) rotation
+                out[k] = self.rotate(core, out["dx"] @ self.inv) @ self.fwd
+            elif k == "v":
+                out[k] = self.mom if self._has_mom(out["x"]) else torch.zeros_like(out["x"])
+            elif k == "dv":
+                out[k] = (self.rotate(core, self.mom @ self.inv) @ self.fwd if self._has_mom(out["x"])
+                          else torch.zeros_like(out["x"]))
+            else:  # "c", "dc": the metric part acts on the core's change after the sub-step (PiForcing.end_step)
+                out[k] = torch.zeros_like(out["x"])
+        return torch.cat([out[k] for k in self.kinds], -2)
+
+    # ------------------------------------------------------------------ the conjugate momentum
+    def _has_mom(self, like: torch.Tensor) -> bool:
+        return self.mom is not None and self.mom.shape == like.shape
+
+    def momentum_start(self, v0: torch.Tensor):
+        """Give the conjugate momentum its past: ``v0`` [B, P, V] from ``past_momentum`` (the analyses of the days
+        before the start). Call it before the forecast (``reset`` keeps it); the first sub-step takes it. Without
+        it Π starts from zero and builds up within its lifetime."""
+        self._mom0 = torch.nan_to_num(v0).to(self.fwd.dtype) @ self.fwd
+
+    def advance_momentum(self, c_raw: torch.Tensor, n_steps: int):
+        """Called once per sub-step with the mode coefficients of the state: Π ← ρ Π + τ(1 − ρ)/Δt × (what the core
+        itself changed since the last call = the change of the state − what the Π field did), ρ = e^{−Δt/τ}."""
+        if not self._has_mom(c_raw):
+            ok = self._mom0 is not None and self._mom0.shape == c_raw.shape
+            self.mom = self._mom0 if ok else torch.zeros_like(c_raw)
+            self._mom0, self._c_last, self._d_last = None, None, None
+        if self._c_last is not None and self._c_last.shape == c_raw.shape:
+            dt = 1.0 / n_steps  # in days (the forcing interval)
+            rho = math.exp(-dt / self.tau_p)
+            inc = c_raw - self._c_last
+            if self._d_last is not None:
+                inc = inc - dt * self._d_last
+            self.mom = rho * self.mom + (self.tau_p * (1 - rho) / dt) * inc
+        self._c_last = c_raw
 
     # ------------------------------------------------------------------ annihilation, creation
     def law(self, core, xa: torch.Tensor) -> torch.Tensor:
@@ -306,9 +459,11 @@ class PiField(nn.Module):
         return PiForcing(self, core, s, doy, seconds, n_steps, extra)
 
     def reset(self):
-        """Empty the ledger and forget the random force (call before a new forecast)."""
+        """Empty the ledger and forget the random force and the momentum (call before a new forecast; what
+        ``warm_start`` and ``momentum_start`` were given is kept for its first sub-step)."""
         self.book = {}
         self.ar = None
+        self.mom, self._c_last, self._d_last = None, None, None
 
     @staticmethod
     def energies(core, s):
@@ -337,6 +492,9 @@ class PiForcing:
         self.k = 0
         self.fresh = True
         self.rand = None
+        self.reg = None  # the regressors of the law in mode space [B, R, M] (flow form)
+        self.xbar_m = self.src_m = self.d_m = None
+        self.drift_m = (pi.seasonal(pi.cdrift, doy) @ pi.fwd) if pi.metric else None
         if pi.evolution == "day":  # the transition law of the day: from its first state, one draw
             self.det = pi.gain * pi.law(core, pi.pack_state(s) - self.xbar) + self.src
             if pi.noise > 0:
@@ -356,9 +514,27 @@ class PiForcing:
     def _refresh(self, core, s):
         pi = self.pi
         if pi.evolution == "flow":  # the generator acts on what is there now; the random force lives on
-            self.det = pi.gain * pi.law(core, pi.pack_state(s) - self.xbar) + self.src
+            xa = pi.pack_state(s) - self.xbar
+            cx = xa @ pi.fwd
+            if (pi.momentum or pi.metric) and self.xbar_m is None:
+                self.xbar_m, self.src_m = self.xbar @ pi.fwd, self.src @ pi.fwd
+            if pi.momentum:
+                pi.advance_momentum(cx + self.xbar_m, self.n_steps)
+            self.reg = pi.regressors(core, xa, cx)
+            det_m = pi.gain * torch.einsum("mpr,brm->bpm", pi.Bm, self.reg)
+            self.det = det_m @ pi.inv + self.src
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)
+            if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
+                d = det_m + self.src_m + (pi.noise * pi.ar if pi.noise > 0 else 0)  # the written fields)
+                if set(pi.write) != set(pi.fields):
+                    keep = torch.zeros(pi.P, dtype=d.dtype, device=d.device)
+                    for f in pi.write:
+                        keep[pi.rows[f]] = 1
+                    d = d * keep[:, None]
+                self.d_m = d
+                if pi.momentum:
+                    pi._d_last = d
         self.f = self._rates(core, s, self.det if self.rand is None else self.det + self.rand)
         self.f_rand = None if self.rand is None else self._rates(core, s, self.rand)
         self.zero = torch.zeros_like(s.zeta)
@@ -372,6 +548,43 @@ class PiForcing:
         if pi.ledger_every and self.k % pi.ledger_every == 0:
             self._book(core, s, dt)
         self.k += 1
+
+    def end_step(self, core, s0, s1, dt: float):
+        """Called by ``core.integrate`` after every sub-step with the state before and after it: the metric part of
+        the law (design.md §28). The core's own change of the sub-step, c = x₁ − x₀ − (what the Π field did) − (the
+        core's mean drift), is scaled at once: x₁ ← x₁ + K c + E ∂_λc, mode by mode. No delay, so a Hermitian
+        positive 1 + K turns the core's conversion into the conversion of a deformed metric and creates nothing.
+        The pressure part adds no mass (zero area mean of its pₛ change)."""
+        pi = self.pi
+        if not pi.metric:
+            return s1
+        frac = dt / self.seconds
+        x1 = pi.pack_state(s1)
+        c = (x1 - pi.pack_state(s0)) @ pi.fwd - frac * (self.drift_m + (self.d_m if self.d_m is not None else 0))
+        add = torch.einsum("mpq,bqm->bpm", pi.Km, c)
+        if pi.metric_rotation:
+            add = add + torch.einsum("mpq,bqm->bpm", pi.Em, pi.rotate(core, c @ pi.inv) @ pi.fwd)
+        if set(pi.write) != set(pi.fields):
+            keep = torch.zeros(pi.P, dtype=add.dtype, device=add.device)
+            for f in pi.write:
+                keep[pi.rows[f]] = 1
+            add = add * keep[:, None]
+        if pi.ledger_every:  # the work of the metric part on the anomaly, in the energy metric (J/m²), per band
+            xt = (x1 @ pi.fwd - self.xbar_m) * pi.hm
+            pm = (xt * pi.hm * add).sum(-2) @ pi.band.to(xt)
+            for j, b in enumerate(LEDGER_BANDS):
+                key = f"law_metric_{b}"
+                pi.book[key] = pi.book.get(key, 0.0) + (pm[:, j] / pi.area).double()
+        d = add @ pi.inv  # [B, P, V]
+        rows = pi.rows
+        g = lambda n, x: x + d[:, rows[n]] if n in rows and n in pi.write else x  # noqa: E731
+        lnps = s1.lnps
+        if "lnps" in pi.write:
+            ps = torch.exp(s1.lnps)
+            dps = ps * d[:, -1]
+            dps = dps - core.ops.mean(dps)[..., None]
+            lnps = torch.log(ps + dps)
+        return self.cls(g("zeta", s1.zeta), g("div", s1.div), g("temp", s1.temp), g("q", s1.q).clamp_min(0), lnps)
 
     def _get(self, f, name, like):
         return f[name] if name in f else torch.zeros_like(like)
@@ -393,6 +606,30 @@ class PiForcing:
             parts.update(kinetic_random=k2 - k0, energy_random=e2 - e0, latent_random=l2 - l0)
         for name, v in parts.items():
             pi.book[name] = pi.book.get(name, 0.0) + w * v.double()
+        if self.reg is not None:  # the Kähler ledger (design.md §28): the work of each part of the law on the anomaly
+            from ncore.stochastic.kahler import PARTS  # in the energy metric, ⟨x̃, W^½ d_part⟩, per band (J/m²)
+            scale = pi.ledger_every * dt * pi.gain / self.seconds / pi.area
+            xt = self.reg[:, :pi.P] * pi.hm  # x̃ [B, P, M]
+            bw = pi.band.to(xt)
+            acc = lambda key, v: pi.book.__setitem__(key, pi.book.get(key, 0.0) + v.double())  # noqa: E731
+            for i, name in enumerate(PARTS):
+                if (name == "momentum" and not pi.momentum) or name == "metric":
+                    continue
+                d = torch.einsum("mpr,brm->bpm", pi.Bparts[i], self.reg)
+                pm = (xt * pi.hm * d).sum(-2) @ bw  # [B, bands]
+                for j, b in enumerate(LEDGER_BANDS):
+                    acc(f"law_{name}_{b}", scale * pm[:, j])
+            # time-weighted energies (J/m² × s; the mean follows on division by the seconds): the anomaly's and
+            # the momentum's, ½|x̃|² and ½|Π̃|², per band
+            ew = pi.ledger_every * dt / pi.area
+            ex = 0.5 * (xt**2).sum(-2) @ bw
+            for j, b in enumerate(LEDGER_BANDS):
+                acc(f"anomaly_energy_{b}", ew * ex[:, j])
+            if pi.momentum and "v" in pi.kinds:
+                i0 = pi.kinds.index("v") * pi.P
+                em = 0.5 * ((self.reg[:, i0:i0 + pi.P] * pi.hm) ** 2).sum(-2) @ bw
+                for j, b in enumerate(LEDGER_BANDS):
+                    acc(f"momentum_energy_{b}", ew * em[:, j])
         pi.book["seconds"] = pi.book.get("seconds", 0.0) + dt * pi.ledger_every
 
     def __call__(self, x):

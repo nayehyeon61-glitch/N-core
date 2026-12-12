@@ -12,8 +12,9 @@ them with the Kalman graph's BLUE weights (design.md §12, §19).
 World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE_E2``), ``"core+sp"`` / ``"core+sp+mid"``
 = the same with the structure-preserving discretisation of §20 (no mass fixer; implicit midpoint), ``"core5"`` /
 ``"core5x4"`` = core v5 of §22.7 (+ the Π field; 4 members per initial state), ``"core6x4"`` = core v6 of
-§22.10 (+ the Itô exchange), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4), ``"core6mx4"`` = that + the
-state-dependent condensation of §24.4,
+§22.10 (+ the Itô exchange), ``"core6kx4"`` = core v6 with the Kähler metric part of its Π law (§28, no neural
+network), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4), ``"core6mx4"`` = that
++ the state-dependent condensation of §24.4, ``"core71x4"`` / ``"core8x4"`` = cores v7.1 and v8 (§25, §27),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -71,6 +72,22 @@ def core_v6(members: int = 1) -> dict:
     kw.update(structure_preserving=True, conservation=[],
               energy_exchange={**EXCHANGE_ITO, "members": int(members)},
               pi_field={"tables": PI_TABLES_V6, "evolution": "flow", "noise": PI_NOISE_V6, "members": int(members)})
+    return kw
+
+
+# core v6 with the Kähler metric part of the Π law (design.md §28): the law of pi_field_v6k.pt also reads the core's
+# own change of every sub-step and scales it at once (x ← x + K c + E ∂_λc). Only the Hermitian part is used, made
+# a positive metric (metric="kahler": M(m) = 1 + K̃ + i m Ẽ with eigenvalues of 1 + K̃ inside [½, 2] and M(m) ≥ ¼ for
+# every wavenumber): the scaled core then conserves the deformed energy ⟨x̃, M⁻¹x̃⟩, reverses no direction of its own
+# change and makes nothing new. No neural network.
+PI_TABLES_V6K = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6k.pt")
+
+
+def core_v6k(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 with the Kähler metric part of the Π law (design.md §28)."""
+    kw = core_v6(members)
+    kw["pi_field"] = {"tables": PI_TABLES_V6K, "evolution": "flow", "noise": PI_NOISE_V6, "metric": "kahler",
+                      "members": int(members)}
     return kw
 
 
@@ -226,6 +243,9 @@ class Forecaster:
         if spec == "core7" or (spec.startswith("core7x") and spec[6:].isdigit()):
             # core v7 (design.md §25): one owner per arrow; core7xM: M members per initial state
             return self._build(**core_v7(int(spec[6:]) if spec != "core7" else 1))
+        if spec == "core6k" or (spec.startswith("core6kx") and spec[7:].isdigit()):
+            # core v6 with the Kähler metric part of the Π law (design.md §28); core6kxM: M members
+            return self._build(**core_v6k(int(spec[7:]) if spec != "core6k" else 1))
         if spec == "core6m" or (spec.startswith("core6mx") and spec[7:].isdigit()):
             # core v6 + commutator + state-dependent condensation (design.md §24.4); core6mxM: M members
             return self._build(**core_v6m(int(spec[7:]) if spec != "core6m" else 1))
@@ -335,38 +355,96 @@ class Forecaster:
               int(getattr(m.exchange, "members", 1)) if getattr(m, "exchange", None) is not None else 1]
         return max(ks)
 
-    @torch.no_grad()
-    def pi_warm_start(self, x0: dict, t0: torch.Tensor, ensemble: bool = False) -> list[str]:
-        """Give the Π field of every world that has one (flow form, with its random force) its past (design.md
-        §22.3): what its deterministic part leaves unexplained of yesterday's one-day forecast. Needs the day before
-        each initial date in the data directory. Returns the names of the worlds that were started warm; call it
-        before ``run`` (with the same ``ensemble``: then every member of an initial state gets its residual)."""
-        models = {n: m for n, m in self.models.items()
-                  if getattr(m, "pi", None) is not None and m.pi.evolution == "flow" and m.pi.noise > 0}
-        if not models:
-            return []
-        # a date whose day before is not in the data directory starts cold (zero past residual)
-        prev = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
-        sel = [j for j, d in enumerate(prev) if os.path.exists(os.path.join(self.data, d[:4], "t.npy"))]
+    def _packed_past(self, m, t0: torch.Tensor, back: int):
+        """The packed analyses of the day ``back`` days before every start [N, P, V] (as the Π law of ``m`` reads
+        them) and which of them exist in the data directory."""
+        dates = [dt.datetime.fromtimestamp(t - 86400.0 * back, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
+        ok = [os.path.exists(os.path.join(self.data, d[:4], "t.npy")) for d in dates]
+        sel = [k for k, h in enumerate(ok) if h]
         if not sel:
-            return []
+            return None, ok, None, None
         try:
-            xp, tp = self.initial_state([prev[j] for j in sel])
+            xp, tp = self.initial_state([dates[k] for k in sel])
         except (OSError, IndexError, KeyError, ValueError):
-            return []
-        for m in models.values():
-            keep = (m.pi.noise, m.pi.ledger_every, m.exchange)
-            m.pi.noise, m.pi.ledger_every, m.exchange = 0.0, 0, None  # yesterday's deterministic one-day forecast
-            m.pi.reset()
-            yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
-            m.pi.noise, m.pi.ledger_every, m.exchange = keep
-            x_now = m.pi.pack_state(m.encode(x0))
-            y = torch.zeros_like(x_now)
-            y[sel] = x_now[sel] - m.pi.pack_state(m.encode(yp))
-            names = [n for n, mm in models.items() if mm is m]
-            M = self.members_of(names[0]) if ensemble else 1
-            m.pi.warm_start(y.repeat_interleave(M, 0))
-        return list(models)
+            return None, [False] * len(dates), None, None
+        return m.pi.pack_state(m.balance(m.encode(xp))), ok, xp, tp
+
+    @torch.no_grad()
+    def pi_warm_start(self, x0: dict, t0: torch.Tensor, ensemble: bool = False, members: int | None = None,
+                      random_force: bool = True) -> list[str]:
+        """Give the Π field of every world that has one (flow form) its past. Returns the names of the worlds that
+        were started warm; call it before ``run`` (with the same ``ensemble``, or ``members`` = how often the caller
+        repeats every initial state).
+
+        * the random force (design.md §22.3; worlds with noise, unless ``random_force`` is off): what the
+          deterministic part of the law leaves unexplained of yesterday's one-day forecast;
+        * the conjugate momentum Π (design.md §28; laws with the regressors v, dv): the leaky integral of the past
+          tendency, from the analyses of the three days before the start.
+
+        Both need the days before each initial date in the data directory; a date without them starts cold."""
+        from ncore.stochastic.pifield import past_momentum
+        models = {n: m for n, m in self.models.items()
+                  if getattr(m, "pi", None) is not None and m.pi.evolution == "flow"
+                  and ((m.pi.noise > 0 and random_force) or m.pi.momentum)}
+        started = []
+        doy0 = torch.tensor([day_of_year(t) for t in t0.tolist()])
+        for name, m in models.items():
+            if any(mm is m for nn, mm in models.items() if nn in started):
+                started.append(name)
+                continue
+            M = int(members) if members is not None else (self.members_of(name) if ensemble else 1)
+            pi = m.pi
+            x_now = pi.pack_state(m.encode(x0))
+            past = {}
+            if pi.momentum or (pi.noise > 0 and random_force):
+                for b in range(1, 5 if pi.momentum else 2):
+                    past[b] = self._packed_past(m, t0, b)
+
+            def momentum_at(back: int, rows: list):
+                """Π at the start of the day ``back`` days before the initial dates, for the rows whose three days
+                before it exist (zero elsewhere)."""
+                hist0 = pi.pack_state(m.balance(m.encode(x0))) if back == 0 else None
+                v = torch.zeros_like(x_now)
+                have = [all(past[b][1][k] for b in range(back + 1, back + 4)) and (back == 0 or past[back][1][k])
+                        for k in range(len(rows))]
+                idx = [k for k in rows if have[k]]
+                if not idx:
+                    return v, idx
+
+                def rows_of(b):  # the rows idx of the packed states of day −b (stored for the available dates only)
+                    if b == 0:
+                        return hist0[idx]
+                    avail = [k for k, h in enumerate(past[b][1]) if h]
+                    return past[b][0][[avail.index(k) for k in idx]]
+
+                hist = [rows_of(b) for b in range(back, back + 4)]
+                v[idx] = past_momentum(hist, pi.xbar, (doy0[idx] - back) % 365, pi.tau_p).to(v)
+                return v, idx
+
+            warm = False
+            if pi.noise > 0 and random_force and past[1][0] is not None:
+                sel = [k for k, h in enumerate(past[1][1]) if h]
+                xp, tp = past[1][2], past[1][3]
+                keep = (pi.noise, pi.ledger_every, m.exchange)
+                pi.noise, pi.ledger_every, m.exchange = 0.0, 0, None  # yesterday's deterministic one-day forecast
+                pi.reset()
+                if pi.momentum:
+                    v1, _ = momentum_at(1, list(range(len(t0))))
+                    pi.momentum_start(v1[sel])
+                yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
+                pi.noise, pi.ledger_every, m.exchange = keep
+                y = torch.zeros_like(x_now)
+                y[sel] = x_now[sel] - pi.pack_state(m.encode(yp))
+                pi.reset()
+                pi.warm_start(y.repeat_interleave(M, 0))
+                warm = True
+            if pi.momentum:
+                v0, idx = momentum_at(0, list(range(len(t0))))
+                pi.momentum_start(v0.repeat_interleave(M, 0))
+                warm = warm or bool(idx)
+            if warm:
+                started.append(name)
+        return started
 
     # ------------------------------------------------------------------ run
     @torch.no_grad()

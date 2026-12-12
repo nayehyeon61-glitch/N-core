@@ -144,6 +144,28 @@ python -I scripts/contact_check.py --samples runs/pifield_v8 --tables docs/resul
 python scripts/plot_lagrangian.py --help
 # Π 법칙 키: "write": ["zeta", "temp", "lnps"] (쓰는 장만 고름), "latent": "convert" (법칙의 물 변화를 응결·증발 열로 함께; 시험용, §27.7)
 
+# 코어 v6K (design.md §28): 신경망 없는 v6 + Π 법칙의 켈러 계량 부분(pi_field_v6k.pt, metric="kahler": 코어가 스스로 만든
+# 변화량을 그 자리에서 양의 에르미트 M배). 1–4일은 모든 변수에서 v6보다 유의하게 좋고, 8–10일은 4멤버 평균 RMSE가
+# 나쁨(z500 +4 %, t850 +2 %; §28.7–28.8)
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6k=core6kx4 --date 2018-07-01
+# 법칙의 회귀 변수 묶음을 골라 맞추기 (§28.4; 표본은 v6의 것 그대로): x, dx, ddx(자전 2차항), v, dv(켤레 운동량, 수명 --tau-p 일),
+# c, dc(코어 자신의 변화량: 계량 부분). 묶음 하나는 쉼표로, 여러 묶음은 띄어서 주면 검증 연도에서 비교
+python scripts/pi_field_fit.py fit --data data/era5_5p625_daily --out runs/pifield_v6 --ridges 0.05 --sets x,dx,c,dc \
+    --tables docs/results/pifield/pi_field_v6k.pt --report docs/results/pifield/fit_v6k.json
+# 법칙의 켈러 분해(전환·소멸·유도 생성·계량 부분, M이 양이 아닌 방향의 수)와 표본 위에서 각 부분이 한 일
+python scripts/pi_complex.py --data data/era5_5p625_daily --samples runs/pifield_v6 --out runs/complex/structure.json \
+    --laws v6=docs/results/pifield/pi_field_v6.pt k=docs/results/pifield/pi_field_v6k.pt --noise v6=1.4762 k=1.4762
+# 두 앙상블 검증을 나란히(공정 CRPS, 퍼짐, 독립 멤버 식의 M → ∞ 평균 RMSE = 이득의 상한), 규모별 이상 상관(ACC)과 진폭.
+# Π 앙상블의 멤버는 무작위 힘을 중심화해 두어서 공정 CRPS가 낮게 치우친다(§28.8): ito_exchange.py의 결과에는 짝 항
+# crps_pair와 보정값 crps_centred가 함께 들어가고, ensemble_summary.py가 그 짝 비교도 낸다
+python scripts/ensemble_summary.py --a runs/complex/final/result.json:kp --b runs/pifield_v6/eval/result.json:v6 --out runs/complex/eval.json
+python -I scripts/scale_skill.py --data data/era5_5p625_daily --out runs/complex/scale_skill.json \
+    --runs kp=runs/complex/final/kp.mean.npy v6=runs/pifield_v6/eval/v6.mean.npy
+# 그림 (영문 라벨)
+python scripts/plot_complex.py --help
+# Π 법칙 키: "metric": "kahler" | "hermitian" | "full" | "trace" | "off", "metric_bounds": [0.5, 2.0] (M의 고유값 범위),
+#   "metric_fields": ["zeta", "lnps"] (계량 부분을 이 장에만), "metric_gain": 1.0
+
 # 코어 설정을 바꾸기: core:{RiemannianGCM 인자 JSON}. 예: 물리 없는 코어
 python -I scripts/forecast.py --data data/era5_5p625_daily --date 2018-07-01 --no-blend \
     --worlds bare='core:{"conservation":["mass"]}'

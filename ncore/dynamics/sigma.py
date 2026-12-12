@@ -641,6 +641,7 @@ class SigmaPrimitiveEquations(nn.Module):
                     f_now = forcing(s) if callable(forcing) else forcing
                     m_target = m_target + dt * self.ops.integrate(torch.exp(s.lnps) * f_now.lnps) / GRAVITY
             e0 = self.total_energy(s) if (self.energy_fixer and forcing is None and column is None) else None
+            s_begin = s
             s = stepper(s, dt, forcing)
             if self.mass_fixer:
                 shift = torch.log(m_target / self.total_mass(s))
@@ -653,6 +654,8 @@ class SigmaPrimitiveEquations(nn.Module):
                 s = column(s, dt)
                 if exchange is not None:
                     exchange.feed_column(self, s_pre, s)
+            if hasattr(forcing, "end_step"):  # the Π field's metric part: the core's own change, scaled at once (§28)
+                s = forcing.end_step(self, s_begin, s, dt)
             if dw is not None:
                 s = s + dw
             if exchange is not None:

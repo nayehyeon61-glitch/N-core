@@ -150,6 +150,11 @@ def main():
         se_mean = {c: np.zeros((len(dates), D)) for c in ch}
         var = {c: np.zeros((len(dates), D)) for c in ch}
         crps = {c: np.zeros((len(dates), D)) for c in ch}
+        # the pair term of the CRPS, kept apart: the members' random forces are centred over an initial state
+        # (``PiField._z``), which widens the distance of two members by sqrt(M/(M − 1)) while they respond linearly, so
+        # the "fair" CRPS (pair term / (2 M (M − 1)), right for independent members) is too low by
+        # (1 − sqrt((M − 1)/M)) × pair there. ``crps_centred`` takes that factor off (design.md §28.8)
+        cpair = {c: np.zeros((len(dates), D)) for c in ch}
         ke = np.zeros((len(dates), D, len(li), nb))
         tv = np.zeros((len(dates), D, len(li), nb))
         ke_t = np.zeros((len(dates), D, len(li), nb))
@@ -174,6 +179,7 @@ def main():
             part = torch.load(part_path, weights_only=False)
             if part["tag"] == tag:
                 se_mem, se_mean, var, crps = part["se_mem"], part["se_mean"], part["var"], part["crps"]
+                cpair = part.get("crps_pair")  # None: a partial run saved before the pair term was kept
                 ke, tv, ke_t, tv_t = part["ke"], part["tv"], part["ke_t"], part["tv_t"]
                 books, pi_books, failed, start = part["books"], part["pi_books"], part["failed"], part["next"]
                 t_start -= part["seconds"]
@@ -188,27 +194,12 @@ def main():
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             if model.pi is not None:
                 model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
-            if model.pi is not None and ex.get("warm_start"):
-                # the Π field's past: what its deterministic part left unexplained of yesterday's one-day forecast
-                # an initial date whose day before is not in the data directory (1 January of its first year)
-                # starts cold: zero past residual
-                prev = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in dd]
-                have = [os.path.exists(os.path.join(a.data, d[:4], "t.npy")) for d in prev]
-                sel = [j for j, h in enumerate(have) if h]
-                keep = (model.pi.noise, model.pi.ledger_every, model.exchange)
-                model.pi.noise, model.pi.ledger_every, model.exchange = 0.0, 0, None  # the deterministic one-day forecast
-                model.pi.reset()
-                with torch.no_grad():
-                    x_now = model.pi.pack_state(model.encode(x0))
-                    y_prev = torch.zeros_like(x_now)
-                    if sel:
-                        xp, tp = fc.initial_state([prev[j] for j in sel])
-                        yp = model(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
-                        y_prev[sel] = x_now[sel] - model.pi.pack_state(model.encode(yp))
-                    if len(sel) < len(dd):
-                        log(f"{name}: {len(dd) - len(sel)} initial date(s) without the day before start cold")
-                model.pi.noise, model.pi.ledger_every, model.exchange = keep
-                model.pi.warm_start(y_prev.repeat_interleave(M, 0))
+            if model.pi is not None and (ex.get("warm_start") or model.pi.momentum):
+                # the Π field's past (``Forecaster.pi_warm_start``): the random force starts from what the
+                # deterministic part of the law left unexplained of yesterday's one-day forecast ("warm_start"), the
+                # conjugate momentum of a phase-space law (design.md §28) from the analyses of the days before. A
+                # date whose days before are not in the data directory starts cold.
+                fc_one.pi_warm_start(x0, t0, members=M, random_force=bool(ex.get("warm_start")))
             t_b = time.time()
             out = fc_one.run(xm, tm, D, log=lambda m: log(f"{name}: ICs {i0}+ {m} ({time.time() - t_b:.0f} s)")
                              if a.verbose else None)[name]  # [n·M, D, C, H, W]
@@ -241,9 +232,12 @@ def main():
                     else:
                         pair = 0.0
                     crps[c][i0:i0 + n, k] = ((np.abs(f - y[:, None]).mean(1) - pair) * w).mean((-2, -1))
+                    if cpair is not None and M > 1:
+                        cpair[c][i0:i0 + n, k] = (pair * w).mean((-2, -1))
             log(f"{name}: ICs {i0 + n}/{len(dates)} ({time.time() - t_start:.0f} s) z500 d{D} member "
                 f"{np.sqrt(se_mem['z500'][:i0 + n, -1].mean()):.0f} mean {np.sqrt(se_mean['z500'][:i0 + n, -1].mean()):.0f}")
-            torch.save({"tag": tag, "se_mem": se_mem, "se_mean": se_mean, "var": var, "crps": crps, "ke": ke, "tv": tv,
+            torch.save({"tag": tag, "se_mem": se_mem, "se_mean": se_mean, "var": var, "crps": crps,
+                        "crps_pair": cpair, "ke": ke, "tv": tv,
                         "ke_t": ke_t, "tv_t": tv_t, "books": books, "pi_books": pi_books, "failed": failed,
                         "next": i0 + n, "seconds": time.time() - t_start}, part_path + ".tmp")
             os.replace(part_path + ".tmp", part_path)
@@ -259,6 +253,11 @@ def main():
              "z500_mse_member_ic": se_mem["z500"].round(3).tolist(),
              "z500_mse_mean_ic": se_mean["z500"].round(3).tolist(),
              "z500_crps_ic": crps["z500"].round(4).tolist(), "done": True}
+        if cpair is not None and M > 1:
+            r["crps_pair"] = {c: cpair[c].mean(0).round(6).tolist() for c in ch}
+            r["crps_centred"] = {c: (crps[c] + (1 - ((M - 1) / M) ** 0.5) * cpair[c]).mean(0).round(6).tolist()
+                                 for c in ch}
+            r["z500_crps_centred_ic"] = (crps["z500"] + (1 - ((M - 1) / M) ** 0.5) * cpair["z500"]).round(4).tolist()
         if books:
             sec = D * 86400.0
             counts = ("limited_steps", "transport_skipped_steps")  # only booked by the batches where they occur
