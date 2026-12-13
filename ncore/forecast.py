@@ -15,6 +15,8 @@ World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE
 §22.10 (+ the Itô exchange), ``"core6kx4"`` = core v6 with the Kähler metric part of its Π law (§28, no neural
 network), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4), ``"core6mx4"`` = that
 + the state-dependent condensation of §24.4, ``"core71x4"`` / ``"core8x4"`` = cores v7.1 and v8 (§25, §27),
+``"corer"`` = the pure core of §33.8 (transport correction, continuous mesh, two-manifold input) and ``"core6rx4"`` =
+core v6 refitted on it,
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -72,6 +74,33 @@ def core_v6(members: int = 1) -> dict:
     kw.update(structure_preserving=True, conservation=[],
               energy_exchange={**EXCHANGE_ITO, "members": int(members)},
               pi_field={"tables": PI_TABLES_V6, "evolution": "flow", "noise": PI_NOISE_V6, "members": int(members)})
+    return kw
+
+
+# the core of design.md §33.6–33.8 (same equations, no fitted table, no neural network): the transport correction of the
+# hexagonal dual (c = 1/(4√3)), one continuous integration on the mesh (no daily grid round trip), face-spectral output
+# and the two-manifold input (winds read as a 1-form on the rhombi of the triangulation and its dual, Stokes on the cells)
+CORE_R = {"transport_correction": 0.1443, "continuous_mesh": True, "output_remap": "face", "input_remap": "face"}
+# core v6 on it (§33.8). The analysed small scales are now in the initial state, so the ∇⁴ terms remove more than the
+# one-day forecast lacks: the Itô exchange returns the fraction of the loss at which its ensemble's covariance does not
+# exceed the one-day residual at any degree (2015–2017: 1/3.66), and the Π field's random force closes the rest
+EXCHANGE_ITO_R = {**EXCHANGE_ITO, "c_visc": 0.27, "c_ape": 0.27}
+PI_TABLES_V6R = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6r.pt")
+PI_NOISE_V6R = 1.156
+
+
+def core_r() -> dict:
+    """RiemannianGCM kwargs of the pure core of design.md §33.8 (structure-preserving, two-manifold input)."""
+    kw = json.loads(json.dumps(CORE_E2))
+    kw.update(structure_preserving=True, conservation=[], **CORE_R)
+    return kw
+
+
+def core_v6r(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 on the core of §33.8: dynamics + Itô exchange + Π field refitted on it."""
+    kw = core_r()
+    kw.update(energy_exchange={**EXCHANGE_ITO_R, "members": int(members)},
+              pi_field={"tables": PI_TABLES_V6R, "evolution": "flow", "noise": PI_NOISE_V6R, "members": int(members)})
     return kw
 
 
@@ -243,6 +272,11 @@ class Forecaster:
         if spec == "core7" or (spec.startswith("core7x") and spec[6:].isdigit()):
             # core v7 (design.md §25): one owner per arrow; core7xM: M members per initial state
             return self._build(**core_v7(int(spec[6:]) if spec != "core7" else 1))
+        if spec == "corer":  # the pure core of design.md §33.8 (transport correction, continuous mesh, two manifolds)
+            return self._build(**core_r())
+        if spec == "core6r" or (spec.startswith("core6rx") and spec[7:].isdigit()):
+            # core v6 on that core (design.md §33.8); core6rxM: M members per initial state
+            return self._build(**core_v6r(int(spec[7:]) if spec != "core6r" else 1))
         if spec == "core6k" or (spec.startswith("core6kx") and spec[7:].isdigit()):
             # core v6 with the Kähler metric part of the Π law (design.md §28); core6kxM: M members
             return self._build(**core_v6k(int(spec[7:]) if spec != "core6k" else 1))

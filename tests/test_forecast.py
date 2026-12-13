@@ -62,3 +62,19 @@ def test_forecaster_runs_ensemble_worlds_and_returns_their_mean():
     assert np.allclose(spread, np.std([-D, 0.0, D]), atol=1e-5)  # members D·offset apart after D days
     out1 = fc.run(x0, t0, D)  # without ensemble the batch is taken as it is
     assert out1["ens"].shape == (N, D, 6, H, W) and not fc.members_out
+
+
+def test_core_r_and_v6r_world_kwargs():
+    """The worlds of design.md §33.8: the pure core with its four changes, and core v6 refitted on it."""
+    import os
+
+    from ncore.forecast import CORE_R, core_r, core_v6, core_v6r
+
+    kr, k6, k6r = core_r(), core_v6(4), core_v6r(4)
+    assert all(kr[k] == v for k, v in CORE_R.items()) and "pi_field" not in kr and "energy_exchange" not in kr
+    assert kr["structure_preserving"] and kr["conservation"] == []
+    assert all(k6r[k] == v for k, v in CORE_R.items())
+    ex = k6r["energy_exchange"]
+    assert ex["c_visc"] == ex["c_ape"] == 0.27 and ex["members"] == 4 and ex["init"] == "zero"
+    assert k6r["pi_field"]["members"] == 4 and os.path.exists(k6r["pi_field"]["tables"])
+    assert "c_visc" not in k6["energy_exchange"] and "continuous_mesh" not in k6  # core v6 itself is unchanged

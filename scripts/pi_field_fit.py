@@ -467,6 +467,9 @@ def fit(a):
                 cnt[n] += Eb.shape[0] * (Mm - 1) * int(sel.sum())
         C_ens[1:] /= cnt[1:, None, None]
         report["ensemble_members"] = Mm
+        if a.ens_scale != 1.0:  # the world will run with its noise energy scaled by this factor (design.md §33.8): at one
+            C_ens *= a.ens_scale  # day the members' deviations are linear in the noise amplitude, so C scales with it
+            report["ensemble_scale"] = a.ens_scale
     keep = {}
     for form, S in states.items():
         kinds, ridge, tau = tuple(chosen[form]["regressors"]), chosen[form]["ridge"], chosen[form]["tau_p"]
@@ -633,6 +636,8 @@ def main():
                         "v (the conjugate momentum Π), dv (∂_λΠ); default: x and x,dx (design.md §28)")
     f.add_argument("--tau-p", nargs="+", type=float, default=[0.5], help="lifetimes of Π (days) to compare")
     f.add_argument("--report", default=None, help="where the report goes (default OUT/fit.json)")
+    f.add_argument("--ens-scale", type=float, default=1.0,
+                   help="scale the members' covariance (the world's noise energy will be scaled by this factor)")
     f.add_argument("--world", default=None, help="the world of the samples (for the analyses of the days before); "
                                                   "default OUT/world_collect.txt")
     a = ap.parse_args()

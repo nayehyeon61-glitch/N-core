@@ -279,6 +279,24 @@ python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/newcore -
   --variants base=none new='{"transport_correction": 0.1443, "continuous_mesh": true, "output_remap": "face", "input_remap": "face"}'
 ```
 
+### 새 코어와 그 위의 v6 (design.md §33.8)
+
+```bash
+# 새 순수 코어(corer: 수송 보정 + 이어서 적분 + 면 출력 + 두 다양체 입력, 맞춘 표 없음). 2018 z500 1/5/10일 171/643/875
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds corer=corer --date 2018-07-01
+# 그 위의 v6(core6rx4: Itô가 돌려주는 몫 0.27 + 다시 맞춘 Π, 4멤버 평균). 2018 z500 1/5/10일 141/572/798, CRPS 67/239/329
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6r=core6rx4 --date 2018-07-01
+```
+
+다시 맞추는 순서(잔차 수집 약 55분 → 맞춤 1분 → 2018년 검증 약 50분). 수집 세계 `W`는 `core6rx4`의 구성에서 Itô를
+`"init": "equilibrium"`으로, `c_visc`·`c_ape` 없이 둔 것이다(design.md §33.8):
+
+```bash
+python scripts/pi_field_fit.py collect --data data/era5_5p625_daily --out runs/pifield_v6r --world "$W" --members 4 --stride 2 --paired --batch 6
+python scripts/pi_field_fit.py fit --data data/era5_5p625_daily --out runs/pifield_v6r --tables docs/results/pifield/pi_field_v6r.pt \
+  --ridges 0.05 0.2 --ens-scale 0.27   # 0.27 = 1 / (fit.json의 flow_ensemble_share_of_residual 최댓값, --ens-scale 없이 맞춘 것)
+```
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash
