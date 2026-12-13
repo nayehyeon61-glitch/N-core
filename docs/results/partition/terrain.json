@@ -1,0 +1,80 @@
+{
+ "residual_all": {
+  "height": 0.069,
+  "height_zonal_removed": -0.243,
+  "slope": 0.158,
+  "slope_zonal_removed": -0.088,
+  "land": 0.007,
+  "land_zonal_removed": -0.293,
+  "coast": 0.101,
+  "coast_zonal_removed": -0.026,
+  "r2_nonzonal_by_static": 0.116,
+  "nonzonal_share_of_logf_variance": 0.051
+ },
+ "residual_zeta": {
+  "height": -0.002,
+  "height_zonal_removed": -0.42,
+  "slope": 0.074,
+  "slope_zonal_removed": -0.322,
+  "land": -0.056,
+  "land_zonal_removed": -0.433,
+  "coast": 0.06,
+  "coast_zonal_removed": -0.078,
+  "r2_nonzonal_by_static": 0.226,
+  "nonzonal_share_of_logf_variance": 0.067
+ },
+ "residual_temp": {
+  "height": 0.066,
+  "height_zonal_removed": -0.164,
+  "slope": 0.16,
+  "slope_zonal_removed": -0.004,
+  "land": 0.042,
+  "land_zonal_removed": -0.125,
+  "coast": 0.128,
+  "coast_zonal_removed": 0.093,
+  "r2_nonzonal_by_static": 0.059,
+  "nonzonal_share_of_logf_variance": 0.089
+ },
+ "residual_lnps": {
+  "height": 0.118,
+  "height_zonal_removed": -0.067,
+  "slope": 0.2,
+  "slope_zonal_removed": 0.034,
+  "land": 0.034,
+  "land_zonal_removed": -0.184,
+  "coast": 0.091,
+  "coast_zonal_removed": -0.121,
+  "r2_nonzonal_by_static": 0.08,
+  "nonzonal_share_of_logf_variance": 0.059
+ },
+ "high terrain (>1500 m)": {
+  "area_share": 0.034,
+  "density": 1.22,
+  "density_of_same_latitudes": 1.39
+ },
+ "steep (slope > 1 m/km)": {
+  "area_share": 0.125,
+  "density": 1.24,
+  "density_of_same_latitudes": 1.27
+ },
+ "land": {
+  "area_share": 0.281,
+  "density": 0.93,
+  "density_of_same_latitudes": 1.05
+ },
+ "ocean": {
+  "area_share": 0.719,
+  "density": 1.03,
+  "density_of_same_latitudes": 0.98
+ },
+ "Antarctica (<-65)": {
+  "area_share": 0.046,
+  "density": 2.07,
+  "density_of_same_latitudes": 2.09
+ },
+ "Greenland box": {
+  "area_share": 0.005,
+  "density": 1.82,
+  "density_of_same_latitudes": 1.66
+ }
+}

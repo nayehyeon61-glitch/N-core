@@ -208,6 +208,29 @@ python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/partition
 삼각형을 따라 줄어들어 분할의 효과와 소산의 효과가 섞인다. 대비가 큰 분할(양해법 ∇⁴의 안정수 Δt/τ_eff가 1.4 이상)은
 지금의 90분 부분 단계에서 발산한다.
 
+### 텐서 분할: 셀의 모양까지 정하기 (design.md §30, 시험 단계)
+
+밀도 ρ는 셀의 크기만 정한다. 계량 M = ρ Â를 주면 모양도 정해진다. Â는 잔차의 구조 텐서나, 가상 차원
+z = α × (지형 고도)를 더한 곡면의 계량에서 얻는다.
+
+```bash
+# 잔차의 모양, 지형 가상 dz의 모양과 밀도로 분할 만들기 (고정 학습 분할의 밀도와 꼭짓점에서 시작)
+python scripts/partition_tensor.py --samples runs/pifield/samples.pt --data data/era5_5p625_daily \
+    --static docs/results/partition/warp_p033.npz --out runs/partition/tensor
+
+# 신경 연산자에 지형·육지·해안을 입력으로 더해 학습 (npz의 꼭짓점 장: height, slope, land, coast)
+python scripts/partition_monitor.py --samples runs/pifield/samples.pt --out runs/partition/monitor_terrain \
+    --static runs/partition/terrain_fields.npz --scale 12
+
+# 예보 비교 (대비가 큰 분할은 부분 단계를 줄여야 돈다)
+python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/partition/trial_tensor --n-ics 6 --members 1 \
+    --core-kw '{"n_substeps": 24}' --variants base=none tres='{"partition": "runs/partition/tensor/tensor_res.npz"}'
+```
+
+코드에서는 `embedding_metric`(가상 차원의 계량), `ShapeField.fit`(모양 장), `metric_partition`(계량 길이 균등화와
+변 뒤집기), `delaunay_flips`(Lawson 변 뒤집기)를 쓴다. 지형만으로 만든 가상 dz 분할(`dz_terrain`)은 가장 작은 셀이
+티베트 고원 위에 놓여 20분 부분 단계(`n_substeps` 72)까지 줄여야 돈다.
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash

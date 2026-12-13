@@ -1,0 +1,79 @@
+{
+ "residual": {
+  "global_ratio_mean": 1.247,
+  "global_ns_over_ew": 1.078,
+  "share_area_ratio_gt_1p3": 0.297,
+  "share_area_ratio_gt_1p5": 0.031,
+  "bands_ns_over_ew": [
+   0.83,
+   0.92,
+   1.05,
+   1.29,
+   1.08,
+   0.89,
+   0.83
+  ],
+  "bands_ratio": [
+   1.28,
+   1.15,
+   1.22,
+   1.34,
+   1.22,
+   1.18,
+   1.23
+  ]
+ },
+ "day_change": {
+  "global_ratio_mean": 1.48,
+  "global_ns_over_ew": 1.023,
+  "share_area_ratio_gt_1p3": 0.776,
+  "share_area_ratio_gt_1p5": 0.306,
+  "bands_ns_over_ew": [
+   0.89,
+   0.7,
+   1.0,
+   1.28,
+   1.08,
+   0.79,
+   0.8
+  ],
+  "bands_ratio": [
+   1.34,
+   1.6,
+   1.46,
+   1.46,
+   1.54,
+   1.48,
+   1.3
+  ]
+ },
+ "state_anomaly": {
+  "global_ratio_mean": 1.469,
+  "global_ns_over_ew": 1.323,
+  "share_area_ratio_gt_1p3": 0.606,
+  "share_area_ratio_gt_1p5": 0.422,
+  "bands_ns_over_ew": [
+   0.96,
+   1.0,
+   1.24,
+   1.71,
+   1.35,
+   0.99,
+   0.9
+  ],
+  "bands_ratio": [
+   1.26,
+   1.14,
+   1.43,
+   1.78,
+   1.49,
+   1.19,
+   1.22
+  ]
+ },
+ "terrain_alignment": {
+  "mean_abs_cos_on_steep": 0.733,
+  "random_expectation": 0.637,
+  "ratio_on_steep": null
+ }
+}

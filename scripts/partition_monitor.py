@@ -8,6 +8,9 @@ functional E[ρ] (ncore/manifold/monitor.py; 1 = uniform partition) on a held-ou
   monthly     twelve fixed densities
   energy      the static density times (local kinetic energy of the day / its mean)^p: fine where the wind is strong
   front       the same with |∇T|² of the lower layers
+  terrain_*   the static density times exp(p · a static field): terrain height, slope, land, coast (--static)
+  dz          the density of the virtual third dimension z = α h (terrain height): ρ ∝ √(1 + α²|∇h|²), alone and
+              on top of the static density
   yesterday   the density of the day before (needs yesterday's analysis increment)
   operator    a neural operator from the state to the departure of log ρ from the static one, trained on E
   oracle      the density of the day itself: the bound for any monitor of the state
@@ -46,6 +49,9 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--static", default=None, help="npz of static vertex fields (height [m], slope [m/km], land, coast): "
+                    "terrain monitors, and further inputs of the operator")
+    ap.add_argument("--no-static-inputs", action="store_true", help="with --static: terrain monitors only")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
@@ -131,6 +137,29 @@ def main():
         res["E"][name + "_alone"] = {"test": round(E(rho_of(a.power * lm), test), 4)}
         log(f"{name}_alone (ρ ∝ m^(1/3), no static part) test {res['E'][name + '_alone']['test']:.3f}")
 
+    # static conditions: terrain and surface. A fixed field can only add to the static density what the time mean
+    # of f does not already hold, so these are measured on top of it; "dz" is the density a virtual third dimension
+    # z = α h gives the embedded surface (area element √(1 + α²|∇h|²)).
+    stat = {}
+    if a.static:
+        z = np.load(a.static)
+        for k in z.files:
+            v = torch.as_tensor(z[k]).float()
+            v = v - (v * w).sum()
+            stat[k] = v / ((v**2 * w).sum().sqrt())
+        for k, v in stat.items():
+            g = smooth(v)
+            best = min((E(rho_of(s_static + p_ * g), train), p_) for p_ in (-0.3, -0.2, -0.1, -0.05, 0.0, 0.05, 0.1, 0.2, 0.3))
+            note("terrain_" + k, rho_of(s_static + best[1] * g), coefficient=best[1])
+        if "slope" in z.files:
+            sl = torch.as_tensor(z["slope"]).float()
+            sl = sl / (sl**2 * w).sum().sqrt()
+            dz = {al: smooth(0.5 * torch.log1p(al**2 * sl**2)) for al in (0.5, 1.0, 2.0, 4.0, 8.0)}
+            best = min((E(rho_of(v), train), al) for al, v in dz.items())
+            note("dz_alone", rho_of(dz[best[1]]), alpha=best[1])
+            best = min((E(rho_of(s_static + v), train), al) for al, v in dz.items())
+            note("static_dz", rho_of(s_static + dz[best[1]]), alpha=best[1])
+
     # the same family the operator works in, with nothing to learn from the state: free fields trained on E.
     # static_opt and monthly_opt say how much of the operator's gain is a better fixed density; oracle_opt is the
     # best the family can do when it is given the day's own f, the ceiling for any monitor of the state.
@@ -156,7 +185,9 @@ def main():
 
     # neural operator: state → departure of log ρ from the static one, trained on E
     mean, std = X[train].mean((0, 2), keepdim=True), X[train].std((0, 2), keepdim=True)
-    feat = torch.cat([(X - mean) / std, torch.sin(lat).expand(T, 1, V), torch.cos(lat).expand(T, 1, V)], 1)
+    extra = [] if a.no_static_inputs else [v.expand(T, 1, V) for v in stat.values()]
+    feat = torch.cat([(X - mean) / std, torch.sin(lat).expand(T, 1, V), torch.cos(lat).expand(T, 1, V), *extra], 1)
+    res["meta"]["operator_inputs"] = {"state": P, "latitude": 2, "static": [] if a.no_static_inputs else list(stat)}
     sel20 = deg <= 20
     b_fwd, b_inv, b_deg = fwd[:, sel20], inv[sel20], deg[sel20].long()
     tr_idx = torch.nonzero(train)[:, 0]
