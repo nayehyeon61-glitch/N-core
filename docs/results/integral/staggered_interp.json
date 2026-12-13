@@ -1,0 +1,45 @@
+{
+ "nodes": {
+  "level4_vertices": 2562,
+  "edges_second_structure": 4684,
+  "level5_vertices": 10242
+ },
+ "by_degree": {
+  "4": {
+   "p1_level4": 0.007868937757567614,
+   "cubic_stencil_level4": 0.0003884751721812494,
+   "two_structures_quadratic": 0.0001480868247631719,
+   "p1_level5_same_nodes": 0.0020279100506288184
+  },
+  "8": {
+   "p1_level4": 0.02828425412534891,
+   "cubic_stencil_level4": 0.0037085457973077603,
+   "two_structures_quadratic": 0.0009759881027233697,
+   "p1_level5_same_nodes": 0.007321547769730121
+  },
+  "12": {
+   "p1_level4": 0.06076472259209583,
+   "cubic_stencil_level4": 0.015183880720130149,
+   "two_structures_quadratic": 0.003076871496879736,
+   "p1_level5_same_nodes": 0.015840629640626522
+  },
+  "16": {
+   "p1_level4": 0.1046199854861894,
+   "cubic_stencil_level4": 0.04077065326112921,
+   "two_structures_quadratic": 0.00701511340071241,
+   "p1_level5_same_nodes": 0.027539998920356384
+  },
+  "20": {
+   "p1_level4": 0.15892033251638682,
+   "cubic_stencil_level4": 0.08478955705015656,
+   "two_structures_quadratic": 0.013316773386043533,
+   "p1_level5_same_nodes": 0.04235766032249843
+  },
+  "24": {
+   "p1_level4": 0.22251886279411642,
+   "cubic_stencil_level4": 0.14827944357271544,
+   "two_structures_quadratic": 0.022458542421060285,
+   "p1_level5_same_nodes": 0.060215160709628346
+  }
+ }
+}

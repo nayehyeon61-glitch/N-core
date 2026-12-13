@@ -94,8 +94,21 @@ class RiemannianGCM(nn.Module):
         condensation: dict | None = None,
         partition: str | None = None,
         partition_nu: str = "physical",
+        continuous_mesh: bool = False,
+        output_remap: str = "p1",
     ):
         super().__init__()
+        # continuous_mesh (design.md §32): a forecast keeps its state on the mesh from day to day; only the output
+        # goes to the grid (y_k = x_0 + R[diagnose(s_k) − diagnose(s_0)], the increments telescope). Default: every
+        # day starts from the grid state again (encode, balance), so the grid ↔ mesh maps act on every increment.
+        self.continuous_mesh = bool(continuous_mesh)
+        self._last = None
+        # output_remap="face" (design.md §32): the mesh increments go to the grid through a cubic inside every face
+        # (in the face's own plane) and the winds as ζ, δ (2-forms) through the grid's spherical harmonics, instead of
+        # the P1 (barycentric) map and vertex wind vectors. Static fields and the encoding keep the bilinear map.
+        if output_remap not in ("p1", "face"):
+            raise ValueError(f"output_remap must be 'p1' or 'face', got {output_remap!r}")
+        self.output_remap = output_remap
         if initialization not in (None, "none", "nnmi"):
             raise ValueError(f"initialization must be None or 'nnmi', got {initialization!r}")
         self.initialization = None if initialization == "none" else initialization
@@ -132,6 +145,11 @@ class RiemannianGCM(nn.Module):
             hyperdiffusion_tau_h = hyperdiffusion_tau_h * (ref / self.ops.lambda_max) ** 2
         self.hyperdiffusion_tau_h = float(hyperdiffusion_tau_h)
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
+        self.remap_out = None
+        if self.output_remap == "face":
+            from ncore.manifold.face_spectral import FaceSpectralRemap
+
+            self.remap_out = FaceSpectralRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
         self.vertical = vertical
         if vertical == "isobaric":
             self.core = PressurePrimitiveEquations(
@@ -349,7 +367,10 @@ class RiemannianGCM(nn.Module):
         phi_p = torch.where(above, phi[..., :1, :] + R_DRY * tv[..., :1, :] * (src[0] - tgt), phi_p)
         q = col(s.q)
         u = torch.stack([col(u_xyz[..., i]) for i in range(3)], -1)
-        return {"u_xyz": u, "t": t, "q": q, "z": phi_p, "sp": torch.exp(s.lnps)}
+        out = {"u_xyz": u, "t": t, "q": q, "z": phi_p, "sp": torch.exp(s.lnps)}
+        if self.remap_out is not None:  # ζ, δ on the pressure levels (vertex columns, linear in ln p)
+            out["zeta"], out["div"] = col(s.zeta), col(s.div)
+        return out
 
     def _encode_isobaric(self, x: dict[str, torch.Tensor]) -> CoreState:
         """x: u, v, t, z (geopotential, m²/s²), q, each [B, L, H, W] in physical units."""
@@ -372,11 +393,16 @@ class RiemannianGCM(nn.Module):
         }
 
     def to_grid_increment(self, d0: dict, d1: dict) -> dict[str, torch.Tensor]:
-        du, dv = self.remap.vector_to_grid(d1["u_xyz"] - d0["u_xyz"])
+        if self.remap_out is not None and "zeta" in d0:
+            du, dv = self.remap_out.vortdiv_to_grid(d1["zeta"] - d0["zeta"], d1["div"] - d0["div"])
+            rm = self.remap_out
+        else:
+            du, dv = self.remap.vector_to_grid(d1["u_xyz"] - d0["u_xyz"])
+            rm = self.remap
         out = {"u": du, "v": dv}
         for k in ("t", "z", "q", "sp"):
             if k in d0:
-                out[k] = self.remap.scalar_to_grid(d1[k] - d0[k])
+                out[k] = rm.scalar_to_grid(d1[k] - d0[k])
         return out
 
     # ------------------------------------------------------------------ one step
@@ -415,8 +441,11 @@ class RiemannianGCM(nn.Module):
             if self.t_clim_mesh is not None:
                 bc["t_ref_p"] = self.t_clim_mesh[day_of_year(forcings["time"]).to(self.t_clim_mesh.device)]
                 bc["ln_p"] = self.ln_p_levels
-        s0 = self.encode(x)
-        s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
+        if self.continuous_mesh and self._last is not None and x is self._last[0]:
+            s0 = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
+        else:
+            s0 = self.encode(x)
+            s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
@@ -456,6 +485,8 @@ class RiemannianGCM(nn.Module):
         y["q"] = y["q"].clamp_min(0)
         if self.saturation_adjustment:
             y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
+        if self.continuous_mesh:
+            self._last = (y, s1)
         return y
 
 

@@ -241,6 +241,19 @@ python scripts/integral_budget.py 2018-01-15 terms     integral_terms_2018-01-15
 python scripts/integral_budget.py 2018-01-15 interface integral_interface_2018-01-15.json  # 메시가 만든 변화 대 격자가 받은 변화
 ```
 
+### 메시 위에서 이어서 적분하기, 면 스펙트럴 출력 (design.md §32, 시험 단계)
+
+기본 예보는 날마다 메시 증가분을 격자로 보냈다가 다음 날 다시 메시로 옮깁니다. `continuous_mesh`는 상태를 메시 위에 두고
+출력만 격자로 보내고, `output_remap="face"`는 출력 사상을 면 안의 3차 다항식과 ζ·δ 경로로 바꿉니다.
+
+```bash
+python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/cont --n-ics 6 --members 1 \
+  --variants base=none cf='{"continuous_mesh": true, "output_remap": "face"}'
+```
+
+순수 코어에서는 2–7일 z500이 크게 좋아집니다(§32.4). v6의 Π 법칙은 날마다 왕복하는 예보의 잔차로 맞춘 것이라, v6에 쓰려면
+Π를 다시 맞춰야 합니다.
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash
