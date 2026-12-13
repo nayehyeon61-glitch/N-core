@@ -97,6 +97,7 @@ class RiemannianGCM(nn.Module):
         continuous_mesh: bool = False,
         transport_correction: float = 0.0,
         output_remap: str = "p1",
+        input_remap: str = "p1",
     ):
         super().__init__()
         # continuous_mesh (design.md §32): a forecast keeps its state on the mesh from day to day; only the output
@@ -110,6 +111,14 @@ class RiemannianGCM(nn.Module):
         if output_remap not in ("p1", "face"):
             raise ValueError(f"output_remap must be 'p1' or 'face', got {output_remap!r}")
         self.output_remap = output_remap
+        # input_remap (design.md §33.7): how the grid state reaches the mesh. "p1": bilinear values, wind vectors at the
+        # vertices and the mesh curl (the analysed vorticity keeps 0.90/0.80/0.68 of its amplitude at n = 8/12/16).
+        # "stokes": the winds as a 1-form on the rhombi of the triangulation and its dual (circulation along and flux
+        # across every dual edge, from the grid's harmonics), ζ and δ by Stokes and Gauss on the dual cells
+        # (0.99/0.97/0.95); scalars as "p1". "face": the same winds, and scalars and orography through the harmonics.
+        if input_remap not in ("p1", "stokes", "face"):
+            raise ValueError(f"input_remap must be 'p1', 'stokes' or 'face', got {input_remap!r}")
+        self.input_remap = input_remap
         if initialization not in (None, "none", "nnmi"):
             raise ValueError(f"initialization must be None or 'nnmi', got {initialization!r}")
         self.initialization = None if initialization == "none" else initialization
@@ -147,10 +156,15 @@ class RiemannianGCM(nn.Module):
         self.hyperdiffusion_tau_h = float(hyperdiffusion_tau_h)
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
         self.remap_out = None
-        if self.output_remap == "face":
+        self.remap_in = None
+        if self.output_remap == "face" or self.input_remap != "p1":
             from ncore.manifold.face_spectral import FaceSpectralRemap
 
-            self.remap_out = FaceSpectralRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
+            fs = FaceSpectralRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg), stokes=self.input_remap != "p1")
+            self.remap_out = fs if self.output_remap == "face" else None
+            self.remap_in = fs if self.input_remap != "p1" else None
+        if self.input_remap != "p1" and vertical != "sigma":
+            raise ValueError("input_remap is implemented for the σ core")
         self.vertical = vertical
         if vertical == "isobaric":
             self.core = PressurePrimitiveEquations(
@@ -159,7 +173,9 @@ class RiemannianGCM(nn.Module):
         elif vertical == "sigma":
             if orography is None:
                 raise ValueError("vertical='sigma' needs the surface geopotential `orography` [H, W]")
-            oro = self.remap.scalar_to_mesh(torch.as_tensor(np.asarray(orography), dtype=torch.float32))
+            # the surface geopotential goes through the same map as pₛ (their small scales must agree on the mesh)
+            oro = (self.remap_in if self.input_remap == "face" else self.remap).scalar_to_mesh(
+                torch.as_tensor(np.asarray(orography), dtype=torch.float32))
             n_sigma = len(sigma_boundaries) - 1 if vertical_scheme == "sb81" else len(sigma_levels)
             if t_ref is not None and len(t_ref) != n_sigma:
                 t_ref = None
@@ -332,7 +348,8 @@ class RiemannianGCM(nn.Module):
 
     def _encode_sigma(self, x: dict[str, torch.Tensor]) -> SigmaState:
         """Pressure-level columns → σ levels at p = σ pₛ (linear in ln p; lapse-rate T below 1000 hPa)."""
-        lnps = torch.log(self.remap.scalar_to_mesh(x["sp"]))
+        sc = self.remap_in if self.input_remap == "face" else self.remap  # the map of the scalars
+        lnps = torch.log(sc.scalar_to_mesh(x["sp"]))
         tgt = (self.ln_sigma[:, None] + lnps.unsqueeze(-2))  # [B, Lσ, V] ln p of the σ levels
         src = self.ln_p_levels
 
@@ -340,10 +357,24 @@ class RiemannianGCM(nn.Module):
             val, _, _ = interp_fixed_source(f, src, tgt)
             return val
 
-        t_p = self.remap.scalar_to_mesh(x["t"])
+        t_p = sc.scalar_to_mesh(x["t"])
         temp, _, below = interp_fixed_source(t_p, src, tgt)
         temp = torch.where(below, t_p[..., -1:, :] * torch.exp(_EXP * (tgt - src[-1])), temp)  # p > 1000 hPa
-        q = col(self.remap.scalar_to_mesh(x["q"]))
+        q = col(sc.scalar_to_mesh(x["q"]))
+        if self.input_remap == "face":
+            q = q.clamp_min(0.0)  # the harmonic map is not positive
+        if self.remap_in is not None:
+            # winds as a 1-form on the rhombi (design.md §33.7): circulation along and flux across every dual edge on
+            # the pressure levels, moved to the σ surfaces in the column of the crossing point (pₛ there: the mean of
+            # the A edge's two vertices), then Stokes and Gauss on the dual cells
+            rin = self.remap_in
+            circ_p, flux_p = rin.winds_to_edges(x["u"], x["v"])  # [B, Lp, E]
+            lnps_e = 0.5 * (lnps.index_select(-1, rin.edge_i) + lnps.index_select(-1, rin.edge_j))
+            tgt_e = self.ln_sigma[:, None] + lnps_e.unsqueeze(-2)
+            circ, _, _ = interp_fixed_source(circ_p, src, tgt_e)
+            flux, _, _ = interp_fixed_source(flux_p, src, tgt_e)
+            zeta, div = rin.edges_to_vortdiv(circ, flux)
+            return SigmaState(zeta, div, temp, q, lnps)
         u_p = self.remap.vector_to_mesh(x["u"], x["v"])  # [B, Lp, V, 3]
         u_xyz = torch.stack([col(u_p[..., i]) for i in range(3)], -1)
         r = self.ops.unit_xyz

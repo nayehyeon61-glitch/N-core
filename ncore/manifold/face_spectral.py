@@ -128,12 +128,38 @@ def face_cubic_weights(mesh: SphereMesh, points: np.ndarray, rings: int = 2, rid
     return W
 
 
+def dual_rhombi(mesh: SphereMesh):
+    """The rhombi of the triangulation A and its dual B (design.md §33): every A edge (i, j) crosses the B edge that
+    joins the circumcentres of its two faces (f, g). Returns i, j, f, g [E], the unit crossing point m [E, 3] (the
+    midpoint of the A edge), the B chord tB [E, 3] (c_f → c_g, metres), the unit tangent nu [E, 3] from i to j at m,
+    and s [E] = +1 when f → g runs counter-clockwise around i (seen from outside)."""
+    x = mesh.xyz / mesh.radius
+    F = mesh.faces
+    n = np.cross(x[F[:, 1]] - x[F[:, 0]], x[F[:, 2]] - x[F[:, 0]])
+    n /= np.linalg.norm(n, axis=1, keepdims=True)
+    n *= np.sign((n * x[F[:, 0]]).sum(1))[:, None]  # B's vertices on the unit sphere = the outward face normals
+    table: dict[tuple[int, int], list[int]] = {}
+    for f, (a, b, c) in enumerate(F):
+        for i, j in ((a, b), (b, c), (c, a)):
+            table.setdefault((min(int(i), int(j)), max(int(i), int(j))), []).append(f)
+    ek = np.array(list(table.keys()))
+    fg = np.array(list(table.values()))
+    i, j, f, g = ek[:, 0], ek[:, 1], fg[:, 0], fg[:, 1]
+    m = x[i] + x[j]
+    m /= np.linalg.norm(m, axis=1, keepdims=True)
+    tB = (n[g] - n[f]) * mesh.radius
+    nu = x[j] - x[i]
+    nu /= np.linalg.norm(nu, axis=1, keepdims=True)
+    s = np.sign(np.einsum("ki,ki->k", np.cross(n[f] - x[i], n[g] - x[i]), x[i]))
+    return i, j, f, g, m, tB, nu, s
+
+
 class FaceSpectralRemap(nn.Module):
     """Higher-order grid ↔ mesh maps (design.md §32). Same scalar interface as ``LatLonRemap`` plus the
     vorticity–divergence path of the winds."""
 
     def __init__(self, mesh: SphereMesh, lat_deg: np.ndarray, lon_deg: np.ndarray, nmax: int = 30, rings: int = 2,
-                 ridge_sh: float = 1e-8, dtype=torch.float32):
+                 ridge_sh: float = 1e-8, dtype=torch.float32, stokes: bool = False):
         super().__init__()
         lat, lon = np.deg2rad(lat_deg), np.deg2rad(lon_deg)
         H, W = len(lat), len(lon)
@@ -171,6 +197,28 @@ class FaceSpectralRemap(nn.Module):
         self.register_buffer("vort_to_coef_T", t(Pz.T), persistent=False)            # [HW, K']
         self.register_buffer("coef_to_u_T", t(np.concatenate([Upsi[:, nz], Uchi[:, nz]], 1).T), persistent=False)  # [2K', HW]
         self.register_buffer("coef_to_v_T", t(np.concatenate([Vpsi[:, nz], Vchi[:, nz]], 1).T), persistent=False)
+        self.stokes = bool(stokes)
+        if stokes:
+            # the winds as a 1-form on the rhombi of the two staggered manifolds (design.md §33.7): circulation along
+            # the B edge and flux across it, both from the harmonic winds at the crossing point of the two edges
+            i, j, f, g, m, tB, nu, sgn = dual_rhombi(mesh)
+            latm = np.clip(np.arcsin(np.clip(m[:, 2], -1, 1)), -np.pi / 2 + 1e-6, np.pi / 2 - 1e-6)  # a pole is a crossing point
+            lonm = np.arctan2(m[:, 1], m[:, 0])
+            Ye, Yel, Yep, _, _ = real_sh(nmax, np.pi / 2 - latm, lonm)
+            ce = np.cos(latm)[:, None]
+            east = np.stack([-np.sin(lonm), np.cos(lonm), 0 * lonm], -1)
+            north = np.stack([-np.sin(latm) * np.cos(lonm), -np.sin(latm) * np.sin(lonm), np.cos(latm)], -1)
+            Ue = np.concatenate([-Yep[:, nz] / a, Yel[:, nz] / (a * ce)], 1)          # [E, 2K'] eastward wind
+            Vn = np.concatenate([Yel[:, nz] / (a * ce), Yep[:, nz] / a], 1)           # northward wind
+            lB = np.linalg.norm(tB, axis=1)
+            circ = Ue * (east * tB).sum(1)[:, None] + Vn * (north * tB).sum(1)[:, None]            # ∫ u·dl along f → g
+            flux = (Ue * (east * nu).sum(1)[:, None] + Vn * (north * nu).sum(1)[:, None]) * lB[:, None]  # out of i, into j
+            self.register_buffer("coef_to_circ_T", t((circ * sgn[:, None]).T), persistent=False)   # counter-clockwise around i
+            self.register_buffer("coef_to_flux_T", t(flux.T), persistent=False)
+            self.register_buffer("to_cross_T", t((Ye @ Ps).T), persistent=False)                    # scalars at the crossing points
+            self.register_buffer("edge_i", torch.as_tensor(i, dtype=torch.long), persistent=False)
+            self.register_buffer("edge_j", torch.as_tensor(j, dtype=torch.long), persistent=False)
+            self.register_buffer("mass", t(mesh.mass), persistent=False)
 
     def scalar_to_mesh(self, x: torch.Tensor) -> torch.Tensor:
         return x.flatten(-2) @ self.to_mesh_T
@@ -190,3 +238,30 @@ class FaceSpectralRemap(nn.Module):
         cd = (div @ self.to_grid_T) @ self.vort_to_coef_T
         c = torch.cat([cz, cd], -1)
         return (c @ self.coef_to_u_T).unflatten(-1, (self.H, self.W)), (c @ self.coef_to_v_T).unflatten(-1, (self.H, self.W))
+
+
+    # ------------------------------------------------------------------ winds as a 1-form on the rhombi (Stokes)
+    def scalar_to_crossings(self, x: torch.Tensor) -> torch.Tensor:
+        """Grid scalar [..., H, W] → its harmonic value at the crossing points of the rhombi [..., E]."""
+        return x.flatten(-2) @ self.to_cross_T
+
+    def winds_to_edges(self, u: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Grid (u, v) [..., H, W] → the two components of the wind 1-form on every rhombus [..., E]: the
+        circulation along the B edge (counter-clockwise around the A edge's first vertex) and the flux across it."""
+        c = torch.cat([u.flatten(-2), v.flatten(-2)], -1) @ self.uv_to_coef_T
+        return c @ self.coef_to_circ_T, c @ self.coef_to_flux_T
+
+    def edges_to_vortdiv(self, circ: torch.Tensor, flux: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stokes and Gauss on B's faces (the cells around A's vertices): ζ, δ [..., V] = Σ over the cell's edges / M.
+        With M the lumped mass of the core, Mζ is exactly the circulation 2-form that the core's Poisson solve reads."""
+        shp = circ.shape[:-1]
+        cz = circ.reshape(-1, circ.shape[-1]).T
+        fz = flux.reshape(-1, flux.shape[-1]).T
+        z = cz.new_zeros(self.mass.shape[0], cz.shape[1])
+        d = torch.zeros_like(z)
+        z.index_add_(0, self.edge_i, cz)
+        z.index_add_(0, self.edge_j, -cz)
+        d.index_add_(0, self.edge_i, fz)
+        d.index_add_(0, self.edge_j, -fz)
+        m = self.mass.to(z.dtype)[:, None]
+        return (z / m).T.reshape(*shp, -1), (d / m).T.reshape(*shp, -1)

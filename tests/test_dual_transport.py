@@ -78,3 +78,53 @@ def test_transport_correction_in_the_core_keeps_mass_and_runs():
         m0 = b.ops.integrate(torch.exp(s0.lnps)).double()
         m1 = b.ops.integrate(torch.exp(s1.lnps)).double()
         assert float(((m1 - m0) / m0).abs().max()) < 5e-6
+
+
+def test_stokes_on_the_rhombi_keeps_the_vorticity_the_p1_encode_loses():
+    from ncore.manifold.face_spectral import FaceSpectralRemap, dual_rhombi, real_sh
+    from ncore.manifold.remap import LatLonRemap
+
+    lat = np.linspace(-90 + 2.8125, 90 - 2.8125, 32)
+    lon = np.arange(64) * 5.625
+    mesh = SphereMesh.icosahedral(3)
+    a = mesh.radius
+    i, j, f, g, m, tB, nu, s = dual_rhombi(mesh)
+    assert len(i) == 3 * len(mesh.faces) // 2 and np.abs((tB * nu).sum(1)).max() < 1e-6 * np.linalg.norm(tB, axis=1).max()
+    fs = FaceSpectralRemap(mesh, lat, lon, nmax=12, dtype=torch.float64, stokes=True)
+    ops = ManifoldOperators(mesh, dtype=torch.float64, poisson=False)
+    rm = LatLonRemap(mesh, lat, lon, dtype=torch.float64)
+    la, lo = np.meshgrid(np.deg2rad(lat), np.deg2rad(lon), indexing="ij")
+    Yg, Yl, Yp, deg, _ = real_sh(6, np.pi / 2 - la.ravel(), lo.ravel())
+    Ym = real_sh(6, np.pi / 2 - mesh.lat, mesh.lon)[0]
+    sel = np.where(deg == 6)[0]
+    cl = np.cos(la.ravel())[:, None]
+    u = torch.as_tensor((-Yp[:, sel] / a).T.reshape(-1, 32, 64))  # the wind of ψ = Y_6^m
+    v = torch.as_tensor((Yl[:, sel] / (a * cl)).T.reshape(-1, 32, 64))
+    ex = -(6 * 7 / a**2) * Ym[:, sel].T
+    M = mesh.mass
+    z1, d1 = fs.edges_to_vortdiv(*fs.winds_to_edges(u, v))
+    r = ops.unit_xyz
+    uxyz = rm.vector_to_mesh(u, v)
+    z0, _ = ops.vort_div(uxyz - (uxyz * r).sum(-1, keepdim=True) * r)
+    gain = lambda z: float((M * z.numpy() * ex).sum() / (M * ex * ex).sum())  # noqa: E731
+    assert gain(z1) > 0.95 and 1 - gain(z1) < 0.3 * (1 - gain(z0))  # 0.970 against 0.859 here
+    assert float(np.sqrt((M * d1.numpy() ** 2).sum() / (M * ex * ex).sum())) < 0.03  # a rotational wind has no δ
+    assert abs(float((M * z1.numpy()).sum(-1).max())) < 1e-12 * float(np.abs(M * z1.numpy()).sum())  # ∮ cancels edge by edge
+
+
+def test_input_remap_stokes_gives_a_sharper_initial_vorticity_and_a_finite_forecast():
+    from test_face_spectral import _small_model, _state
+
+    x = _state()
+    f = {"time": torch.tensor([1514764800.0], dtype=torch.float64)}
+    a, b, c = _small_model(), _small_model(input_remap="stokes"), _small_model(input_remap="face")
+    with torch.no_grad():
+        sa, sb, sc = a.encode(x), b.encode(x), c.encode(x)
+        yb, yc = b(x, f), c(x, f)
+    assert torch.allclose(sa.temp, sb.temp) and torch.allclose(sa.lnps, sb.lnps)  # "stokes" changes the winds only
+    assert not torch.allclose(sa.zeta, sb.zeta, atol=1e-3 * float(sa.zeta.abs().max()))
+    assert float(sb.zeta.square().mean()) > float(sa.zeta.square().mean())  # the wave-3 vorticity is kept better
+    assert not torch.allclose(sa.temp, sc.temp, atol=1e-4)
+    for y in (yb, yc):
+        assert all(torch.isfinite(y[k]).all() for k in ("u", "v", "t", "q", "sp"))
+    assert float(sc.q.min()) >= 0

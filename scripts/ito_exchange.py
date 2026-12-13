@@ -42,7 +42,7 @@ SPEC_LEVELS = (250, 500, 850)
 
 # variant keys that are RiemannianGCM kwargs; a variant with none of them is the kwargs of the Itô exchange alone
 MODEL_KEYS = ("pi_field", "energy_exchange", "commutator", "column_physics", "condensation", "heat_field",
-              "partition", "partition_nu", "continuous_mesh", "output_remap", "transport_correction")
+              "partition", "partition_nu", "continuous_mesh", "output_remap", "transport_correction", "input_remap")
 
 
 def main():

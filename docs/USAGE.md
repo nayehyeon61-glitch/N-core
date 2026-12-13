@@ -263,7 +263,21 @@ python scripts/dual_transport.py docs/results/integral/dual_transport.json
 
 `RiemannianGCM(transport_correction=0.1443)`(= 1/(4√3))은 회전 수송 J(ψ, x)를 J(ψ, x + cKx)로 바꿔 같은 꼭짓점에서 위상
 속도를 4차로 만든다(design.md §33.6). 시험 스크립트에서는 `--variants tc='{"transport_correction": 0.1443}'`로 쓴다. 가장 빠른
-진동수가 1.43배가 되므로 `--core-kw '{"n_substeps": 24}'`(60분)과 함께 쓴 결과만 확인했다.
+진동수가 1.43배가 되지만 90분 부분 단계(기본)에서도 2018년 6개 초기일 10일 예보가 안정했다.
+
+### 두 다양체 입력 사상
+
+```bash
+python scripts/encode_gain.py docs/results/integral/encode_gain.json   # 입력 사상별 와도·발산 이득
+```
+
+`RiemannianGCM(input_remap="stokes")`는 바람을 삼각 분할과 쌍대의 마름모 위 1-형식으로 읽어 Stokes로 와도·발산을 구한다.
+`input_remap="face"`는 스칼라와 지형도 구면조화로 옮긴다(design.md §33.7). 지금까지 가장 좋은 순수 코어 구성:
+
+```bash
+python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/newcore --n-ics 6 --members 1 --ic-batch 6 \
+  --variants base=none new='{"transport_correction": 0.1443, "continuous_mesh": true, "output_remap": "face", "input_remap": "face"}'
+```
 
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 

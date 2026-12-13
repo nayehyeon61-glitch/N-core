@@ -81,6 +81,8 @@ def collect(a):
         done["members"] = M
         deg = degrees(model.core.hm_mu, float(model.core.ops.mesh.radius))
         fwd = model.core.hm_fwd[:, deg <= a.n_max]
+    # continuous_mesh worlds (design.md §32): the next day continues from the mesh state itself, not from the grid
+    cont = bool(getattr(model, "continuous_mesh", False))
     have = set(done["dates"])
     todo = [d for d in days if d.isoformat() not in have]
     log(f"{len(days)} initial days, {len(todo)} to run")
@@ -97,12 +99,12 @@ def collect(a):
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}
             ym = model(xm, {"time": t0.repeat_interleave(M, 0), "cosz_offsets_h": fc.cosz})
-            Fm = pack(model.encode(ym)).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
+            Fm = pack(model._last[1] if cont else model.encode(ym)).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
             F = Fm.mean(1)
             E = (Fm - F[:, None]) @ fwd  # [n, M, P, modes]: the members' deviations from their mean
         else:
             y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
-            F = pack(model.encode(y))  # the forecast, as the next day's step will read it
+            F = pack(model._last[1] if cont else model.encode(y))  # the forecast, as the next day's step will read it
         s0 = model.balance(model.encode(x0))
         X = pack(s0)
         D = pack(model.encode(x1)) - F

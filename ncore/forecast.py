@@ -434,7 +434,9 @@ class Forecaster:
                 yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
                 pi.noise, pi.ledger_every, m.exchange = keep
                 y = torch.zeros_like(x_now)
-                y[sel] = x_now[sel] - pi.pack_state(m.encode(yp))
+                # continuous_mesh worlds read yesterday's forecast on the mesh itself (as the next day would)
+                fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
+                y[sel] = x_now[sel] - pi.pack_state(fy)
                 pi.reset()
                 pi.warm_start(y.repeat_interleave(M, 0))
                 warm = True
