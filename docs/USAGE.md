@@ -254,6 +254,17 @@ python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/cont --n-
 순수 코어에서는 2–7일 z500이 크게 좋아집니다(§32.4). v6의 Π 법칙은 날마다 왕복하는 예보의 잔차로 맞춘 것이라, v6에 쓰려면
 Π를 다시 맞춰야 합니다.
 
+### 수송 보정과 두 다양체 수송 시험
+
+```bash
+# 수송 방식별 속도, 보존량, 가장 빠른 진동수 (약 1분)
+python scripts/dual_transport.py docs/results/integral/dual_transport.json
+```
+
+`RiemannianGCM(transport_correction=0.1443)`(= 1/(4√3))은 회전 수송 J(ψ, x)를 J(ψ, x + cKx)로 바꿔 같은 꼭짓점에서 위상
+속도를 4차로 만든다(design.md §33.6). 시험 스크립트에서는 `--variants tc='{"transport_correction": 0.1443}'`로 쓴다. 가장 빠른
+진동수가 1.43배가 되므로 `--core-kw '{"n_substeps": 24}'`(60분)과 함께 쓴 결과만 확인했다.
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash

@@ -95,6 +95,7 @@ class RiemannianGCM(nn.Module):
         partition: str | None = None,
         partition_nu: str = "physical",
         continuous_mesh: bool = False,
+        transport_correction: float = 0.0,
         output_remap: str = "p1",
     ):
         super().__init__()
@@ -203,6 +204,11 @@ class RiemannianGCM(nn.Module):
             self.ops.coboundary_form = True
             self.core.flux_continuity = True
             self.core.exact_harmonic = True
+        if transport_correction:
+            if vertical != "sigma":
+                raise ValueError("transport_correction is implemented for the σ core")
+            # J(ψ, x) → J(ψ, x + cKx): 1/(4√3) ≈ 0.1443 gives fourth-order phase speed on the same vertices (§33.6)
+            self.core.transport_correction = float(transport_correction)
         if time_scheme not in ("imex", "midpoint", "rk4"):
             raise ValueError(f"time_scheme must be 'imex', 'midpoint' or 'rk4', got {time_scheme!r}")
         if time_scheme == "midpoint" and vertical != "sigma":

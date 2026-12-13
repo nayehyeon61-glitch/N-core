@@ -96,6 +96,11 @@ class SigmaPrimitiveEquations(nn.Module):
         self.hyper_heating = False
         # continuity and ω from one conservative mass flux pₛu (design.md §20); False = advective u·∇ln pₛ (v1–v4)
         self.flux_continuity = False
+        # fourth-order phase speed of the rotational transport (design.md §33.6): J(ψ, x) → J(ψ, x + c K x). On a
+        # near-equilateral mesh the Jacobian's leading phase error is isotropic, −(kd)²/8, and c = 1/(4√3) cancels it
+        # (K = the cotangent stiffness, so c K x = −(d²/8) Δx with the local d). 0 = off. Circulation and energy stay
+        # exact; the conserved quadratic becomes ½∫x(x + cKx/M) instead of ½∫x².
+        self.transport_correction = 0.0
         self.ln_p0 = float(np.log(1e5))
         self.midpoint_iters = 5  # quasi-Newton iterations of scheme="midpoint"
         self.midpoint_theta = 0.5  # one-leg θ: F at (1−θ)xⁿ + θxⁿ⁺¹; 0.5 = implicit midpoint (symplectic)
@@ -258,6 +263,10 @@ class SigmaPrimitiveEquations(nn.Module):
     def pressure(self, s: SigmaState) -> torch.Tensor:
         return self.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2)
 
+    def _tc(self, x: torch.Tensor) -> torch.Tensor:
+        """The transported field with the phase-speed correction, x + c K x (identity when it is off)."""
+        return x if self.transport_correction == 0 else x + self.transport_correction * self.ops.stiffness(x)
+
     def vertical(self, s: SigmaState, psi, chi):
         """G, σ̇ (full levels for "legacy", the L−1 internal boundaries for "sb81"), ω/p, ∂ln pₛ/∂t."""
         lnps = s.lnps.unsqueeze(-2).expand_as(s.div)
@@ -265,10 +274,10 @@ class SigmaPrimitiveEquations(nn.Module):
             # mass flux form (design.md §20): pₛG = ∇·(pₛu) = D(pₛ, χ) + J(ψ, pₛ), the conservative DEC divergence of
             # one discrete mass flux, so ∫ ∂pₛ/∂t dA = 0 exactly and ω, σ̇ come from the same flux
             ps = torch.exp(lnps - self.ln_p0)
-            G = (self.ops.div_flux(ps, chi) + self.ops.jacobian(psi, ps)) / ps
+            G = (self.ops.div_flux(ps, chi) + self.ops.jacobian(psi, self._tc(ps))) / ps
             u_grad = G - s.div
         else:
-            u_grad = self.ops.jacobian(psi, lnps) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
+            u_grad = self.ops.jacobian(psi, self._tc(lnps)) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
             G = s.div + u_grad
         dlnps = -(G * self.dsigma[:, None]).sum(-2)
         if self.vertical_scheme == "sb81":
@@ -305,10 +314,10 @@ class SigmaPrimitiveEquations(nn.Module):
         ke = o.kinetic_energy(psi, chi)
         _, sdot, omega_p, dlnps, _ = self.vertical(s, psi, chi)
         lnps = s.lnps.unsqueeze(-2).expand_as(s.temp)
-        dzeta = -J(psi, eta) - D(eta, chi) - R_DRY * J(tv, lnps)
+        dzeta = -J(psi, self._tc(eta)) - D(eta, chi) - R_DRY * J(tv, lnps)
         ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
-        dT = -J(psi, s.temp) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
-        dq = -J(psi, s.q) - Gd(chi, s.q)
+        dT = -J(psi, self._tc(s.temp)) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
+        dq = -J(psi, self._tc(s.q)) - Gd(chi, s.q)
         if self.include_vertical_advection and self.vertical_scheme == "sb81":
             # σ̇ ∂v/∂σ = ½[σ̇_{k+½}(v_{k+1}−v_k)/Δσ + σ̇_{k−½}(v_k−v_{k−1})/Δσ], v = k×∇ψ + ∇χ ⇒ its curl and
             # divergence are D(σ̇, ∂ψ) + J(σ̇, ∂χ) and J(∂ψ, σ̇) + D(σ̇, ∂χ) on each boundary, averaged to centres
