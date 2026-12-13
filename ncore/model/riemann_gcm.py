@@ -92,6 +92,8 @@ class RiemannianGCM(nn.Module):
         heat_field: dict | None = None,
         commutator: dict | None = None,
         condensation: dict | None = None,
+        partition: str | None = None,
+        partition_nu: str = "physical",
     ):
         super().__init__()
         if initialization not in (None, "none", "nnmi"):
@@ -110,8 +112,25 @@ class RiemannianGCM(nn.Module):
         # "pole_vertex": an icosahedron vertex on the Earth's axis, so the mesh keeps the 5-fold subgroup C5 of the
         # SO(2) that the Coriolis term leaves (the default orientation keeps only C2; design.md §13)
         rot = polar_rotation() if mesh_orientation == "pole_vertex" else None
-        self.mesh = SphereMesh.icosahedral(mesh_level, rotation=rot)
+        if partition is None:
+            self.mesh = SphereMesh.icosahedral(mesh_level, rotation=rot)
+        else:
+            # a non-uniform partition of the same sphere (design.md §29): unit vertices and faces from an .npz of
+            # ``ncore.manifold.partition``. Every operator below is built from this complex, so nothing else changes
+            from ncore.manifold.partition import load_partition
+
+            self.mesh = load_partition(partition)
+        self.partition = partition
         self.ops = ManifoldOperators(self.mesh)
+        if partition_nu not in ("physical", "grid"):
+            raise ValueError(f"partition_nu must be 'physical' or 'grid', got {partition_nu!r}")
+        if partition is not None and partition_nu == "physical":
+            # ν = 1/(τ λ_max²) falls when the smallest cells shrink, so two partitions would differ in dissipation and
+            # not only in accuracy: keep the ∇⁴ coefficient (m⁴/s) of the icosahedral partition of `mesh_level`.
+            # The explicit ∇⁴ step then needs Δt/τ_eff < 2 on the partition (design.md §29).
+            ref = ManifoldOperators(SphereMesh.icosahedral(mesh_level, rotation=rot), poisson=False).lambda_max
+            hyperdiffusion_tau_h = hyperdiffusion_tau_h * (ref / self.ops.lambda_max) ** 2
+        self.hyperdiffusion_tau_h = float(hyperdiffusion_tau_h)
         self.remap = LatLonRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg))
         self.vertical = vertical
         if vertical == "isobaric":

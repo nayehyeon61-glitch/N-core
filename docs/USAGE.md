@@ -183,6 +183,31 @@ worlds = fc.run(x0, t0, days=10, ensemble=True)   # {이름: [N, 10, 66, 32, 64]
 best = kg(worlds)                                 # fc.members_out[이름] = 멤버 [N, M, 10, 66, 32, 64]
 ```
 
+### 균일하지 않은 분할로 돌리기 (design.md §29, 시험 단계)
+
+꼭짓점 수는 그대로 두고 오차가 큰 곳을 촘촘히 나눈 분할이다. 순수 코어에서만 시험했다. Π와 교환자의 표는 균일
+분할에서 맞춘 것이라 `core5`, `core6` 등에는 아직 쓸 수 없다.
+
+```bash
+# 고정 학습 분할: 하루 잔차 표본(pi_field_fit.py collect)에서 밀도 ρ ∝ (오차 제곱)^(1/3)
+python scripts/partition_build.py static --samples runs/pifield/samples.pt --out runs/partition --cvt
+
+# 감시 함수 비교와 신경 연산자 학습(상태 → 밀도), 2017년 검증
+python scripts/partition_monitor.py --samples runs/pifield/samples.pt --out runs/partition/monitor
+
+# 그날의 상태로 날짜별 분할 만들기
+python scripts/partition_build.py state --monitor runs/partition/monitor/monitor_operator.pt \
+    --data data/era5_5p625_daily --dates 2018-01-01 2018-03-12 --static-too --out runs/partition/state
+
+# 순수 코어로 균일 분할과 비교 (물리 소산은 자동으로 균일 분할과 같게 맞춘다)
+python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/partition/trial --n-ics 6 --members 1 \
+    --variants base=none part='{"partition": "runs/partition/static_p033.npz"}'
+```
+
+`RiemannianGCM(partition="...npz")`가 분할을 읽는다. `partition_nu="grid"`로 두면 ∇⁴ 계수가 분할의 가장 작은
+삼각형을 따라 줄어들어 분할의 효과와 소산의 효과가 섞인다. 대비가 큰 분할(양해법 ∇⁴의 안정수 Δt/τ_eff가 1.4 이상)은
+지금의 90분 부분 단계에서 발산한다.
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash
