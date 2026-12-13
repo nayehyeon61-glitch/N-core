@@ -47,7 +47,7 @@ def test_laplacian_factor_gives_fourth_order_speed_and_keeps_circulation_and_ene
     fixed = ops.jacobian(psi, f + C * ops.stiffness(f)).numpy()
     s0, s1 = symbol(-plain, re, im, m, M)[0], symbol(-fixed, re, im, m, M)[0]
     assert 1 - s1 < 0.35 * (1 - s0)  # 0.80 → 0.95 here (the same kd as n = 16 on mesh level 4)
-    # a general flow: circulation and energy stay exact, the conserved quadratic is the modified enstrophy
+    # a general flow: circulation and energy stay exact; the tendency is orthogonal to ζ + cKζ
     rng = np.random.default_rng(1)
     p = torch.as_tensor(sum(rng.normal() * ylm(k, 1, x)[0] for k in range(1, 5)))
     z = torch.as_tensor(sum(rng.normal() * ylm(k, 2, x)[0] for k in range(2, 8)))

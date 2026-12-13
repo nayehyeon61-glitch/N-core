@@ -99,7 +99,7 @@ class SigmaPrimitiveEquations(nn.Module):
         # fourth-order phase speed of the rotational transport (design.md §33.6): J(ψ, x) → J(ψ, x + c K x). On a
         # near-equilateral mesh the Jacobian's leading phase error is isotropic, −(kd)²/8, and c = 1/(4√3) cancels it
         # (K = the cotangent stiffness, so c K x = −(d²/8) Δx with the local d). 0 = off. Circulation and energy stay
-        # exact; the conserved quadratic becomes ½∫x(x + cKx/M) instead of ½∫x².
+        # exact; the tendency is orthogonal to x + cKx instead of x (½∫x² itself is no longer exact).
         self.transport_correction = 0.0
         self.ln_p0 = float(np.log(1e5))
         self.midpoint_iters = 5  # quasi-Newton iterations of scheme="midpoint"
