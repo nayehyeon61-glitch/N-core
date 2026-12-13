@@ -231,6 +231,16 @@ python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/partition
 변 뒤집기), `delaunay_flips`(Lawson 변 뒤집기)를 쓴다. 지형만으로 만든 가상 dz 분할(`dz_terrain`)은 가장 작은 셀이
 티베트 고원 위에 놓여 20분 부분 단계(`n_substeps` 72)까지 줄여야 돈다.
 
+### 적분량 수지 재기 (design.md §31)
+
+core v6의 항마다 질량, 순환, 물, 열, 에너지가 얼마나 바뀌는지와, 격자 왕복에서 생기는 차를 잽니다(초기일 하나, 4멤버,
+10일, 각 3분과 1분 30초쯤).
+
+```bash
+python scripts/integral_budget.py 2018-01-15 terms     integral_terms_2018-01-15.json      # 항별 수지 (메시 위)
+python scripts/integral_budget.py 2018-01-15 interface integral_interface_2018-01-15.json  # 메시가 만든 변화 대 격자가 받은 변화
+```
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash
