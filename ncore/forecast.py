@@ -16,7 +16,9 @@ World specs: ``"core"`` = the pure σ core with the physics of §14–18 (``CORE
 network), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat flow (§23.4), ``"core6mx4"`` = that
 + the state-dependent condensation of §24.4, ``"core71x4"`` / ``"core8x4"`` = cores v7.1 and v8 (§25, §27),
 ``"corer"`` = the pure core of §33.8 (transport correction, continuous mesh, two-manifold input) and ``"core6rx4"`` =
-core v6 refitted on it,
+core v6 refitted on it, ``"corel"`` / ``"corel17"`` / ``"corer17"`` = that pure core with the long-range conditions
+of §34 (absorbing layer under the lid and surface coupling at every latitude; the same on 17 layers; 17 layers alone;
+the 17-layer worlds with the dry convective adjustment),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -93,6 +95,33 @@ def core_r() -> dict:
     """RiemannianGCM kwargs of the pure core of design.md §33.8 (structure-preserving, two-manifold input)."""
     kw = json.loads(json.dumps(CORE_E2))
     kw.update(structure_preserving=True, conservation=[], **CORE_R)
+    return kw
+
+
+# the long-range conditions of design.md §34 on that core. Attached at the two vertical boundaries of the manifold: an
+# absorbing layer under the lid (k_T += (σ_t − σ)/σ_t / 5 days above σ_t = 0.15; the lid at σ = 0 reflects the planetary
+# waves) and the thermal coupling to the surface state at every latitude (cos^p φ with p = 0 instead of 4). Divided:
+# SIGMA_17 splits the four layers between 75 and 275 hPa (jet and tropopause) in two. The layers below 887.5 hPa
+# cannot be split at 90-minute sub-steps (vertical advection over the high terrain) and a split top layer has no data
+# above 50 hPa to start from (a day-1 adjustment), so those stay. On the 17 layers the statically unstable layer
+# pairs of the equatorial upper troposphere grow until a column blows up (1 of 48 dates of 2018), so the 17-layer
+# worlds always carry the dry convective adjustment (on 13 layers it leaves the forecast as it is).
+LONG_RANGE_COLUMN = {"hs_lat_power": 0.0, "top_relax_days": 5.0}
+SIGMA_17 = [0.0, 0.075, 0.1, 0.125, 0.15, 0.175, 0.2, 0.225, 0.25, 0.275, 0.35, 0.45, 0.55, 0.65, 0.775, 0.8875, 0.955, 1.0]
+
+
+def core_l(layers: int = 13, conditions: bool = True) -> dict:
+    """RiemannianGCM kwargs of the pure core of §33.8 with the long-range conditions of design.md §34: ``conditions``
+    = the absorbing layer under the lid and the surface coupling at every latitude; ``layers`` = 13 or 17 (the layers
+    between 75 and 275 hPa split in two, with the dry convective adjustment that keeps them stable)."""
+    if layers not in (13, 17):
+        raise ValueError(f"layers must be 13 or 17, got {layers}")
+    kw = core_r()
+    if conditions:
+        kw["column_physics"] = {**kw["column_physics"], **LONG_RANGE_COLUMN}
+    if layers == 17:
+        kw["sigma_boundaries"] = list(SIGMA_17)
+        kw["column_physics"] = {**kw["column_physics"], "dry_adjustment": True}
     return kw
 
 
@@ -274,6 +303,11 @@ class Forecaster:
             return self._build(**core_v7(int(spec[6:]) if spec != "core7" else 1))
         if spec == "corer":  # the pure core of design.md §33.8 (transport correction, continuous mesh, two manifolds)
             return self._build(**core_r())
+        if spec in ("corel", "corel17", "corer17"):
+            # that core with the long-range conditions of design.md §34: corel = absorbing layer under the lid + surface
+            # coupling at every latitude; corel17 = the same on 17 layers; corer17 = the 17 layers alone (the 17-layer
+            # worlds with the dry convective adjustment)
+            return self._build(**core_l(17 if spec.endswith("17") else 13, conditions=spec.startswith("corel")))
         if spec == "core6r" or (spec.startswith("core6rx") and spec[7:].isdigit()):
             # core v6 on that core (design.md §33.8); core6rxM: M members per initial state
             return self._build(**core_v6r(int(spec[7:]) if spec != "core6r" else 1))

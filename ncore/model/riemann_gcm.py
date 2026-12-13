@@ -96,6 +96,7 @@ class RiemannianGCM(nn.Module):
         partition_nu: str = "physical",
         continuous_mesh: bool = False,
         transport_correction: float = 0.0,
+        poisson_correction: float = 0.0,
         output_remap: str = "p1",
         input_remap: str = "p1",
     ):
@@ -178,7 +179,12 @@ class RiemannianGCM(nn.Module):
                 torch.as_tensor(np.asarray(orography), dtype=torch.float32))
             n_sigma = len(sigma_boundaries) - 1 if vertical_scheme == "sb81" else len(sigma_levels)
             if t_ref is not None and len(t_ref) != n_sigma:
-                t_ref = None
+                # other layers than one per pressure level (design.md §34): the reference profile of the levels,
+                # linear in ln p at the layer centres (σ × 1000 hPa), held constant beyond the first and last level
+                sb = np.asarray(sigma_boundaries, dtype=np.float64)
+                sc = 0.5 * (sb[1:] + sb[:-1]) if vertical_scheme == "sb81" else np.asarray(sigma_levels, dtype=np.float64)
+                t_ref = np.interp(np.log(sc * 1000.0), np.log(np.asarray(levels_hpa, dtype=np.float64)),
+                                  np.asarray(t_ref, dtype=np.float64))
             self.core = SigmaPrimitiveEquations(
                 self.ops, oro, sigma=np.asarray(sigma_levels), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600,
                 t_ref=t_ref, vertical_scheme=vertical_scheme, boundaries=np.asarray(sigma_boundaries),
@@ -225,6 +231,11 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("transport_correction is implemented for the σ core")
             # J(ψ, x) → J(ψ, x + cKx): 1/(4√3) ≈ 0.1443 gives fourth-order phase speed on the same vertices (§33.6)
             self.core.transport_correction = float(transport_correction)
+        if poisson_correction:
+            if vertical != "sigma":
+                raise ValueError("poisson_correction is implemented for the σ core")
+            # the advecting ψ of the Jacobians at fourth order (ψ − p Kψ, p = 1/(8√3) ≈ 0.0722; design.md §34.3)
+            self.core.poisson_correction = float(poisson_correction)
         if time_scheme not in ("imex", "midpoint", "rk4"):
             raise ValueError(f"time_scheme must be 'imex', 'midpoint' or 'rk4', got {time_scheme!r}")
         if time_scheme == "midpoint" and vertical != "sigma":

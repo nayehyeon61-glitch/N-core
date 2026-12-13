@@ -297,6 +297,30 @@ python scripts/pi_field_fit.py fit --data data/era5_5p625_daily --out runs/pifie
   --ridges 0.05 0.2 --ens-scale 0.27   # 0.27 = 1 / (fit.json의 flow_ensemble_share_of_residual 최댓값, --ens-scale 없이 맞춘 것)
 ```
 
+### 10일 근처를 위한 조건: 흡수층, 지표 결합, 17층 (design.md §34)
+
+```bash
+# corel: 새 순수 코어 + 뚜껑 아래 흡수층 + 모든 위도의 지표 결합(13층). 2018 z500 5/7/10일 643/771/875 → 635/755/852
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds corel=corel --date 2018-07-01
+# corel17: 같은 조건 + 75–275 hPa의 네 층을 둘로 나눈 17층 + 건조 대류 조절. z500 5/7/10일 632/751/846.
+#          대류권 3–10일은 조금 더 좋고, 첫날(+0.6)과 성층권(z50 5일 +58)은 corel보다 나쁘다
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds corel17=corel17 --date 2018-07-01
+# corer17: 조건 없이 17층 + 건조 대류 조절만
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds corer17=corer17 --date 2018-07-01
+```
+
+조건만 따로 켜려면 `core:{JSON}`의 `column_physics`에 넣는다: `"top_relax_days": 5.0`(흡수층, 범위는 `"top_relax_sigma": 0.15`),
+`"hs_lat_power": 0.0`(모든 위도의 지표 결합), `"dry_adjustment": true`(건조 대류 조절). 층을 바꾸려면 `"sigma_boundaries"`에
+경계 목록을 준다. 17층을 건조 대류 조절 없이 돌리면 2018년 48개 날짜 가운데 1개에서 발산한다. v6(`core6rx4`)에는 이 조건들이
+들어 있지 않다(Π를 다시 맞춰야 한다).
+
+저장된 예보를 규모·위도·층별로 진단하려면(`scripts/ito_exchange.py`가 남긴 `NAME.mean.npy`, 첫 세계 대비 짝 차이 포함):
+
+```bash
+python scripts/longrange_diag.py runs/A/result.json corer=runs/A/core.mean.npy corel=runs/B/lr13.mean.npy out.json [--drop=2018-02-22]
+python scripts/plot_longrange.py --out docs/results/longrange/longrange.png
+```
+
 ## 4. Kalman graph 가중치 다시 적합 (세계 구성을 바꿀 때)
 
 ```bash

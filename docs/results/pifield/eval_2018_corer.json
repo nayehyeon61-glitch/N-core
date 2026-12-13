@@ -82,31 +82,10 @@
     "continuous_mesh": true,
     "output_remap": "face",
     "input_remap": "face"
-   },
-   "v6r": {
-    "energy_exchange": {
-     "tau_b_h": 24.0,
-     "band": [
-      6,
-      24
-     ],
-     "init": "zero",
-     "members": 4
-    },
-    "pi_field": {
-     "tables": "docs/results/pifield/pi_field_v6r.pt",
-     "evolution": "flow",
-     "noise": 0.0,
-     "members": 4
-    },
-    "warm_start": true,
-    "transport_correction": 0.1443,
-    "continuous_mesh": true,
-    "output_remap": "face",
-    "input_remap": "face"
    }
   },
-  "core_kw": null
+  "core_kw": null,
+  "note": "this run also started a v6 variant with the It\u00f4 exchange unchanged; it was stopped at 12 of 48 dates (design.md \u00a733.8) and is not kept here. meta.members is the run's setting; the pure core has one member (core.members)"
  },
  "core": {
   "members": 1,

@@ -128,3 +128,51 @@ def test_input_remap_stokes_gives_a_sharper_initial_vorticity_and_a_finite_forec
     for y in (yb, yc):
         assert all(torch.isfinite(y[k]).all() for k in ("u", "v", "t", "q", "sp"))
     assert float(sc.q.min()) >= 0
+
+
+def test_poisson_correction_gives_a_fourth_order_advecting_stream_function():
+    """design.md §34.3: ψ = Δ_h⁻¹ζ is too large by (kd)²/16 on the hexagonal dual; ψ − p Kψ with p = 1/(8√3) removes
+    the leading term. In the core it is an option of the advecting ψ alone and is off by default."""
+    from scipy.special import sph_harm_y
+
+    mesh = SphereMesh.icosahedral(3)
+    ops = ManifoldOperators(mesh, dtype=torch.float64)
+    x = mesh.xyz / np.linalg.norm(mesh.xyz, axis=1, keepdims=True)
+    lat, lon = np.arcsin(x[:, 2]), np.arctan2(x[:, 1], x[:, 0])
+    M, a, p = ops.mass.double(), float(mesh.radius), 1.0 / (8.0 * np.sqrt(3.0))
+    for n, m in ((4, 2), (6, 3)):
+        z = torch.as_tensor(np.sqrt(2) * np.real(sph_harm_y(n, m, np.pi / 2 - lat, lon)), dtype=torch.float64)
+        z = z - (M * z).sum() / M.sum()
+        exact = -a * a * z / (n * (n + 1))
+        psi = ops.inverse_laplacian(z)
+        gain = lambda u: float((M * u * exact).sum() / (M * exact * exact).sum())  # noqa: E731
+        g0, g1 = gain(psi), gain(psi - p * ops.stiffness(psi))
+        assert g0 > 1.02 and abs(g1 - 1) < 0.25 * (g0 - 1)
+
+    from test_face_spectral import _small_model, _state
+
+    xs = _state()
+    f = {"time": torch.tensor([1514764800.0], dtype=torch.float64)}
+    a_, b_ = _small_model(), _small_model(poisson_correction=p)
+    assert a_.core.poisson_correction == 0.0 and abs(b_.core.poisson_correction - p) < 1e-12
+    psi = torch.randn(1, 3, a_.ops.mass.shape[0])
+    assert a_.core._pa(psi) is psi
+    with torch.no_grad():
+        ya, yb = a_(xs, f), b_(xs, f)
+    assert torch.isfinite(yb["u"]).all() and not torch.allclose(ya["u"], yb["u"], atol=1e-6 * float(ya["u"].abs().max()))
+
+
+def test_other_layers_than_the_pressure_levels_get_an_interpolated_reference_profile():
+    """design.md §34.4: with more σ layers than pressure levels the semi-implicit reference T_ref is the level
+    profile, linear in ln p at the layer centres, not the standard atmosphere."""
+    from test_face_spectral import _small_model, _state
+
+    t_ref = np.array([220.0, 255.0, 280.0])
+    bnd = [0.0, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0]
+    m = _small_model(t_ref=t_ref, sigma_boundaries=bnd)
+    sc = 0.5 * (np.array(bnd)[1:] + np.array(bnd)[:-1])
+    want = np.interp(np.log(sc * 1000.0), np.log([250.0, 500.0, 850.0]), t_ref)
+    assert len(m.core.sigma) == 6 and np.allclose(m.core.t_ref.numpy(), want, atol=1e-3)
+    with torch.no_grad():
+        y = m(_state(), {"time": torch.tensor([1514764800.0], dtype=torch.float64)})
+    assert torch.isfinite(y["t"]).all() and y["t"].shape[1] == 3  # the output stays on the pressure levels

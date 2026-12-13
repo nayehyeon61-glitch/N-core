@@ -91,6 +91,20 @@ class ColumnOptions:
     hs_dthz: float = 10.0  # K, static stability of T_eq
     hs_sigma_b: float = 0.7
     rayleigh_kf_days: float = 0.0  # 1/k_f in days; 0 = off (HS use 1 day)
+    # boundary conditions of the long range (design.md §34). ``hs_lat_power``: the near-surface coupling k_s acts with
+    # cos^p φ (4 = Held & Suarez: the high latitudes are nearly free; 0 = the same coupling to the surface state at
+    # every latitude). ``top_relax_days`` > 0: an absorbing layer under the lid, k_T += (σ_t − σ)/σ_t / τ_top in
+    # σ < σ_t = ``top_relax_sigma`` (the lid at σ = 0 reflects the planetary waves that should leave upward)
+    hs_lat_power: float = 4.0
+    hs_ocean_only: bool = False  # the near-surface coupling acts with the ocean fraction (the surface with memory)
+    top_relax_days: float = 0.0
+    top_relax_sigma: float = 0.15
+    # dry convective adjustment (Manabe & Strickler 1964): adjacent layers whose potential temperature decreases
+    # upward are mixed to one θ, the enthalpy of the pair unchanged. Without it the core has nothing that removes a
+    # static instability: inverted layer pairs appear in the equatorial upper troposphere and, on thinner layers,
+    # grow until a column blows up (design.md §34.4)
+    dry_adjustment: bool = False
+    dry_adjustment_sweeps: int = 4
     # reference state of the relaxation: "hs" = the idealised T_eq above; "climatology" = the day-of-year mean
     # temperature of the training years (an open thermodynamic port, design.md §18): it supplies the planetary
     # APE generation of the real seasonal state; needs bc["t_ref_p"] [B, Lp, V] on the pressure levels bc["ln_p"]
@@ -408,7 +422,13 @@ class ColumnPhysics(nn.Module):
         teq = teq.clamp_min(200.0)
         ka, ks = 1 / (o.hs_ka_days * 86400), 1 / (o.hs_ks_days * 86400)
         w = ((self.core.sigma - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0)[:, None]
-        kt = ka + (ks - ka) * w * cos2**2
+        lat_w = cos2**2 if o.hs_lat_power == 4.0 else cos2 ** (0.5 * o.hs_lat_power)
+        if o.hs_ocean_only:
+            lat_w = lat_w * (1 - self.land)
+        kt = ka + (ks - ka) * w * lat_w
+        if o.top_relax_days > 0:  # absorbing layer under the lid
+            wt = ((o.top_relax_sigma - self.core.sigma) / o.top_relax_sigma).clamp_min(0)[:, None]
+            kt = kt + wt / (o.top_relax_days * 86400)
         return teq, kt.expand_as(teq)
 
     def climatology_teq(self, lnps, t_ref_p, ln_p):
@@ -433,6 +453,30 @@ class ColumnPhysics(nn.Module):
         t1 = (temp + dt * kt * teq) / (1 + dt * kt)  # implicit
         m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
         return t1, {"newtonian_heating": (CP_DRY * (t1 - temp) * m).sum(1) / dt}
+
+    def dry_adjustment(self, temp):
+        """Mix statically unstable adjacent layers to a common potential temperature.
+
+        θ = T σ^{-κ} up to the pₛ factor of the column; a pair with θ_upper < θ_lower gets θ* with
+        T_u Δσ_u + T_l Δσ_l unchanged (enthalpy; in a hydrostatic column that is internal + potential energy).
+        Even and odd pairs alternate, ``dry_adjustment_sweeps`` times; a stable column is returned unchanged.
+        """
+        pik = self.core.sigma**KAPPA
+        ds = self.core.dsigma
+        n = temp.shape[-2]
+        for _ in range(self.opt.dry_adjustment_sweeps):
+            for start in (0, 1):
+                up, lo = slice(start, n - 1, 2), slice(start + 1, n, 2)
+                tu, tl = temp[..., up, :], temp[..., lo, :]
+                pu, pl, du, dl = pik[up, None], pik[lo, None], ds[up, None], ds[lo, None]
+                unstable = tu * pl < tl * pu
+                if not bool(unstable.any()):
+                    continue
+                th = (tu * du + tl * dl) / (pu * du + pl * dl)
+                temp = temp.clone()
+                temp[..., up, :] = torch.where(unstable, th * pu, tu)
+                temp[..., lo, :] = torch.where(unstable, th * pl, tl)
+        return temp
 
     def forward(self, s, dt: float, bc: dict):
         from ncore.dynamics.sigma import SigmaState
@@ -467,6 +511,8 @@ class ColumnPhysics(nn.Module):
         if o.newtonian:
             temp, fl = self.newtonian(temp, lnps, dt, bc)
             fluxes.update(fl)
+        if o.dry_adjustment:
+            temp = self.dry_adjustment(temp)
         if o.rayleigh_kf_days > 0:  # Held–Suarez boundary-layer friction, implicit
             psi, chi = core.streamfunctions(s)
             u = core.ops.velocity_xyz(psi, chi)

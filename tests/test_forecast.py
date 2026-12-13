@@ -78,3 +78,32 @@ def test_core_r_and_v6r_world_kwargs():
     assert ex["c_visc"] == ex["c_ape"] == 0.27 and ex["members"] == 4 and ex["init"] == "zero"
     assert k6r["pi_field"]["members"] == 4 and os.path.exists(k6r["pi_field"]["tables"])
     assert "c_visc" not in k6["energy_exchange"] and "continuous_mesh" not in k6  # core v6 itself is unchanged
+
+
+def test_core_l_world_kwargs():
+    """The long-range worlds of design.md §34: boundary conditions and the 17 layers on the core of §33.8."""
+    import numpy as np
+
+    from ncore.dynamics.sigma import DEFAULT_BOUNDARIES
+    from ncore.forecast import CORE_R, LONG_RANGE_COLUMN, SIGMA_17, core_l, core_r
+
+    kr, kl, kl17, kr17 = core_r(), core_l(), core_l(17), core_l(17, conditions=False)
+    for k in (kl, kl17, kr17):
+        assert all(k[key] == v for key, v in CORE_R.items()) and "pi_field" not in k and "energy_exchange" not in k
+    assert all(kl["column_physics"][key] == v for key, v in LONG_RANGE_COLUMN.items())
+    assert kl["column_physics"]["newtonian_ref"] == "climatology" and "sigma_boundaries" not in kl
+    adj = {"dry_adjustment": True}  # the 17 layers carry the dry convective adjustment, the 13 layers do not
+    assert kl17["sigma_boundaries"] == SIGMA_17 and kl17["column_physics"] == {**kl["column_physics"], **adj}
+    assert kr17["column_physics"] == {**kr["column_physics"], **adj} and "hs_lat_power" not in kr17["column_physics"]
+    assert "dry_adjustment" not in kl["column_physics"] and "dry_adjustment" not in kr["column_physics"]
+    b13, b17 = np.asarray(DEFAULT_BOUNDARIES, dtype=float), np.asarray(SIGMA_17)
+    assert len(b17) == 18 and set(np.round(b13, 6)) <= set(np.round(b17, 6))  # a refinement of the 13 layers
+    new = sorted(set(np.round(b17, 6)) - set(np.round(b13, 6)))
+    assert new == [0.1, 0.15, 0.2, 0.25]  # the four layers between 75 and 275 hPa, split in two
+    assert "sigma_boundaries" not in kr and "top_relax_days" not in kr["column_physics"]  # the core of §33.8 is unchanged
+    try:
+        core_l(18)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("core_l(18) should be refused")

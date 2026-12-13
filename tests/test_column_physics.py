@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from ncore.dynamics.moisture import LATENT_HEAT, q_sat
-from ncore.dynamics.primitive import CP_DRY, GRAVITY
+from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA
 from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
 from ncore.physics import ColumnOptions, ColumnPhysics, daily_insolation
 
@@ -162,3 +162,58 @@ def test_climatology_port_relaxes_to_the_reference(setup):
     s1, fl = col(s, 86400.0, {**bc, "t_ref_p": tref, "ln_p": ln_p})
     assert ((s1.temp - teq).abs() <= (s.temp - teq).abs() + 1e-4).all()
     assert torch.isfinite(fl["newtonian_heating"]).all()
+
+
+def test_long_range_boundary_conditions(setup):
+    """design.md §34: the surface coupling at every latitude (hs_lat_power = 0), on the ocean alone (hs_ocean_only)
+    and the absorbing layer under the lid (top_relax_days) change k_T only where they act; the defaults are
+    Held & Suarez."""
+    core, land, s, bc = setup
+    base = {"surface": False, "convection": False, "condensation": False, "radiation": False, "newtonian": True}
+    lnps = torch.full_like(s.lnps, math.log(1e5))
+    kt = lambda **kw: ColumnPhysics(core, land, {**base, **kw}).held_suarez_teq(lnps)[1][0]  # noqa: E731
+    k0, k_all, k_top = kt(), kt(hs_lat_power=0.0), kt(top_relax_days=5.0)
+    k_sea = kt(hs_lat_power=0.0, hs_ocean_only=True)
+    sig = core.sigma
+    ka, ks = 1 / (40 * 86400), 1 / (4 * 86400)
+    w = ((sig - 0.7) / 0.3).clamp_min(0)[:, None]
+    assert torch.allclose(k_all, (ka + (ks - ka) * w).expand_as(k_all), rtol=1e-5)  # the same at every latitude
+    assert (k_all >= k0 - 1e-12).all() and torch.equal(k_all[sig <= 0.7], k0[sig <= 0.7])
+    assert torch.allclose(k_sea, ka + (ks - ka) * w * (1 - land), rtol=1e-5)  # land keeps the free-atmosphere rate
+    top = sig < 0.15
+    assert top.any() and torch.equal(k_top[~top], k0[~top])
+    add = ((0.15 - sig[top]) / 0.15 / (5 * 86400))[:, None]
+    assert torch.allclose(k_top[top] - k0[top], add.expand_as(k0[top]), rtol=1e-4, atol=1e-12)
+    col = ColumnPhysics(core, land, {**base, "top_relax_days": 5.0, "hs_lat_power": 0.0})
+    s1, _ = col(s, 5400.0, bc)  # the implicit step moves T toward T_eq, faster where the conditions act
+    teq, _ = col.held_suarez_teq(s.lnps)
+    s0, _ = ColumnPhysics(core, land, base)(s, 5400.0, bc)
+    assert ((s1.temp - teq).abs() <= (s0.temp - teq).abs() + 1e-4).all()
+
+
+def test_dry_adjustment_mixes_only_inverted_layers_and_keeps_the_enthalpy(setup):
+    """design.md §34.4: adjacent layers whose potential temperature decreases upward are mixed to one θ with
+    Σ T Δσ of the column unchanged; a stable column is returned as it is; off by default."""
+    core, land, s, bc = setup
+    assert not ColumnPhysics(core, land, {}).opt.dry_adjustment
+    base = {"surface": False, "convection": False, "condensation": False, "radiation": False}
+    col = ColumnPhysics(core, land, {**base, "dry_adjustment": True, "dry_adjustment_sweeps": 8})
+    theta = lambda t: t * core.sigma[:, None] ** (-KAPPA)  # noqa: E731
+    stable = (theta(s.temp)[:, :-1] >= theta(s.temp)[:, 1:]).all()
+    assert stable and torch.equal(col.dry_adjustment(s.temp), s.temp)
+    t = s.temp.clone()
+    t[0, 4, :50] -= 12.0  # θ of layer 4 falls below that of layer 5 in fifty columns
+    t[0, 9, 200:230] += 15.0  # layer 9 warmer than layer 8 above it: inverted
+    assert (theta(t)[0, 4, :50] < theta(t)[0, 5, :50]).all()
+    t1 = col.dry_adjustment(t)
+    th1 = theta(t1)
+    assert (th1[:, :-1] - th1[:, 1:]).min() > -0.05  # no inversion left (to the sweeps' tolerance)
+    h = lambda x: (x.double() * core.dsigma[:, None].double()).sum(-2)  # noqa: E731
+    assert torch.allclose(h(t1), h(t), rtol=1e-6)
+    untouched = torch.ones(t.shape[-1], dtype=torch.bool)
+    untouched[:50] = False
+    untouched[200:230] = False
+    assert torch.equal(t1[..., untouched], t[..., untouched])
+    s_in = type(s)(s.zeta, s.div, t, s.q, s.lnps)
+    s1, _ = col(s_in, 5400.0, bc)  # the step applies it
+    assert torch.allclose(s1.temp, t1, atol=1e-5)

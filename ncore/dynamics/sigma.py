@@ -101,6 +101,13 @@ class SigmaPrimitiveEquations(nn.Module):
         # (K = the cotangent stiffness, so c K x = −(d²/8) Δx with the local d). 0 = off. Circulation and energy stay
         # exact; the tendency is orthogonal to x + cKx instead of x (½∫x² itself is no longer exact).
         self.transport_correction = 0.0
+        # fourth-order advecting stream function (design.md §34.3). The lumped cotangent Laplacian has the eigenvalues
+        # λ_h = λ(1 + (d²/16)λ) on a near-equilateral mesh, so ψ = Δ_h⁻¹ζ is too large by (kd)²/16 (2.6 % at n = 8,
+        # 16 % at n = 20), and with it the β term and the eddy–eddy advection: a phase error that grows with the lead.
+        # Δ⁻¹ζ = ψ + (d²/16)ζ + O(d⁴) = ψ − p Kψ, p = 1/(8√3) (K = the cotangent stiffness, Kψ = −Mζ with the local
+        # cell area). Used as the advecting ψ of the Jacobians only; χ and the balance terms keep Δ_h Δ_h⁻¹ = 1. 0 = off.
+        # Circulation and mass stay exact (∫J = 0); the Jacobian conserves −½⟨ζ, ψ − pKψ⟩ instead of −½⟨ζ, ψ⟩.
+        self.poisson_correction = 0.0
         self.ln_p0 = float(np.log(1e5))
         self.midpoint_iters = 5  # quasi-Newton iterations of scheme="midpoint"
         self.midpoint_theta = 0.5  # one-leg θ: F at (1−θ)xⁿ + θxⁿ⁺¹; 0.5 = implicit midpoint (symplectic)
@@ -267,6 +274,10 @@ class SigmaPrimitiveEquations(nn.Module):
         """The transported field with the phase-speed correction, x + c K x (identity when it is off)."""
         return x if self.transport_correction == 0 else x + self.transport_correction * self.ops.stiffness(x)
 
+    def _pa(self, psi: torch.Tensor) -> torch.Tensor:
+        """The advecting stream function: ψ − p Kψ (fourth-order Δ⁻¹ζ) when ``poisson_correction`` = p > 0."""
+        return psi if self.poisson_correction == 0 else psi - self.poisson_correction * self.ops.stiffness(psi)
+
     def vertical(self, s: SigmaState, psi, chi):
         """G, σ̇ (full levels for "legacy", the L−1 internal boundaries for "sb81"), ω/p, ∂ln pₛ/∂t."""
         lnps = s.lnps.unsqueeze(-2).expand_as(s.div)
@@ -274,10 +285,10 @@ class SigmaPrimitiveEquations(nn.Module):
             # mass flux form (design.md §20): pₛG = ∇·(pₛu) = D(pₛ, χ) + J(ψ, pₛ), the conservative DEC divergence of
             # one discrete mass flux, so ∫ ∂pₛ/∂t dA = 0 exactly and ω, σ̇ come from the same flux
             ps = torch.exp(lnps - self.ln_p0)
-            G = (self.ops.div_flux(ps, chi) + self.ops.jacobian(psi, self._tc(ps))) / ps
+            G = (self.ops.div_flux(ps, chi) + self.ops.jacobian(self._pa(psi), self._tc(ps))) / ps
             u_grad = G - s.div
         else:
-            u_grad = self.ops.jacobian(psi, self._tc(lnps)) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
+            u_grad = self.ops.jacobian(self._pa(psi), self._tc(lnps)) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
             G = s.div + u_grad
         dlnps = -(G * self.dsigma[:, None]).sum(-2)
         if self.vertical_scheme == "sb81":
@@ -314,10 +325,11 @@ class SigmaPrimitiveEquations(nn.Module):
         ke = o.kinetic_energy(psi, chi)
         _, sdot, omega_p, dlnps, _ = self.vertical(s, psi, chi)
         lnps = s.lnps.unsqueeze(-2).expand_as(s.temp)
-        dzeta = -J(psi, self._tc(eta)) - D(eta, chi) - R_DRY * J(tv, lnps)
+        pa = self._pa(psi)
+        dzeta = -J(pa, self._tc(eta)) - D(eta, chi) - R_DRY * J(tv, lnps)
         ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
-        dT = -J(psi, self._tc(s.temp)) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
-        dq = -J(psi, self._tc(s.q)) - Gd(chi, s.q)
+        dT = -J(pa, self._tc(s.temp)) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
+        dq = -J(pa, self._tc(s.q)) - Gd(chi, s.q)
         if self.include_vertical_advection and self.vertical_scheme == "sb81":
             # σ̇ ∂v/∂σ = ½[σ̇_{k+½}(v_{k+1}−v_k)/Δσ + σ̇_{k−½}(v_k−v_{k−1})/Δσ], v = k×∇ψ + ∇χ ⇒ its curl and
             # divergence are D(σ̇, ∂ψ) + J(σ̇, ∂χ) and J(∂ψ, σ̇) + D(σ̇, ∂χ) on each boundary, averaged to centres
