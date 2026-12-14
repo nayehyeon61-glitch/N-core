@@ -40,7 +40,7 @@ import torch
 from torch import nn
 
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA, OMEGA, R_DRY, StateOps
-from ncore.dynamics.sigma import SigmaPrimitiveEquations
+from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
 from ncore.manifold.trisk import DualMesh
 
 
@@ -438,6 +438,66 @@ class SigmaDualCore(SigmaPrimitiveEquations):
     def step_midpoint(self, *a, **k):
         raise NotImplementedError("the dual core runs with scheme='imex'")
 
+    # ------------------------------------------------------------- the vertex view (Π field, design.md §41)
+    def vertex_view(self, s: SigmaDualState) -> SigmaState:
+        """The state as the vertex core holds it, for the Π field: ζ = the kite average of B's vorticity on A's
+        vertices (V2C∘CURL u, not sharpened), δ = DIV u, T, q, ln pₛ as they are."""
+        return SigmaState(self.V2C(self.CURL(s.u)), self.DIV(s.u), s.temp, s.q, s.lnps)
+
+    def rot_inverse(self, n_inv: int = 30) -> torch.Tensor:
+        """[V, V] P with ψ = dζ P: the rotational wind SKEW(C2V ψ) whose vertex view V2C(CURL ·) is dζ in every A-cell
+        mode of degree ≤ ``n_inv`` (the block of the view operator R = V2C∘CURL∘SKEW∘C2V in those modes inverted;
+        its response is 1.06/0.98/0.74/0.32 at n = 1/10/20/30 and its condition number 285). Higher modes get ψ =
+        dζ/μ (their view keeps the response of R, ≤ 0.3: the inverse never amplifies). Built on first use."""
+        P = getattr(self, "_rot_inv", None)
+        if P is not None:
+            return P
+        d = self.dual
+        R = (d.VERTEX_TO_CELL @ d.CURL @ d.SKEW @ d.CELL_TO_VERTEX).tocsr()
+        fwd, inv, mu = (x.detach().double().cpu().numpy() for x in (self.hm_fwd, self.hm_inv, self.hm_mu))
+        Rm = inv @ np.asarray(R.T @ fwd)  # row vectors: (x R^T) in modes
+        a = float(d.radius)
+        n = np.round((-1 + np.sqrt(1 + 4 * mu * a * a)) / 2)
+        sel = (mu > 0) & (n <= n_inv)
+        hi = (mu > 0) & ~sel
+        Pm = np.zeros_like(Rm)
+        Pm[np.ix_(sel, sel)] = np.linalg.inv(Rm[np.ix_(sel, sel)])
+        Pm[hi, hi] = 1.0 / mu[hi]
+        P = torch.as_tensor(fwd @ Pm @ inv, dtype=self.hm_fwd.dtype, device=self.hm_fwd.device)
+        self._rot_inv = P
+        return P
+
+    def wind_increment(self, dzeta: torch.Tensor | None = None, ddiv: torch.Tensor | None = None):
+        """An increment of the vertex view (dζ, dδ on A's vertices) as a wind increment on the rhombi:
+        SKEW(C2V ψ) with ψ = dζ P (``rot_inverse``) + GRAD χ with Δ_A χ = dδ (exact in A's cell modes). DIV∘SKEW = 0 and
+        CURL∘GRAD = 0, so the two parts leave each other's view alone. None if both are None."""
+        du = None
+        if dzeta is not None:
+            du = self.SKEW(self.C2V(dzeta @ self.rot_inverse()))
+        if ddiv is not None:
+            one = torch.ones((), dtype=self.hm_mu.dtype, device=self.hm_mu.device)
+            inv_mu = torch.where(self.hm_mu > 0, 1.0 / torch.where(self.hm_mu > 0, self.hm_mu, one), 0.0)
+            g = self.GRAD(-((ddiv @ self.hm_fwd) * inv_mu) @ self.hm_inv)
+            du = g if du is None else du + g
+        return du
+
+    def integrate(self, s: SigmaDualState, duration: float, n_steps: int, forcing=None, scheme: str = "imex",
+                  noise=None, column=None, exchange=None, doy=None) -> SigmaDualState:
+        """``SigmaPrimitiveEquations.integrate`` on the rhombus wind. The Π field (``self.pi``) reads and writes the
+        vertex view (``vertex_view``); its ζ, δ tendencies become a wind tendency through ``wind_increment``
+        (``DualPiForcing``). The Itô exchange must be a ``DualItoExchange`` (losses and kicks on the rhombi)."""
+        if noise is not None or self.mass_fixer or self.energy_fixer:
+            raise ValueError("the dual core runs without the noise hook and without the mass and energy fixers")
+        if exchange is not None and not getattr(exchange, "dual", False):
+            raise ValueError("the dual core needs ncore.stochastic.exchange.DualItoExchange")
+        if self.pi is not None and doy is not None:
+            if self.pi.metric:
+                raise NotImplementedError("the metric laws of the Π field are not ported to the dual core")
+            pf = self.pi.forcing(self, self.vertex_view(s), doy, duration, n_steps)
+            forcing = DualPiForcing(self, pf, extra=forcing)
+        return super().integrate(s, duration, n_steps, forcing=forcing, scheme=scheme, column=column,
+                                 exchange=exchange, doy=None)
+
     # ------------------------------------------------------------- initialisation (NNMI on A's cell modes)
     def nnmi(self, s: SigmaDualState, n_iter: int = 3, period_cutoff_h: float | None = None, relax: float = 1.0,
              forcing=None) -> SigmaDualState:
@@ -486,3 +546,36 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         ps_v = self.C2V(torch.exp(s.lnps)).unsqueeze(-2)
         eta = self.CURL(s.u) + self.f_v
         return 0.5 * ((eta * eta / ps_v) * self.dsigma[:, None] * self.area_tri).sum((-2, -1))
+
+
+class DualPiForcing:
+    """The Π field's forcing (``ncore.stochastic.pifield.PiForcing``) on the dual core: it is evaluated on the vertex
+    view; once per sub-step its ζ, δ rates become a wind rate on the rhombi, and its pₛ rate is re-centred with the
+    cell areas of A (``area_cell``: the dual core's mass), so the Π field still makes no mass."""
+
+    def __init__(self, core: SigmaDualCore, pf, extra=None):
+        self.core, self.pf, self.extra = core, pf, extra
+        self._sync()
+
+    def _sync(self):
+        c = self.core
+        for f in (self.pf.f, self.pf.f_rand):
+            if f is not None and "ps" in f:
+                f["ps"] = f["ps"] - c.cell_mean(f["ps"])[..., None]
+        f = self.pf.f
+        self.du = c.wind_increment(f.get("zeta"), f.get("div"))
+
+    def begin_step(self, core, s, dt: float):
+        self.pf.begin_step(core, core.vertex_view(s), dt)
+        self._sync()
+
+    def end_step(self, core, s0, s1, dt: float):
+        return s1
+
+    def __call__(self, x: SigmaDualState) -> SigmaDualState:
+        t = self.pf(x)  # reads x.q and x.lnps only
+        du = self.du if self.du is not None else torch.zeros_like(x.u)
+        out = SigmaDualState(du, t.temp, t.q, t.lnps)
+        if self.extra is not None:
+            out = out + (self.extra(x) if callable(self.extra) else self.extra)
+        return out

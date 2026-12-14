@@ -276,9 +276,11 @@ class RiemannianGCM(nn.Module):
         if energy_exchange is not None:
             if vertical != "sigma":
                 raise ValueError("energy_exchange is implemented for the σ core")
-            from ncore.stochastic.exchange import ItoEnergyExchange
+            from ncore.stochastic.exchange import DualItoExchange, ItoEnergyExchange
 
-            self.exchange = ItoEnergyExchange(self.core, **dict(energy_exchange))
+            # the dual core (design.md §41): losses read on the rhombi, the kick a wind on the rhombi
+            exchange_cls = DualItoExchange if dual_variables else ItoEnergyExchange
+            self.exchange = exchange_cls(self.core, **dict(energy_exchange))
         # Π field (design.md §22): creation and annihilation of ζ, T, ln pₛ anomalies as a Gaussian transition law
         # fitted to the core's past one-day residuals (kwargs of ncore.stochastic.pifield.PiField, ``tables`` = the
         # file written by scripts/pi_field_fit.py). It is part of the core (``self.core.pi``, core v5 of §22.7): the
@@ -350,8 +352,8 @@ class RiemannianGCM(nn.Module):
         self.dual_variables = bool(dual_variables)
         if dual_variables:
             bad = {"transport_correction": transport_correction, "poisson_correction": poisson_correction,
-                   "spectral_cover": spectral_cover, "hyper_heating": hyper_heating, "energy_exchange": energy_exchange,
-                   "pi_field": pi_field, "heat_field": heat_field, "commutator": commutator,
+                   "spectral_cover": spectral_cover, "hyper_heating": hyper_heating,
+                   "heat_field": heat_field, "commutator": commutator,
                    "condensation": condensation, "stochastic": stochastic, "physics": physics}
             bad = [k for k, v in bad.items() if v]
             if bad or vertical != "sigma" or time_scheme != "imex" or self.remap_in is None:

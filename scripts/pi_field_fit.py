@@ -74,7 +74,9 @@ def collect(a):
     done = torch.load(path, weights_only=False) if os.path.exists(path) else {"dates": [], "X": [], "D": [], "F": [], "t": []}
     if tuple(done.setdefault("fields", list(fields))) != fields:
         raise ValueError(f"{path} holds the fields {done['fields']}, not {fields}")
-    pack = lambda st: PiField.pack(st, fields)  # noqa: E731
+    # the dual core (design.md §41): the law reads and writes the vertex view of the rhombus wind
+    view = getattr(model.core, "vertex_view", None)
+    pack = lambda st: PiField.pack(view(st) if view is not None else st, fields)  # noqa: E731
     M = a.members
     if M > 1:  # an ensemble world (Itô exchange): residuals against the ensemble mean, member deviations kept in modes
         done.setdefault("E", [])
@@ -355,7 +357,9 @@ def past_states(a, dates, fields, n_back: int = 3) -> dict:
         for i in range(0, len(dates), 32):
             dd = [(dt.date.fromisoformat(d) - dt.timedelta(days=j)).isoformat() for d in dates[i:i + 32]]
             x0, _ = fc.initial_state(dd)
-            out.append(PiField.pack(model.balance(model.encode(x0)), fields).float())
+            st = model.balance(model.encode(x0))
+            st = model.core.vertex_view(st) if hasattr(model.core, "vertex_view") else st
+            out.append(PiField.pack(st, fields).float())
         lags[j] = torch.cat(out)
         log(f"analyses of day d − {j}: {tuple(lags[j].shape)}")
     torch.save({"dates": list(dates), "lags": lags}, path)

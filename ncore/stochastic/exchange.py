@@ -66,7 +66,7 @@ from torch import nn
 
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA
 
-__all__ = ["ItoEnergyExchange"]
+__all__ = ["ItoEnergyExchange", "DualItoExchange"]
 
 
 class ItoEnergyExchange(nn.Module):
@@ -195,7 +195,7 @@ class ItoEnergyExchange(nn.Module):
         Laplacian (an M-matrix on the icosahedral mesh), the energy of each layer kept to round-off."""
         if self.spread <= 0 or self.pool is None:
             return
-        lap = core.ops.laplacian
+        lap = self._laplacian(core)
         if self._lam is None:
             x = torch.randn(1, self.pool.shape[-1], generator=torch.Generator().manual_seed(0)).to(self.pool)
             for _ in range(40):
@@ -211,6 +211,10 @@ class ItoEnergyExchange(nn.Module):
         p = p.clamp_min(0)
         new = (p.double() * self._area).sum(-1, keepdim=True)
         self.pool = p * torch.where(new > 0, tot / new.clamp_min(1e-300), torch.ones_like(new)).to(p.dtype)
+
+    @staticmethod
+    def _laplacian(core):
+        return core.ops.laplacian
 
     def dissipation(self, core, s):
         """(ε_K, ε_A) ≥ 0 in W/kg, [B, L, V]: kinetic energy the viscosity of ζ, δ removes and available potential
@@ -434,3 +438,140 @@ class ItoEnergyExchange(nn.Module):
         if self.pool is not None:
             out["pool"] = (self.energy() / area).cpu().numpy()
         return out
+
+
+class DualItoExchange(ItoEnergyExchange):
+    """The Itô exchange on the dual core (``ncore.dynamics.sigma_dual``, design.md §41): the reservoir sits on A's vertices
+    (= B's cells, ``area_cell``), the losses are read where the dual core removes them
+    and the kick is a wind on the rhombi.
+
+        ε_K   the work of the wind's ∇⁴ on the rhombi in the core's own kinetic energy Σ_e dm_e u_e² A_e, each edge's
+              share split between its two cells (the KE stencil), positive part with the exact layer integral
+        ε_A   as the vertex core, with the dual core's ∇⁴ of T_bal and the cell areas of A
+        kick  du = SKEW(C2V dψ): exactly divergence-free on the rhombi (DIV∘SKEW = 0), dψ the band-limited increment
+              on A's cell modes; the quadratic variation and the cross term are the edge sums Σ dm_e A_e du² and
+              Σ 2 dm_e A_e u du, so the reservoir pays the kinetic energy the rhombi actually gain, on every path.
+
+    The coherent part, the transport (``transport_h``), the reservoir's own heating and the partner exchange of §40 are
+    not ported (ValueError)."""
+
+    dual = True
+
+    def __init__(self, core, **kw):
+        super().__init__(core, **kw)
+        if self.coherent > 0 or self.tau_t > 0 or self.tau_heat is not None:
+            raise ValueError("DualItoExchange: coherent, transport_h and tau_heat_h are not ported")
+        if getattr(core, "partner_gamma", None) is not None:
+            raise ValueError("DualItoExchange: the partner exchange of §40 and the reservoir both take the ∇⁴ loss")
+        self._area = core.area_cell.double().clone()
+
+    @staticmethod
+    def _laplacian(core):
+        return core.lap_cells
+
+    def _dm(self, core, s) -> torch.Tensor:
+        return (torch.exp(s.lnps.double()).unsqueeze(-2) * core.dsigma.double()[:, None] * self._area / GRAVITY)
+
+    @staticmethod
+    def _mpa_edge(core, s) -> torch.Tensor:
+        """Mass per unit area of each layer on the rhombi, pₛ,e Δσ/g [B, L, E] (the dual core's kinetic energy)."""
+        return core.C2E(torch.exp(s.lnps)).unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+
+    def available_energy(self, core, s) -> torch.Tensor:
+        tb = core.balanced_temperature(s)
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
+        tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        return 0.5 * CP_DRY * self.gamma[:, None] * tp**2
+
+    def _edge_to_cell(self, core, s, p: torch.Tensor) -> torch.Tensor:
+        """An edge density in W/m² (or J/m²) → W/kg (J/kg) on A's cells: Σ_i A_i KE(p)_i = Σ_e A_e p_e."""
+        return core.KE(p) / self._mpa(core, s)
+
+    def dissipation(self, core, s):
+        f_u, f_temp = core.hyper_forcing(s)
+        dm = self._dm(core, s)
+        eps_k = self._edge_to_cell(core, s, -2 * self._mpa_edge(core, s) * s.u * f_u)
+        eps_k = self._positive(eps_k.double(), dm, -1).to(s.u.dtype)
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
+        tb = core.balanced_temperature(s)
+        tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        dtb = core.balanced_temperature(type(s)(s.u, f_temp, s.q, s.lnps))
+        eps_a = self._positive(-CP_DRY * self.gamma[:, None] * tp * dtb, w, -1)
+        return eps_k, eps_a
+
+    def feed(self, core, s, dt: float):
+        if core.nu <= 0 or (self.c_visc == 0 and self.c_ape == 0):
+            if self.pool is None or self.pool.shape != s.temp.shape:
+                self.pool, self.book = torch.zeros_like(s.temp), {}
+            return s
+        if core.hyper_heating and self.c_visc > 0:
+            raise ValueError("hyper_heating already returns the viscous loss as heat: switch it off with the exchange")
+        eps_k, eps_a = self.dissipation(core, s)
+        eps_a = eps_a * self.terrain
+        rate = self.c_visc * eps_k + self.c_ape * eps_a
+        mpa = self._mpa(core, s)
+        if self.pool is None or self.pool.shape != s.temp.shape:
+            self.book = {}
+            self.pool = self.tau_b * rate * mpa if self.init == "equilibrium" else torch.zeros_like(rate)
+            self.spread_pool(core, self.tau_b)
+            self._note("initial", self.energy())
+        bad = ~torch.isfinite(self.pool).flatten(1).all(1)
+        if bad.any():
+            self.pool = torch.where(bad[:, None, None], torch.zeros_like(self.pool), self.pool)
+        dm = self._dm(core, s)
+        self.pool = self.pool + rate * dt * mpa
+        self._note("fed_visc", (dm * (self.c_visc * eps_k * dt).double()).sum((-1, -2)))
+        if self.c_ape > 0:
+            dep = self.c_ape * eps_a * dt
+            w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
+            cool = (w * dep).sum(-1, keepdim=True) / (CP_DRY * w.sum(-1, keepdim=True))
+            s = type(s)(s.u, s.temp - cool, s.q, s.lnps)
+            self._note("fed_ape", (dm * dep.double()).sum((-1, -2)))
+        self.spread_pool(core, dt)
+        return s
+
+    def feed_column(self, core, s_pre, s_post):
+        if self.c_drag <= 0 or self.pool is None:
+            return
+        me = self._mpa_edge(core, s_post)
+        e = self._edge_to_cell(core, s_post, me * (s_pre.u**2 - s_post.u**2))
+        dm = self._dm(core, s_post)
+        dep = self.c_drag * self._positive(e.double(), dm, (-1, -2))
+        self.pool = self.pool + dep.to(self.pool.dtype) * self._mpa(core, s_post)
+        self._note("fed_drag", (dm * dep).sum((-1, -2)))
+
+    def release(self, core, s, dt: float):
+        if self.pool is None:
+            return s
+        k = self.specific(core, s)  # J/kg on A's cells
+        dm = self._dm(core, s)
+        R = k * min(dt / self.tau_b, 1.0)
+        me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
+        u = s.u
+        w = ((torch.sqrt(k.clamp_min(0)) * self.pattern(u.shape[0], u.shape[1], 1.0, step=dt)) @ self.fwd_band) \
+            @ self.inv_band
+        du = core.SKEW(core.C2V(w))
+        Qw = (me * du.double() ** 2).sum(-1)
+        rho_t = self.memory_rho(dt)
+        tgt = (1 - rho_t) / (1 + rho_t) * (dm * R.double()).sum(-1)
+        scale = torch.nan_to_num(torch.sqrt(tgt / Qw.clamp_min(1e-300)))
+        du = scale[..., None].to(u.dtype) * du
+        Q = (me * du.double() ** 2).sum((-1, -2))
+        Lm = (2 * me * u.double() * du.double()).sum((-1, -2))
+        e_pool = (dm * k.double()).sum((-1, -2))
+        cap = self.max_draw * e_pool
+        over = (Lm + Q) > cap
+        if over.any():
+            disc = torch.sqrt(Lm**2 + 4 * Q * cap)
+            a = torch.where(Lm >= 0, 2 * cap / (Lm + disc).clamp_min(1e-300), (disc - Lm) / (2 * Q).clamp_min(1e-300))
+            a = torch.where(over, torch.nan_to_num(a).clamp(0.0, 1.0), torch.ones_like(a))
+            du = du * a[:, None, None].to(u.dtype)
+            Q, Lm = a**2 * Q, a * Lm
+            self._note("limited", over.double())
+        dK = Lm + Q
+        r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+        self.pool = k * self._mpa(core, s) * r[:, None, None].to(k.dtype)
+        self._note("expected", (dm * R.double()).sum((-1, -2)))
+        self._note("realised", dK)
+        self._note("quadratic", Q)
+        return type(s)(u + du, s.temp, s.q, s.lnps)

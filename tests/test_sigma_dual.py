@@ -155,3 +155,58 @@ def test_memoryless_partner_is_hyperdiffusion():
     finally:
         c.partner_gamma = old
         c.reset_partner()
+
+
+def _modes(c, n_max, seed):
+    """A random field on A's cells with A-cell modes of degree 1..n_max only, and its degree per mode."""
+    g = torch.Generator().manual_seed(seed)
+    a = float(c.dual.radius)
+    n = torch.round((-1 + torch.sqrt(1 + 4 * c.hm_mu * a * a)) / 2)
+    keep = (n >= 1) & (n <= n_max)
+    coef = torch.randn(2, len(c.hm_mu), generator=g, dtype=torch.float64) * keep
+    return coef @ c.hm_inv, n
+
+
+def test_wind_increment_inverts_the_vertex_view():
+    """Π's increments of (ζ, δ) on A's vertices become a rhombus wind whose vertex view is the increment: δ exactly,
+    ζ in every mode the inverse holds (design.md §41)."""
+    c = core()
+    x, n = _modes(c, 8, 3)
+    dz, dd = 1e-5 * x[0], 1e-5 * x[1]
+    du = c.wind_increment(dz[None, None], dd[None, None])
+    from ncore.dynamics.sigma_dual import SigmaDualState
+    v = c.vertex_view(SigmaDualState(du, torch.zeros(1, 1, len(dz), dtype=torch.float64),
+                                     torch.zeros(1, 1, len(dz), dtype=torch.float64), torch.zeros(1, len(dz),
+                                                                                                  dtype=torch.float64)))
+    assert float((v.div[0, 0] - dd).abs().max()) < 1e-9 * float(dd.abs().max())
+    lo = (n >= 1) & (n <= 8)
+    cz, cv = dz @ c.hm_fwd, v.zeta[0, 0] @ c.hm_fwd
+    assert float((cv[lo] - cz[lo]).norm() / cz[lo].norm()) < 1e-8
+    assert float(c.DIV(c.SKEW(c.C2V(dz @ c.rot_inverse()))).abs().max()) < 1e-12 * float(dz.abs().max())
+
+
+def test_dual_ito_exchange_books_the_rhombus_energy():
+    """The reservoir takes what the wind's ∇⁴ removes from the rhombi's kinetic energy and pays, on every path,
+    exactly the kinetic energy the divergence-free kick adds there."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s = state(c)
+    ex = DualItoExchange(c, tau_b_h=6.0, band=(2, 8), init="zero", c_visc=1.0, c_ape=0.0, spread_km=0.0)
+    ex.generator = torch.Generator().manual_seed(0)
+    dt = 1800.0
+    f_u, _ = c.hyper_forcing(s)
+    ps_e = c.C2E(torch.exp(s.lnps)).unsqueeze(-2)
+    loss = -(2 * ps_e * c.dsigma[:, None] / GRAVITY * s.u * f_u * c.area_edge).sum() * dt
+    s = ex.feed(c, s, dt)
+    assert abs(float(ex.book["fed_visc"].sum() / loss - 1)) < 1e-10
+    for _ in range(3):
+        k0 = c.kinetic_energy_total(s)
+        e0 = ex.energy()
+        before = ex.book.get("realised", torch.zeros(1, dtype=torch.float64)).clone()
+        s1 = ex.release(c, s, dt)
+        dK = ex.book["realised"] - before
+        assert abs(float((c.kinetic_energy_total(s1) - k0) / dK - 1)) < 1e-9
+        assert abs(float((e0 - ex.energy()) / dK - 1)) < 1e-9
+        assert float(c.DIV(s1.u - s.u).abs().max()) < 1e-12 * float((s1.u - s.u).abs().max())
+        s = s1
