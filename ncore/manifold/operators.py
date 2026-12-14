@@ -36,7 +36,10 @@ from ncore.manifold.mesh import SphereMesh
 class ManifoldOperators(nn.Module):
     """Differentiable operators on a :class:`SphereMesh`. Buffers follow ``.to(device)``."""
 
-    def __init__(self, mesh: SphereMesh, dtype: torch.dtype = torch.float32, poisson: bool = True):
+    def __init__(self, mesh: SphereMesh, dtype: torch.dtype = torch.float32, poisson: bool = True,
+                 dense: bool | None = None):
+        """``dense``: keep the assembled V×V stiffness (``K_dense``, dense λ_max). None = only up to 12,000 vertices
+        (level 5); finer meshes (level 6: 40,962) are sparse only, with ``poisson=False`` (design.md §37)."""
         super().__init__()
         self.mesh = mesh
         f = mesh.faces
@@ -48,8 +51,17 @@ class ManifoldOperators(nn.Module):
             S[:, a, b] = S[:, b, a] = -0.5 * cot[:, c]
         S[:, range(3), range(3)] = -S.sum(axis=2)
         V = mesh.n_vertices
-        K = np.zeros((V, V))
-        np.add.at(K, (f[:, :, None].repeat(3, 2), f[:, None, :].repeat(3, 1)), S)
+        dense = V <= 12000 if dense is None else bool(dense)
+        if not dense and poisson:
+            raise ValueError("the dense Poisson inverse needs dense=True")
+        if dense:
+            K = np.zeros((V, V))
+            np.add.at(K, (f[:, :, None].repeat(3, 2), f[:, None, :].repeat(3, 1)), S)
+        else:
+            import scipy.sparse as sp
+
+            K = sp.csr_matrix((S.ravel(), (f[:, :, None].repeat(3, 2).ravel(), f[:, None, :].repeat(3, 1).ravel())),
+                              shape=(V, V))
         self.register_buffer("faces", torch.as_tensor(f, dtype=torch.long), persistent=False)
         self.register_buffer("S", torch.as_tensor(S, dtype=dtype), persistent=False)
         self.register_buffer("area", torch.as_tensor(mesh.area, dtype=dtype), persistent=False)
@@ -58,18 +70,36 @@ class ManifoldOperators(nn.Module):
         n = np.cross(mesh.xyz[f[:, 1]] - mesh.xyz[f[:, 0]], mesh.xyz[f[:, 2]] - mesh.xyz[f[:, 0]])
         n /= np.linalg.norm(n, axis=1, keepdims=True)
         self.register_buffer("normal", torch.as_tensor(n, dtype=dtype), persistent=False)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            ks = torch.as_tensor(K).to_sparse_csr()
-        self.register_buffer("K_dense", torch.as_tensor(K, dtype=dtype), persistent=False)
+        if dense:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ks = torch.as_tensor(K).to_sparse_csr()
+            self.register_buffer("K_dense", torch.as_tensor(K, dtype=dtype), persistent=False)
+        else:
+            Kc = K.tocsr()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ks = torch.sparse_csr_tensor(torch.as_tensor(Kc.indptr, dtype=torch.long), torch.as_tensor(Kc.indices, dtype=torch.long),
+                                             torch.as_tensor(Kc.data), size=(V, V))
+            self.K_dense = None
         self._K_sparse = ks.to(dtype)
         # the same stiffness as the coboundary chain dᵀ ⋆₁ d on the unique edges (i < j, weight w_ij = −K_ij):
         # (Kx)_i = Σ_j w_ij (x_i − x_j) annihilates constants exactly in floating point (d·1 = 0) and its global
         # sum cancels edge by edge, so ∫Δx dA = 0 to the round-off of the differences, not of the field itself
-        iu, ju = np.nonzero(np.triu(K, 1))
+        if dense:
+            iu, ju = np.nonzero(np.triu(K, 1))
+            wu = -K[iu, ju]
+        else:
+            import scipy.sparse as sp
+
+            Ku = sp.triu(K, 1).tocoo()
+            keep = Ku.data != 0
+            iu, ju, wu = Ku.row[keep], Ku.col[keep], -Ku.data[keep]
+            order = np.lexsort((ju, iu))
+            iu, ju, wu = iu[order], ju[order], wu[order]
         self.register_buffer("edge_i", torch.as_tensor(iu, dtype=torch.long), persistent=False)
         self.register_buffer("edge_j", torch.as_tensor(ju, dtype=torch.long), persistent=False)
-        self.register_buffer("edge_w", torch.as_tensor(-K[iu, ju], dtype=dtype), persistent=False)
+        self.register_buffer("edge_w", torch.as_tensor(wu, dtype=dtype), persistent=False)
         # True: K and the per-face S act on differences (exact on constants); False: the assembled matrices of v1–v4
         # (kept as default so that trained hybrids reproduce; RiemannianGCM(structure_preserving=True) switches it on)
         self.coboundary_form = False
@@ -79,7 +109,13 @@ class ManifoldOperators(nn.Module):
         self.register_buffer("unit_xyz", torch.as_tensor(mesh.xyz / mesh.radius, dtype=dtype), persistent=False)
         # largest eigenvalue of -Δ (for stable time steps and hyperdiffusion scaling)
         Mi = 1 / np.sqrt(mesh.mass)
-        self.lambda_max = float(np.linalg.eigvalsh(Mi[:, None] * K * Mi[None, :])[-1])
+        if dense:
+            self.lambda_max = float(np.linalg.eigvalsh(Mi[:, None] * K * Mi[None, :])[-1])
+        else:
+            import scipy.sparse as sp
+            import scipy.sparse.linalg as spl
+
+            self.lambda_max = float(spl.eigsh(sp.diags(Mi) @ K @ sp.diags(Mi), k=1, which="LA")[0][0])
         if poisson:
             # Δψ = ζ  ⇔  Kψ = −Mζ, on the mean-zero subspace: pinv via a rank-one shift of the null space
             one = np.ones((V, 1))
