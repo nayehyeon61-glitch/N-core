@@ -1,0 +1,420 @@
+"""The σ core with both manifolds carrying variables (design.md §38): the 13-layer form of §37.
+
+The two staggered icosahedral manifolds as a C-grid (TRiSK: Thuburn et al. 2009, Ringler et al. 2010;
+``ncore.manifold.trisk.DualMesh``) under the σ layers of ``SigmaPrimitiveEquations``:
+
+    A's vertices i = B's cells       T, q, ln pₛ (cell averages), Φ, σ̇, ω/p, K
+    the rhombi e (A edge ⟂ B edge)   u_e, the wind's component along the A edge on every layer (a 1-form)
+    B's vertices v = A's triangles   η = ζ + f and the potential vorticity η/pₛ (circulation of A's edges)
+
+Vector-invariant momentum with the mass flux F = pₛ,e u (pₛ,e the mean of the edge's two cells):
+
+    ∂u/∂t = Q⊥(F) − GRAD(K + Φ) − R T̄_v,e GRAD(ln pₛ) − σ̇_e ∂u/∂σ − ν[c_ζ L_r(L_r + μ₁) + L_d(L_d + μ₁)] u
+    Q⊥(F) = ½[q_e W F + W(q_e F)],  q = η/pₛ at B's vertices (energy-conserving Coriolis: no work, any q_e)
+    ∂pₛ/∂t = −Σ_k Δσ_k DIV(F_k),   G = DIV(F)/pₛ,   σ̇ and ω/p from G as the SB81 layers of the σ core
+    ∂T/∂t = [−DIV(F T_e) + T DIV(F)]/pₛ − σ̇ ∂T/∂σ + κT ω/p,   q likewise without the κ term
+    ω/p = (u·∇ln pₛ)_i − (SB81 vertical sum of G),   (u·∇ln pₛ)_i = (1/(A_i pₛ,i)) Σ_e∈i ½dc dv pₛ,e u_e GRAD(ln pₛ)_e
+
+Where energy flows: Σ_i A_i Φ_i DIV(F)_i = −Σ_e dc dv F_e GRAD(Φ)_e (the pressure work of A ↔ the kinetic energy of the
+rhombi), and the ω/p term of T, Σ_i A_i pₛ R T (u·∇ln pₛ)_i = Σ_e dc dv pₛ,e u_e R T̄_e GRAD(ln pₛ)_e, is the same sum
+as the second pressure term on the rhombi. GRAD ln pₛ (not GRAD pₛ / pₛ,e) keeps an isothermal atmosphere at rest
+over any terrain exactly: GRAD Φ_k = GRAD Φₛ and R T GRAD ln pₛ = −GRAD Φₛ cancel edge by edge. L_r = −SKEW∘CURL
+and L_d = GRAD∘DIV are the rotational and divergent parts of the vector Laplacian (L_r L_d = L_d L_r = 0), μ₁ the
+l = 1 eigenvalue of CURL∘SKEW (B's rigid rotations: L_r(L_r + μ₁) is zero on them, so the viscosity keeps the angular
+momentum), ν = 1/(τ λ_max²) with λ_max of the vector Laplacian (the scale of B's edges). The scalars on A's cells keep
+the ∇⁴ of the vertex core with A's own λ_max. ``apvm_tau`` > 0: anticipated potential vorticity (Ringler et al.
+2010), q_e − ½τ u·∇q, which removes potential enstrophy at the grid scale and leaves the energy as it is (the TRiSK form
+of the vertex core's Casimir dissipation).
+
+Gravity waves are implicit as in the vertex core, with the Helmholtz problem on A's cells (Δ_A = DIV∘GRAD):
+δ = DIV u, u ← u − γ GRAD g. ``step_imex_mass`` advances pₛ in mass form, so ∫pₛ is kept to round-off."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spl
+import torch
+from torch import nn
+
+from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA, OMEGA, R_DRY, StateOps
+from ncore.dynamics.sigma import SigmaPrimitiveEquations
+from ncore.manifold.trisk import DualMesh
+
+
+@dataclass
+class SigmaDualState(StateOps):
+    """u [B, L, E] on the rhombi; T, q [B, L, V] and ln pₛ [B, V] on A's vertices (B's cells)."""
+
+    u: torch.Tensor
+    temp: torch.Tensor
+    q: torch.Tensor
+    lnps: torch.Tensor
+
+
+class Stencil(nn.Module):
+    """A sparse matrix [N_out, N_in] applied to the last dimension by gathers (padded rows)."""
+
+    def __init__(self, M: sp.spmatrix, dtype=torch.float32):
+        super().__init__()
+        M = sp.csr_matrix(M)
+        M.sum_duplicates()
+        n = np.diff(M.indptr)
+        k = max(int(n.max()), 1)
+        rows = np.repeat(np.arange(M.shape[0]), n)
+        pos = np.arange(M.nnz) - M.indptr[rows]
+        idx = np.zeros((M.shape[0], k), dtype=np.int64)
+        w = np.zeros((M.shape[0], k))
+        idx[rows, pos] = M.indices
+        w[rows, pos] = M.data
+        self.shape = M.shape
+        self.register_buffer("idx", torch.as_tensor(idx), persistent=False)
+        self.register_buffer("w", torch.as_tensor(w, dtype=dtype), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g = x.index_select(-1, self.idx.reshape(-1)).unflatten(-1, tuple(self.idx.shape))
+        return (g * self.w).sum(-1)
+
+
+class SigmaDualCore(SigmaPrimitiveEquations):
+    def __init__(self, ops, orography: torch.Tensor, apvm_tau: float = 0.0, zeta_scale: float = 1.0,
+                 scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
+                 output_sharpen: float = 0.12, **kw):
+        """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
+        ``scalar_nu``: the ∇⁴ coefficient of T, q, ln pₛ: "cells" = 1/(τ λ_A²) with λ_A of A's cell Laplacian (the
+        vertex core's damping of the scalars), "wind" = the wind's ν. ``wind_nu``: "own" = 1/(τ λ²) with λ of the
+        vector Laplacian (B's edge scale), "vertex" = the vertex core's ν (A's vertex scale, 14× larger).
+        ``scalar_order`` / ``pv_order`` = 4: the edge values of T, q (from A's cells) and of q = η/pₛ (from B's
+        vertices) at fourth order, x_e = mean − (d²/6) mean(Δx): the flux difference is then the fourth-order centred derivative on a uniform line
+        (Skamarock & Gassmann 2011 without the upwind term). ``output_sharpen`` = β: the vorticity handed to the output
+        maps, ζ_A = Z − β d̄² Δ_A Z with Z = the kite average of B's vorticity onto A's vertices (Z alone keeps 0.91/0.81/
+        0.68 of a harmonic's amplitude at n = 12/18/24; β = 0.12 gives 1.00/0.98/0.91, the vertex core's output keeps
+        0.99/0.93 at n13–24/25–30, design.md §38)."""
+        super().__init__(ops, orography, **kw)
+        if self.vertical_scheme != "sb81":
+            raise ValueError("the dual core needs vertical_scheme='sb81'")
+        self.flux_continuity = True
+        self.apvm_tau = float(apvm_tau)
+        self.zeta_hyper_scale = float(zeta_scale)
+        d = DualMesh(ops.mesh)
+        self.dual = d
+        dt = ops.mass.dtype
+        for name in ("DIV", "GRAD", "CURL", "SKEW", "W", "KE"):
+            setattr(self, name, Stencil(getattr(d, name), dt))
+        self.C2V = Stencil(d.CELL_TO_VERTEX, dt)
+        self.V2C = Stencil(d.VERTEX_TO_CELL, dt)
+        self.C2E = Stencil(d.CELL_TO_EDGE, dt)
+        self.V2E = Stencil(d.VERTEX_TO_EDGE, dt)
+        reg = lambda n, a: self.register_buffer(n, torch.as_tensor(np.asarray(a), dtype=dt), persistent=False)  # noqa: E731
+        reg("area_cell", d.area_cell)
+        reg("area_edge", d.area_edge)
+        reg("area_tri", d.area_tri)
+        reg("f_v", 2 * OMEGA * d.cB[:, 2])
+        a = d.radius
+        # Perot's reconstruction of the cell wind, u_i = (1/A_i) Σ_e n_ei dv_e u_e (x_e − x_i), tangent at x_i
+        i1, i2 = d.i1, d.i2
+        e = np.arange(d.n_edges)
+        rows, cols = np.concatenate([i1, i2]), np.concatenate([e, e])
+        sgn = np.concatenate([np.ones_like(e), -np.ones_like(e)]).astype(float)
+        dvv = np.concatenate([d.dv, d.dv])
+        xe = np.concatenate([d.mid, d.mid]) * a
+        xi = d.x[rows] * a
+        rec = []
+        for c in range(3):
+            rec.append(Stencil(sp.csr_matrix((sgn * dvv * (xe[:, c] - xi[:, c]) / d.area_cell[rows], (rows, cols)),
+                                             shape=(d.n_cells, d.n_edges)), dt))
+        self.PEROT = nn.ModuleList(rec)
+        reg("unit_cell", d.x)
+        reg("n_edge", d.n_e)  # unit direction i1 → i2 at the crossing point
+        self.register_buffer("edge_i1", torch.as_tensor(i1, dtype=torch.long), persistent=False)
+        self.register_buffer("edge_i2", torch.as_tensor(i2, dtype=torch.long), persistent=False)
+        # A's cell Laplacian Δ_A = DIV∘GRAD: −A Δ_A is symmetric; its eigenmodes carry the Helmholtz solve and NNMI
+        LA = (d.DIV @ d.GRAD).tocsr()
+        K = -(sp.diags(d.area_cell) @ LA).toarray()
+        K = 0.5 * (K + K.T)
+        sq = np.sqrt(d.area_cell)
+        mu, U = np.linalg.eigh(K / sq[:, None] / sq[None, :])
+        mu = np.maximum(mu, 0.0)
+        mu[0] = 0.0
+        reg("hm_fwd", sq[:, None] * U)
+        reg("hm_inv", (U / sq[:, None]).T)
+        reg("hm_mu", mu)
+        self.lambda_cells = float(mu[-1])
+        # B's rotational operator CURL∘SKEW = ½ CURL CURLᵀ (≥ 0, symmetric in triangle areas; L_r = −SKEW∘CURL
+        # maps SKEW ψ to −SKEW(CURL SKEW ψ)): μ₁ = its l = 1 eigenvalue, so (L_r + μ₁) SKEW ψ₁ = 0 for B's rotations
+        KB = (sp.diags(d.area_tri) @ (d.CURL @ d.SKEW)).tocsr()
+        KB = 0.5 * (KB + KB.T)
+        sB = np.sqrt(d.area_tri)
+        KBs = sp.diags(1 / sB) @ KB @ sp.diags(1 / sB)
+        lo = np.sort(spl.eigsh(KBs.tocsc(), k=4, sigma=-1e-3 / a**2, which="LM", return_eigenvectors=False))
+        self.mu1 = float(lo[1:4].mean())
+        self.mu1_spread = float((lo[3] - lo[1]) / lo[1:4].mean())
+        # the vector Laplacian's largest eigenvalue (rhombus-area inner product): the wind's ν
+        LAP = (d.GRAD @ d.DIV - d.SKEW @ d.CURL).tocsr()
+        s = np.sqrt(d.area_edge)
+        Ls = sp.diags(s) @ LAP @ sp.diags(1 / s)
+        self.lambda_wind = float(spl.eigsh(-0.5 * (Ls + Ls.T), k=1, which="LA", tol=1e-6)[0][0])
+        tau = kw.get("hyperdiffusion_tau_s", 3 * 3600.0)
+        if scalar_nu not in ("cells", "wind") or wind_nu not in ("own", "vertex"):
+            raise ValueError((scalar_nu, wind_nu))
+        lam_w = self.lambda_wind if wind_nu == "own" else ops.lambda_max
+        self.nu = 1.0 / (tau * lam_w**2)
+        lam_s = self.lambda_cells if scalar_nu == "cells" else self.lambda_wind
+        self.nu_scalar_ratio = (lam_w / lam_s) ** 2  # ν_scalar / ν (ν = 0 turns both off)
+        self.scalar_order, self.pv_order = int(scalar_order), int(pv_order)
+        reg("dc2_6", d.dc**2 / 6)
+        self.output_sharpen = float(output_sharpen)
+        self.dbar2 = float((d.dc**2).mean())
+        reg("dv2_6", d.dv**2 / 6)
+
+    # ------------------------------------------------------------- kinematics
+    def lap_cells(self, x: torch.Tensor) -> torch.Tensor:
+        return self.DIV(self.GRAD(x))
+
+    def scalar_edge(self, x: torch.Tensor) -> torch.Tensor:
+        """Cell values → edge values (mean of the two cells; fourth order with ``scalar_order`` = 4)."""
+        xe = self.C2E(x)
+        return xe if self.scalar_order != 4 else xe - self.dc2_6 * self.C2E(self.lap_cells(x))
+
+    def pv_edge(self, q: torch.Tensor) -> torch.Tensor:
+        """B-vertex values → edge values (mean of the two vertices; fourth order with ``pv_order`` = 4, Δ_B = −CURL∘SKEW)."""
+        qe = self.V2E(q)
+        return qe if self.pv_order != 4 else qe + self.dv2_6 * self.V2E(self.CURL(self.SKEW(q)))
+
+    def cell_mean(self, x: torch.Tensor) -> torch.Tensor:
+        return (x * self.area_cell).sum(-1) / self.area_cell.sum()
+
+    def vorticity(self, s: SigmaDualState) -> torch.Tensor:
+        """ζ at B's vertices [B, L, F] (circulation of A's edges over the triangle)."""
+        return self.CURL(s.u)
+
+    def divergence(self, s: SigmaDualState) -> torch.Tensor:
+        return self.DIV(s.u)
+
+    def cell_winds(self, u: torch.Tensor) -> torch.Tensor:
+        """Perot's cell wind [..., V, 3] (Cartesian, tangent at the cell's vertex)."""
+        v = torch.stack([p(u) for p in self.PEROT], -1)
+        r = self.unit_cell
+        return v - (v * r).sum(-1, keepdim=True) * r
+
+    def edge_component(self, v: torch.Tensor) -> torch.Tensor:
+        """Cell vectors [..., V, 3] → the component along the A edge at the crossing point, mean of the two cells."""
+        ve = 0.5 * (v.index_select(-2, self.edge_i1) + v.index_select(-2, self.edge_i2))
+        return (ve * self.n_edge).sum(-1)
+
+    def vertex_kinematics(self, s: SigmaDualState):
+        """(u_xyz, ζ, δ) at A's vertices for the output maps: Perot's wind, ζ from B by the kite weights (sharpened by
+        ``output_sharpen``), δ = DIV u."""
+        Z = self.V2C(self.CURL(s.u))
+        if self.output_sharpen:
+            Z = Z - self.output_sharpen * self.dbar2 * self.lap_cells(Z)
+        return self.cell_winds(s.u), Z, self.DIV(s.u)
+
+    def column_winds(self, s: SigmaDualState) -> torch.Tensor:
+        return self.cell_winds(s.u)
+
+    def column_state(self, s: SigmaDualState, du, temp, q, lnps) -> SigmaDualState:
+        u = s.u if du is None else s.u + self.edge_component(du)
+        return SigmaDualState(u, temp, q, lnps)
+
+    # ------------------------------------------------------------- tendencies
+    def _mass_weight(self, s):
+        ps = torch.exp(s.lnps)
+        pbar = self.cell_mean(ps)
+        return (pbar[..., None] / ps).unsqueeze(-2)
+
+    def _conservative_lnps_diffusion(self, s, lnps_bal):
+        ps = torch.exp(s.lnps)
+        pbar = self.cell_mean(ps)[..., None]
+        x = pbar * (lnps_bal - self.cell_mean(lnps_bal)[..., None])
+        return self.lap_cells(self.lap_cells(x)) / ps
+
+    def lnps_diffusion_mass(self, s):
+        """pₛ × the ∇⁴ part of ∂ln pₛ/∂t (mass moved by the numerical diffusion; the tracer update leaves it out)."""
+        if not self.nu > 0:
+            return 0.0
+        tv = self.virtual_temperature(s.temp, s.q)
+        lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+        return -self.nu * self.nu_scalar_ratio * torch.exp(s.lnps) * self._conservative_lnps_diffusion(s, lnps_bal)
+
+    def tendency(self, s: SigmaDualState) -> SigmaDualState:
+        u, T, q = s.u, s.temp, s.q
+        ps = torch.exp(s.lnps - self.ln_p0)  # [B, V], in units of 1000 hPa
+        ps_c = ps.unsqueeze(-2)
+        ps_e = self.C2E(ps).unsqueeze(-2)
+        F = ps_e * u
+        divF = self.DIV(F)
+        G = divF / ps_c
+        dlnps = -(G * self.dsigma[:, None]).sum(-2)
+        sdot = self._vmat(self.Wm, G)  # internal boundaries
+        # u·∇ln pₛ on A's cells from the same edge products as the pressure term on the rhombi (energy, see the module)
+        u_grad = 2 * self.KE(ps_e * u * self.GRAD(s.lnps).unsqueeze(-2)) / ps_c
+        omega_p = u_grad - self._vmat(self.Om, G)
+        tv = self.virtual_temperature(T, q)
+        phi = self.geopotential(T, q)
+        cor = self.coriolis(u, F, ps)
+        K = self.KE(u * u)
+        du = cor - self.GRAD(K + phi) - R_DRY * self.C2E(tv) * self.GRAD(s.lnps).unsqueeze(-2)
+        dT = (T * divF - self.DIV(F * self.scalar_edge(T))) / ps_c + KAPPA * T * omega_p
+        dq = (q * divF - self.DIV(F * self.scalar_edge(q))) / ps_c
+        if self.include_vertical_advection:
+            du = du + self.vertical_advection(self.C2E(sdot), u)
+            dT = dT + self.vertical_advection(sdot, T)
+            dq = dq + self.vertical_advection(sdot, q)
+        if self.nu > 0:
+            f_u, f_T = self.hyper_forcing(s)
+            nu_s = self.nu * self.nu_scalar_ratio
+            mw = self._mass_weight(s)
+            lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+            hyp = lambda x: self.lap_cells(self.lap_cells(x - self.cell_mean(x)[..., None]))  # noqa: E731
+            du = du + f_u
+            dT = dT + f_T
+            dq = dq - nu_s * mw * hyp(q)
+            dlnps = dlnps - nu_s * self._conservative_lnps_diffusion(s, lnps_bal)
+        return SigmaDualState(du, dT, dq, dlnps)
+
+    def coriolis(self, u: torch.Tensor, F: torch.Tensor, ps: torch.Tensor) -> torch.Tensor:
+        """Q⊥(F) = ½[q_e W F + W(q_e F)] with q = (CURL u + f)/pₛ at B's vertices (anticipated with ``apvm_tau``):
+        Σ_e dc dv F_e Q⊥(F)_e = 0 for any q_e (dc dv W is skew)."""
+        eta = self.CURL(u) + self.f_v
+        qv = eta / self.C2V(ps).unsqueeze(-2)
+        qe = self.pv_edge(qv)
+        if self.apvm_tau > 0:
+            ut = self.W(u)  # the tangential wind (along t = k × n)
+            qe = qe - 0.5 * self.apvm_tau * (u * self.GRAD(self.V2C(qv)) + ut * self.SKEW(qv))
+        return 0.5 * (qe * self.W(F) + self.W(qe * F))
+
+    def hyper_forcing(self, s: SigmaDualState):
+        """(f_u, f_T): the wind's −ν[c_ζ L_r(L_r + μ₁) + L_d(L_d + μ₁)]u and the scalars' −ν_s (p̄/pₛ) Δ_A² T_bal."""
+        u = s.u
+        ur = -self.SKEW(self.CURL(u))
+        ud = self.GRAD(self.DIV(u))
+        lr = -self.SKEW(self.CURL(ur)) + self.mu1 * ur
+        ld = self.GRAD(self.DIV(ud)) + self.mu1 * ud
+        f_u = -self.nu * (self.zeta_hyper_scale * lr + ld)
+        t_bal = self.balanced_temperature(s)
+        x = t_bal - self.cell_mean(t_bal)[..., None]
+        f_T = -self.nu * self.nu_scalar_ratio * self._mass_weight(s) * self.lap_cells(self.lap_cells(x))
+        return f_u, f_T
+
+    # ------------------------------------------------------------- implicit gravity waves
+    def implicit_terms(self, s: SigmaDualState) -> SigmaDualState:
+        delta = self.DIV(s.u)
+        du = -self.GRAD(self.linear_geopotential(s.temp, s.lnps))
+        return SigmaDualState(du, self._vmat(self.A_lin, delta), torch.zeros_like(s.q),
+                              (delta * self.b_lin[:, None]).sum(-2))
+
+    def implicit_inverse(self, s: SigmaDualState, gamma: float) -> SigmaDualState:
+        if gamma == 0:
+            return s
+        g = self.linear_geopotential(s.temp, s.lnps)
+        rhs = self.DIV(s.u) - gamma * self.lap_cells(g)
+        r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd
+        r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
+        delta = self._vmat(self.vm_E, r @ self.hm_inv)
+        temp = s.temp + gamma * self._vmat(self.A_lin, delta)
+        lnps = s.lnps + gamma * (delta * self.b_lin[:, None]).sum(-2)
+        u = s.u - gamma * self.GRAD(self.linear_geopotential(temp, lnps))
+        return SigmaDualState(u, temp, s.q, lnps)
+
+    def step_imex_mass(self, s: SigmaDualState, dt: float, forcing=None) -> SigmaDualState:
+        """SIL3 IMEX as ``SigmaPrimitiveEquations.step_imex_mass``; pₛ in mass form, the stiff part of the mass flux
+        −Σ Δσ DIV(pₛⁿ,e u_j) with pₛ frozen at the start of the step (a divergence: ∫pₛ is kept)."""
+        a_ex = [[1 / 3], [1 / 6, 1 / 2], [1 / 2, -1 / 2, 1]]
+        a_im = [[1 / 6, 1 / 6], [1 / 3, 0, 1 / 3], [3 / 8, 0, 3 / 8, 1 / 4]]
+        b_ex = [1 / 2, -1 / 2, 1, 0]
+        b_im = [3 / 8, 0, 3 / 8, 1 / 4]
+
+        def F(x):
+            t = self.explicit_terms(x)
+            return t if forcing is None else t + (forcing(x) if callable(forcing) else forcing)
+
+        G = self.implicit_terms
+        ps0 = torch.exp(s.lnps)
+        ps0_e = self.C2E(ps0).unsqueeze(-2)
+        ys, f, g = [s], [F(s)], [G(s)]
+        for i in range(1, 4):
+            y = s
+            for j in range(i):
+                if a_ex[i - 1][j]:
+                    y = y + f[j].scale(dt * a_ex[i - 1][j])
+                if a_im[i - 1][j]:
+                    y = y + g[j].scale(dt * a_im[i - 1][j])
+            y = self.implicit_inverse(y, dt * a_im[i - 1][i])
+            ys.append(y)
+            f.append(F(y) if (i < 3 and any(a_ex[k][i] for k in range(i, 3))) or b_ex[i] else None)
+            g.append(G(y))
+        out = s
+        dps = torch.zeros_like(ps0)
+        dQ = torch.zeros_like(s.q)
+        for j in range(4):
+            if b_ex[j]:
+                out = out + f[j].scale(dt * b_ex[j])
+            if b_im[j]:
+                out = out + g[j].scale(dt * b_im[j])
+            L_j = -(self.DIV(ps0_e * ys[j].u) * self.dsigma[:, None]).sum(-2)
+            if b_ex[j]:
+                ps_j = torch.exp(ys[j].lnps)
+                P_j = ps_j * (f[j].lnps + g[j].lnps)
+                dps = dps + b_ex[j] * (P_j - L_j)
+                Pq = P_j - self.lnps_diffusion_mass(ys[j])
+                dQ = dQ + b_ex[j] * (ps_j.unsqueeze(-2) * f[j].q + ys[j].q * Pq.unsqueeze(-2))
+            if b_im[j]:
+                dps = dps + b_im[j] * L_j
+        ps1 = (ps0 + dt * dps).clamp_min(1e3)
+        q1 = (ps0.unsqueeze(-2) * s.q + dt * dQ) / ps1.unsqueeze(-2)
+        return SigmaDualState(out.u, out.temp, q1, torch.log(ps1))
+
+    def step_midpoint(self, *a, **k):
+        raise NotImplementedError("the dual core runs with scheme='imex'")
+
+    # ------------------------------------------------------------- initialisation (NNMI on A's cell modes)
+    def nnmi(self, s: SigmaDualState, n_iter: int = 3, period_cutoff_h: float | None = None, relax: float = 1.0,
+             forcing=None) -> SigmaDualState:
+        """Machenhauer's nonlinear normal-mode initialisation (``ncore.dynamics.initialization``, method "modes") with
+        δ = DIV u on A's cells: the δ correction enters the wind as GRAD Δ_A⁻¹ (a divergent wind, ζ untouched)."""
+        from ncore.dynamics.initialization import _adiabatic, fast_mode_mask
+
+        mask = fast_mode_mask(self, 12.0 if period_cutoff_h is None else period_cutoff_h)
+        one = torch.ones((), dtype=self.vm_c2.dtype)
+        inv_c2 = torch.where(mask, relax / torch.where(mask, self.vm_c2[:, None].expand_as(mask), one), 0.0)
+        inv_muc2 = torch.where(mask, inv_c2 / torch.where(mask, self.hm_mu[None, :].expand_as(mask), one), 0.0)
+        to_modes = lambda x: self._vmat(self.vm_Einv, x) @ self.hm_fwd  # noqa: E731
+        from_modes = lambda x: self._vmat(self.vm_E, x @ self.hm_inv)  # noqa: E731
+        inv_mu = torch.where(self.hm_mu > 0, 1.0 / torch.where(self.hm_mu > 0, self.hm_mu, one), 0.0)
+        for _ in range(n_iter):
+            with _adiabatic(self):
+                Fs = self.tendency(s)
+            if forcing is not None:
+                Fs = Fs + forcing(s)
+            dd = to_modes(self.DIV(Fs.u))
+            gd = to_modes(self.linear_geopotential(Fs.temp, Fs.lnps))
+            d_delta = from_modes(gd * inv_c2)
+            w = from_modes(dd * inv_muc2)
+            chi = -((d_delta @ self.hm_fwd) * inv_mu) @ self.hm_inv  # Δ_A χ = d_delta
+            s = SigmaDualState(s.u + self.GRAD(chi), s.temp + self._vmat(self.A_lin, w), s.q,
+                               s.lnps + (w * self.b_lin[:, None]).sum(-2))
+        return s
+
+    # ------------------------------------------------------------- invariants
+    def total_mass(self, s: SigmaDualState) -> torch.Tensor:
+        return (torch.exp(s.lnps) * self.area_cell).sum(-1) / GRAVITY
+
+    def kinetic_energy_total(self, s: SigmaDualState) -> torch.Tensor:
+        ps_e = self.C2E(torch.exp(s.lnps)).unsqueeze(-2)
+        dm = ps_e * self.dsigma[:, None] / GRAVITY
+        return (dm * s.u * s.u * self.area_edge).sum((-2, -1))
+
+    def total_energy(self, s: SigmaDualState) -> torch.Tensor:
+        ps = torch.exp(s.lnps)
+        dm = ps.unsqueeze(-2) * self.dsigma[:, None] / GRAVITY
+        col = (dm * CP_DRY * s.temp).sum(-2) + self.orography * ps / GRAVITY
+        return self.kinetic_energy_total(s) + (col * self.area_cell).sum(-1)
+
+    def potential_enstrophy(self, s: SigmaDualState) -> torch.Tensor:
+        """½ Σ_v A_v pₛ,v Δσ q² per layer summed (q = η/pₛ at B's vertices)."""
+        ps_v = self.C2V(torch.exp(s.lnps)).unsqueeze(-2)
+        eta = self.CURL(s.u) + self.f_v
+        return 0.5 * ((eta * eta / ps_v) * self.dsigma[:, None] * self.area_tri).sum((-2, -1))

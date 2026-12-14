@@ -479,16 +479,13 @@ class ColumnPhysics(nn.Module):
         return temp
 
     def forward(self, s, dt: float, bc: dict):
-        from ncore.dynamics.sigma import SigmaState
-
         o = self.opt
         core = self.core
         temp, q, lnps = s.temp, s.q, s.lnps
         fluxes = {}
         du = None
         if o.surface:
-            psi, chi = core.streamfunctions(s)
-            u = core.ops.velocity_xyz(psi, chi)  # [B, L, V, 3]
+            u = core.column_winds(s)  # [B, L, V, 3]
             temp, q, u_new, fl = self.boundary_layer(temp, q, u, lnps, dt, bc["ts"])
             du = u_new - u
             fluxes.update(fl)
@@ -514,8 +511,7 @@ class ColumnPhysics(nn.Module):
         if o.dry_adjustment:
             temp = self.dry_adjustment(temp)
         if o.rayleigh_kf_days > 0:  # Held–Suarez boundary-layer friction, implicit
-            psi, chi = core.streamfunctions(s)
-            u = core.ops.velocity_xyz(psi, chi)
+            u = core.column_winds(s)
             if du is not None:
                 u = u + du
             kv = ((core.sigma - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0) / (o.rayleigh_kf_days * 86400)
@@ -523,8 +519,4 @@ class ColumnPhysics(nn.Module):
             if o.dissipative_heating:  # each layer damps itself: the local kinetic-energy loss is ≥ 0
                 temp = temp - 0.5 * (((u + dr) ** 2).sum(-1) - (u**2).sum(-1)) / CP_DRY
             du = dr if du is None else du + dr
-        zeta, div = s.zeta, s.div
-        if du is not None:
-            dz, dd = core.ops.vort_div(du)
-            zeta, div = zeta + dz, div + dd
-        return SigmaState(zeta, div, temp, q, lnps), fluxes
+        return core.column_state(s, du, temp, q, lnps), fluxes

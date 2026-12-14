@@ -189,6 +189,7 @@ class FaceSpectralRemap(nn.Module):
         # grid ζ, δ → (u, v): ψ = −ζ/λ (degree 0 dropped)
         Pz = Ps[nz] / (-lam[nz])[:, None]                                              # [K', HW] ζ → ψ coefficients
         self.H, self.W, self.Kn = H, W, Kn
+        self.nmax, self.radius = nmax, a
         t = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=dtype)  # noqa: E731
         self.register_buffer("to_mesh_T", t(to_mesh.T), persistent=False)
         self.register_buffer("to_grid_T", t(to_grid.T), persistent=False)
@@ -239,6 +240,45 @@ class FaceSpectralRemap(nn.Module):
         c = torch.cat([cz, cd], -1)
         return (c @ self.coef_to_u_T).unflatten(-1, (self.H, self.W)), (c @ self.coef_to_v_T).unflatten(-1, (self.H, self.W))
 
+
+    # ------------------------------------------------------------------ winds on the rhombi of a C-grid (design.md §38)
+    def add_dual_edges(self, dual, quad: int = 4, chunk: int = 4096) -> None:
+        """Register the map grid (u, v) → u_e = (1/dc)∫ u·t ds along every A edge of ``dual`` (a
+        ``ncore.manifold.trisk.DualMesh``, its edge order), from the grid's harmonics (n ≤ nmax) at ``quad``
+        Gauss–Legendre points of the great-circle arc i1 → i2: the circulation of A's edges per length, so the
+        vorticity of B's triangles (Stokes) is the harmonic vorticity's average over the triangle."""
+        tq, wq = np.polynomial.legendre.leggauss(quad)
+        tq, wq = 0.5 * (tq + 1), 0.5 * wq
+        p, q = dual.x[dual.i1], dual.x[dual.i2]
+        om = np.arccos(np.clip(np.einsum("ei,ei->e", p, q), -1, 1))[:, None, None]
+        pts = (np.sin((1 - tq)[None, :, None] * om) * p[:, None] + np.sin(tq[None, :, None] * om) * q[:, None]) / np.sin(om)
+        tan = np.cross(np.cross(p, q)[:, None, :], pts)
+        tan /= np.linalg.norm(tan, axis=-1, keepdims=True)
+        pts, tan = pts.reshape(-1, 3), tan.reshape(-1, 3)
+        a = self.radius
+        rows = []
+        for k in range(0, len(pts), chunk):
+            r, t = pts[k:k + chunk], tan[k:k + chunk]
+            lat = np.clip(np.arcsin(np.clip(r[:, 2], -1, 1)), -np.pi / 2 + 1e-6, np.pi / 2 - 1e-6)
+            lon = np.arctan2(r[:, 1], r[:, 0])
+            _, Yl, Yp, deg, _ = real_sh(self.nmax, np.pi / 2 - lat, lon)
+            nz = deg > 0
+            c = np.cos(lat)[:, None]
+            east = np.stack([-np.sin(lon), np.cos(lon), 0 * lon], -1)
+            north = np.stack([-np.sin(lat) * np.cos(lon), -np.sin(lat) * np.sin(lon), np.cos(lat)], -1)
+            te, tn = (east * t).sum(1)[:, None], (north * t).sum(1)[:, None]
+            Ue = np.concatenate([-Yp[:, nz] / a, Yl[:, nz] / (a * c)], 1)
+            Vn = np.concatenate([Yl[:, nz] / (a * c), Yp[:, nz] / a], 1)
+            rows.append(Ue * te + Vn * tn)
+        M = np.concatenate(rows).reshape(len(dual.i1), quad, -1)
+        M = (M * wq[None, :, None]).sum(1)  # [E, 2K']
+        self.register_buffer("coef_to_uedge_T", torch.as_tensor(np.ascontiguousarray(M.T), dtype=self.to_mesh_T.dtype),
+                             persistent=False)
+
+    def winds_to_dual_edges(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Grid (u, v) [..., H, W] → u_e [..., E] (``add_dual_edges``)."""
+        c = torch.cat([u.flatten(-2), v.flatten(-2)], -1) @ self.uv_to_coef_T
+        return c @ self.coef_to_uedge_T
 
     # ------------------------------------------------------------------ winds as a 1-form on the rhombi (Stokes)
     def scalar_to_crossings(self, x: torch.Tensor) -> torch.Tensor:

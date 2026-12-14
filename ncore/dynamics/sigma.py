@@ -272,6 +272,24 @@ class SigmaPrimitiveEquations(nn.Module):
     def streamfunctions(self, s: SigmaState):
         return self.ops.inverse_laplacian(s.zeta), self.ops.inverse_laplacian(s.div)
 
+    def column_winds(self, s: SigmaState) -> torch.Tensor:
+        """The wind vectors [B, L, V, 3] at A's vertices that the column physics works on."""
+        psi, chi = self.streamfunctions(s)
+        return self.ops.velocity_xyz(psi, chi)
+
+    def column_state(self, s: SigmaState, du, temp, q, lnps) -> SigmaState:
+        """The state after the column physics: its wind change ``du`` (vertex vectors or None) enters as ζ, δ."""
+        zeta, div = s.zeta, s.div
+        if du is not None:
+            dz, dd = self.ops.vort_div(du)
+            zeta, div = zeta + dz, div + dd
+        return SigmaState(zeta, div, temp, q, lnps)
+
+    def vertex_kinematics(self, s: SigmaState):
+        """(u_xyz, ζ, δ) at A's vertices for the output maps."""
+        psi, chi = self.streamfunctions(s)
+        return self.ops.velocity_xyz(psi, chi), s.zeta, s.div
+
     @staticmethod
     def virtual_temperature(temp: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
         """T_v = T(1 + 0.608 q): the density temperature that enters hydrostatics and the PGF."""

@@ -103,6 +103,7 @@ class RiemannianGCM(nn.Module):
         cover_poisson: bool = False,
         cover_dissipation: float = 0.0,
         cover_eta: bool = False,
+        dual_variables: bool | dict = False,
     ):
         super().__init__()
         # continuous_mesh (design.md §32): a forecast keeps its state on the mesh from day to day; only the output
@@ -189,9 +190,18 @@ class RiemannianGCM(nn.Module):
                 sc = 0.5 * (sb[1:] + sb[:-1]) if vertical_scheme == "sb81" else np.asarray(sigma_levels, dtype=np.float64)
                 t_ref = np.interp(np.log(sc * 1000.0), np.log(np.asarray(levels_hpa, dtype=np.float64)),
                                   np.asarray(t_ref, dtype=np.float64))
-            self.core = SigmaPrimitiveEquations(
+            core_cls = SigmaPrimitiveEquations
+            if dual_variables:
+                # both manifolds carry variables (design.md §38): the wind on the rhombi, T, q, pₛ on A's cells,
+                # the vorticity on B's vertices (TRiSK C-grid)
+                from ncore.dynamics.sigma_dual import SigmaDualCore
+
+                core_cls = SigmaDualCore
+            dual_kw = dict(dual_variables) if isinstance(dual_variables, dict) else {}
+            apvm_scale = float(dual_kw.pop("apvm_scale", 1.0))
+            self.core = core_cls(
                 self.ops, oro, sigma=np.asarray(sigma_levels), hyperdiffusion_tau_s=hyperdiffusion_tau_h * 3600,
-                t_ref=t_ref, vertical_scheme=vertical_scheme, boundaries=np.asarray(sigma_boundaries),
+                t_ref=t_ref, vertical_scheme=vertical_scheme, boundaries=np.asarray(sigma_boundaries), **dual_kw,
             )
             self.register_buffer("ln_p_levels", torch.log(torch.as_tensor(np.asarray(levels_hpa) * 100.0,
                                                                           dtype=torch.float32)), persistent=False)
@@ -337,6 +347,21 @@ class RiemannianGCM(nn.Module):
                 ckw["omega_sd"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                                "docs", "results", "moist", "sigma_omega_2017.npz")
             self.condensation = CondensationField(self.core, mesh_lat=self.mesh.lat, **ckw)
+        self.dual_variables = bool(dual_variables)
+        if dual_variables:
+            bad = {"transport_correction": transport_correction, "poisson_correction": poisson_correction,
+                   "spectral_cover": spectral_cover, "hyper_heating": hyper_heating, "energy_exchange": energy_exchange,
+                   "pi_field": pi_field, "heat_field": heat_field, "commutator": commutator,
+                   "condensation": condensation, "stochastic": stochastic, "physics": physics}
+            bad = [k for k, v in bad.items() if v]
+            if bad or vertical != "sigma" or time_scheme != "imex" or self.remap_in is None:
+                raise ValueError(f"dual_variables needs the σ core, time_scheme='imex', input_remap 'stokes' or 'face' "
+                                 f"and none of {bad}")
+            # the vertex core's Casimir dissipation of the absolute vorticity becomes the anticipated potential
+            # vorticity of the C-grid (both diffuse q along the stream, K = τ|u|² vs ½τ|u|²)
+            self.core.apvm_tau = float(casimir_tau_s) * apvm_scale
+            self.core.casimir_tau = 0.0
+            self.remap_in.add_dual_edges(self.core.dual)
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics
@@ -392,6 +417,15 @@ class RiemannianGCM(nn.Module):
         q = col(sc.scalar_to_mesh(x["q"]))
         if self.input_remap == "face":
             q = q.clamp_min(0.0)  # the harmonic map is not positive
+        if getattr(self, "dual_variables", False):
+            # u_e along every A edge (line average from the harmonics) on the pressure levels, moved to the σ surfaces
+            # of the edge's column (ln pₛ there: the mean of the edge's two cells)
+            from ncore.dynamics.sigma_dual import SigmaDualState
+
+            u_p = self.remap_in.winds_to_dual_edges(x["u"], x["v"])  # [B, Lp, E]
+            lnps_e = self.core.C2E(lnps)
+            u, _, _ = interp_fixed_source(u_p, src, self.ln_sigma[:, None] + lnps_e.unsqueeze(-2))
+            return SigmaDualState(u, temp, q, lnps)
         if self.remap_in is not None:
             # winds as a 1-form on the rhombi (design.md §33.7): circulation along and flux across every dual edge on
             # the pressure levels, moved to the σ surfaces in the column of the crossing point (pₛ there: the mean of
@@ -413,8 +447,7 @@ class RiemannianGCM(nn.Module):
 
     def _diagnose_sigma(self, s: SigmaState) -> dict[str, torch.Tensor]:
         """σ levels → ERA5 pressure levels (u, v, t, z, q) and sp, on the mesh."""
-        psi, chi = self.core.streamfunctions(s)
-        u_xyz = self.ops.velocity_xyz(psi, chi)
+        u_xyz, zeta_v, div_v = self.core.vertex_kinematics(s)
         phi = self.core.geopotential(s.temp, s.q)
         tv = self.core.virtual_temperature(s.temp, s.q)
         src = self.ln_sigma
@@ -435,7 +468,7 @@ class RiemannianGCM(nn.Module):
         u = torch.stack([col(u_xyz[..., i]) for i in range(3)], -1)
         out = {"u_xyz": u, "t": t, "q": q, "z": phi_p, "sp": torch.exp(s.lnps)}
         if self.remap_out is not None:  # ζ, δ on the pressure levels (vertex columns, linear in ln p)
-            out["zeta"], out["div"] = col(s.zeta), col(s.div)
+            out["zeta"], out["div"] = col(zeta_v), col(div_v)
         return out
 
     def _encode_isobaric(self, x: dict[str, torch.Tensor]) -> CoreState:
@@ -477,6 +510,11 @@ class RiemannianGCM(nn.Module):
         (s ↦ tendency) makes it diabatic."""
         if self.initialization != "nnmi":
             return s
+        if hasattr(self.core, "nnmi"):  # the dual core's own NNMI (δ on A's cells, the wind on the rhombi)
+            if forcing is not None:
+                return self.core.nnmi(s, n_iter=2 * self.init_iters, period_cutoff_h=self.init_cutoff_h, relax=0.5,
+                                      forcing=forcing)
+            return self.core.nnmi(s, n_iter=self.init_iters, period_cutoff_h=self.init_cutoff_h)
         if forcing is not None:  # the forced iteration overshoots at full step: half steps, twice as many
             return machenhauer(self.core, s, n_iter=2 * self.init_iters, period_cutoff_h=self.init_cutoff_h,
                                method=self.init_method, relax=0.5, forcing=forcing)

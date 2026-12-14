@@ -1,0 +1,42 @@
+{
+ "2018-01-15/corer/inviscid": {
+  "energy_rel_day": 4.199057422216157e-06,
+  "mass_rel_day": 1.0723703036674692e-07,
+  "seconds_day_1thread": 4.802668571472168
+ },
+ "2018-01-15/corer/viscous": {
+  "energy_rel_day": -2.6409861154874648e-05,
+  "mass_rel_day": 1.0723703036674692e-07,
+  "seconds_day_1thread": 5.212217330932617
+ },
+ "2018-01-15/cored/inviscid": {
+  "energy_rel_day": 3.536054997921312e-06,
+  "mass_rel_day": 0.0,
+  "seconds_day_1thread": 3.782641649246216
+ },
+ "2018-01-15/cored/viscous": {
+  "energy_rel_day": -5.635587653096685e-06,
+  "mass_rel_day": 0.0,
+  "seconds_day_1thread": 5.965218544006348
+ },
+ "2018-07-15/corer/inviscid": {
+  "energy_rel_day": 5.047721820528039e-06,
+  "mass_rel_day": 0.0,
+  "seconds_day_1thread": 4.496118068695068
+ },
+ "2018-07-15/corer/viscous": {
+  "energy_rel_day": -2.2824481275218744e-05,
+  "mass_rel_day": 0.0,
+  "seconds_day_1thread": 5.540133476257324
+ },
+ "2018-07-15/cored/inviscid": {
+  "energy_rel_day": 4.6087778564629645e-06,
+  "mass_rel_day": -1.0720226628624374e-07,
+  "seconds_day_1thread": 4.073876619338989
+ },
+ "2018-07-15/cored/viscous": {
+  "energy_rel_day": -3.9503810197460965e-06,
+  "mass_rel_day": -1.0720226628624374e-07,
+  "seconds_day_1thread": 5.670685052871704
+ }
+}

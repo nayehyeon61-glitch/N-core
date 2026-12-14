@@ -19,6 +19,8 @@ network), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat 
 core v6 refitted on it, ``"corel"`` / ``"corel17"`` / ``"corer17"`` = that pure core with the long-range conditions
 of §34 (absorbing layer under the lid and surface coupling at every latitude; the same on 17 layers; 17 layers alone;
 the 17-layer worlds with the dry convective adjustment), ``"core6l17x4"`` = core v6 refitted on corel17 (§34.9),
+``"cored"`` / ``"coredl"`` = the pure core with both manifolds carrying variables (wind on the rhombi, §38; without and
+with the long-range conditions),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -122,6 +124,20 @@ def core_l(layers: int = 13, conditions: bool = True) -> dict:
     if layers == 17:
         kw["sigma_boundaries"] = list(SIGMA_17)
         kw["column_physics"] = {**kw["column_physics"], "dry_adjustment": True}
+    return kw
+
+
+# both manifolds carry variables (design.md §38): the wind on the 7,680 rhombi, T, q, pₛ on A's cells, the vorticity on
+# B's vertices (TRiSK C-grid under the σ layers); fourth-order edge values of T, q and of the potential vorticity
+DUAL_VARIABLES = {"scalar_order": 4, "pv_order": 4}
+
+
+def core_d(conditions: bool = False) -> dict:
+    """RiemannianGCM kwargs of the pure core of §33.8 with both manifolds carrying variables (design.md §38) instead of
+    every variable at A's vertices; ``conditions``: the long-range conditions of §34 (absorbing layer, surface coupling)."""
+    kw = core_l(13, conditions=True) if conditions else core_r()
+    kw.pop("transport_correction")
+    kw["dual_variables"] = dict(DUAL_VARIABLES)
     return kw
 
 
@@ -321,6 +337,9 @@ class Forecaster:
             return self._build(**core_v7(int(spec[6:]) if spec != "core7" else 1))
         if spec == "corer":  # the pure core of design.md §33.8 (transport correction, continuous mesh, two manifolds)
             return self._build(**core_r())
+        if spec in ("cored", "coredl"):
+            # both manifolds carry variables (design.md §38); coredl with the long-range conditions of §34
+            return self._build(**core_d(conditions=spec == "coredl"))
         if spec in ("corel", "corel17", "corer17"):
             # that core with the long-range conditions of design.md §34: corel = absorbing layer under the lid + surface
             # coupling at every latitude; corel17 = the same on 17 layers; corer17 = the 17 layers alone (the 17-layer
