@@ -146,3 +146,88 @@ class VertexSW:
 
     def mass(self, y):
         return float((self.M * y[2]).sum())
+
+
+class TriskPartnerSW(TriskSW):
+    """TRiSK with complex partners of the two manifolds instead of the ∇⁴ sink (design.md §39).
+
+    The loss of the ∇⁴ term becomes an exchange with two complex fields on the rhombi, one per manifold:
+
+        A*  c_A ∈ range(GRAD)  (the divergent partner: a complex potential on A's vertices, c_A = GRAD χ*)
+        B*  c_B ∈ range(SKEW)  (the rotational partner: a complex stream function on B's vertices, c_B = SKEW ψ*)
+
+        ∂u/∂t   ∋ (H/ĥ) [L_d(κ Re c_A) + L_r(κ Re c_B)]          L_d = GRAD DIV,  L_r = −SKEW CURL
+        ∂c_A/∂t = −κ L_d u − (γ + iΩ) c_A [+ j-term]             L_d L_r = L_r L_d = 0,  L_d + L_r = LAP
+        ∂c_B/∂t = −κ L_r u − (γ + iΩ) c_B [− j-term]
+
+    Both couplings are adjoint pairs in the rhombus metric (dc dv), so the kinetic energy that leaves the wind
+    arrives in E* = Σ A_e H |c|² exactly; only γ removes energy (the true loss), and iΩ turns the partner's phase
+    without changing |c|. For γ ≫ Ω and κ² = νγ the partner follows the wind (c ≈ −κ L u / γ) and the exchange is
+    −ν (L_d² + L_r²) u = −ν LAP² u, the ∇⁴ term of :class:`TriskSW` (Kac–Zwanzig: a damped system is a system coupled
+    to a bath of oscillators). Finite γ and Ω give the bath a memory: what was taken returns with a delay and a turned
+    phase. ``quaternion``: q = c_A + c_B j with the j-rotation f W (W the energy-neutral k×, symmetrised as ½(fW + Wf)):
+    ∂c_A/∂t ∋ f W c̄_B, ∂c_B/∂t ∋ f W c̄_A (i and j anticommute through the conjugate; Σ A_e(|c_A|² + |c_B|²) is unchanged since W is skew).
+
+    ``omega``: "f" = |f| at the edge, or a number (s⁻¹). ``match``: "coupling" κ² = νγ (the instantaneous
+    coupling of the ∇⁴ term; steady damping νγ²/(γ² + Ω²)), or "steady" κ² = ν(γ² + Ω²)/γ (same steady damping)."""
+
+    def __init__(self, mesh: SphereMesh, b_cell=None, nu4: float = 0.0, gamma: float = 1 / 600.0, omega="f",
+                 quaternion: bool = False, match: str = "coupling", depth: float = 5500.0):
+        super().__init__(mesh, b_cell, nu4=0.0)
+        d = self.d
+        self.Lr = (-(d.SKEW @ d.CURL)).tocsr()
+        self.Ld = (d.GRAD @ d.DIV).tocsr()
+        mid = d.x[d.i1] + d.x[d.i2]
+        mid /= np.linalg.norm(mid, axis=-1, keepdims=True)
+        self.f_e = 2 * OMEGA * mid[:, 2]
+        self.omega = np.abs(self.f_e) if omega == "f" else np.full(len(self.f_e), float(omega))
+        self.gamma, self.quaternion, self.match, self.H = float(gamma), bool(quaternion), match, float(depth)
+        self.set_nu(nu4)
+
+    def set_nu(self, nu4: float):
+        self.nu_target = float(nu4)
+        g, w = self.gamma, self.omega
+        k2 = nu4 * g if self.match == "coupling" else nu4 * (g * g + w * w) / g
+        self.kappa = np.sqrt(np.broadcast_to(k2, self.omega.shape).astype(np.float64))
+
+    def initial(self, h, u):
+        z = np.zeros(len(u), dtype=np.complex128)
+        return [h, u, z, z.copy()]
+
+    def tendency(self, y):
+        h, u, cA, cB = y
+        dh, du = super().tendency([h, u])
+        d = self.d
+        he = d.CELL_TO_EDGE @ h
+        k = self.kappa
+        du = du + (self.H / he) * (self.Ld @ (k * cA.real) + self.Lr @ (k * cB.real))
+        rot = self.gamma + 1j * self.omega
+        dA = -(k * (self.Ld @ u)) - rot * cA
+        dB = -(k * (self.Lr @ u)) - rot * cB
+        if self.quaternion:
+            dA = dA + self._fw(cB.real) - 1j * self._fw(cB.imag)
+            dB = dB + self._fw(cA.real) - 1j * self._fw(cA.imag)
+        return [dh, du, dA, dB]
+
+    def _fw(self, x):
+        """½(f W + W f) x: skew in the rhombus metric (no work), as the Coriolis term of TRiSK."""
+        return 0.5 * (self.f_e * (self.Wt @ x) + self.Wt @ (self.f_e * x))
+
+    def partner_energy(self, y):
+        _, _, cA, cB = y
+        a = self.d.area_edge * self.H
+        return float((a * np.abs(cA) ** 2).sum()), float((a * np.abs(cB) ** 2).sum())
+
+    def true_loss_rate(self, y):
+        """dE/dt of the whole system (W per the energy's units / s): −2γ Σ A_e H |c|²."""
+        eA, eB = self.partner_energy(y)
+        return -2 * self.gamma * (eA + eB)
+
+    def energy(self, y):
+        return super().energy(y[:2])
+
+    def potential_enstrophy(self, y):
+        return super().potential_enstrophy(y[:2])
+
+    def mass(self, y):
+        return super().mass(y[:2])
