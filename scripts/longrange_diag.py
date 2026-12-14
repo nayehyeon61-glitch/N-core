@@ -6,7 +6,7 @@ latitude band, for z, T, u at several levels, with paired differences against th
 
 RESULT.json: a result of scripts/ito_exchange.py (its meta.dates are the initial dates, year 2018); MEAN.npy: the
 ``<variant>.mean.npy`` it saved [dates, days, channels, lat, lon]. The climatology is the day-of-year mean of 2014–2017
-(31-day running mean). ``--drop``: initial dates left out of every run (a date on which one run blew up: its saved
+(31-day running mean; other years with $NCORE_CLIM_YEARS=2015,2016,2017). ``--drop``: initial dates left out of every run (a date on which one run blew up: its saved
 forecast is the climatology from that day on). Data directory: $NCORE_DATA or /home/user/data/era5_5p625_daily."""
 import datetime as dt
 import json
@@ -16,6 +16,7 @@ import sys
 import numpy as np
 from scipy.special import lpmv, factorial
 D = os.environ.get("NCORE_DATA", "/home/user/data/era5_5p625_daily")
+CLIM_YEARS = tuple(int(y) for y in os.environ.get("NCORE_CLIM_YEARS", "2014,2015,2016,2017").split(","))
 st = np.load(f"{D}/static.npz"); lat, lon, lev = st["lat"], st["lon"], list(st["levels"])
 VARS = ("u", "v", "t", "z", "q"); L = 13
 ch = lambda v, p: VARS.index(v) * L + lev.index(p)
@@ -29,7 +30,7 @@ F = {a.split("=")[0]: np.load(a.split("=")[1], mmap_mode="r") for a in args if "
 outp = [a for a in args if "=" not in a]
 doy = [(dt.date.fromisoformat(d) - dt.date(2018, 1, 1)).days for d in dates]
 def clim(v, p):
-    j = lev.index(p); m = np.mean([np.asarray(np.load(f"{D}/{y}/{v}.npy", mmap_mode="r")[:365, j], dtype=np.float64) for y in (2014, 2015, 2016, 2017)], 0)
+    j = lev.index(p); m = np.mean([np.asarray(np.load(f"{D}/{y}/{v}.npy", mmap_mode="r")[:365, j], dtype=np.float64) for y in CLIM_YEARS], 0)
     pad = np.concatenate([m[-15:], m, m[:15]]); cs = np.cumsum(pad, 0)
     return ((cs[30:] - np.concatenate([np.zeros_like(cs[:1]), cs[:-31]])) / 31)[:365]
 w = np.cos(np.deg2rad(lat)); w2 = (w / w.mean())[:, None]

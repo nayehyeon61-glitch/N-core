@@ -99,6 +99,9 @@ class RiemannianGCM(nn.Module):
         poisson_correction: float = 0.0,
         output_remap: str = "p1",
         input_remap: str = "p1",
+        spectral_cover: int = 0,
+        cover_poisson: bool = False,
+        cover_dissipation: float = 0.0,
     ):
         super().__init__()
         # continuous_mesh (design.md §32): a forecast keeps its state on the mesh from day to day; only the output
@@ -231,6 +234,17 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("transport_correction is implemented for the σ core")
             # J(ψ, x) → J(ψ, x + cKx): 1/(4√3) ≈ 0.1443 gives fourth-order phase speed on the same vertices (§33.6)
             self.core.transport_correction = float(transport_correction)
+        if spectral_cover:
+            if vertical != "sigma":
+                raise ValueError("spectral_cover is implemented for the σ core")
+            if transport_correction:
+                raise ValueError("spectral_cover replaces transport_correction: give one of them")
+            # the harmonics n ≤ spectral_cover over the two manifolds carry the rotational transport (design.md §36)
+            from ncore.manifold.spectral_cover import SpectralCover
+
+            self.core.set_cover(SpectralCover(self.mesh, int(spectral_cover), quad=2))
+            self.core.cover_poisson = bool(cover_poisson)
+            self.core.cover_dissipation = float(cover_dissipation)
         if poisson_correction:
             if vertical != "sigma":
                 raise ValueError("poisson_correction is implemented for the σ core")

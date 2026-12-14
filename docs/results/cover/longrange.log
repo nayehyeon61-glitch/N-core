@@ -1,0 +1,87 @@
+== z500_d1 clim 760.2  (SH 979.3 TR 159.5 NH 939)
+  corer     rmse    173.7 acc  0.97 bias² 0.26 zm   60.32 | n1-5 rmse   88.86 amp 1.04 acc  0.97 | n6-12 rmse   103.1 amp 0.99 acc  0.99 | n13-20 rmse   86.08 amp 0.82 acc  0.92 | SH 221.2 TR 69.89 NH 206.9
+  cover30   rmse    170.9 acc  0.97 bias² 0.26 zm   59.22 | n1-5 rmse   87.16 amp 1.05 acc  0.98 | n6-12 rmse   100.8 amp 0.99 acc  0.99 | n13-20 rmse   84.56 amp 0.82 acc  0.92 | SH 216.6 TR 69.83 NH 204.2
+  cover30d2 rmse    164.2 acc  0.98 bias² 0.27 zm   58.55 | n1-5 rmse   86.39 amp 1.05 acc  0.98 | n6-12 rmse   95.98 amp 1.00 acc  0.99 | n13-20 rmse   78.59 amp 0.89 acc  0.93 | SH 206.5 TR 68.99 NH 197.1
+== z500_d3 clim 796.2  (SH 1090 TR 158.2 NH 914)
+  corer     rmse    460.4 acc  0.82 bias² 0.26 zm   159.4 | n1-5 rmse   227.3 amp 1.02 acc  0.84 | n6-12 rmse   345.5 amp 0.88 acc  0.85 | n13-20 rmse     181 amp 0.59 acc  0.56 | SH 599.7 TR 117.7 NH 556.6
+  cover30   rmse    455.3 acc  0.82 bias² 0.26 zm   163.8 | n1-5 rmse   229.1 amp 1.03 acc  0.84 | n6-12 rmse   338.1 amp 0.89 acc  0.85 | n13-20 rmse   179.4 amp 0.62 acc  0.58 | SH 592.3 TR 118.2 NH 550.8
+  cover30d2 rmse    448.1 acc  0.83 bias² 0.28 zm   167.3 | n1-5 rmse   227.2 amp 1.07 acc  0.85 | n6-12 rmse   330.5 amp 0.93 acc  0.86 | n13-20 rmse   177.2 amp 0.72 acc  0.60 | SH 577.8 TR 120.2 NH 546.7
+== z500_d5 clim 765.5  (SH 1013 TR 171 NH 913.9)
+  corer     rmse    650.3 acc  0.60 bias² 0.27 zm   206.4 | n1-5 rmse   325.7 amp 1.08 acc  0.66 | n6-12 rmse   512.7 amp 0.83 acc  0.61 | n13-20 rmse   212.7 amp 0.53 acc  0.36 | SH 827.7 TR 152.1 NH 810
+  cover30   rmse      648 acc  0.60 bias² 0.28 zm   216.7 | n1-5 rmse   326.9 amp 1.10 acc  0.66 | n6-12 rmse   509.6 amp 0.84 acc  0.62 | n13-20 rmse   211.2 amp 0.57 acc  0.38 | SH 824.7 TR 154.6 NH 806.6
+  cover30d2 rmse    666.3 acc  0.61 bias² 0.29 zm   234.2 | n1-5 rmse   335.8 amp 1.16 acc  0.67 | n6-12 rmse   523.8 amp 0.92 acc  0.62 | n13-20 rmse   217.9 amp 0.66 acc  0.37 | SH 843.4 TR 158.5 NH 834.2
+== z500_d7 clim 785.2  (SH 1069 TR 168 NH 905.7)
+  corer     rmse    798.8 acc  0.38 bias² 0.29 zm   224.8 | n1-5 rmse   420.9 amp 0.95 acc  0.46 | n6-12 rmse   630.5 amp 0.75 acc  0.36 | n13-20 rmse   233.7 amp 0.50 acc  0.15 | SH 1018 TR 180.9 NH 995.2
+  cover30   rmse      803 acc  0.38 bias² 0.30 zm   233.1 | n1-5 rmse   425.2 amp 0.98 acc  0.45 | n6-12 rmse   631.6 amp 0.77 acc  0.37 | n13-20 rmse     237 amp 0.55 acc  0.15 | SH 1026 TR 183.4 NH 997
+  cover30d2 rmse    832.8 acc  0.38 bias² 0.31 zm   250.4 | n1-5 rmse   437.7 amp 1.05 acc  0.47 | n6-12 rmse     655 amp 0.86 acc  0.37 | n13-20 rmse   251.6 amp 0.66 acc  0.12 | SH 1064 TR 189.6 NH 1035
+== z500_d10 clim 790.5  (SH 1061 TR 182.2 NH 926.6)
+  corer     rmse    897.1 acc  0.16 bias² 0.29 zm   282.5 | n1-5 rmse   482.1 amp 0.91 acc  0.25 | n6-12 rmse   713.8 amp 0.65 acc  0.12 | n13-20 rmse   233.4 amp 0.44 acc  0.03 | SH 1144 TR 209.4 NH 1116
+  cover30   rmse    908.8 acc  0.16 bias² 0.31 zm     299 | n1-5 rmse   494.2 amp 0.95 acc  0.24 | n6-12 rmse   718.7 amp 0.68 acc  0.13 | n13-20 rmse   237.3 amp 0.47 acc  0.01 | SH 1185 TR 212.3 NH 1102
+  cover30d2 rmse    957.4 acc  0.15 bias² 0.31 zm   330.5 | n1-5 rmse   518.7 amp 1.05 acc  0.24 | n6-12 rmse   758.8 amp 0.79 acc  0.12 | n13-20 rmse   250.3 amp 0.58 acc -0.01 | SH 1271 TR 224.7 NH 1136
+== z250_d10 clim 1085  (SH 1413 TR 293.9 NH 1308)
+  corer     rmse     1261 acc  0.16 bias² 0.28 zm     448 | n1-5 rmse   670.6 amp 1.01 acc  0.25 | n6-12 rmse    1010 amp 0.69 acc  0.12 | n13-20 rmse     323 amp 0.46 acc  0.04 | SH 1532 TR 389.1 NH 1617
+  cover30   rmse     1268 acc  0.16 bias² 0.30 zm   461.5 | n1-5 rmse   677.9 amp 1.03 acc  0.25 | n6-12 rmse    1012 amp 0.71 acc  0.13 | n13-20 rmse   328.9 amp 0.49 acc  0.02 | SH 1569 TR 388.4 NH 1600
+  cover30d2 rmse     1312 acc  0.17 bias² 0.30 zm   488.1 | n1-5 rmse     690 amp 1.09 acc  0.26 | n6-12 rmse    1055 amp 0.80 acc  0.13 | n13-20 rmse     342 amp 0.57 acc  0.02 | SH 1661 TR 394.1 NH 1621
+== z850_d10 clim 541.2  (SH 756.3 TR 147.2 NH 591.8)
+  corer     rmse    654.4 acc  0.07 bias² 0.32 zm   228.2 | n1-5 rmse   440.2 amp 0.93 acc  0.07 | n6-12 rmse   447.5 amp 0.64 acc  0.10 | n13-20 rmse   168.3 amp 0.54 acc -0.04 | SH 828.5 TR 261.5 NH 785
+  cover30   rmse    664.3 acc  0.07 bias² 0.32 zm   234.9 | n1-5 rmse   452.9 amp 0.99 acc  0.07 | n6-12 rmse   448.3 amp 0.64 acc  0.10 | n13-20 rmse   170.9 amp 0.55 acc -0.07 | SH 845.5 TR 265.1 NH 792.4
+  cover30d2 rmse    701.3 acc  0.07 bias² 0.32 zm   252.8 | n1-5 rmse   482.9 amp 1.11 acc  0.07 | n6-12 rmse   469.8 amp 0.73 acc  0.08 | n13-20 rmse   178.1 amp 0.65 acc -0.06 | SH 888.6 TR 279.3 NH 840.9
+== z100_d10 clim 821.9  (SH 1062 TR 369.6 NH 944.2)
+  corer     rmse     1049 acc  0.27 bias² 0.30 zm   534.4 | n1-5 rmse   775.2 amp 1.27 acc  0.36 | n6-12 rmse   684.9 amp 0.90 acc  0.11 | n13-20 rmse   117.3 amp 0.87 acc  0.08 | SH 1198 TR 418.2 NH 1382
+  cover30   rmse     1068 acc  0.26 bias² 0.32 zm   552.3 | n1-5 rmse   793.1 amp 1.29 acc  0.35 | n6-12 rmse   693.2 amp 0.94 acc  0.12 | n13-20 rmse   119.5 amp 0.90 acc  0.07 | SH 1245 TR 419 NH 1389
+  cover30d2 rmse     1109 acc  0.26 bias² 0.33 zm     591 | n1-5 rmse     814 amp 1.34 acc  0.35 | n6-12 rmse   728.4 amp 1.05 acc  0.13 | n13-20 rmse   129.8 amp 1.06 acc  0.06 | SH 1324 TR 429.6 NH 1415
+== z50_d5 clim 913.2  (SH 1107 TR 388.6 NH 1136)
+  corer     rmse    889.6 acc  0.61 bias² 0.36 zm   509.1 | n1-5 rmse   755.5 amp 1.20 acc  0.62 | n6-12 rmse   438.9 amp 1.18 acc  0.60 | n13-20 rmse   95.92 amp 1.12 acc  0.17 | SH 942.9 TR 370.4 NH 1227
+  cover30   rmse    902.9 acc  0.60 bias² 0.37 zm   523.7 | n1-5 rmse   768.7 amp 1.21 acc  0.61 | n6-12 rmse   440.9 amp 1.19 acc  0.60 | n13-20 rmse   96.25 amp 1.14 acc  0.18 | SH 943.2 TR 376.8 NH 1255
+  cover30d2 rmse    913.2 acc  0.61 bias² 0.37 zm   537.3 | n1-5 rmse   773.6 amp 1.22 acc  0.61 | n6-12 rmse   451.6 amp 1.25 acc  0.61 | n13-20 rmse   104.6 amp 1.31 acc  0.18 | SH 957.4 TR 376.7 NH 1269
+== z50_d10 clim 857.6  (SH 1139 TR 351.3 NH 965)
+  corer     rmse     1244 acc  0.33 bias² 0.28 zm   786.8 | n1-5 rmse    1064 amp 1.53 acc  0.37 | n6-12 rmse   616.8 amp 1.19 acc  0.21 | n13-20 rmse   98.87 amp 1.24 acc  0.17 | SH 1500 TR 461.1 NH 1582
+  cover30   rmse     1277 acc  0.31 bias² 0.29 zm   809.1 | n1-5 rmse    1089 amp 1.55 acc  0.36 | n6-12 rmse   637.6 amp 1.24 acc  0.20 | n13-20 rmse   99.09 amp 1.25 acc  0.17 | SH 1565 TR 475 NH 1598
+  cover30d2 rmse     1323 acc  0.31 bias² 0.30 zm   839.7 | n1-5 rmse    1126 amp 1.61 acc  0.35 | n6-12 rmse   663.6 amp 1.35 acc  0.23 | n13-20 rmse   113.9 amp 1.51 acc  0.16 | SH 1646 TR 478.3 NH 1638
+== t850_d5 clim 3.198  (SH 3.549 TR 1.326 NH 4.286)
+  corer     rmse     3.67 acc  0.39 bias² 0.32 zm   1.377 | n1-5 rmse   2.004 amp 1.40 acc  0.37 | n6-12 rmse   2.591 amp 1.05 acc  0.46 | n13-20 rmse   1.371 amp 0.77 acc  0.27 | SH 4.142 TR 1.912 NH 4.684
+  cover30   rmse    3.666 acc  0.40 bias² 0.32 zm   1.382 | n1-5 rmse   2.012 amp 1.40 acc  0.37 | n6-12 rmse   2.574 amp 1.05 acc  0.47 | n13-20 rmse   1.374 amp 0.83 acc  0.30 | SH 4.122 TR 1.935 NH 4.68
+  cover30d2 rmse    3.693 acc  0.41 bias² 0.33 zm   1.428 | n1-5 rmse    2.05 amp 1.45 acc  0.38 | n6-12 rmse   2.568 amp 1.08 acc  0.49 | n13-20 rmse    1.39 amp 0.87 acc  0.31 | SH 4.155 TR 1.952 NH 4.71
+== t850_d10 clim 3.14  (SH 3.542 TR 1.375 NH 4.13)
+  corer     rmse    4.358 acc  0.11 bias² 0.30 zm   1.603 | n1-5 rmse    2.43 amp 1.62 acc  0.20 | n6-12 rmse   3.192 amp 0.94 acc  0.07 | n13-20 rmse   1.431 amp 0.66 acc  0.03 | SH 4.574 TR 2.046 NH 5.951
+  cover30   rmse     4.37 acc  0.11 bias² 0.32 zm   1.612 | n1-5 rmse   2.442 amp 1.62 acc  0.19 | n6-12 rmse   3.182 amp 0.96 acc  0.09 | n13-20 rmse   1.463 amp 0.70 acc  0.02 | SH 4.632 TR 2.054 NH 5.932
+  cover30d2 rmse    4.475 acc  0.12 bias² 0.32 zm   1.684 | n1-5 rmse   2.513 amp 1.67 acc  0.19 | n6-12 rmse    3.26 amp 1.02 acc  0.11 | n13-20 rmse   1.474 amp 0.74 acc  0.04 | SH 4.785 TR 2.105 NH 6.04
+== t500_d10 clim 2.911  (SH 3.492 TR 1.136 NH 3.695)
+  corer     rmse     3.72 acc  0.09 bias² 0.29 zm   1.409 | n1-5 rmse   2.062 amp 1.33 acc  0.11 | n6-12 rmse   2.749 amp 0.77 acc  0.09 | n13-20 rmse   1.201 amp 0.47 acc -0.01 | SH 3.962 TR 2.045 NH 4.895
+  cover30   rmse    3.701 acc  0.10 bias² 0.29 zm   1.429 | n1-5 rmse   2.062 amp 1.34 acc  0.12 | n6-12 rmse   2.719 amp 0.77 acc  0.11 | n13-20 rmse   1.208 amp 0.49 acc -0.00 | SH 3.958 TR 2.046 NH 4.851
+  cover30d2 rmse    3.748 acc  0.11 bias² 0.29 zm   1.439 | n1-5 rmse   2.067 amp 1.35 acc  0.12 | n6-12 rmse   2.769 amp 0.82 acc  0.12 | n13-20 rmse   1.217 amp 0.54 acc  0.02 | SH 4.057 TR 2.064 NH 4.874
+== t50_d10 clim 2.885  (SH 3.129 TR 1.743 NH 3.662)
+  corer     rmse    3.631 acc  0.29 bias² 0.32 zm   2.111 | n1-5 rmse   3.103 amp 1.17 acc  0.31 | n6-12 rmse    1.75 amp 0.92 acc  0.23 | n13-20 rmse  0.5976 amp 1.14 acc  0.10 | SH 4.287 TR 2.584 NH 4.007
+  cover30   rmse    3.619 acc  0.29 bias² 0.32 zm   2.122 | n1-5 rmse   3.099 amp 1.16 acc  0.31 | n6-12 rmse   1.727 amp 0.91 acc  0.25 | n13-20 rmse  0.6036 amp 1.16 acc  0.10 | SH 4.319 TR 2.597 NH 3.925
+  cover30d2 rmse    3.622 acc  0.30 bias² 0.30 zm   2.079 | n1-5 rmse   3.081 amp 1.16 acc  0.31 | n6-12 rmse   1.753 amp 0.94 acc  0.25 | n13-20 rmse  0.6373 amp 1.28 acc  0.11 | SH 4.388 TR 2.57 NH 3.88
+== u250_d10 clim 11.15  (SH 12.48 TR 7.788 NH 13.11)
+  corer     rmse    13.46 acc  0.12 bias² 0.31 zm   4.965 | n1-5 rmse   5.478 amp 1.19 acc  0.11 | n6-12 rmse    9.98 amp 0.82 acc  0.15 | n13-20 rmse   6.295 amp 0.54 acc  0.02 | SH 14.35 TR 10.63 NH 15.51
+  cover30   rmse    13.48 acc  0.14 bias² 0.31 zm   5.108 | n1-5 rmse   5.523 amp 1.21 acc  0.11 | n6-12 rmse   9.923 amp 0.83 acc  0.17 | n13-20 rmse   6.363 amp 0.56 acc  0.02 | SH 14.43 TR 10.57 NH 15.55
+  cover30d2 rmse    13.94 acc  0.14 bias² 0.30 zm   5.355 | n1-5 rmse   5.564 amp 1.26 acc  0.14 | n6-12 rmse   10.24 amp 0.90 acc  0.18 | n13-20 rmse   6.726 amp 0.67 acc  0.00 | SH 15.23 TR 10.91 NH 15.8
+== u50_d10 clim 8.242  (SH 6.005 TR 11.15 NH 5.471)
+  corer     rmse    7.413 acc  0.68 bias² 0.29 zm   3.849 | n1-5 rmse   4.751 amp 1.15 acc  0.70 | n6-12 rmse   5.031 amp 1.11 acc  0.49 | n13-20 rmse   1.744 amp 1.09 acc  0.27 | SH 7.877 TR 5.7 NH 8.7
+  cover30   rmse     7.56 acc  0.67 bias² 0.30 zm   3.973 | n1-5 rmse   4.924 amp 1.17 acc  0.68 | n6-12 rmse   5.082 amp 1.12 acc  0.49 | n13-20 rmse   1.772 amp 1.12 acc  0.26 | SH 8.12 TR 5.73 NH 8.862
+  cover30d2 rmse    7.791 acc  0.66 bias² 0.30 zm   4.039 | n1-5 rmse   4.984 amp 1.18 acc  0.68 | n6-12 rmse   5.243 amp 1.17 acc  0.48 | n13-20 rmse   1.978 amp 1.29 acc  0.23 | SH 8.634 TR 5.839 NH 8.936
+paired RMSE difference vs corer (mean over dates [95 % bootstrap interval], dates better)
+  z500_d1   cover30:    -2.78 [-3.47, -2.14] (6/6)  cover30d2:    -9.45 [-10.9, -8.01] (6/6)
+  z500_d3   cover30:    -5.16 [-6.87, -2.82] (5/6)  cover30d2:    -12.2 [-17.6, -7.22] (6/6)
+  z500_d5   cover30:    -2.18 [-10.9, +7.64] (5/6)  cover30d2:    +15.8 [-0.959, +35.8] (1/6)
+  z500_d7   cover30:    +3.59 [-4.41, +10.6] (2/6)  cover30d2:    +32.3 [+9.24, +53.2] (1/6)
+  z500_d10  cover30:    +13.1 [-5.82, +39.7] (3/6)  cover30d2:    +60.9 [+29.8, +95.9] (0/6)
+  z250_d10  cover30:     +9.8 [-11.9, +41] (4/6)  cover30d2:    +54.1 [+17.6, +97.6] (1/6)
+  t850_d5   cover30:  -0.0031 [-0.0416, +0.0353] (3/6)  cover30d2:  +0.0244 [-0.0314, +0.0785] (2/6)
+  t850_d10  cover30:  +0.0163 [-0.0639, +0.0853] (2/6)  cover30d2:   +0.123 [+0.0225, +0.216] (2/6)
+  u250_d5   cover30:  -0.0257 [-0.0873, +0.0323] (4/6)  cover30d2:   +0.194 [+0.103, +0.316] (0/6)
+  u250_d10  cover30:  +0.0215 [-0.0951, +0.12] (1/6)  cover30d2:   +0.492 [+0.333, +0.653] (0/6)
+  z100_d10  cover30:    +21.4 [+3.8, +43.7] (2/6)  cover30d2:    +64.5 [+42.6, +89.5] (0/6)
+  z50_d5    cover30:    +11.7 [+1.56, +22.9] (1/6)  cover30d2:    +22.8 [+10.4, +37.3] (0/6)
+  z50_d10   cover30:    +31.6 [+11.7, +50.9] (1/6)  cover30d2:    +81.8 [+63, +98.8] (0/6)
+  u50_d10   cover30:   +0.122 [+0.0214, +0.232] (1/6)  cover30d2:   +0.389 [+0.242, +0.559] (0/6)
+z500 day 10, 30–60°: share of the mean error by zonal wavenumber m = 0…12
+  corer     0.185 0.211 0.102 0.335 0.086 0.051 0.008 0.007 0.008 0.002 0.003 0.002 0.001
+  cover30   0.221 0.193 0.090 0.334 0.083 0.052 0.008 0.006 0.007 0.002 0.003 0.002 0.001
+  cover30d2 0.297 0.159 0.083 0.307 0.075 0.050 0.009 0.006 0.008 0.002 0.002 0.002 0.001
+anomaly correlation by lead (z500 | z50 | t850 | u250)
+  corer     0.97 0.82 0.60 0.38 0.16 | 0.95 0.78 0.61 0.49 0.33 | 0.91 0.64 0.39 0.22 0.11 | 0.93 0.71 0.51 0.31 0.12
+  cover30   0.97 0.82 0.60 0.38 0.16 | 0.95 0.78 0.60 0.47 0.31 | 0.91 0.65 0.40 0.23 0.11 | 0.93 0.71 0.52 0.32 0.14
+  cover30d2 0.98 0.83 0.61 0.38 0.15 | 0.95 0.78 0.61 0.47 0.31 | 0.91 0.66 0.41 0.23 0.12 | 0.93 0.72 0.52 0.32 0.14

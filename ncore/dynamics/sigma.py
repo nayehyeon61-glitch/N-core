@@ -108,6 +108,16 @@ class SigmaPrimitiveEquations(nn.Module):
         # cell area). Used as the advecting ψ of the Jacobians only; χ and the balance terms keep Δ_h Δ_h⁻¹ = 1. 0 = off.
         # Circulation and mass stay exact (∫J = 0); the Jacobian conserves −½⟨ζ, ψ − pKψ⟩ instead of −½⟨ζ, ψ⟩.
         self.poisson_correction = 0.0
+        # spectral cover of the two manifolds (design.md §36): the rotational transport J(ψ, x) of ζ + f, T, q, pₛ reads
+        # x and dψ from the harmonics n ≤ N on the edges of the dual manifold B and adds them on B's cells (Stokes), so
+        # the transport of what the cover sees has no dispersion error and Σ M J = 0 stays exact; what it does not see
+        # goes through the mesh's own Jacobian. Set by RiemannianGCM(spectral_cover=N); replaces transport_correction.
+        self.cover = None
+        self.cover_poisson = False  # ψ of the cover's part from the cover's own Δ⁻¹ (exact) instead of the mesh's
+        # k > 0: the ∇⁴ of ζ and δ acts on the cover's part with the exact eigenvalues and k orders more scale
+        # selection, rate_n = r_N (e_n/e_N)^(2+k), e_n = n(n+1) − 2, r_N = the mesh's own (Δ+μ₁)² at n = N (the grid
+        # scale is damped as before, n ≤ 24 far less); what the cover does not see keeps the mesh's ∇⁴. 0 = off.
+        self.cover_dissipation = 0.0
         self.ln_p0 = float(np.log(1e5))
         self.midpoint_iters = 5  # quasi-Newton iterations of scheme="midpoint"
         self.midpoint_theta = 0.5  # one-leg θ: F at (1−θ)xⁿ + θxⁿ⁺¹; 0.5 = implicit midpoint (symplectic)
@@ -274,6 +284,17 @@ class SigmaPrimitiveEquations(nn.Module):
         """The transported field with the phase-speed correction, x + c K x (identity when it is off)."""
         return x if self.transport_correction == 0 else x + self.transport_correction * self.ops.stiffness(x)
 
+    def set_cover(self, cover) -> None:
+        self.cover = cover
+        self._f_hat = cover.hat(self.f, "point")  # f = 2Ω sin φ is a harmonic of degree 1: exact on the cover
+
+    def _rot(self, psi: torch.Tensor, x: torch.Tensor, kind: str = "point", planetary: bool = False) -> torch.Tensor:
+        """J(ψ, x) of the rotational transport. ``kind``: what the vertex values of x are, a 0-form (``"point"``: T, q,
+        pₛ) or a 2-form over the lumped mass (``"cell"``: ζ); ``planetary`` adds f to x (the absolute vorticity)."""
+        if self.cover is None:
+            return self.ops.jacobian(psi, self._tc(x + self.f if planetary else x))
+        return self.cover.jacobian(psi, x, kind, self.ops.jacobian, plus=self._f_hat if planetary else None)
+
     def _pa(self, psi: torch.Tensor) -> torch.Tensor:
         """The advecting stream function: ψ − p Kψ (fourth-order Δ⁻¹ζ) when ``poisson_correction`` = p > 0."""
         return psi if self.poisson_correction == 0 else psi - self.poisson_correction * self.ops.stiffness(psi)
@@ -285,10 +306,11 @@ class SigmaPrimitiveEquations(nn.Module):
             # mass flux form (design.md §20): pₛG = ∇·(pₛu) = D(pₛ, χ) + J(ψ, pₛ), the conservative DEC divergence of
             # one discrete mass flux, so ∫ ∂pₛ/∂t dA = 0 exactly and ω, σ̇ come from the same flux
             ps = torch.exp(lnps - self.ln_p0)
-            G = (self.ops.div_flux(ps, chi) + self.ops.jacobian(self._pa(psi), self._tc(ps))) / ps
+            ps1 = torch.exp(s.lnps - self.ln_p0).unsqueeze(-2)  # one layer: the Jacobian broadcasts over ψ's layers
+            G = (self.ops.div_flux(ps, chi) + self._rot(self._pa(psi), ps1)) / ps
             u_grad = G - s.div
         else:
-            u_grad = self.ops.jacobian(self._pa(psi), self._tc(lnps)) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
+            u_grad = self._rot(self._pa(psi), s.lnps.unsqueeze(-2)) + self.ops.grad_dot(chi, lnps)  # u·∇ln pₛ per level
             G = s.div + u_grad
         dlnps = -(G * self.dsigma[:, None]).sum(-2)
         if self.vertical_scheme == "sb81":
@@ -323,13 +345,15 @@ class SigmaPrimitiveEquations(nn.Module):
         phi = self.geopotential(s.temp, s.q)
         tv = self.virtual_temperature(s.temp, s.q)
         ke = o.kinetic_energy(psi, chi)
+        if self.cover is not None and self.cover_poisson:
+            self.cover.stream(self._pa(psi), zeta=s.zeta)  # the advecting ψ of this tendency, inverted on the cover
         _, sdot, omega_p, dlnps, _ = self.vertical(s, psi, chi)
         lnps = s.lnps.unsqueeze(-2).expand_as(s.temp)
         pa = self._pa(psi)
-        dzeta = -J(pa, self._tc(eta)) - D(eta, chi) - R_DRY * J(tv, lnps)
+        dzeta = -self._rot(pa, s.zeta, "cell", planetary=True) - D(eta, chi) - R_DRY * J(tv, lnps)
         ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
-        dT = -J(pa, self._tc(s.temp)) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
-        dq = -J(pa, self._tc(s.q)) - Gd(chi, s.q)
+        dT = -self._rot(pa, s.temp) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
+        dq = -self._rot(pa, s.q) - Gd(chi, s.q)
         if self.include_vertical_advection and self.vertical_scheme == "sb81":
             # σ̇ ∂v/∂σ = ½[σ̇_{k+½}(v_{k+1}−v_k)/Δσ + σ̇_{k−½}(v_k−v_{k−1})/Δσ], v = k×∇ψ + ∇χ ⇒ its curl and
             # divergence are D(σ̇, ∂ψ) + J(σ̇, ∂χ) and J(∂ψ, σ̇) + D(σ̇, ∂χ) on each boundary, averaged to centres
@@ -383,10 +407,31 @@ class SigmaPrimitiveEquations(nn.Module):
         kil = lambda x: lap(x) + self.mu1 * x  # noqa: E731
         hyp = lambda x: lap(lap(x - x.mean(-1, keepdim=True)))  # noqa: E731
         t_bal = self.balanced_temperature(s)
-        f_zeta = -self.zeta_hyper_scale * self.nu * kil(kil(s.zeta))
-        f_div = -self.nu * kil(kil(s.div))
+        if self.cover is not None and self.cover_dissipation > 0:
+            f_zeta = -self.zeta_hyper_scale * self.nu * self._cover_hyper(s.zeta)
+            f_div = -self.nu * self._cover_hyper(s.div)
+        else:
+            f_zeta = -self.zeta_hyper_scale * self.nu * kil(kil(s.zeta))
+            f_div = -self.nu * kil(kil(s.div))
         f_temp = -self.nu * self._mass_weight(s) * hyp(t_bal)
         return f_zeta, f_div, f_temp
+
+    def _cover_hyper(self, x: torch.Tensor) -> torch.Tensor:
+        """(Δ + μ₁)² of a cell field with the cover's part replaced by its scale-selective spectral form (cover_dissipation)."""
+        cv = self.cover
+        kil = lambda y: self.ops.laplacian(y) + self.mu1 * y  # noqa: E731
+        if getattr(self, "_cover_rate", None) is None or self._cover_rate[0] != self.cover_dissipation:
+            n = torch.as_tensor(cv.degree, dtype=cv.B.dtype)
+            e = ((n * (n + 1) - 2) / (n[-1] * (n[-1] + 1) - 2)).clamp(min=0)  # e_n / e_N
+            top = cv.Bc[:, n == n[-1]].T.to(self.ops.mass.dtype)  # cell values of the degree-N harmonics
+            mesh_N = (self.ops.mass * kil(kil(top)) * top).sum() / (self.ops.mass * top * top).sum()
+            rate = mesh_N * e ** (2 + self.cover_dissipation)  # = the mesh's own rate at n = N
+            rate[0] = 0.0  # the mean (∫ζ = 0) and n = 1 (e = 0) are not touched
+            self._cover_rate = (self.cover_dissipation, rate.to(cv.B.dtype))
+        x_hat = cv.hat(x, "cell")
+        x_r = x - cv.reconstruct(x_hat, "cell")
+        x_r = x_r - (self.ops.mass * x_r).sum(-1, keepdim=True) / self.ops.mass.sum()  # a constant is not damped: Σ M (…) = 0
+        return kil(kil(x_r)) + cv.reconstruct(x_hat * self._cover_rate[1], "cell")
 
     def viscous_heating(self, s: SigmaState, psi, chi, f_zeta, f_div) -> torch.Tensor:
         """Local heating ε ≥ 0 (W/kg) that returns the kinetic energy the viscosity (f_zeta, f_div) removes.
