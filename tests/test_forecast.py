@@ -107,3 +107,17 @@ def test_core_l_world_kwargs():
         pass
     else:
         raise AssertionError("core_l(18) should be refused")
+
+
+def test_core_v6l17_world_kwargs():
+    """Core v6 refitted on corel17 (design.md §34.9): the 17-layer long-range core + Itô exchange + its own Π law."""
+    import os
+
+    from ncore.forecast import core_l, core_v6l17, core_v6r
+
+    k, kl17, k6r = core_v6l17(4), core_l(17), core_v6r(4)
+    assert all(k[key] == v for key, v in kl17.items())  # the core is corel17 unchanged
+    ex = k["energy_exchange"]
+    assert ex["c_visc"] == ex["c_ape"] == 0.28 and ex["members"] == 4 and ex["init"] == "zero"
+    assert k["pi_field"]["members"] == 4 and os.path.exists(k["pi_field"]["tables"])
+    assert k["pi_field"]["tables"] != k6r["pi_field"]["tables"] and "sigma_boundaries" not in k6r

@@ -18,7 +18,7 @@ network), ``"core6cx4"`` = core v6 + the commutator neural operator of the heat 
 ``"corer"`` = the pure core of §33.8 (transport correction, continuous mesh, two-manifold input) and ``"core6rx4"`` =
 core v6 refitted on it, ``"corel"`` / ``"corel17"`` / ``"corer17"`` = that pure core with the long-range conditions
 of §34 (absorbing layer under the lid and surface coupling at every latitude; the same on 17 layers; 17 layers alone;
-the 17-layer worlds with the dry convective adjustment),
+the 17-layer worlds with the dry convective adjustment), ``"core6l17x4"`` = core v6 refitted on corel17 (§34.9),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -130,6 +130,24 @@ def core_v6r(members: int = 1) -> dict:
     kw = core_r()
     kw.update(energy_exchange={**EXCHANGE_ITO_R, "members": int(members)},
               pi_field={"tables": PI_TABLES_V6R, "evolution": "flow", "noise": PI_NOISE_V6R, "members": int(members)})
+    return kw
+
+
+# core v6 refitted on corel17 (design.md §34.9): the same collection, fit and fraction rule as §33.8 on the 17-layer
+# core with the long-range conditions (2015–2017: the Itô ensemble's covariance at full strength reaches 3.49 times the
+# one-day residual at n = 24 → c = 0.28; the Π field's random force closes the rest)
+EXCHANGE_ITO_L17 = {**EXCHANGE_ITO, "c_visc": 0.28, "c_ape": 0.28}
+PI_TABLES_V6L17 = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6l17.pt")
+PI_NOISE_V6L17 = 1.1643
+
+
+def core_v6l17(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 on corel17 (§34): dynamics + long-range conditions on 17 layers + Itô exchange
+    + Π field refitted on it."""
+    kw = core_l(17, conditions=True)
+    kw.update(energy_exchange={**EXCHANGE_ITO_L17, "members": int(members)},
+              pi_field={"tables": PI_TABLES_V6L17, "evolution": "flow", "noise": PI_NOISE_V6L17,
+                        "members": int(members)})
     return kw
 
 
@@ -308,6 +326,9 @@ class Forecaster:
             # coupling at every latitude; corel17 = the same on 17 layers; corer17 = the 17 layers alone (the 17-layer
             # worlds with the dry convective adjustment)
             return self._build(**core_l(17 if spec.endswith("17") else 13, conditions=spec.startswith("corel")))
+        if spec == "core6l17" or (spec.startswith("core6l17x") and spec[9:].isdigit()):
+            # core v6 refitted on corel17 (design.md §34.9); core6l17xM: M members per initial state
+            return self._build(**core_v6l17(int(spec[9:]) if spec != "core6l17" else 1))
         if spec == "core6r" or (spec.startswith("core6rx") and spec[7:].isdigit()):
             # core v6 on that core (design.md §33.8); core6rxM: M members per initial state
             return self._build(**core_v6r(int(spec[7:]) if spec != "core6r" else 1))

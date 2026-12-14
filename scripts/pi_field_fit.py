@@ -372,7 +372,9 @@ def fit(a):
     doy = day_of_year(t)
     year = torch.tensor([int(d[:4]) for d in smp["dates"]])
     log(f"{len(X)} samples, years {sorted(set(year.tolist()))}")
-    fc = Forecaster(a.data, {"base": core_spec()})
+    wpath = os.path.join(a.out, "world_collect.txt")  # the samples' world: its layers set the components (17 → 35)
+    world = a.world or (open(wpath).read().strip() if os.path.exists(wpath) else core_spec())
+    fc = Forecaster(a.data, {"base": world})
     core = fc.models["base"].core
     fields = tuple(smp.get("fields", FIELDS))
     law = Law(core, a.n_max, fields)

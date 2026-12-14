@@ -312,7 +312,12 @@ python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds c
 조건만 따로 켜려면 `core:{JSON}`의 `column_physics`에 넣는다: `"top_relax_days": 5.0`(흡수층, 범위는 `"top_relax_sigma": 0.15`),
 `"hs_lat_power": 0.0`(모든 위도의 지표 결합), `"dry_adjustment": true`(건조 대류 조절). 층을 바꾸려면 `"sigma_boundaries"`에
 경계 목록을 준다. 17층을 건조 대류 조절 없이 돌리면 2018년 48개 날짜 가운데 1개에서 발산한다. v6(`core6rx4`)에는 이 조건들이
-들어 있지 않다(Π를 다시 맞춰야 한다).
+들어 있지 않다. `corel17` 위에서 Π와 Itô를 다시 맞춘 v6는 `core6l17x4`다(design.md §34.9): z500은 `core6rx4`와 같고
+(10일 799 대 798) 48개 날짜 × 4멤버 가운데 두 멤버·일이 발산해 기후값으로 바뀌었으므로, v6로는 `core6rx4`를 권한다.
+
+```bash
+python -I scripts/forecast.py --data data/era5_5p625_daily --no-blend --worlds v6l17=core6l17x4 --date 2018-07-01
+```
 
 저장된 예보를 규모·위도·층별로 진단하려면(`scripts/ito_exchange.py`가 남긴 `NAME.mean.npy`, 첫 세계 대비 짝 차이 포함):
 
