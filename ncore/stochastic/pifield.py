@@ -197,6 +197,8 @@ class PiField(nn.Module):
         deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
         sel = deg <= self.n_max
         self.L = core.sigma.shape[0]
+        # the dual core (design.md §41): the law reads its states through the vertex view of the rhombus wind
+        self.view = getattr(core, "vertex_view", None)
         self.rows = layout(self.fields, self.L)
         self.P = self.rows["lnps"].stop
         self.write = tuple(self.fields if write is None else write)
@@ -316,7 +318,9 @@ class PiField(nn.Module):
         return torch.cat([getattr(s, f) for f in fields if f != "lnps"] + [s.lnps.unsqueeze(-2)], -2)
 
     def pack_state(self, s) -> torch.Tensor:
-        """The state as this law reads it (its own field layout)."""
+        """The state as this law reads it (its own field layout; a dual-core state through its vertex view)."""
+        if self.view is not None and not hasattr(s, "zeta"):
+            s = self.view(s)
         return self.pack(s, self.fields)
 
     def seasonal(self, coef: torch.Tensor, doy) -> torch.Tensor:

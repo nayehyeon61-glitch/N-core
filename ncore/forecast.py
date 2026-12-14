@@ -20,7 +20,7 @@ core v6 refitted on it, ``"corel"`` / ``"corel17"`` / ``"corer17"`` = that pure 
 of §34 (absorbing layer under the lid and surface coupling at every latitude; the same on 17 layers; 17 layers alone;
 the 17-layer worlds with the dry convective adjustment), ``"core6l17x4"`` = core v6 refitted on corel17 (§34.9),
 ``"cored"`` / ``"coredl"`` = the pure core with both manifolds carrying variables (wind on the rhombi, §38; without and
-with the long-range conditions),
+with the long-range conditions), ``"core6dx4"`` = core v6 refitted on cored (§41),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -146,6 +146,23 @@ def core_v6r(members: int = 1) -> dict:
     kw = core_r()
     kw.update(energy_exchange={**EXCHANGE_ITO_R, "members": int(members)},
               pi_field={"tables": PI_TABLES_V6R, "evolution": "flow", "noise": PI_NOISE_V6R, "members": int(members)})
+    return kw
+
+
+# core v6 refitted on the dual core (design.md §41): Π reads and writes the vertex view of the rhombus wind, the Itô
+# exchange takes the ∇⁴ loss on the rhombi and kicks them. 2015–2017 with all of the loss returned (c = 1): the Itô
+# ensemble's covariance stays below the one-day residual at every degree (largest share 0.86 at n = 24; the vertex
+# core reached 3.66), so the fraction rule of §33.8 keeps c = 1, and the Π field's random force closes the rest (0.61)
+EXCHANGE_ITO_D = {**EXCHANGE_ITO, "c_visc": 1.0, "c_ape": 1.0}
+PI_TABLES_V6D = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6d.pt")
+PI_NOISE_V6D = 0.61
+
+
+def core_v6d(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6 on the dual core (``core_d``, design.md §41)."""
+    kw = core_d()
+    kw.update(energy_exchange={**EXCHANGE_ITO_D, "members": int(members)},
+              pi_field={"tables": PI_TABLES_V6D, "evolution": "flow", "noise": PI_NOISE_V6D, "members": int(members)})
     return kw
 
 
@@ -348,6 +365,9 @@ class Forecaster:
         if spec == "core6l17" or (spec.startswith("core6l17x") and spec[9:].isdigit()):
             # core v6 refitted on corel17 (design.md §34.9); core6l17xM: M members per initial state
             return self._build(**core_v6l17(int(spec[9:]) if spec != "core6l17" else 1))
+        if spec == "core6d" or (spec.startswith("core6dx") and spec[7:].isdigit()):
+            # core v6 on the dual core (design.md §41); core6dxM: M members per initial state
+            return self._build(**core_v6d(int(spec[7:]) if spec != "core6d" else 1))
         if spec == "core6r" or (spec.startswith("core6rx") and spec[7:].isdigit()):
             # core v6 on that core (design.md §33.8); core6rxM: M members per initial state
             return self._build(**core_v6r(int(spec[7:]) if spec != "core6r" else 1))
