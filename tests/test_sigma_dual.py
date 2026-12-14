@@ -6,7 +6,7 @@ import scipy.sparse.linalg as spl
 import torch
 
 from ncore.dynamics.sigma_dual import SigmaDualCore, SigmaDualState
-from ncore.dynamics.primitive import GRAVITY, R_DRY
+from ncore.dynamics.primitive import CP_DRY as CP, GRAVITY, R_DRY
 from ncore.manifold import ManifoldOperators, SphereMesh
 
 torch.manual_seed(0)
@@ -103,3 +103,55 @@ def test_energy_inviscid():
     finally:
         c.nu, c.apvm_tau = nu, apvm
     assert abs(rel) < 2e-6, rel
+
+
+def _partner_exchange_only(c, s, dt, n):
+    """n partner steps alone (pₛ fixed): returns (u, KE + E* before, after, heating integrated)."""
+    ps = torch.exp(s.lnps)
+    u = s.u
+    c.reset_partner()
+    e0 = float(c.kinetic_energy_total(s))
+    heat = torch.zeros_like(s.temp)
+    for _ in range(n):
+        u, dT = c.partner_step(u, ps, dt)
+        heat = heat + dT
+    s1 = SigmaDualState(u, s.temp, s.q, s.lnps)
+    return u, e0, float(c.kinetic_energy_total(s1) + c.partner_energy(s1)), heat
+
+
+def test_partner_exchange_closes_energy():
+    """Wind + partners + heat: the energy that leaves the wind is held by A*, B* or heats A's cells (design.md §40)."""
+    c = core()
+    s = state(c)
+    old = (c.partner_gamma, c.partner_heat)
+    try:
+        c.partner_gamma = 1 / (6 * 3600.0)
+        u, e0, e1, heat = _partner_exchange_only(c, s, 1800.0, 12)
+        ps = torch.exp(s.lnps)
+        q = (CP * ps.unsqueeze(-2) * c.dsigma[:, None] / GRAVITY * heat * c.area_cell).sum()
+        assert e1 < e0
+        assert abs((e1 + float(q)) / e0 - 1) < 1e-6  # RK4 truncation; the loss itself is 3.5 % of e0
+    finally:
+        c.partner_gamma, c.partner_heat = old
+        c.reset_partner()
+
+
+def test_memoryless_partner_is_hyperdiffusion():
+    """γ ≫ the flow's rates: an hour of exchange equals an hour of the wind's ∇⁴ (μ₁ shift aside)."""
+    c = core()
+    s = state(c)
+    old = c.partner_gamma
+    try:
+        c.partner_gamma = 1 / 30.0
+        u, _, _, _ = _partner_exchange_only(c, s, 10.0, 360)
+        ref = s.u.clone()
+        for _ in range(36):  # the same hour with explicit ∇⁴ (no μ₁): −ν(c_ζ L_r² + L_d²)u, p̄/pₛ,e weighting
+            ps = torch.exp(s.lnps)
+            fac = c.cell_mean(ps)[..., None, None] / c.C2E(ps).unsqueeze(-2)
+            lr, ld = -c.SKEW(c.CURL(ref)), c.GRAD(c.DIV(ref))
+            ref = ref - 100.0 * c.nu * fac * (c.zeta_hyper_scale * (-c.SKEW(c.CURL(lr))) + c.GRAD(c.DIV(ld)))
+        du, dr = u - s.u, ref - s.u
+        assert float((du - dr).norm() / dr.norm()) < 0.05
+    finally:
+        c.partner_gamma = old
+        c.reset_partner()

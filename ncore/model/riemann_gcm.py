@@ -549,6 +549,8 @@ class RiemannianGCM(nn.Module):
             s0 = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
         else:
             s0 = self.encode(x)
+            if hasattr(self.core, "reset_partner"):
+                self.core.reset_partner()  # a new forecast: the partners start empty
             s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
         tend = None
         if self.physics is not None:

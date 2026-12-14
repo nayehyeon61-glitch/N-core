@@ -81,8 +81,10 @@ class Stencil(nn.Module):
 class SigmaDualCore(SigmaPrimitiveEquations):
     def __init__(self, ops, orography: torch.Tensor, apvm_tau: float = 0.0, zeta_scale: float = 1.0,
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
-                 output_sharpen: float = 0.12, **kw):
+                 output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False, **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
+        ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
+        γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
         ``scalar_nu``: the ∇⁴ coefficient of T, q, ln pₛ: "cells" = 1/(τ λ_A²) with λ_A of A's cell Laplacian (the
         vertex core's damping of the scalars), "wind" = the wind's ν. ``wind_nu``: "own" = 1/(τ λ²) with λ of the
         vector Laplacian (B's edge scale), "vertex" = the vertex core's ν (A's vertex scale, 14× larger).
@@ -168,6 +170,9 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.output_sharpen = float(output_sharpen)
         self.dbar2 = float((d.dc**2).mean())
         reg("dv2_6", d.dv**2 / 6)
+        self.partner_gamma = None if partner_tau_s is None else 1.0 / float(partner_tau_s)
+        self.partner_heat = bool(partner_heat)
+        self.partner = None  # [2, B, L, E]: c_A, c_B (the state of the partners, carried across steps)
 
     # ------------------------------------------------------------- kinematics
     def lap_cells(self, x: torch.Tensor) -> torch.Tensor:
@@ -265,6 +270,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             dq = dq + self.vertical_advection(sdot, q)
         if self.nu > 0:
             f_u, f_T = self.hyper_forcing(s)
+            if self.partner_gamma is not None:
+                f_u = torch.zeros_like(f_u)  # the wind's ∇⁴ is the partner exchange (``partner_step``)
             nu_s = self.nu * self.nu_scalar_ratio
             mw = self._mass_weight(s)
             lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
@@ -365,7 +372,68 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                 dps = dps + b_im[j] * L_j
         ps1 = (ps0 + dt * dps).clamp_min(1e3)
         q1 = (ps0.unsqueeze(-2) * s.q + dt * dQ) / ps1.unsqueeze(-2)
-        return SigmaDualState(out.u, out.temp, q1, torch.log(ps1))
+        u1, T1 = out.u, out.temp
+        if self.partner_gamma is not None and self.nu > 0:
+            u1, dT = self.partner_step(u1, ps1, dt)
+            if self.partner_heat:
+                T1 = T1 + dT
+        return SigmaDualState(u1, T1, q1, torch.log(ps1))
+
+    # ------------------------------------------------------------- partners A*, B* (design.md §39–40)
+    def reset_partner(self):
+        self.partner = None
+
+    def partner_step(self, u: torch.Tensor, ps: torch.Tensor, dt: float):
+        """One RK4 step of the exchange of the wind with its partners (pₛ fixed at the step's end):
+
+            ∂u/∂t = (p̄/pₛ,e)[L_d(κ_d c_A) + L_r(κ_r c_B)],  ∂c_A/∂t = −κ_d L_d u − γ c_A,  ∂c_B/∂t = −κ_r L_r u − γ c_B
+
+        L_d = GRAD DIV, L_r = −SKEW CURL, κ_d² = νγ, κ_r² = c_ζ νγ: the couplings are adjoint pairs in the rhombus
+        metric, so Σ pₛ,e Δσ A_e u² + Σ p̄ Δσ A_e (c_A² + c_B²) changes only by −2γ Σ p̄ Δσ A_e |c|², and for γ ≫ the
+        flow's rates the exchange is −ν(c_ζ L_r² + L_d²)u (the ∇⁴ term without the μ₁ shift, ν μ₁² ≈ 1e-11 s⁻¹).
+        Returns (u, the heating of A's cells by the loss over the step, with the RK4 stage weights)."""
+        g = self.partner_gamma
+        kd = float(np.sqrt(self.nu * g))
+        kr = float(np.sqrt(self.nu * g * self.zeta_hyper_scale))
+        c = self.partner
+        if c is None or c.shape[1:] != u.shape:
+            c = torch.zeros((2, *u.shape), dtype=u.dtype, device=u.device)
+        pbar = self.cell_mean(ps)[..., None, None]
+        fac = pbar / self.C2E(ps).unsqueeze(-2)
+        Ld = lambda x: self.GRAD(self.DIV(x))  # noqa: E731
+        Lr = lambda x: -self.SKEW(self.CURL(x))  # noqa: E731
+
+        def f(u, c):
+            du = fac * (Ld(kd * c[0]) + Lr(kr * c[1]))
+            dc = torch.stack([-kd * Ld(u) - g * c[0], -kr * Lr(u) - g * c[1]])
+            return du, dc
+
+        def loss(c):  # per A cell: Σ_e∈i ½ · 2γ p̄ A_e |c_e|² / (c_p pₛ,i A_i)  (K/s; Δσ and g cancel)
+            e = g * pbar * self.area_edge * (c * c).sum(0)
+            h = torch.zeros((*e.shape[:-1], self.area_cell.shape[0]), dtype=e.dtype, device=e.device)
+            h = h.index_add(-1, self.edge_i1, e).index_add(-1, self.edge_i2, e)
+            return h / (CP_DRY * ps.unsqueeze(-2) * self.area_cell)
+
+        c2 = c3 = c4 = None
+        k1 = f(u, c)
+        c2 = c + 0.5 * dt * k1[1]
+        k2 = f(u + 0.5 * dt * k1[0], c2)
+        c3 = c + 0.5 * dt * k2[1]
+        k3 = f(u + 0.5 * dt * k2[0], c3)
+        c4 = c + dt * k3[1]
+        k4 = f(u + dt * k3[0], c4)
+        heat = dt / 6 * (loss(c) + 2 * loss(c2) + 2 * loss(c3) + loss(c4))  # the loss with the RK4 weights
+        u = u + dt / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0])
+        c = c + dt / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])
+        self.partner = c
+        return u, heat
+
+    def partner_energy(self, s: SigmaDualState) -> torch.Tensor:
+        if self.partner is None:
+            return torch.zeros(s.u.shape[0], dtype=s.u.dtype)
+        ps = torch.exp(s.lnps)
+        pbar = self.cell_mean(ps)[..., None, None]
+        return (pbar * self.dsigma[:, None] / GRAVITY * self.area_edge * (self.partner ** 2).sum(0)).sum((-2, -1))
 
     def step_midpoint(self, *a, **k):
         raise NotImplementedError("the dual core runs with scheme='imex'")
