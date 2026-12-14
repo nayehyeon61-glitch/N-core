@@ -12,10 +12,11 @@
 (4) the barotropic vorticity equation for 10 days from an analysed 500 hPa vorticity against mesh level 5
     (needs data/era5_5p625_daily; skipped without a date).
 
-(5) the amplitude damping per day of the ∇⁴ by degree, the mesh's and the cover's (``--damping``).
+(5) the amplitude damping per day of the ∇⁴ by degree, the mesh's and the cover's (``--damping``);
+(6) the work done by η k×u (zero exactly) with its four terms on A, mixed, or all on B's edges (``--pair``).
 
 Usage: python scripts/spectral_cover.py OUT.json [DATE [--part4]]   (--part4: (1)–(3) are read from OUT.json)
-       python scripts/spectral_cover.py OUT.json --damping"""
+       python scripts/spectral_cover.py OUT.json --damping | --pair"""
 import json, os, sys
 import numpy as np
 import torch
@@ -80,8 +81,50 @@ def damping(out, k=2.0, tau=3 * 3600.0, a=6.371e6):
             print(f"(5) n {n}: mesh ∇⁴ {rows['mesh'][i]:.3f}/day  exact {rows['exact'][i]:.3f}  cover k={k:g} {rows['cover_k'][i]:.4f}")
 
 
+def pair(out, seeds=4):
+    """(6) the term η k×u does no work: −⟨ψ, dζ⟩ − ⟨χ, dδ⟩ = 0 for any η, ψ, χ. Its residual (lumped mass, relative to
+    the sum of the absolute values) when the four terms are computed all on A ("mesh"), with only −J(ψ, η) through
+    the cover ("mixed", the core of §36.2) and all four on the edges of B ("pair", cover_eta). Random fields of
+    degree ≤ 12 and ≤ 24, η with f. Added to OUT.json under "pair"."""
+    from types import SimpleNamespace
+
+    from ncore.dynamics.sigma import SigmaPrimitiveEquations
+
+    a, omega = 6.371e6, 7.292e-5
+    mesh = SphereMesh.icosahedral(4, radius=a)
+    ops = ManifoldOperators(mesh, dtype=T64, poisson=False)
+    ops.coboundary_form = True
+    cov = SpectralCover(mesh, 30, quad=2, dtype=T64)
+    J, D, M = ops.jacobian, ops.div_flux, ops.mass
+    f = 2 * omega * torch.as_tensor(mesh.xyz[:, 2] / a, dtype=T64)
+    core = SimpleNamespace(cover=cov, ops=ops, _f_hat=cov.hat(f, "point"), cover_poisson=False)
+    deg = torch.as_tensor(cov.degree)
+    res = {}
+    for nmax in (12, 24):
+        rows = {"mesh": [], "mixed": [], "pair": []}
+        for seed in range(seeds):
+            g = torch.Generator().manual_seed(seed)
+            amp = lambda: torch.randn(cov.n_coeff, generator=g, dtype=T64) * (deg <= nmax) * (deg >= 1)  # noqa: E731
+            zeta = cov.Bc @ (amp() * 1e-5)
+            psi, chi = cov.B @ (amp() * 1e6), cov.B @ (amp() * 2e5)
+            eta = zeta + f
+            sch = {"mesh": (-J(psi, eta) - D(eta, chi), D(eta, psi) + J(eta, chi)),
+                   "mixed": (-cov.jacobian(psi, zeta, "cell", J, plus=core._f_hat) - D(eta, chi), D(eta, psi) + J(eta, chi)),
+                   "pair": SigmaPrimitiveEquations._eta_pair(core, psi, chi, SimpleNamespace(zeta=zeta, div=zeta * 0))}
+            for k, (dz, dd) in sch.items():
+                w = -(M * psi * dz).sum() - (M * chi * dd).sum()
+                rows[k].append(float(w / ((M * (psi * dz).abs()).sum() + (M * (chi * dd).abs()).sum())))
+        res[f"n{nmax}"] = rows
+        print(f"(6) work of η k×u, n ≤ {nmax}:", {k: f"{np.mean(np.abs(v)):.1e}" for k, v in rows.items()}, flush=True)
+    r = json.load(open(out)) if os.path.exists(out) else {}
+    r["pair"] = res
+    json.dump(r, open(out, "w"))
+
+
 def main():
     out = sys.argv[1]
+    if len(sys.argv) > 2 and sys.argv[2] == "--pair":
+        return pair(out)
     if len(sys.argv) > 2 and sys.argv[2] == "--damping":
         return damping(out)
     date = sys.argv[2] if len(sys.argv) > 2 else None

@@ -153,6 +153,7 @@ class SpectralCover(nn.Module):
         reg("P_cell", np.linalg.pinv(Bc))
         reg("Eq", Yq)
         reg("Tt", Tt)
+        reg("Tn", Tn)  # ∂_n Y across B's edges (outward of the cell the edge runs counter-clockwise around)
         reg("w_edge", w_edge)
         reg("sign_over_mass_i", s / np.asarray(mesh.mass, dtype=np.float64)[i])
         reg("sign_over_mass_j", -s / np.asarray(mesh.mass, dtype=np.float64)[j])
@@ -181,6 +182,35 @@ class SpectralCover(nn.Module):
         return psi_hat @ self.Tt.T
 
     # ------------------------------------------------------------------ the transport
+    def cells(self, edge_integral: torch.Tensor) -> torch.Tensor:
+        """Edge integrals [..., E] (along f → g, normal outward of the cell the edge runs counter-clockwise around) →
+        cell values (1/M_i)∮_∂cell: every edge enters its two cells with opposite signs, so Σ_i M_i (…)_i = 0 exactly."""
+        shp = edge_integral.shape[:-1]
+        fl = edge_integral.reshape(-1, self.n_edges)
+        out = fl.new_zeros(fl.shape[0], self.n_vertices)
+        out.index_add_(1, self.edge_i, fl * self.sign_over_mass_i)
+        out.index_add_(1, self.edge_j, fl * self.sign_over_mass_j)
+        return out.reshape(*shp, self.n_vertices)
+
+    def edge_integral(self, a_q: torch.Tensor, b_q: torch.Tensor) -> torch.Tensor:
+        """∫ a b ds over every edge of B from values at its quadrature points [..., E·q]."""
+        return ((a_q * b_q).unflatten(-1, (self.n_edges, self.quad)) * self.w_edge).sum(-1)
+
+    def eta_terms(self, eta_hat: torch.Tensor, psi_hat: torch.Tensor, chi_hat: torch.Tensor):
+        """The four terms of η k×u (u = k×∇ψ + ∇χ) on the same edges of B, as cell values:
+
+            ζ: −∇·(η u)        M_i (…)_i = ∮ η dψ − ∮ η ∂_nχ dl       (= −J(ψ, η) − D(η, χ))
+            δ: k·∇×(η u)       M_i (…)_i = ∮ η ∂_nψ dl + ∮ η dχ       (= D(η, ψ) + J(η, χ))
+
+        since u·n dl = −dψ + ∂_nχ dl and u·t dl = ∂_nψ dl + dχ on a counter-clockwise edge. One value of η, one u on
+        every quadrature point: the flux and the circulation of the same vector η u."""
+        eq = eta_hat @ self.Eq.T
+        ps, pn = psi_hat @ self.Tt.T, psi_hat @ self.Tn.T
+        cs, cn = chi_hat @ self.Tt.T, chi_hat @ self.Tn.T
+        dz = self.cells(self.edge_integral(eq, ps - cn))
+        dd = self.cells(self.edge_integral(eq, pn + cs))
+        return dz, dd
+
     def jacobian_hat(self, dpsi: torch.Tensor, x_hat: torch.Tensor) -> torch.Tensor:
         """J(ψ, x) as cell values [..., V] from ``dpsi = edge_differential(ψ̂)`` and the coefficients of x:
         M_i J_i = −∮_∂cell x dψ. Σ_i M_i J_i = 0 to round-off for any input."""

@@ -118,6 +118,10 @@ class SigmaPrimitiveEquations(nn.Module):
         # selection, rate_n = r_N (e_n/e_N)^(2+k), e_n = n(n+1) − 2, r_N = the mesh's own (Δ+μ₁)² at n = N (the grid
         # scale is damped as before, n ≤ 24 far less); what the cover does not see keeps the mesh's ∇⁴. 0 = off.
         self.cover_dissipation = 0.0
+        # True: the four terms of η k×u (−J(ψ, η) − D(η, χ) in ζ, D(η, ψ) + J(η, χ) in δ) all go through the cover and
+        # the edges of B (``SpectralCover.eta_terms``), the flux and the circulation of the same η u; False: only
+        # −J(ψ, η) does (with cover set), the other three stay on A.
+        self.cover_eta = False
         self.ln_p0 = float(np.log(1e5))
         self.midpoint_iters = 5  # quasi-Newton iterations of scheme="midpoint"
         self.midpoint_theta = 0.5  # one-leg θ: F at (1−θ)xⁿ + θxⁿ⁺¹; 0.5 = implicit midpoint (symplectic)
@@ -295,6 +299,23 @@ class SigmaPrimitiveEquations(nn.Module):
             return self.ops.jacobian(psi, self._tc(x + self.f if planetary else x))
         return self.cover.jacobian(psi, x, kind, self.ops.jacobian, plus=self._f_hat if planetary else None)
 
+    def _eta_pair(self, psi: torch.Tensor, chi: torch.Tensor, s: SigmaState):
+        """(−∇·(η u), k·∇×(η u)) with the part the cover sees on B's edges (``SpectralCover.eta_terms``) and the rest
+        on A: for a product B(a, b) = B_cover(a_c, b_c) + B_A(a, b_r) + B_A(a_r, b_c)."""
+        cv, J, D = self.cover, self.ops.jacobian, self.ops.div_flux
+        z_hat = cv.hat(s.zeta, "cell")
+        eta_hat = z_hat + self._f_hat
+        eta_r = s.zeta - cv.reconstruct(z_hat, "cell")  # f is a harmonic of degree 1: nothing of it is left over
+        eta_c = cv.reconstruct(eta_hat, "point")  # what the mesh's operators read of the cover function
+        p_hat, c_hat = cv.hat(psi, "point"), cv.hat(chi, "point")
+        psi_r, chi_r = psi - cv.reconstruct(p_hat, "point"), chi - cv.reconstruct(c_hat, "point")
+        if self.cover_poisson:  # ψ and χ of the cover's part from the cover's own Δ⁻¹
+            p_hat, c_hat = cv.inverse_laplacian_hat(z_hat), cv.inverse_laplacian_hat(cv.hat(s.div, "cell"))
+        dz, dd = cv.eta_terms(eta_hat, p_hat, c_hat)
+        dz = dz - J(psi, eta_r) - J(psi_r, eta_c) - D(eta_r, chi) - D(eta_c, chi_r)
+        dd = dd + D(eta_r, psi) + D(eta_c, psi_r) + J(eta_r, chi) + J(eta_c, chi_r)
+        return dz, dd
+
     def _pa(self, psi: torch.Tensor) -> torch.Tensor:
         """The advecting stream function: ψ − p Kψ (fourth-order Δ⁻¹ζ) when ``poisson_correction`` = p > 0."""
         return psi if self.poisson_correction == 0 else psi - self.poisson_correction * self.ops.stiffness(psi)
@@ -350,8 +371,13 @@ class SigmaPrimitiveEquations(nn.Module):
         _, sdot, omega_p, dlnps, _ = self.vertical(s, psi, chi)
         lnps = s.lnps.unsqueeze(-2).expand_as(s.temp)
         pa = self._pa(psi)
-        dzeta = -self._rot(pa, s.zeta, "cell", planetary=True) - D(eta, chi) - R_DRY * J(tv, lnps)
-        ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
+        if self.cover is not None and self.cover_eta:
+            z_eta, d_eta = self._eta_pair(psi, chi, s)
+            dzeta = z_eta - R_DRY * J(tv, lnps)
+            ddiv = d_eta - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
+        else:
+            dzeta = -self._rot(pa, s.zeta, "cell", planetary=True) - D(eta, chi) - R_DRY * J(tv, lnps)
+            ddiv = D(eta, psi) + J(eta, chi) - o.laplacian(ke + phi) - R_DRY * D(tv, lnps)
         dT = -self._rot(pa, s.temp) - Gd(chi, s.temp) + KAPPA * s.temp * omega_p
         dq = -self._rot(pa, s.q) - Gd(chi, s.q)
         if self.include_vertical_advection and self.vertical_scheme == "sb81":

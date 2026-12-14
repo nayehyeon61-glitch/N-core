@@ -102,6 +102,7 @@ class RiemannianGCM(nn.Module):
         spectral_cover: int = 0,
         cover_poisson: bool = False,
         cover_dissipation: float = 0.0,
+        cover_eta: bool = False,
     ):
         super().__init__()
         # continuous_mesh (design.md §32): a forecast keeps its state on the mesh from day to day; only the output
@@ -245,6 +246,9 @@ class RiemannianGCM(nn.Module):
             self.core.set_cover(SpectralCover(self.mesh, int(spectral_cover), quad=2))
             self.core.cover_poisson = bool(cover_poisson)
             self.core.cover_dissipation = float(cover_dissipation)
+            if cover_eta and poisson_correction:
+                raise ValueError("cover_eta takes the advecting ψ as it is: poisson_correction must be 0")
+            self.core.cover_eta = bool(cover_eta)
         if poisson_correction:
             if vertical != "sigma":
                 raise ValueError("poisson_correction is implemented for the σ core")

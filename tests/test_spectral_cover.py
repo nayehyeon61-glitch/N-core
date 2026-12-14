@@ -92,3 +92,22 @@ def test_cover_dissipation_keeps_circulation_and_the_grid_scale_rate_and_spares_
     top = cov.n_max
     assert abs(rate(lambda b: SigmaPrimitiveEquations._cover_hyper(core, b), top) / rate(lambda b: kil(kil(b)), top) - 1) < 0.05
     assert rate(lambda b: SigmaPrimitiveEquations._cover_hyper(core, b), 6) < 0.1 * rate(lambda b: kil(kil(b)), 6)
+
+
+def test_the_four_eta_terms_on_the_edges_of_B_keep_circulation_and_divergence_and_are_exact_inside_the_cover():
+    mesh, ops, cov = _setup()
+    g = torch.Generator().manual_seed(2)
+    K = cov.n_coeff
+    eta, psi, chi = (torch.randn(2, K, generator=g, dtype=torch.float64) for _ in range(3))
+    dz, dd = cov.eta_terms(eta, psi, chi)
+    for t in (dz, dd):
+        assert float((ops.mass * t).sum(-1).abs().max()) < 1e-12 * float((ops.mass * t.abs()).sum(-1).max())
+    n, k = 7, 7 * 7 + 3
+    one = torch.zeros(K, dtype=torch.float64)
+    one[0] = 1 / float(cov.B[0, 0])  # η = 1
+    y = torch.zeros(K, dtype=torch.float64)
+    y[k] = 1.0
+    dz, dd = cov.eta_terms(one, y, y)  # η = 1: −∇·u = −Δχ, k·∇×u = Δψ
+    true = -n * (n + 1) * cov.Bc[:, k]
+    assert float((dd - true).norm() / true.norm()) < 1e-3
+    assert float((dz + true).norm() / true.norm()) < 1e-3

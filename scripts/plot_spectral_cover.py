@@ -6,9 +6,10 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 from matplotlib import font_manager  # noqa: E402
 
-FIRST, CORR, COVER, COVERD = "#f47230", "#7a7a7a", "#257de0", "#0e9e6e"
+FIRST, CORR, COVER, COVERE, COVERD = "#e0631c", "#7a7a7a", "#257de0", "#a3307e", "#1f9e6a"
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
@@ -44,6 +45,7 @@ def main():
     ms = json.load(open(f"{a.res}/mesh.json"))
     tr = json.load(open(f"{a.res}/trial.json"))
     td = json.load(open(f"{a.res}/trial_dissipation.json")) if os.path.exists(f"{a.res}/trial_dissipation.json") else None
+    te = json.load(open(f"{a.res}/trial_eta.json")) if os.path.exists(f"{a.res}/trial_eta.json") else None
 
     fig, axs = plt.subplots(2, 2, figsize=(12.5, 8.8))
     fig.subplots_adjust(hspace=0.42, wspace=0.24, left=0.07, right=0.98, top=0.9, bottom=0.07)
@@ -67,6 +69,7 @@ def main():
     ax.plot(dm["n"], dm["mesh"], color=FIRST, lw=2, label="지금 코어의 ∇⁴ (메시)")
     ax.plot(dm["n"], dm["cover_k"], color=COVERD, lw=2, label=f"덮개가 넘기는 소산 (k = {ms['damping']['k']:g})")
     ax.set_yscale("log"); ax.set_ylim(1e-4, 5)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
     for n in (16, 20, 24):
         i = dm["n"].index(n)
         ax.annotate(f"n {n}: {dm['mesh'][i]:.2f}/일", (n, dm["mesh"][i]), textcoords="offset points", xytext=(-62, 6),
@@ -77,6 +80,8 @@ def main():
     # (c) KE at 500 hPa n13–24 / ERA5 by lead
     ax = axs[1, 0]; days = np.arange(1, 11)
     curves = [("corer", tr, "지금 코어 (corer)", FIRST), ("cover30", tr, "덮개 n ≤ 30 (수송)", COVER)]
+    if te:
+        curves.append(("cover30eta", te, "덮개 n ≤ 30 (η 항 네 개)", COVERE))
     if td:
         curves.append(("cover30d2", td, "덮개 n ≤ 30 (수송 + 소산)", COVERD))
     for key, src, lab, col in curves:
@@ -89,13 +94,14 @@ def main():
     # (d) z500 RMSE difference against corer
     ax = axs[1, 1]
     base = tr["corer"]["z500_mse_member_ic"]
-    rows = [("cover30", tr, "덮개 (수송)", COVER)] + ([("cover30d2", td, "덮개 (수송 + 소산)", COVERD)] if td else [])
+    rows = ([("cover30", tr, "덮개 (수송)", COVER)] + ([("cover30eta", te, "덮개 (η 항 네 개)", COVERE)] if te else [])
+            + ([("cover30d2", td, "덮개 (수송 + 소산)", COVERD)] if td else []))
     for j, (key, src, lab, col) in enumerate(rows):
         d, lo, hi = paired(src[key]["z500_mse_member_ic"], base)
         x = days + (j - (len(rows) - 1) / 2) * 0.18
         ax.errorbar(x, d, yerr=[d - lo, hi - d], color=col, lw=0, elinewidth=1.4, marker="o", ms=4.5, capsize=0, label=lab)
     ax.axhline(0, color=TEXT2, lw=1)
-    style(ax, "(d) z500 RMSE − 지금 코어 (m²/s², 95 % 날짜 부트스트랩)", "예보일", "차이 (음수 = 좋아짐)")
+    style(ax, "(d) z500 RMSE 차이: 지금 코어 대비 (m²/s², 95 % 날짜 부트스트랩)", "예보일", "차이 (음수 = 좋아짐)")
     ax.legend(fontsize=8, frameon=False, loc="upper left")
     fig.savefig(a.out, dpi=150)
     print("saved", a.out)
