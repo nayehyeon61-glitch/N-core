@@ -81,7 +81,8 @@ class Stencil(nn.Module):
 class SigmaDualCore(SigmaPrimitiveEquations):
     def __init__(self, ops, orography: torch.Tensor, apvm_tau: float = 0.0, zeta_scale: float = 1.0,
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
-                 output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False, **kw):
+                 output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False,
+                 cfl_max: float | None = None, **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
         ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
         γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
@@ -93,7 +94,9 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         (Skamarock & Gassmann 2011 without the upwind term). ``output_sharpen`` = β: the vorticity handed to the output
         maps, ζ_A = Z − β d̄² Δ_A Z with Z = the kite average of B's vorticity onto A's vertices (Z alone keeps 0.91/0.81/
         0.68 of a harmonic's amplitude at n = 12/18/24; β = 0.12 gives 1.00/0.98/0.91, the vertex core's output keeps
-        0.99/0.93 at n13–24/25–30, design.md §38)."""
+        0.99/0.93 at n13–24/25–30, design.md §38). ``cfl_max``: a step whose largest edge wind has u·Δt/dc_min above
+        it is split into k = ⌈u·Δt/(cfl_max·dc_min)⌉ equal steps (design.md §41.4: the explicit part of SIL3 with the
+        fourth-order edge values loses stability near 1.7 = 1.37 × u·Δt/dc, a 90-minute step at ~120 m/s); None: never."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -173,6 +176,9 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.partner_gamma = None if partner_tau_s is None else 1.0 / float(partner_tau_s)
         self.partner_heat = bool(partner_heat)
         self.partner = None  # [2, B, L, E]: c_A, c_B (the state of the partners, carried across steps)
+        self.cfl_max = None if cfl_max is None else float(cfl_max)
+        self.dc_min = float(d.dc.min())
+        self.cfl_splits = 0  # extra steps taken by the CFL split (diagnostic)
 
     # ------------------------------------------------------------- kinematics
     def lap_cells(self, x: torch.Tensor) -> torch.Tensor:
@@ -327,6 +333,18 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         return SigmaDualState(u, temp, s.q, lnps)
 
     def step_imex_mass(self, s: SigmaDualState, dt: float, forcing=None) -> SigmaDualState:
+        """One step of ``imex_step``, split into k equal steps when the wind is too fast for it (``cfl_max``)."""
+        if self.cfl_max is not None:
+            umax = float(torch.nan_to_num(s.u, nan=0.0).abs().amax())
+            k = int(np.ceil(umax * dt / (self.cfl_max * self.dc_min)))
+            if k > 1:
+                self.cfl_splits += k - 1
+                for _ in range(k):
+                    s = self.imex_step(s, dt / k, forcing)
+                return s
+        return self.imex_step(s, dt, forcing)
+
+    def imex_step(self, s: SigmaDualState, dt: float, forcing=None) -> SigmaDualState:
         """SIL3 IMEX as ``SigmaPrimitiveEquations.step_imex_mass``; pₛ in mass form, the stiff part of the mass flux
         −Σ Δσ DIV(pₛⁿ,e u_j) with pₛ frozen at the start of the step (a divergence: ∫pₛ is kept)."""
         a_ex = [[1 / 3], [1 / 6, 1 / 2], [1 / 2, -1 / 2, 1]]

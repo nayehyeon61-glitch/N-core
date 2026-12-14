@@ -210,3 +210,21 @@ def test_dual_ito_exchange_books_the_rhombus_energy():
         assert abs(float((e0 - ex.energy()) / dK - 1)) < 1e-9
         assert float(c.DIV(s1.u - s.u).abs().max()) < 1e-12 * float((s1.u - s.u).abs().max())
         s = s1
+
+
+def test_cfl_split_steps():
+    """A step whose wind is too fast for it is taken as k equal steps (design.md §41.4), mass kept."""
+    c = core()
+    s = state(c, wind=40.0)
+    k = int(np.ceil(float(s.u.abs().max()) * 3600.0 / (0.5 * c.dc_min)))
+    assert k > 1
+    ref = s
+    for _ in range(k):
+        ref = c.imex_step(ref, 3600.0 / k)
+    c.cfl_max = 0.5
+    try:
+        out = c.step_imex_mass(s, 3600.0)
+    finally:
+        c.cfl_max = None
+    assert float((out.u - ref.u).abs().max()) == 0.0
+    assert abs(float(c.total_mass(out) / c.total_mass(s) - 1)) < 1e-12

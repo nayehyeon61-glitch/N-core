@@ -159,8 +159,11 @@ PI_NOISE_V6D = 0.61
 
 
 def core_v6d(members: int = 1) -> dict:
-    """RiemannianGCM kwargs of core v6 on the dual core (``core_d``, design.md §41)."""
+    """RiemannianGCM kwargs of core v6 on the dual core (``core_d``, design.md §41). Its winter jets, pushed by the
+    Itô kicks and the Π field's random force, can pass the stability limit of the 90-minute step on the rhombi
+    (~120 m/s): steps with a wind above ~98 m/s are split (``cfl_max`` = 1.2, §41.4)."""
     kw = core_d()
+    kw["dual_variables"]["cfl_max"] = 1.2
     kw.update(energy_exchange={**EXCHANGE_ITO_D, "members": int(members)},
               pi_field={"tables": PI_TABLES_V6D, "evolution": "flow", "noise": PI_NOISE_V6D, "members": int(members)})
     return kw
