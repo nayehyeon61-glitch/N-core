@@ -216,12 +216,12 @@ def test_cfl_split_steps():
     """A step whose wind is too fast for it is taken as k equal steps (design.md §41.4), mass kept."""
     c = core()
     s = state(c, wind=40.0)
-    k = int(np.ceil(float(s.u.abs().max()) * 3600.0 / (0.5 * c.dc_min)))
+    k = int(np.ceil(float(s.u.abs().max()) * 3600.0 / (0.1 * c.dc_min)))
     assert k > 1
     ref = s
     for _ in range(k):
         ref = c.imex_step(ref, 3600.0 / k)
-    c.cfl_max = 0.5
+    c.cfl_max = 0.1
     try:
         out = c.step_imex_mass(s, 3600.0)
     finally:
