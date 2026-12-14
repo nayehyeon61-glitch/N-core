@@ -1,0 +1,23 @@
+{
+ "dissipation": 0.4337174723816175,
+ "entropy_production_friction": 0.0015200339251449763,
+ "rain_dissipation": 0.37024276295988046,
+ "entropy_production_rain": 0.001260675958405655,
+ "entropy_production_phase": 4.613146695801253e-05,
+ "entropy_production_phase_subgrid": -0.0020935908159398285,
+ "conv_precip": 2.3674551751479396e-05,
+ "ls_precip": 2.6495423162564283e-08,
+ "stress": 0.0531360339966607,
+ "precip_mm_day": 2.0477704758890654,
+ "n_ics": 8,
+ "dt_s": 5400.0,
+ "options": {
+  "bl_scalars": false,
+  "convection": true,
+  "condensation": true,
+  "radiation": false,
+  "entrainment": 0.0003,
+  "dissipative_heating": true,
+  "rain_friction": true
+ }
+}

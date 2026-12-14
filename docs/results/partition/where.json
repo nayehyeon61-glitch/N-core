@@ -1,0 +1,182 @@
+{
+ "residual/zeta": {
+  "band_density": [
+   1.62,
+   2.05,
+   0.92,
+   0.31,
+   0.8,
+   1.66,
+   1.46
+  ],
+  "area_for_half": 0.243,
+  "area_for_90pct": 0.666,
+  "max_over_mean": 3.29,
+  "min_over_mean": 0.194
+ },
+ "residual/temp": {
+  "band_density": [
+   1.65,
+   1.84,
+   0.77,
+   0.41,
+   0.76,
+   1.73,
+   1.64
+  ],
+  "area_for_half": 0.255,
+  "area_for_90pct": 0.733,
+  "max_over_mean": 3.77,
+  "min_over_mean": 0.224
+ },
+ "residual/lnps": {
+  "band_density": [
+   2.93,
+   2.4,
+   0.57,
+   0.16,
+   0.52,
+   1.78,
+   1.85
+  ],
+  "area_for_half": 0.173,
+  "area_for_90pct": 0.504,
+  "max_over_mean": 5.46,
+  "min_over_mean": 0.089
+ },
+ "residual/all": {
+  "band_density": [
+   2.07,
+   2.1,
+   0.75,
+   0.29,
+   0.69,
+   1.73,
+   1.65
+  ],
+  "area_for_half": 0.225,
+  "area_for_90pct": 0.654,
+  "max_over_mean": 3.59,
+  "min_over_mean": 0.218
+ },
+ "day_change/zeta": {
+  "band_density": [
+   1.18,
+   3.04,
+   0.91,
+   0.21,
+   0.68,
+   1.45,
+   0.76
+  ],
+  "area_for_half": 0.172,
+  "area_for_90pct": 0.578,
+  "max_over_mean": 5.22,
+  "min_over_mean": 0.126
+ },
+ "day_change/temp": {
+  "band_density": [
+   1.36,
+   2.83,
+   0.74,
+   0.22,
+   0.66,
+   1.64,
+   1.13
+  ],
+  "area_for_half": 0.182,
+  "area_for_90pct": 0.576,
+  "max_over_mean": 4.92,
+  "min_over_mean": 0.138
+ },
+ "day_change/lnps": {
+  "band_density": [
+   2.43,
+   3.07,
+   0.56,
+   0.12,
+   0.46,
+   1.57,
+   1.46
+  ],
+  "area_for_half": 0.159,
+  "area_for_90pct": 0.46,
+  "max_over_mean": 5.39,
+  "min_over_mean": 0.075
+ },
+ "day_change/all": {
+  "band_density": [
+   1.66,
+   2.98,
+   0.74,
+   0.18,
+   0.6,
+   1.55,
+   1.12
+  ],
+  "area_for_half": 0.174,
+  "area_for_90pct": 0.543,
+  "max_over_mean": 4.91,
+  "min_over_mean": 0.135
+ },
+ "state_anomaly/zeta": {
+  "band_density": [
+   1.47,
+   1.9,
+   0.99,
+   0.35,
+   0.92,
+   1.55,
+   1.47
+  ],
+  "area_for_half": 0.263,
+  "area_for_90pct": 0.687,
+  "max_over_mean": 2.84,
+  "min_over_mean": 0.148
+ },
+ "state_anomaly/temp": {
+  "band_density": [
+   4.01,
+   1.23,
+   0.49,
+   0.09,
+   0.84,
+   2.15,
+   2.92
+  ],
+  "area_for_half": 0.153,
+  "area_for_90pct": 0.479,
+  "max_over_mean": 6.51,
+  "min_over_mean": 0.048
+ },
+ "state_anomaly/lnps": {
+  "band_density": [
+   2.77,
+   2.43,
+   0.56,
+   0.1,
+   0.55,
+   1.76,
+   2.41
+  ],
+  "area_for_half": 0.167,
+  "area_for_90pct": 0.464,
+  "max_over_mean": 5.91,
+  "min_over_mean": 0.026
+ },
+ "state_anomaly/all": {
+  "band_density": [
+   2.75,
+   1.85,
+   0.68,
+   0.18,
+   0.77,
+   1.82,
+   2.27
+  ],
+  "area_for_half": 0.213,
+  "area_for_90pct": 0.559,
+  "max_over_mean": 4.04,
+  "min_over_mean": 0.082
+ }
+}

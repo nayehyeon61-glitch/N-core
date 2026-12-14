@@ -1,0 +1,10 @@
+# Copy to KAI's configs/experiments/5p625/. KAI's era5-5p625 dataset is daily (step 24 h); the core
+# integrates any step length (n_substeps IMEX steps per model step), so raise n_substeps for 24 h.
+base: ../_master.yaml
+name: 5p625-riemann
+data: data/era5_5p625
+architecture: architecture/riemann/_master
+curriculum: curriculum/smoke
+evaluation: {base: evaluation/_master, lead_hours: 72}
+runtime: {device: cuda, project: riemann}
+overrides: [architecture.n_substeps=24]

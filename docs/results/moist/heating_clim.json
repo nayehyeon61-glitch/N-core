@@ -1,0 +1,13 @@
+{
+ "days": 1096,
+ "heating_mean_K_day": 0.4045176915316177,
+ "heating_rms_K_day": 1.1750513205575859,
+ "seasonal_mean_rms_K_day": 0.6975056825531539,
+ "variance_explained_by_seasonal_mean_about_time_mean": 0.08880899343661386,
+ "config": {
+  "scheme": "ascent",
+  "rh_crit": 0.3,
+  "gain": 2.0
+ },
+ "seconds": 66.31465697288513
+}

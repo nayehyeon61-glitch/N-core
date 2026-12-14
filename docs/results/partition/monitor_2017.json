@@ -1,0 +1,87 @@
+{
+ "meta": {
+  "days": 1095,
+  "test_year": 2017,
+  "scale": 6.0,
+  "ratio": 2.4,
+  "power": 0.3333333333333333
+ },
+ "E": {
+  "static": {
+   "train": 0.8575,
+   "test": 0.8562
+  },
+  "zonal": {
+   "train": 0.8638,
+   "test": 0.8621
+  },
+  "monthly": {
+   "train": 0.8431,
+   "test": 0.8465
+  },
+  "oracle": {
+   "train": 0.8088,
+   "test": 0.8078
+  },
+  "yesterday": {
+   "train": 0.831,
+   "test": 0.8302
+  },
+  "yest_mix": {
+   "train": 0.8302,
+   "test": 0.8294,
+   "weight": 0.75
+  },
+  "energy": {
+   "train": 0.8502,
+   "test": 0.8493,
+   "power": 0.1
+  },
+  "energy_alone": {
+   "test": 0.915
+  },
+  "front": {
+   "train": 0.8539,
+   "test": 0.852,
+   "power": 0.1
+  },
+  "front_alone": {
+   "test": 0.8916
+  },
+  "static_opt": {
+   "train": 0.8474,
+   "test": 0.8466
+  },
+  "monthly_opt": {
+   "train": 0.8291,
+   "test": 0.8377
+  },
+  "oracle_opt": {
+   "train": 0.7708,
+   "test": 0.77
+  },
+  "yest_opt": {
+   "train": 0.8196,
+   "test": 0.8179
+  },
+  "operator": {
+   "fit": 0.813,
+   "val": 0.8143,
+   "test": 0.8204,
+   "epoch": 44,
+   "parameters": 12065
+  }
+ },
+ "bound": {
+  "static_free": 0.8462,
+  "day_free_test": 0.7021
+ },
+ "per_day_test": {
+  "static_mean": 0.8477,
+  "operator_mean": 0.8217,
+  "oracle_mean": 0.7713,
+  "operator_better_days": 0.989,
+  "corr_logdep_operator_oracle": 0.579
+ },
+ "seconds": 189
+}

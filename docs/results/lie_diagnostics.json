@@ -1,0 +1,238 @@
+{
+ "operators": {
+  "antisymmetry": 0.0,
+  "mean": 3.233944857645986e-18,
+  "cyclic": 1.1643869096616963e-16,
+  "enstrophy_energy": 0.0,
+  "jacobi": 0.0193371199970275,
+  "so3_commutator": 0.04231985464165022,
+  "so3_sign": 1.0,
+  "casimir_vs_laplacian": 0.026294659835225612
+ },
+ "symmetry": {
+  "n_rotations": 60,
+  "laplacian_equivariance": 2.658704888956179e-15,
+  "jacobian_equivariance": 1.2548145229547321e-15,
+  "rotations_fixing_axis": 2
+ },
+ "noether_diffusive": {
+  "n_ics": 4,
+  "nu_zero": false,
+  "days": [
+   {
+    "day": 1,
+    "mass_rel": 0.00018921474111266434,
+    "energy_rel": 0.00020504352869465947,
+    "aam_rel": 0.00020467214926611632,
+    "aam_minus_torque_rel": 0.00021154922433197498,
+    "enstrophy_rel": -0.0006859044078737497,
+    "finite": true
+   },
+   {
+    "day": 2,
+    "mass_rel": 0.0007183611742220819,
+    "energy_rel": 0.0008428521687164903,
+    "aam_rel": 0.0008995665702968836,
+    "aam_minus_torque_rel": 0.0007995127816684544,
+    "enstrophy_rel": -0.0013703403528779745,
+    "finite": true
+   },
+   {
+    "day": 3,
+    "mass_rel": 0.0015923450700938702,
+    "energy_rel": 0.0019217950757592916,
+    "aam_rel": 0.0019511985592544079,
+    "aam_minus_torque_rel": 0.0017395757604390383,
+    "enstrophy_rel": -0.0029929890297353268,
+    "finite": true
+   },
+   {
+    "day": 4,
+    "mass_rel": 0.0028181634843349457,
+    "energy_rel": 0.003449023934081197,
+    "aam_rel": 0.0032609584741294384,
+    "aam_minus_torque_rel": 0.0030152779072523117,
+    "enstrophy_rel": -0.005607712082564831,
+    "finite": true
+   },
+   {
+    "day": 5,
+    "mass_rel": 0.0043952008709311485,
+    "energy_rel": 0.005423765163868666,
+    "aam_rel": 0.004847651347517967,
+    "aam_minus_torque_rel": 0.004636822268366814,
+    "enstrophy_rel": -0.007400500122457743,
+    "finite": true
+   },
+   {
+    "day": 6,
+    "mass_rel": 0.006317747291177511,
+    "energy_rel": 0.007839888334274292,
+    "aam_rel": 0.006771419197320938,
+    "aam_minus_torque_rel": 0.006605976261198521,
+    "enstrophy_rel": -0.008571546524763107,
+    "finite": true
+   },
+   {
+    "day": 7,
+    "mass_rel": 0.008591403253376484,
+    "energy_rel": 0.01070536207407713,
+    "aam_rel": 0.008992091752588749,
+    "aam_minus_torque_rel": 0.008927691727876663,
+    "enstrophy_rel": -0.009296974167227745,
+    "finite": true
+   },
+   {
+    "day": 8,
+    "mass_rel": 0.01122201420366764,
+    "energy_rel": 0.014027846045792103,
+    "aam_rel": 0.011524209752678871,
+    "aam_minus_torque_rel": 0.011606777086853981,
+    "enstrophy_rel": -0.010630739852786064,
+    "finite": true
+   },
+   {
+    "day": 9,
+    "mass_rel": 0.01421823725104332,
+    "energy_rel": 0.017819302156567574,
+    "aam_rel": 0.014430155046284199,
+    "aam_minus_torque_rel": 0.014645947143435478,
+    "enstrophy_rel": -0.012569292448461056,
+    "finite": true
+   },
+   {
+    "day": 10,
+    "mass_rel": 0.017581630498170853,
+    "energy_rel": 0.022083478048443794,
+    "aam_rel": 0.017748765647411346,
+    "aam_minus_torque_rel": 0.0180452149361372,
+    "enstrophy_rel": -0.014216717332601547,
+    "finite": true
+   }
+  ]
+ },
+ "noether_ideal_2days": {
+  "n_ics": 4,
+  "nu_zero": true,
+  "days": [
+   {
+    "day": 1,
+    "mass_rel": 0.000173342545167543,
+    "energy_rel": 0.00021615801961161196,
+    "aam_rel": 0.00030166501528583467,
+    "aam_minus_torque_rel": 0.00020546199812088162,
+    "enstrophy_rel": 0.01093112863600254,
+    "finite": true
+   },
+   {
+    "day": 2,
+    "mass_rel": 0.0007025651284493506,
+    "energy_rel": 0.0008819283684715629,
+    "aam_rel": 0.0009371792548336089,
+    "aam_minus_torque_rel": 0.0008123420993797481,
+    "enstrophy_rel": 0.02642945386469364,
+    "finite": true
+   }
+  ]
+ },
+ "noether_mass": {
+  "n_ics": 4,
+  "nu_zero": false,
+  "fixers": [
+   "mass"
+  ],
+  "orientation": "default",
+  "days": [
+   {
+    "day": 1,
+    "mass_rel": 8.84689711710962e-07,
+    "energy_rel": 1.6271998902084306e-05,
+    "aam_rel": 1.4443121472140774e-05,
+    "aam_minus_torque_rel": 2.1335688870749436e-05,
+    "enstrophy_rel": -0.0006870373617857695,
+    "finite": true
+   },
+   {
+    "day": 2,
+    "mass_rel": 1.5013088159321342e-06,
+    "energy_rel": 0.00012663795496337116,
+    "aam_rel": 0.0001797823642846197,
+    "aam_minus_torque_rel": 7.98007458797656e-05,
+    "enstrophy_rel": -0.001370859332382679,
+    "finite": true
+   },
+   {
+    "day": 3,
+    "mass_rel": 1.4476555634246324e-06,
+    "energy_rel": 0.0003317830851301551,
+    "aam_rel": 0.0003570594999473542,
+    "aam_minus_torque_rel": 0.00014560883573722094,
+    "enstrophy_rel": -0.002992198569700122,
+    "finite": true
+   },
+   {
+    "day": 4,
+    "mass_rel": 1.5548858982583624e-06,
+    "energy_rel": 0.000632807204965502,
+    "aam_rel": 0.00044048193376511335,
+    "aam_minus_torque_rel": 0.00019501491624396294,
+    "enstrophy_rel": -0.005606264807283878,
+    "finite": true
+   },
+   {
+    "day": 5,
+    "mass_rel": 2.2250949314184254e-06,
+    "energy_rel": 0.0010293831583112478,
+    "aam_rel": 0.00044900173088535666,
+    "aam_minus_torque_rel": 0.0002382461098022759,
+    "enstrophy_rel": -0.00739841116592288,
+    "finite": true
+   },
+   {
+    "day": 6,
+    "mass_rel": 2.8953031687706243e-06,
+    "energy_rel": 0.0015206494135782123,
+    "aam_rel": 0.0004483476805035025,
+    "aam_minus_torque_rel": 0.0002827703137882054,
+    "enstrophy_rel": -0.00856852252036333,
+    "finite": true
+   },
+   {
+    "day": 7,
+    "mass_rel": 3.8603789107583e-06,
+    "energy_rel": 0.002108622808009386,
+    "aam_rel": 0.0003941101022064686,
+    "aam_minus_torque_rel": 0.0003288844309281558,
+    "enstrophy_rel": -0.009294183924794197,
+    "finite": true
+   },
+   {
+    "day": 8,
+    "mass_rel": 3.6995793379901443e-06,
+    "energy_rel": 0.0027900133281946182,
+    "aam_rel": 0.0002953021612484008,
+    "aam_minus_torque_rel": 0.00037561196950264275,
+    "enstrophy_rel": -0.010627469047904015,
+    "finite": true
+   },
+   {
+    "day": 9,
+    "mass_rel": 3.6459800867305603e-06,
+    "energy_rel": 0.003569080261513591,
+    "aam_rel": 0.00020549037435557693,
+    "aam_minus_torque_rel": 0.00041733530815690756,
+    "enstrophy_rel": -0.012567130848765373,
+    "finite": true
+   },
+   {
+    "day": 10,
+    "mass_rel": 3.967603788623819e-06,
+    "energy_rel": 0.0044420999474823475,
+    "aam_rel": 0.00016072121798060834,
+    "aam_minus_torque_rel": 0.0004519494832493365,
+    "enstrophy_rel": -0.014213836751878262,
+    "finite": true
+   }
+  ]
+ }
+}

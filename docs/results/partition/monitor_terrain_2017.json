@@ -1,0 +1,67 @@
+{
+ "meta": {
+  "test_year": 2017,
+  "ratio": 2.4,
+  "static_inputs": [
+   "height",
+   "slope",
+   "land",
+   "coast"
+  ],
+  "note": "E of each monitor on the held-out year (1 = uniform partition). operator = state + latitude inputs; operator_terrain = the same plus the four static fields."
+ },
+ "scale_6": {
+  "static": 0.8562,
+  "static_opt": 0.8466,
+  "monthly_opt": 0.8377,
+  "oracle_opt": 0.77,
+  "dz_alone": 0.9814,
+  "dz_alone_alpha": 0.5,
+  "static_dz": 0.8701,
+  "terrain_best_coefficient": {
+   "height": 0.0,
+   "slope": 0.0,
+   "land": 0.0,
+   "coast": 0.0
+  },
+  "operator": 0.8204,
+  "operator_val": 0.8143,
+  "operator_terrain": 0.82,
+  "operator_terrain_val": 0.8136,
+  "operator_parameters": [
+   12065,
+   12129
+  ],
+  "operator_better_days_than_static": [
+   0.989,
+   0.995
+  ]
+ },
+ "scale_12": {
+  "static": 0.8477,
+  "static_opt": 0.846,
+  "monthly_opt": 0.838,
+  "oracle_opt": 0.7391,
+  "dz_alone": 1.0072,
+  "dz_alone_alpha": 0.5,
+  "static_dz": 0.8766,
+  "terrain_best_coefficient": {
+   "height": 0.0,
+   "slope": 0.0,
+   "land": 0.0,
+   "coast": 0.0
+  },
+  "operator": 0.8153,
+  "operator_val": 0.8083,
+  "operator_terrain": 0.8144,
+  "operator_terrain_val": 0.8071,
+  "operator_parameters": [
+   12065,
+   12129
+  ],
+  "operator_better_days_than_static": [
+   1.0,
+   0.997
+  ]
+ }
+}

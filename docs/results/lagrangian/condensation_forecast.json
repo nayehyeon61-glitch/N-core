@@ -1,0 +1,71 @@
+{
+ "v71": [
+  {
+   "days": 1,
+   "m_made_W_m2": -57.341,
+   "closure_W_m2": -57.341,
+   "precip_mm_day": 1.663,
+   "heating_rms_K_day": 1.026
+  },
+  {
+   "days": 3,
+   "m_made_W_m2": -67.345,
+   "closure_W_m2": -67.345,
+   "precip_mm_day": 1.865,
+   "heating_rms_K_day": 1.099
+  },
+  {
+   "days": 5,
+   "m_made_W_m2": -70.89,
+   "closure_W_m2": -70.89,
+   "precip_mm_day": 1.963,
+   "heating_rms_K_day": 1.235
+  }
+ ],
+ "v8": [
+  {
+   "days": 1,
+   "m_made_W_m2": -57.343,
+   "closure_W_m2": -57.343,
+   "precip_mm_day": 1.607,
+   "heating_rms_K_day": 1.048
+  },
+  {
+   "days": 3,
+   "m_made_W_m2": -67.348,
+   "closure_W_m2": -67.348,
+   "precip_mm_day": 1.769,
+   "heating_rms_K_day": 1.058
+  },
+  {
+   "days": 5,
+   "m_made_W_m2": -70.89,
+   "closure_W_m2": -70.89,
+   "precip_mm_day": 1.816,
+   "heating_rms_K_day": 1.077
+  }
+ ],
+ "v8c": [
+  {
+   "days": 1,
+   "m_made_W_m2": -57.343,
+   "closure_W_m2": -57.343,
+   "precip_mm_day": 1.384,
+   "heating_rms_K_day": 1.289
+  },
+  {
+   "days": 3,
+   "m_made_W_m2": -67.353,
+   "closure_W_m2": -67.353,
+   "precip_mm_day": 1.42,
+   "heating_rms_K_day": 1.494
+  },
+  {
+   "days": 5,
+   "m_made_W_m2": -70.904,
+   "closure_W_m2": -70.904,
+   "precip_mm_day": 1.447,
+   "heating_rms_K_day": 1.576
+  }
+ ]
+}

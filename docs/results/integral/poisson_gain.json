@@ -1,0 +1,46 @@
+{
+ "p": 0.07216878364870323,
+ "gain": {
+  "2": {
+   "psi": 1.0026,
+   "psi_corrected": 1.0005
+  },
+  "4": {
+   "psi": 1.0076,
+   "psi_corrected": 1.0005
+  },
+  "6": {
+   "psi": 1.0157,
+   "psi_corrected": 1.0009
+  },
+  "8": {
+   "psi": 1.0262,
+   "psi_corrected": 1.0006
+  },
+  "10": {
+   "psi": 1.0405,
+   "psi_corrected": 1.0015
+  },
+  "12": {
+   "psi": 1.0556,
+   "psi_corrected": 1.0002
+  },
+  "16": {
+   "psi": 1.1037,
+   "psi_corrected": 1.0073
+  },
+  "20": {
+   "psi": 1.1631,
+   "psi_corrected": 1.014
+  },
+  "24": {
+   "psi": 1.2378,
+   "psi_corrected": 1.0249
+  }
+ },
+ "invariants_relative_rate": {
+  "circulation": 4.1124892311154485e-18,
+  "energy_modified": 9.766609899599172e-18,
+  "energy_plain": 9.733549772485495e-18
+ }
+}
