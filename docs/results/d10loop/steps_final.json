@@ -1,0 +1,2 @@
+{"lines": [["시작: 하이브리드 + 장기 조건", "diag_r1.json", "coredl_h"], ["c1: 산 항력 + 땅속 기준 + 지면 감열", "diag_c1.json", "c1"], ["c3: c1 + 행성 규모 감쇠 + 극 메시", "diag_r6a.json", "c3"]],
+ "bars": [["하이브리드 + 장기 조건", "diag_r1.json", "coredl_h"], ["+ 산 항력 1배", "diag_oro11.json", "oro11"], ["+ 산 항력 2배", "diag_oro22.json", "oro22"], ["c1 (+ 땅속 기준, 지면 감열)", "diag_c1.json", "c1"], ["c1 + 대류·응결·증발 (기각)", "diag_r6a.json", "mo1"], ["c1, 오각형을 극으로", "diag_pole.json", "c1_pole"], ["c2 (c1 + 행성 규모 감쇠)", "diag_c2.json", "c2"], ["c3 (c2 + 오각형을 극으로)", "diag_r6a.json", "c3"]]}
