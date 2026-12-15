@@ -82,7 +82,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
     def __init__(self, ops, orography: torch.Tensor, apvm_tau: float = 0.0, zeta_scale: float = 1.0,
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
                  output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False,
-                 cfl_max: float | None = None, **kw):
+                 cfl_max: float | None = None, fourth_rotation: float | None = None, fourth_gamma: float = 0.0,
+                 **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
         ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
         γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
@@ -96,7 +97,10 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         0.68 of a harmonic's amplitude at n = 12/18/24; β = 0.12 gives 1.00/0.98/0.91, the vertex core's output keeps
         0.99/0.93 at n13–24/25–30, design.md §38). ``cfl_max``: a step whose largest edge wind has u·Δt/dc_min above
         it is split into k = ⌈u·Δt/(cfl_max·dc_min)⌉ equal steps (design.md §41.4: the explicit part of SIL3 with the
-        fourth-order edge values loses stability near 1.7 = 1.37 × u·Δt/dc, a 90-minute step at ~120 m/s); None: never."""
+        fourth-order edge values loses stability near 1.7 = 1.37 × u·Δt/dc, a 90-minute step at ~120 m/s); None: never.
+        ``fourth_rotation`` = Ω₄/Ω: the rotation in the plane of the polar axis and the fourth direction of the
+        600-cell (design.md §45), an exchange of the wind with a velocity along the fourth direction held at A's cells
+        (``fourth_step``); ``fourth_gamma`` (1/s): the rate at which that velocity is lost (0: a pure exchange)."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -179,6 +183,13 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.cfl_max = None if cfl_max is None else float(cfl_max)
         self.dc_min = float(d.dc.min())
         self.cfl_splits = 0  # extra steps taken by the CFL split (diagnostic)
+        # the second plane of a rotation of R⁴ (design.md §45): its 2-form 2Ω₄ dw∧dz on the faces spanned by a rhombus'
+        # A diagonal and the link of the same vertex one shell further is h_i2 − h_i1, h = 2Ω₄ a sin φ
+        self.fourth_omega = float(fourth_rotation) * OMEGA if fourth_rotation else None
+        self.fourth_gamma = float(fourth_gamma)
+        self.fourth = None  # [B, L, V]: the velocity along the fourth direction (carried across steps)
+        if self.fourth_omega is not None:
+            reg("fourth_g", d.GRAD @ (2 * self.fourth_omega * a * d.x[:, 2]))
 
     # ------------------------------------------------------------- kinematics
     def lap_cells(self, x: torch.Tensor) -> torch.Tensor:
@@ -395,11 +406,51 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             u1, dT = self.partner_step(u1, ps1, dt)
             if self.partner_heat:
                 T1 = T1 + dT
+        if self.fourth_omega is not None:
+            u1 = self.fourth_step(u1, ps1, dt)
         return SigmaDualState(u1, T1, q1, torch.log(ps1))
 
     # ------------------------------------------------------------- partners A*, B* (design.md §39–40)
     def reset_partner(self):
         self.partner = None
+        self.fourth = None
+
+    # ------------------------------------------------------------- the rotation through the fourth direction (§45)
+    def fourth_step(self, u: torch.Tensor, ps: torch.Tensor, dt: float) -> torch.Tensor:
+        """One RK4 step of the Coriolis force of the rotation Ω₄ in the plane (polar axis, fourth direction) of R⁴,
+        whose vorticity 2Ω₄ dw∧dz has no component inside a shell: it turns the wind's meridional part into the
+        velocity s along the fourth direction and back at the rate N₄ = 2Ω₄ cos φ, and leaves a zonal wind alone:
+
+            ∂u_e/∂t = −s̄_e g_e,    ∂s_i/∂t = (1/(A_i pₛ,i)) Σ_e∈i A_e pₛ,e u_e g_e − γ₄ s_i,    g = GRAD(2Ω₄ a sin φ)
+
+        (s̄_e the mean of the edge's two cells; pₛ fixed at the step's end). The two terms are adjoint in the mass
+        metric: Σ pₛ,e Δσ A_e u² + ½ Σ pₛ Δσ A_i s² changes only by −γ₄ Σ pₛ Δσ A_i s²."""
+        V = self.area_cell.shape[0]
+        s4 = self.fourth
+        if s4 is None or s4.shape != (*u.shape[:-1], V):
+            s4 = torch.zeros((*u.shape[:-1], V), dtype=u.dtype, device=u.device)
+        w = self.area_edge * self.C2E(ps).unsqueeze(-2) * self.fourth_g
+        den = (self.area_cell * ps).unsqueeze(-2)
+        gam = self.fourth_gamma
+
+        def f(u, s4):
+            x = w * u
+            ds = torch.zeros_like(s4).index_add(-1, self.edge_i1, x).index_add(-1, self.edge_i2, x) / den
+            return -self.C2E(s4) * self.fourth_g, ds - gam * s4
+
+        k1 = f(u, s4)
+        k2 = f(u + 0.5 * dt * k1[0], s4 + 0.5 * dt * k1[1])
+        k3 = f(u + 0.5 * dt * k2[0], s4 + 0.5 * dt * k2[1])
+        k4 = f(u + dt * k3[0], s4 + dt * k3[1])
+        self.fourth = s4 + dt / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])
+        return u + dt / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0])
+
+    def fourth_energy(self, s: SigmaDualState) -> torch.Tensor:
+        """The kinetic energy held along the fourth direction (J), ½ Σ pₛ Δσ/g A_i s²."""
+        if self.fourth is None:
+            return torch.zeros(s.u.shape[0], dtype=s.u.dtype)
+        ps = torch.exp(s.lnps).unsqueeze(-2)
+        return (0.5 * ps * self.dsigma[:, None] / GRAVITY * self.area_cell * self.fourth**2).sum((-2, -1))
 
     def partner_step(self, u: torch.Tensor, ps: torch.Tensor, dt: float):
         """One RK4 step of the exchange of the wind with its partners (pₛ fixed at the step's end):

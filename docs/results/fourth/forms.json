@@ -1,0 +1,60 @@
+{
+ "commute": 0.0,
+ "earth": {
+  "stokes_max_error": 1.1102230246251565e-16,
+  "in_shell_triangles": 60,
+  "cross_shell_triangles": 1140,
+  "in_shell_max_circulation": 0.3303265999194686,
+  "cross_shell_max_circulation": 0.3303265999194686,
+  "in_shell_rms": 0.20415306613840428,
+  "cross_shell_rms": 0.14050777647020207,
+  "edges": {
+   "in_shell": 180,
+   "same_vertex_links": 36,
+   "in_shell_rms": 0.2961921958772522,
+   "same_vertex_link_rms": 2.962314200280011e-14,
+   "same_vertex_link_max": 6.284017377069601e-14
+  },
+  "in_shell_is_coriolis_max_error": 2.7755575615628914e-17
+ },
+ "fourth": {
+  "stokes_max_error": 1.1102230246251565e-16,
+  "in_shell_triangles": 60,
+  "cross_shell_triangles": 1140,
+  "in_shell_max_circulation": 0.0,
+  "cross_shell_max_circulation": 0.3303265999194686,
+  "in_shell_rms": 0.0,
+  "cross_shell_rms": 0.14810820087055077,
+  "edges": {
+   "in_shell": 180,
+   "same_vertex_links": 36,
+   "in_shell_rms": 0.20943951023933924,
+   "same_vertex_link_rms": 0.36275987284688893,
+   "same_vertex_link_max": 0.5344796660579232,
+   "link_flow_formula_error": 0.0
+  }
+ },
+ "isoclinic_maps_600cell_to_itself": {
+  "5-fold (A)": {
+   "Ω₄ = +Ω": true,
+   "Ω₄ = −Ω": true,
+   "Ω₄ = 0 (2 steps)": true,
+   "commute": 1.0254085365346702e-17,
+   "square_is_minus_identity": 1.1102230246251565e-16
+  },
+  "3-fold (B)": {
+   "Ω₄ = +Ω": true,
+   "Ω₄ = −Ω": true,
+   "Ω₄ = 0 (2 steps)": true,
+   "commute": 1.695955012517735e-17,
+   "square_is_minus_identity": 1.1102230246251565e-16
+  },
+  "2-fold (rhombus)": {
+   "Ω₄ = +Ω": true,
+   "Ω₄ = −Ω": true,
+   "Ω₄ = 0 (2 steps)": true,
+   "commute": 0.0,
+   "square_is_minus_identity": 0.0
+  }
+ }
+}

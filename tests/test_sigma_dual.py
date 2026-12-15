@@ -264,3 +264,54 @@ def test_local_stability_and_column_release():
         rms = du.pow(2).mean((0, 2)).sqrt()
         assert float(rms[-1]) < 2.0 * float(rms[:-1].mean())
         s = s1
+
+
+def _fourth_core(level=3):
+    if ("fourth", level) not in _CORE:
+        mesh = SphereMesh.icosahedral(level)
+        ops = ManifoldOperators(mesh, dtype=torch.float64)
+        _CORE[("fourth", level)] = SigmaDualCore(ops, torch.zeros(len(mesh.xyz), dtype=torch.float64),
+                                                 fourth_rotation=1.0)
+    return _CORE[("fourth", level)]
+
+
+def _rotation_wind(c, axis):
+    """The rhombus wind of a rigid rotation (10 m/s at its equator) about ``axis``: (axis × r)·n at the crossing."""
+    d = c.dual
+    return torch.as_tensor(10.0 * np.einsum("ei,ei->e", np.cross(np.asarray(axis, float)[None], d.mid), d.n_e))
+
+
+def test_fourth_rotation_exchanges_energy_and_spares_zonal_wind():
+    """The rotation through the fourth direction (design.md §45): wind + fourth velocity keep their energy, a zonal
+    wind is left alone and a meridional one turns into the fourth direction at N₄ = 2Ω₄ cos φ."""
+    c = _fourth_core()
+    s = state(c)
+    ps = torch.exp(s.lnps)
+    c.reset_partner()
+    e0 = float(c.kinetic_energy_total(s))
+    u = s.u
+    for _ in range(24):
+        u = c.fourth_step(u, ps, 900.0)
+    s1 = SigmaDualState(u, s.temp, s.q, s.lnps)
+    k1, f1 = float(c.kinetic_energy_total(s1)), float(c.fourth_energy(s1))
+    assert f1 > 0.02 * e0  # energy did move
+    assert abs((k1 + f1) / e0 - 1) < 1e-6  # RK4 truncation
+    # one layer of a rigid rotation about the pole (zonal) and about an equatorial axis (meridional at lon 0 / 180)
+    rate = {}
+    for name, axis in (("zonal", (0, 0, 1)), ("meridional", (0, 1, 0))):
+        c.reset_partner()
+        uu = _rotation_wind(c, axis).expand(1, len(c.sigma), -1).clone()
+        c.fourth_step(uu, torch.full_like(ps, 1e5), 1.0)
+        rate[name] = c.fourth[0, 0].clone()  # ≈ ∂s/∂t over one second
+    lat = np.arcsin(c.dual.x[:, 2])
+    lon = np.arctan2(c.dual.x[:, 1], c.dual.x[:, 0])
+    from ncore.dynamics.primitive import OMEGA
+    expected = 2 * OMEGA * np.cos(lat) * (-10.0 * np.cos(lon))  # N₄ × the northward wind of the rotation about y
+    err = (rate["meridional"].numpy() - expected) / np.abs(expected).max()
+    assert np.sqrt(np.mean(err**2)) < 0.03 and np.abs(err).max() < 0.12
+    # a zonal wind leaks only through the rhombus inner product's own error on the bisected mesh (first order in
+    # the mean, not in the maximum: 1.3 % / 4.8 % at level 3, 0.66 % / 4.7 % at level 4; design.md §44.1)
+    leak = rate["zonal"].numpy()
+    assert np.sqrt(np.mean(leak**2)) < 0.02 * np.sqrt(np.mean(expected**2))
+    assert np.abs(leak).max() < 0.06 * np.abs(expected).max()
+    c.reset_partner()
