@@ -1,6 +1,7 @@
 """The σ core with both manifolds carrying variables (design.md §38): mass, Coriolis work, viscosity on rigid
 rotations, an isothermal atmosphere at rest over terrain, energy of the inviscid adiabatic core."""
 import numpy as np
+import pytest
 import scipy.sparse as sp
 import scipy.sparse.linalg as spl
 import torch
@@ -228,3 +229,38 @@ def test_cfl_split_steps():
         c.cfl_max = None
     assert float((out.u - ref.u).abs().max()) == 0.0
     assert abs(float(c.total_mass(out) / c.total_mass(s) - 1)) < 1e-12
+
+
+def test_local_stability_and_column_release():
+    """§42: γ from each column's own profile is the reference γ on the reference profile; the column release
+    (``release_profile="mass"``) still pays exactly the kinetic energy it adds, and kicks the light lowest layer no
+    harder than the column."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s = state(c)
+    ref = DualItoExchange(c, init="zero", c_visc=1.0, c_ape=1.0, spread_km=0.0)
+    loc = DualItoExchange(c, init="zero", c_visc=1.0, c_ape=1.0, spread_km=0.0, stability="local")
+    flat = type(s)(s.u, c.t_ref[None, :, None].expand_as(s.temp).clone(), s.q, s.lnps)
+    g = loc.gamma_of(c, flat)
+    assert float((g - ref.gamma[None, :, None]).abs().max() / ref.gamma.max()) < 1e-5
+    with pytest.raises(ValueError):
+        DualItoExchange(c, stability="column")
+    ex = DualItoExchange(c, tau_b_h=6.0, band=(2, 8), init="zero", c_visc=1.0, c_ape=1.0, spread_km=0.0,
+                         stability="local", release_profile="mass")
+    ex.generator = torch.Generator().manual_seed(0)
+    dt = 1800.0
+    s = ex.feed(c, s, dt)
+    ex.pool[:, -1] *= 50.0  # a reservoir piled up in the lowest layer
+    for _ in range(3):
+        k0 = c.kinetic_energy_total(s)
+        e0 = ex.energy()
+        before = ex.book.get("realised", torch.zeros(1, dtype=torch.float64)).clone()
+        s1 = ex.release(c, s, dt)
+        dK = ex.book["realised"] - before
+        assert abs(float((c.kinetic_energy_total(s1) - k0) / dK - 1)) < 1e-9
+        assert abs(float((e0 - ex.energy()) / dK - 1)) < 1e-9
+        du = (s1.u - s.u).double()
+        rms = du.pow(2).mean((0, 2)).sqrt()
+        assert float(rms[-1]) < 2.0 * float(rms[:-1].mean())
+        s = s1

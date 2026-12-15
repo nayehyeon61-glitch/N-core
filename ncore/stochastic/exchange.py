@@ -75,7 +75,7 @@ class ItoEnergyExchange(nn.Module):
                  c_drag: float = 0.0, tau_heat_h: float | None = None, init: str = "equilibrium",
                  max_draw: float = 0.5, max_alpha: float = 0.1, transport_h: float = 0.0,
                  max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
-                 terrain_km: float = 1.0):
+                 terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer"):
         """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
         noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
         amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
@@ -91,8 +91,20 @@ class ItoEnergyExchange(nn.Module):
         scale H of the weight exp(−(zₛ/H)²) on the booked ε_A (0 = no weight: all of the loss of A is booked).
         ``tau_heat_h``: time scale of the reservoir's own dissipation to heat (None = none). ``init``:
         "equilibrium" (k = τ_b × the feed of the first state, no spin-up) or "zero". ``max_draw``: the largest
-        fraction of the reservoir one kick may take (the kick is scaled down beyond it, as Egger's clipping)."""
+        fraction of the reservoir one kick may take (the kick is scaled down beyond it, as Egger's clipping).
+        ``stability``: the static stability in Lorenz's γ = κ/(κT − ∂T/∂ln σ): "reference" = the core's reference
+        profile, one γ per layer; "local" = each column's own profile at the time of the loss (design.md §42: a
+        polar surface inversion is far more stable than the near-neutral lowest layer of the global mean, and its
+        T contrast holds that much less available energy). Both floored at a fifth of the isothermal stability.
+        ``release_profile``: how a column's reservoir is given back over its layers: "layer" = each layer its own
+        (k of the layer sets the kick), "mass" = the column's reservoir by the layers' mass (the column mean of k
+        sets the kick of every layer; dual core only, design.md §42)."""
         super().__init__()
+        if stability not in ("reference", "local"):
+            raise ValueError(f"stability must be 'reference' or 'local', got {stability!r}")
+        if release_profile not in ("layer", "mass"):
+            raise ValueError(f"release_profile must be 'layer' or 'mass', got {release_profile!r}")
+        self.stability, self.release_profile = stability, release_profile
         if not 0.0 <= coherent <= 1.0 or not 0.0 <= vertical_coherence <= 1.0:
             raise ValueError("coherent and vertical_coherence must lie in [0, 1]")
         if init not in ("equilibrium", "zero"):
@@ -173,12 +185,21 @@ class ItoEnergyExchange(nn.Module):
         """k (J/kg), [B, L, V]: the reservoir per unit mass of the state ``s``."""
         return self.pool / self._mpa(core, s)
 
+    def gamma_of(self, core, s) -> torch.Tensor:
+        """Lorenz's γ = κ/(κT − ∂T/∂ln σ), [L, 1] from the reference profile or [B, L, V] from each column's own T
+        (``stability``), floored at a fifth of the isothermal stability."""
+        if self.stability == "reference":
+            return self.gamma[:, None]
+        t = s.temp.double()
+        dT = core.sigma.double()[:, None] * torch.einsum("kl,blv->bkv", core.Ds.double(), t)
+        return (KAPPA / torch.maximum(KAPPA * t - dT, 0.2 * KAPPA * t)).to(s.temp.dtype)
+
     def available_energy(self, core, s) -> torch.Tensor:
         """½ c_p γ (T_bal − layer mean)² per unit mass (J/kg), [B, L, V]: Lorenz's quadratic form on the layers."""
         tb = core.balanced_temperature(s)
         w = torch.exp(s.lnps).unsqueeze(-2) * core.ops.mass
         tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
-        return 0.5 * CP_DRY * self.gamma[:, None] * tp**2
+        return 0.5 * CP_DRY * self.gamma_of(core, s) * tp**2
 
     @staticmethod
     def _positive(e: torch.Tensor, w: torch.Tensor, dims) -> torch.Tensor:
@@ -229,7 +250,7 @@ class ItoEnergyExchange(nn.Module):
         # dA/dt = c_p γ T' ∂T_bal/∂t (the first variation of the quadratic A; T_bal is linear in T); on a layer
         # ∫pₛ T' (p̄/pₛ)∇⁴T dA = p̄ ∫(ΔT)² dA ≥ 0
         dtb = core.balanced_temperature(type(s)(s.zeta, s.div, f_temp, s.q, s.lnps))
-        eps_a = self._positive(-CP_DRY * self.gamma[:, None] * tp * dtb, w, -1)
+        eps_a = self._positive(-CP_DRY * self.gamma_of(core, s) * tp * dtb, w, -1)
         return eps_k, eps_a
 
     # ------------------------------------------------------------------ loss → reservoir
@@ -307,6 +328,8 @@ class ItoEnergyExchange(nn.Module):
 
     def release(self, core, s, dt: float):
         """Give the reservoir's share back: dψ = α P_band ψ + b ΔW, and debit the kinetic energy actually added."""
+        if self.release_profile != "layer":
+            raise ValueError("release_profile 'mass' is implemented for the dual core (DualItoExchange)")
         if self.pool is None:
             return s
         k = self.specific(core, s)  # J/kg
@@ -481,7 +504,7 @@ class DualItoExchange(ItoEnergyExchange):
         tb = core.balanced_temperature(s)
         w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
         tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
-        return 0.5 * CP_DRY * self.gamma[:, None] * tp**2
+        return 0.5 * CP_DRY * self.gamma_of(core, s) * tp**2
 
     def _edge_to_cell(self, core, s, p: torch.Tensor) -> torch.Tensor:
         """An edge density in W/m² (or J/m²) → W/kg (J/kg) on A's cells: Σ_i A_i KE(p)_i = Σ_e A_e p_e."""
@@ -496,7 +519,7 @@ class DualItoExchange(ItoEnergyExchange):
         tb = core.balanced_temperature(s)
         tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
         dtb = core.balanced_temperature(type(s)(s.u, f_temp, s.q, s.lnps))
-        eps_a = self._positive(-CP_DRY * self.gamma[:, None] * tp * dtb, w, -1)
+        eps_a = self._positive(-CP_DRY * self.gamma_of(core, s) * tp * dtb, w, -1)
         return eps_k, eps_a
 
     def feed(self, core, s, dt: float):
@@ -543,8 +566,11 @@ class DualItoExchange(ItoEnergyExchange):
     def release(self, core, s, dt: float):
         if self.pool is None:
             return s
-        k = self.specific(core, s)  # J/kg on A's cells
+        k_own = k = self.specific(core, s)  # J/kg on A's cells
         dm = self._dm(core, s)
+        if self.release_profile == "mass":  # the column's reservoir, given back by the layers' mass
+            mpa = self._mpa(core, s)
+            k = (self.pool.sum(-2, keepdim=True) / mpa.sum(-2, keepdim=True)).expand_as(mpa)
         R = k * min(dt / self.tau_b, 1.0)
         me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
         u = s.u
@@ -570,7 +596,7 @@ class DualItoExchange(ItoEnergyExchange):
             self._note("limited", over.double())
         dK = Lm + Q
         r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
-        self.pool = k * self._mpa(core, s) * r[:, None, None].to(k.dtype)
+        self.pool = k_own * self._mpa(core, s) * r[:, None, None].to(k.dtype)
         self._note("expected", (dm * R.double()).sum((-1, -2)))
         self._note("realised", dK)
         self._note("quadratic", Q)
