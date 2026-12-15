@@ -5981,6 +5981,8 @@ c3에 남은 약점(10일): z500 오차 제곱의 64 %가 n 6–12(ACC 0.24, 진
 - 10일에 가장 크게 듣는 구조는 산 항력이다(Lott & Miller 1997의 막힘 + 중력파, ERA5 0.25° 지형 통계). 순수 코어에서 z500 10일
   −52, 북반구가 가장 많이 나아진다. 지면 근처 3개 옵션(땅속 기준, 지면 감열, `kt_sigma`)은 합쳐 −7, 행성 규모 감쇠는 −18(ACC는
   그대로여서 일부는 통계적), 메시 방향은 −6.
+- v6에는 산 항력만 옮겼다(Π·Itô 재적합 없이): 앙상블 평균 z500 10일 795 → 779(유의, 2–10일 모두 유의), 처음으로 10일에
+  기후값(791)보다 낮다. 멤버 10일 1,002 → 955. 확률 점수(CRPS)는 퍼짐이 줄어 그대로이고, 열대 z500은 나빠진다.
 - 루프가 찾아낸 약점과 그 처리: 남극 고원 온난 표류(산 항력 + 땅속 기준으로 1/5), 남인도양 능(오각형 탓 아님, 모든 코어 공통,
   남음), 열대 상층 동풍(평균 가열 부족: 대류만 켜면 전구가 데워져 기각; v6에서는 Π의 원천이 맡음), v6로 옮길 때의 이중 계산(지면
   감열 → 남극 냉각; 그래서 v6에는 산 항력만).
@@ -5990,3 +5992,19 @@ c3에 남은 약점(10일): z500 오차 제곱의 64 %가 n 6–12(ACC 0.24, 진
 - 다음: (1) 산 항력을 넣은 코어로 Π·Itô를 다시 맞추기(약 2.7시간 + 48개 날짜 검증 약 3시간): 이중 계산이 정리되고, 지면 감열과
   땅속 기준도 함께 넣을 수 있다. (2) 그 위에 메시 방향(극)과 하이브리드 층. (3) 남인도양 능의 원인(남극 지형 하류의 정체파인지,
   열대 가열의 원격 응답인지)을 v6에서 다시 보기.
+
+### 49.12 출처(웹 조사)
+
+- 산 항력: Lott & Miller 1997(QJRMS 123), Palmer, Shutts & Swinbank 1986(https://link.springer.com/doi/10.1007/BF01027469),
+  NOAA GWD 문서(https://repository.library.noaa.gov/view/noaa/11472/noaa_11472_DS1.pdf), 어떤 지형 규모가 중기 예보에 중요한가
+  (Sandu 외, https://researchportal.ip-paris.fr/en/publications/which-orographic-scales-matter-most-for-medium-range-forecast-ski/),
+  ECMWF 2022 산 항력 평가(https://www.ecmwf.int/sites/default/files/elibrary/2022/20333-evaluation-and-optimizaton-orographic-drag-ifs.pdf),
+  TOFD(https://www.ecmwf.int/sites/default/files/elibrary/2003/10427-impact-new-parametrization-turbulent-orographic-form-drag.pdf).
+- 행성 규모 열 감쇠: Haklander 외 2006(https://opac.geologie.ac.at/ais312/dokumente/copernicus.org/acp-6-4477-2006.pdf).
+- 땅속 외삽: Trenberth, Berry & Buja 1993의 ECMWF 방식(https://www.ncl.ucar.edu/Document/Functions/Built-in/vinth2p_ecmwf_nodes.shtml).
+- 격자 자국과 방향: Peixoto & Barros 2013(https://pedrosp.ime.usp.br/papers/PeixotoBarros2013.pdf), Purser(https://repository.library.noaa.gov/view/noaa/15765/noaa_15765_DS1.pdf).
+- 열대 가열과 중위도: ECMWF 이완 실험(https://www.ecmwf.int/sites/default/files/elibrary/2008/17506-diagnosing-forecast-error-using-relaxation-experiments.pdf),
+  열대 이완의 단순 모형 분석(https://epic.awi.de/id/eprint/31242/), 남반구 정체파 오차(Garfinkel 외, https://par.nsf.gov/servlets/purl/10230504),
+  단순 Betts–Miller(Frierson 2007, https://math.nyu.edu/~gerber/pages/climod/files/frierson-JAS-convection_scheme_circulation_impact-2007.pdf).
+- 에너지 되돌림: Dwivedi, Franzke & Lunkeit(https://www.ncmrwf.gov.in/event/emmda/Presentations/SDwivedi_EMMDA_Day02_TS04.pdf).
+- 기준 점수: WeatherBench 2(https://arxiv.org/pdf/2308.15560).
