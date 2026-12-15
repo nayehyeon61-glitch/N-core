@@ -34,6 +34,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
+
 import torch
 from torch import nn
 
@@ -116,6 +118,32 @@ class ColumnOptions:
     # potential energy into heat of the air it falls through (Pauluis, Balaji & Held 2000); with the phase-change
     # entropy production R_v ln(q/q_s) per kg condensed as a diagnostic
     rain_friction: bool = False
+    # drag of the orography the mesh does not resolve (``ncore.physics.orodrag``, design.md §49): blocking of the
+    # low-level flow below the blocking height + the stress of the stationary gravity waves it launches (Lott &
+    # Miller 1997); ``oro_blocking`` = C_d, ``oro_gwd`` scales the wave stress, both 0 = off
+    oro_blocking: float = 0.0
+    oro_gwd: float = 0.0
+    oro_path: str = "data/orography/era5_0p25_orography.npz"
+    oro_hnc: float = 0.5
+    oro_frc: float = 0.5
+    # where the Held–Suarez weights k_T(σ) and the absorbing layer read σ: "nominal" = the layer's nominal σ (η on
+    # hybrid layers); "pressure" = its actual p/pₛ, as Held & Suarez define it (the same on σ layers; over high terrain
+    # the hybrid layers sit at other p/pₛ, design.md §49)
+    kt_sigma: str = "nominal"
+    # damping of the planetary-scale temperature anomaly (degrees n ≤ ``planetary_damping_nmax`` of the mesh
+    # Laplacian's eigenmodes, n = 0 included) toward the reference of the Newtonian relaxation, on the layers below
+    # σ = 0.15: the effective thermal damping of planetary waves in the analyses is ~2 days in the troposphere
+    # (Haklander et al. 2006, ACP 6), far faster than radiation, as convection and other heat transports act on them
+    # (design.md §49). 0 = off
+    planetary_damping_days: float = 0.0
+    planetary_damping_nmax: int = 5
+    # what the climatological reference of ``newtonian_ref="climatology"`` holds on the pressure levels below the
+    # climatological surface (read by ``ncore.forecast.Forecaster`` when it builds the reference): "era5" = ERA5's
+    # below-ground extrapolation as stored (a standard lapse rate down from the lowest model level: over the Antarctic
+    # plateau 6–8 K warmer than the real surface inversion, which the near-surface coupling of §34 then imposes as a
+    # warm drift, design.md §49); "surface" = linear in ln p from the lowest level above the ground to the
+    # climatological 2 m temperature at the climatological surface pressure, and that temperature below it
+    clim_below_ground: str = "era5"
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "ColumnOptions":
@@ -177,6 +205,24 @@ class ColumnPhysics(nn.Module):
         self.register_buffer("z0", z0, persistent=False)
         self.register_buffer("beta", land * self.opt.beta_land + (1 - land), persistent=False)
         self.register_buffer("lat", torch.as_tensor(core.ops.mesh.lat, dtype=dtp), persistent=False)
+        self.oro = None
+        self.planetary = None
+        if self.opt.planetary_damping_days > 0:
+            from ncore.manifold.spectra import ModalSpectrum
+
+            spec = ModalSpectrum(core.ops)
+            sel = torch.as_tensor(spec.degree <= int(self.opt.planetary_damping_nmax))
+            fwd = spec.fwd[:, sel].to(dtp)  # x̂ = x @ fwd, x = x̂ @ (fwd.T / M)
+            inv = (spec.fwd[:, sel].T / core.ops.mass.double().cpu()[None, :]).to(dtp)
+            self.register_buffer("p_fwd", fwd, persistent=False)
+            self.register_buffer("p_inv", inv, persistent=False)
+            self.planetary = True
+        if self.opt.oro_blocking > 0 or self.opt.oro_gwd > 0:
+            from ncore.physics.orodrag import OrographicDrag, subgrid_orography
+
+            sub = subgrid_orography(np.asarray(core.ops.mesh.xyz), self.opt.oro_path)
+            self.oro = OrographicDrag(sub["std"], sub["slope"], blocking=self.opt.oro_blocking, gwd=self.opt.oro_gwd,
+                                      hnc=self.opt.oro_hnc, frc=self.opt.oro_frc)
 
     # ------------------------------------------------------------------ helpers
     def _layers(self, temp, q, lnps):
@@ -426,13 +472,14 @@ class ColumnPhysics(nn.Module):
         teq = (315.0 - o.hs_dty * sin2 - o.hs_dthz * torch.log(p / 1e5) * cos2) * (p / 1e5) ** KAPPA
         teq = teq.clamp_min(200.0)
         ka, ks = 1 / (o.hs_ka_days * 86400), 1 / (o.hs_ks_days * 86400)
-        w = ((self.core.sigma - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0)[:, None]
+        sig = self.core.sigma[:, None] if o.kt_sigma == "nominal" else p / torch.exp(lnps).unsqueeze(-2)
+        w = ((sig - o.hs_sigma_b) / (1 - o.hs_sigma_b)).clamp_min(0)
         lat_w = cos2**2 if o.hs_lat_power == 4.0 else cos2 ** (0.5 * o.hs_lat_power)
         if o.hs_ocean_only:
             lat_w = lat_w * (1 - self.land)
         kt = ka + (ks - ka) * w * lat_w
         if o.top_relax_days > 0:  # absorbing layer under the lid
-            wt = ((o.top_relax_sigma - self.core.sigma) / o.top_relax_sigma).clamp_min(0)[:, None]
+            wt = ((o.top_relax_sigma - sig) / o.top_relax_sigma).clamp_min(0)
             kt = kt + wt / (o.top_relax_days * 86400)
         return teq, kt.expand_as(teq)
 
@@ -456,6 +503,12 @@ class ColumnPhysics(nn.Module):
         else:
             teq, kt = self.held_suarez_teq(lnps)
         t1 = (temp + dt * kt * teq) / (1 + dt * kt)  # implicit
+        if self.planetary is not None:  # the planetary-scale anomaly, implicit
+            ps = torch.exp(lnps)
+            sig = self.core.layer_pressure(ps) / ps.unsqueeze(-2)
+            r = dt / (self.opt.planetary_damping_days * 86400)
+            an = ((t1 - teq) @ self.p_fwd) @ self.p_inv
+            t1 = t1 - (r / (1 + r)) * an * (sig > 0.15).to(t1.dtype)
         m = self.core.layer_dp(torch.exp(lnps)) / GRAVITY
         return t1, {"newtonian_heating": (CP_DRY * (t1 - temp) * m).sum(1) / dt}
 
@@ -495,6 +548,17 @@ class ColumnPhysics(nn.Module):
             u = core.column_winds(s)  # [B, L, V, 3]
             temp, q, u_new, fl = self.boundary_layer(temp, q, u, lnps, dt, bc["ts"])
             du = u_new - u
+            fluxes.update(fl)
+        if self.oro is not None:
+            u = core.column_winds(s)
+            if du is not None:
+                u = u + du
+            ps, ph, p, m, phi = self._layers(temp, q, lnps)
+            z = (phi - core.orography) / GRAVITY
+            du_o, fl = self.oro(u, temp, p, ph, z, dt)
+            if o.dissipative_heating:
+                temp = temp - 0.5 * (((u + du_o) ** 2).sum(-1) - (u**2).sum(-1)) / CP_DRY
+            du = du_o if du is None else du + du_o
             fluxes.update(fl)
         q_pre, t_pre = q, temp
         if o.convection:

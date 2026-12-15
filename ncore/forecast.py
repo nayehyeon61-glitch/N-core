@@ -346,6 +346,8 @@ class Forecaster:
             kw["conservation"] = tuple(kw["conservation"])
         if col and col.get("newtonian") and col.get("newtonian_ref") == "climatology":
             kw["t_clim"] = self.climatology_of("t")
+            if col.get("clim_below_ground", "era5") == "surface":
+                kw["t_clim"] = self.surface_climatology_t(kw["t_clim"])
         return RiemannianGCM(
             self.levels, self.lat, self.lon, step_hours=24.0,
             n_substeps=int(kw.pop("n_substeps", meta.get("substeps", self.substeps))),
@@ -455,6 +457,26 @@ class Forecaster:
         pad = np.concatenate([m[-15:], m, m[:15]])
         cs = np.cumsum(pad, 0)
         return ((cs[30:] - np.concatenate([np.zeros_like(cs[:1]), cs[:-31]])) / 31)[:365].astype(np.float32)
+
+    def surface_climatology_t(self, t_clim: np.ndarray) -> np.ndarray:
+        """The climatological T [365, Lp, H, W] with the pressure levels below the climatological surface pressure
+        replaced (``ColumnOptions.clim_below_ground="surface"``, design.md §49): linear in ln p from the lowest level
+        above the ground to the climatological 2 m temperature at the climatological surface pressure, and that
+        temperature below it."""
+        ps, t2 = self.climatology_of("sp"), self.climatology_of("t2m")  # [365, H, W]
+        lnp = np.log(np.asarray(self.levels, dtype=np.float64) * 100.0)  # ascending
+        out = np.array(t_clim, dtype=np.float64)
+        lnps = np.log(ps.astype(np.float64))
+        below = lnp[None, :, None, None] >= lnps[:, None]  # [365, Lp, H, W]
+        # the lowest level above the ground (pressure levels ascend, so the last one with p < ps)
+        k_a = (~below).sum(1) - 1  # [365, H, W]
+        k_a = np.clip(k_a, 0, len(lnp) - 1)
+        t_a = np.take_along_axis(out, k_a[:, None], 1)[:, 0]
+        lp_a = lnp[k_a]
+        frac = np.clip((lnp[None, :, None, None] - lp_a[:, None]) / np.maximum(lnps - lp_a, 1e-6)[:, None], 0, 1)
+        rep = t_a[:, None] + frac * (t2[:, None] - t_a[:, None])
+        out = np.where(below, rep, out)
+        return out.astype(np.float32)
 
     def climatology(self, times) -> torch.Tensor:
         """[N, C, H, W] climatology at the given valid times (unix s)."""

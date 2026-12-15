@@ -217,3 +217,40 @@ def test_dry_adjustment_mixes_only_inverted_layers_and_keeps_the_enthalpy(setup)
     s_in = type(s)(s.zeta, s.div, t, s.q, s.lnps)
     s1, _ = col(s_in, 5400.0, bc)  # the step applies it
     assert torch.allclose(s1.temp, t1, atol=1e-5)
+
+
+def test_kt_sigma_from_pressure_is_the_nominal_sigma_on_sigma_layers(setup):
+    """design.md §49: k_T read at the layer's p/pₛ equals the nominal-σ form on σ layers (they differ only on hybrid
+    layers over high terrain)."""
+    core, land, s, bc = setup
+    base = {"surface": False, "convection": False, "condensation": False, "radiation": False, "newtonian": True,
+            "top_relax_days": 5.0, "hs_lat_power": 0.0}
+    k_nom = ColumnPhysics(core, land, base).held_suarez_teq(s.lnps)[1]
+    k_p = ColumnPhysics(core, land, {**base, "kt_sigma": "pressure"}).held_suarez_teq(s.lnps)[1]
+    assert torch.allclose(k_nom, k_p, rtol=1e-5, atol=1e-12)
+
+
+def test_planetary_damping_acts_only_on_the_large_scales(setup, ops):
+    """design.md §49: the planetary damping shrinks the anomaly's degrees n ≤ 5 and leaves the smaller scales."""
+    from ncore.manifold.spectra import ModalSpectrum
+
+    core, land, s, bc = setup
+    base = {"surface": False, "convection": False, "condensation": False, "radiation": False, "newtonian": True,
+            "hs_ka_days": 1e9, "hs_ks_days": 1e9}  # no local relaxation: only the planetary damping acts
+    spec = ModalSpectrum(ops)
+    col0 = ColumnPhysics(core, land, base)
+    col = ColumnPhysics(core, land, {**base, "planetary_damping_days": 2.0})
+    teq, _ = col.held_suarez_teq(s.lnps)
+    s0, _ = col0(s, 86400.0, bc)
+    s1, _ = col(s, 86400.0, bc)
+    deg = torch.as_tensor(spec.degree)
+    a0 = spec.coefficients(s0.temp - teq)
+    a1 = spec.coefficients(s1.temp - teq)
+    lev = (core.sigma > 0.15).nonzero().squeeze(-1)
+    big, small = deg <= 5, deg > 5
+    r = 86400.0 / (2 * 86400)
+    rel = lambda x, y: float((x - y).norm() / y.norm())  # noqa: E731
+    assert rel(a1[0][lev][:, big], a0[0][lev][:, big] / (1 + r)) < 1e-4
+    assert rel(a1[0][lev][:, small], a0[0][lev][:, small]) < 1e-4
+    top = (core.sigma <= 0.15).nonzero().squeeze(-1)
+    assert torch.allclose(s1.temp[0, top], s0.temp[0, top])
