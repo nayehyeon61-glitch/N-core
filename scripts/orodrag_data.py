@@ -14,6 +14,7 @@ import numpy as np
 STORE = ("https://storage.googleapis.com/weatherbench2/datasets/era5/"
          "1959-2023_01_10-wb13-6h-1440x721_with_derived_variables.zarr")
 FIELDS = ["geopotential_at_surface", "standard_deviation_of_orography", "slope_of_sub_gridscale_orography",
+          "standard_deviation_of_filtered_subgrid_orography",
           "anisotropy_of_sub_gridscale_orography", "angle_of_sub_gridscale_orography", "land_sea_mask"]
 
 

@@ -126,6 +126,7 @@ class ColumnOptions:
     oro_path: str = "data/orography/era5_0p25_orography.npz"
     oro_hnc: float = 0.5
     oro_frc: float = 0.5
+    oro_tofd: float = 0.0  # turbulent orographic form drag of the 2–20 km relief (Beljaars et al. 2004), scale; 0 = off
     # where the Held–Suarez weights k_T(σ) and the absorbing layer read σ: "nominal" = the layer's nominal σ (η on
     # hybrid layers); "pressure" = its actual p/pₛ, as Held & Suarez define it (the same on σ layers; over high terrain
     # the hybrid layers sit at other p/pₛ, design.md §49)
@@ -217,12 +218,13 @@ class ColumnPhysics(nn.Module):
             self.register_buffer("p_fwd", fwd, persistent=False)
             self.register_buffer("p_inv", inv, persistent=False)
             self.planetary = True
-        if self.opt.oro_blocking > 0 or self.opt.oro_gwd > 0:
+        if self.opt.oro_blocking > 0 or self.opt.oro_gwd > 0 or self.opt.oro_tofd > 0:
             from ncore.physics.orodrag import OrographicDrag, subgrid_orography
 
             sub = subgrid_orography(np.asarray(core.ops.mesh.xyz), self.opt.oro_path)
             self.oro = OrographicDrag(sub["std"], sub["slope"], blocking=self.opt.oro_blocking, gwd=self.opt.oro_gwd,
-                                      hnc=self.opt.oro_hnc, frc=self.opt.oro_frc)
+                                      hnc=self.opt.oro_hnc, frc=self.opt.oro_frc, std_filtered=sub["std_filtered"],
+                                      tofd=self.opt.oro_tofd)
 
     # ------------------------------------------------------------------ helpers
     def _layers(self, temp, q, lnps):

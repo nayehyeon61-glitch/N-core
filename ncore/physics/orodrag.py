@@ -47,6 +47,8 @@ def subgrid_orography(xyz: np.ndarray, path: str) -> dict[str, np.ndarray]:
     h = d["geopotential_at_surface"].astype(np.float64) / GRAVITY  # [lat, lon] m
     sdor = d["standard_deviation_of_orography"].astype(np.float64)
     slor = d["slope_of_sub_gridscale_orography"].astype(np.float64)
+    sflt = d["standard_deviation_of_filtered_subgrid_orography"].astype(np.float64) \
+        if "standard_deviation_of_filtered_subgrid_orography" in d.files else np.zeros_like(sdor)
     # slope of the 0.25° field itself (centred differences, metres per metre)
     a = 6.371e6
     dphi = abs(lat[1] - lat[0])
@@ -70,6 +72,7 @@ def subgrid_orography(xyz: np.ndarray, path: str) -> dict[str, np.ndarray]:
     mu = np.sqrt(var + mean(sdor**2))
     sig = np.sqrt(mean(grad2) + mean(slor**2))
     return {"std": mu.astype(np.float32), "slope": sig.astype(np.float32), "mean_height": hm.astype(np.float32),
+            "std_filtered": np.sqrt(mean(sflt**2)).astype(np.float32),
             "std_resolved_cell": np.sqrt(var).astype(np.float32)}
 
 
@@ -80,8 +83,18 @@ class OrographicDrag(torch.nn.Module):
     (C_d = ``blocking``; the wave stress coefficient G times ``gwd``); ``hnc`` = H_nc, ``frc`` = Fr_c."""
 
     def __init__(self, std, slope, blocking: float = 1.0, gwd: float = 1.0, hnc: float = 0.5, frc: float = 0.5,
-                 min_std: float = 10.0, shape: float = 0.78):
+                 min_std: float = 10.0, shape: float = 0.78, std_filtered=None, tofd: float = 0.0):
         super().__init__()
+        sflt = torch.zeros_like(torch.as_tensor(std, dtype=torch.float32)) if std_filtered is None else \
+            torch.as_tensor(std_filtered, dtype=torch.float32)
+        # turbulent orographic form drag (Beljaars, Brown & Wood 2004, QJRMS 130; the IFS form): the relief of 2–20 km
+        # (σ_flt) drags the wind of the lowest ~2 km, ∂u/∂t = −α β C_md C_corr 2.109 a₂ e^{−(z/1500)^1.5} z^{−1.2} |U| U
+        # with α β C_md C_corr = 12 · 1 · 0.005 · 0.6, a₂ = a₁ k₁^{n₁−n₂}, a₁ = σ_flt² k_flt^{−n₁} / I_H
+        # (n₁ = −1.9, n₂ = −2.8, k₁ = 0.003 m⁻¹, k_flt = 0.00035 m⁻¹, I_H = 0.00102 m⁻¹)
+        a1 = sflt.double() ** 2 * 0.00035**1.9 / 0.00102
+        a2 = a1 * 0.003**0.9
+        self.register_buffer("tofd_coef", (12 * 1 * 0.005 * 0.6 * 2.109 * a2).float(), persistent=False)
+        self.tofd = float(tofd)
         std = torch.as_tensor(std, dtype=torch.float32)
         slope = torch.as_tensor(slope, dtype=torch.float32)
         self.register_buffer("mu", std.clamp_min(1.0), persistent=False)
@@ -152,7 +165,14 @@ class OrographicDrag(torch.nn.Module):
         dvp = (acc * dt).clamp_min(-Up.clamp_min(0))  # never reverse the wind along e
         du_g = dvp.unsqueeze(-1) * e.unsqueeze(1)
         du = du_b + du_g
-        diag = {"oro_tau0": tau0, "oro_blocking_height": Zb,
+        if self.tofd > 0:  # turbulent orographic form drag, implicit in the local wind
+            zz = z.clamp_min(10.0)
+            kt = self.tofd * self.tofd_coef * torch.exp(-((zz / 1500.0) ** 1.5)) * zz ** (-1.2) * sp_k
+            du_t = -(u + du) * (dt * kt / (1 + dt * kt)).unsqueeze(-1)
+            du = du + du_t
+            diag_tofd = (du_t * (dp / GRAVITY).unsqueeze(-1)).sum(1).norm(dim=-1) / dt
+        diag = {} if self.tofd <= 0 else {"oro_stress_tofd": diag_tofd}
+        diag.update({"oro_tau0": tau0, "oro_blocking_height": Zb,
                 "oro_stress_blocking": (du_b * (dp / GRAVITY).unsqueeze(-1)).sum(1).norm(dim=-1) / dt,
-                "oro_stress_gwd": -(du_g * (dp / GRAVITY).unsqueeze(-1)).sum(1).mul(e).sum(-1) / dt}
+                "oro_stress_gwd": -(du_g * (dp / GRAVITY).unsqueeze(-1)).sum(1).mul(e).sum(-1) / dt})
         return du, diag
