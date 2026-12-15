@@ -39,6 +39,7 @@ import scipy.sparse.linalg as spl
 import torch
 from torch import nn
 
+from ncore.dynamics.columns import ContinuousColumns
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA, OMEGA, R_DRY, StateOps
 from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
 from ncore.manifold.trisk import DualMesh
@@ -83,7 +84,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
                  output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False,
                  cfl_max: float | None = None, fourth_rotation: float | None = None, fourth_gamma: float = 0.0,
-                 **kw):
+                 reference_state: str | None = None, continuous_columns: str | None = None, **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
         ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
         γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
@@ -100,7 +101,17 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         fourth-order edge values loses stability near 1.7 = 1.37 × u·Δt/dc, a 90-minute step at ~120 m/s); None: never.
         ``fourth_rotation`` = Ω₄/Ω: the rotation in the plane of the polar axis and the fourth direction of the
         600-cell (design.md §45), an exchange of the wind with a velocity along the fourth direction held at A's cells
-        (``fourth_step``); ``fourth_gamma`` (1/s): the rate at which that velocity is lost (0: a pure exchange)."""
+        (``fourth_step``); ``fourth_gamma`` (1/s): the rate at which that velocity is lost (0: a pure exchange).
+        ``reference_state`` = "standard": the pressure-gradient force and the ∇⁴ of T and ln pₛ act on the departures
+        from the US standard atmosphere T_r(p) (``ncore.dynamics.reference``, design.md §46): a resting atmosphere
+        with T = T_r(p) stays at rest over any terrain. None: the full fields (the balanced T and the sea-level
+        reduction with the lowest layer's temperature).
+        ``continuous_columns`` = "median" | "linear": every column is one continuous T̃(ln p) (``ncore.dynamics.columns``,
+        design.md §47) and the edge terms that sit on the tilted σ leaves take the difference of the two columns at the
+        same pressure (the middle of the edge's path): the pressure-gradient force −[Φ̃₂ − Φ̃₁](p*)/dc, the first
+        Laplacian of T's ∇⁴ from [T̃₂ − T̃₁](p*), and the first Laplacian of ln pₛ's ∇⁴ from the two columns' ln p at
+        the same height (the middle of the two surfaces). "median": T̃ follows a change of lapse rate between two
+        levels (the tropopause); "linear": straight between the levels. None: the σ-leaf forms."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -190,6 +201,42 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.fourth = None  # [B, L, V]: the velocity along the fourth direction (carried across steps)
         if self.fourth_omega is not None:
             reg("fourth_g", d.GRAD @ (2 * self.fourth_omega * a * d.x[:, 2]))
+        self.set_reference_state(reference_state)
+        if continuous_columns not in (None, "median", "linear"):
+            raise ValueError(continuous_columns)
+        if continuous_columns is not None and reference_state is not None:
+            raise ValueError("continuous_columns and reference_state are two forms of the same terms: pick one")
+        self.continuous_columns = continuous_columns
+        self.columns_pgf = self.columns_diffusion = continuous_columns is not None  # which terms use them
+        reg("dc_edge", d.dc)
+
+    # ------------------------------------------------------------- continuous columns (design.md §47)
+    def edge_columns(self, temp: torch.Tensor, lnps: torch.Tensor, geopotential: bool = True):
+        """The two columns of every edge as continuous functions and ξ = ln(p*/pₛ) of the path's middle pressure
+        p* = σ_k √(pₛ₁pₛ₂) in each: (columns₁, columns₂, ξ₁ [B, L, E], ξ₂)."""
+        i1, i2 = self.edge_i1, self.edge_i2
+        half = 0.5 * (lnps[..., i2] - lnps[..., i1]).unsqueeze(-2)
+        xi = torch.log(self.sigma)[:, None]
+        oro = (lambda i: self.orography[i]) if geopotential else (lambda i: None)  # noqa: E731
+        c1 = ContinuousColumns(self.sigma, temp[..., i1], oro(i1), self.continuous_columns)
+        c2 = ContinuousColumns(self.sigma, temp[..., i2], oro(i2), self.continuous_columns)
+        return c1, c2, xi + half, xi - half
+
+    def isobaric_laplacian(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
+        """Δ_A of a column field along pressure surfaces: DIV of the two columns' difference at the path's middle
+        pressure over dc (zero for any field that is a function of pressure alone)."""
+        c1, c2, x1, x2 = self.edge_columns(temp, lnps, geopotential=False)
+        return self.DIV((c2.temperature(x2) - c1.temperature(x1)) / self.dc_edge)
+
+    def level_lnps_laplacian(self, tv: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
+        """Δ_A of ln p along height surfaces: DIV of the two columns' ln p at the height of the middle of their two
+        surfaces over dc (zero for a resting atmosphere, whatever the terrain)."""
+        i1, i2 = self.edge_i1, self.edge_i2
+        c1 = ContinuousColumns(self.sigma, tv[..., i1], self.orography[i1], self.continuous_columns)
+        c2 = ContinuousColumns(self.sigma, tv[..., i2], self.orography[i2], self.continuous_columns)
+        mid = (0.5 * (self.orography[i1] + self.orography[i2])).expand(lnps[..., i1].shape).unsqueeze(-2)
+        d = (lnps[..., i2] + c2.xi_of_geopotential(mid).squeeze(-2)) - (lnps[..., i1] + c1.xi_of_geopotential(mid).squeeze(-2))
+        return self.DIV(d / self.dc_edge)
 
     # ------------------------------------------------------------- kinematics
     def lap_cells(self, x: torch.Tensor) -> torch.Tensor:
@@ -250,6 +297,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
     def _conservative_lnps_diffusion(self, s, lnps_bal):
         ps = torch.exp(s.lnps)
         pbar = self.cell_mean(ps)[..., None]
+        if self.continuous_columns is not None and self.columns_diffusion:  # the first Laplacian along height surfaces
+            return self.lap_cells(pbar * self.level_lnps_laplacian(lnps_bal, s.lnps)) / ps
         x = pbar * (lnps_bal - self.cell_mean(lnps_bal)[..., None])
         return self.lap_cells(self.lap_cells(x)) / ps
 
@@ -258,7 +307,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         if not self.nu > 0:
             return 0.0
         tv = self.virtual_temperature(s.temp, s.q)
-        lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+        lnps_bal = tv if (self.continuous_columns is not None and self.columns_diffusion) else self.diffused_lnps(s, tv)
         return -self.nu * self.nu_scalar_ratio * torch.exp(s.lnps) * self._conservative_lnps_diffusion(s, lnps_bal)
 
     def tendency(self, s: SigmaDualState) -> SigmaDualState:
@@ -275,10 +324,18 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         u_grad = 2 * self.KE(ps_e * u * self.GRAD(s.lnps).unsqueeze(-2)) / ps_c
         omega_p = u_grad - self._vmat(self.Om, G)
         tv = self.virtual_temperature(T, q)
-        phi = self.geopotential(T, q)
         cor = self.coriolis(u, F, ps)
         K = self.KE(u * u)
-        du = cor - self.GRAD(K + phi) - R_DRY * self.C2E(tv) * self.GRAD(s.lnps).unsqueeze(-2)
+        if self.continuous_columns is not None and self.columns_pgf:
+            c1, c2, x1, x2 = self.edge_columns(tv, s.lnps)
+            du = cor - self.GRAD(K) - (c2.geopotential(x2) - c1.geopotential(x1)) / self.dc_edge
+        elif self.reference_state is None:
+            phi = self.geopotential(T, q)
+            du = cor - self.GRAD(K + phi) - R_DRY * self.C2E(tv) * self.GRAD(s.lnps).unsqueeze(-2)
+        else:
+            t_dev, h_s = self.reference_departures(s, tv)
+            phi_dev = h_s.unsqueeze(-2) + R_DRY * self._vmat(self.Hm, t_dev)
+            du = cor - self.GRAD(K + phi_dev) - R_DRY * self.C2E(t_dev) * self.GRAD(s.lnps).unsqueeze(-2)
         dT = (T * divF - self.DIV(F * self.scalar_edge(T))) / ps_c + KAPPA * T * omega_p
         dq = (q * divF - self.DIV(F * self.scalar_edge(q))) / ps_c
         if self.include_vertical_advection:
@@ -291,7 +348,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                 f_u = torch.zeros_like(f_u)  # the wind's ∇⁴ is the partner exchange (``partner_step``)
             nu_s = self.nu * self.nu_scalar_ratio
             mw = self._mass_weight(s)
-            lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+            lnps_bal = tv if (self.continuous_columns is not None and self.columns_diffusion) else self.diffused_lnps(s, tv)
             hyp = lambda x: self.lap_cells(self.lap_cells(x - self.cell_mean(x)[..., None]))  # noqa: E731
             du = du + f_u
             dT = dT + f_T
@@ -318,10 +375,25 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         lr = -self.SKEW(self.CURL(ur)) + self.mu1 * ur
         ld = self.GRAD(self.DIV(ud)) + self.mu1 * ud
         f_u = -self.nu * (self.zeta_hyper_scale * lr + ld)
-        t_bal = self.balanced_temperature(s)
-        x = t_bal - self.cell_mean(t_bal)[..., None]
-        f_T = -self.nu * self.nu_scalar_ratio * self._mass_weight(s) * self.lap_cells(self.lap_cells(x))
+        if self.continuous_columns is not None and self.columns_diffusion:
+            g = self.isobaric_roughness_gradient(s.temp, s.lnps)
+        else:
+            t_bal = self.diffused_temperature(s)
+            g = self.lap_cells(self.lap_cells(t_bal - self.cell_mean(t_bal)[..., None]))
+        f_T = -self.nu * self.nu_scalar_ratio * self._mass_weight(s) * g
         return f_u, f_T
+
+    def isobaric_roughness_gradient(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
+        """Δ_pᵀΔ_p T: the gradient (in A's area metric) of the isobaric roughness R(T) = ½ Σ_i A_i (Δ_p T)_i², Δ_p =
+        ``isobaric_laplacian`` (ln pₛ held). The ∇⁴ of T is the gradient flow −ν R′(T): R never grows, whatever the
+        terrain (Δ_p alone composed with the σ-leaf Laplacian is not symmetric and amplified the lowest layers over
+        steep slopes, design.md §47). For a linear self-adjoint Δ_p (flat ground) it is Δ_p Δ_p T, the σ form."""
+        with torch.enable_grad():
+            t = temp.detach().requires_grad_(True)
+            lap = self.isobaric_laplacian(t, lnps.detach())
+            r = 0.5 * (self.area_cell * lap * lap).sum()
+            (g,) = torch.autograd.grad(r, t)
+        return g / self.area_cell
 
     # ------------------------------------------------------------- implicit gravity waves
     def implicit_terms(self, s: SigmaDualState) -> SigmaDualState:

@@ -388,6 +388,10 @@ class SigmaPrimitiveEquations(nn.Module):
             self.cover.stream(self._pa(psi), zeta=s.zeta)  # the advecting ψ of this tendency, inverted on the cover
         _, sdot, omega_p, dlnps, _ = self.vertical(s, psi, chi)
         lnps = s.lnps.unsqueeze(-2).expand_as(s.temp)
+        if self.reference_state is not None:
+            # design.md §46: −∇_σΦ − RT∇ln pₛ = −∇[Φₛ − Φ_r(pₛ) + RH(T − T_r)] − R(T − T_r)∇ln pₛ
+            tv, h_s = self.reference_departures(s, tv)
+            phi = h_s.unsqueeze(-2) + R_DRY * self._vmat(self.Hm, tv)
         pa = self._pa(psi)
         if self.cover is not None and self.cover_eta:
             z_eta, d_eta = self._eta_pair(psi, chi, s)
@@ -425,7 +429,7 @@ class SigmaPrimitiveEquations(nn.Module):
             #   ln pₛ + Φₛ/(R T_L)  (hydrostatic surface-pressure anomaly)
             #   T − (∂T/∂ln σ)(ln pₛ − mean): first-order transfer from σ leaves to pressure surfaces,
             #   ∇_p T = ∇_σ T − (∂T/∂ln p) ∇ln pₛ  (coefficient frozen)
-            lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+            lnps_bal = self.diffused_lnps(s, self.virtual_temperature(s.temp, s.q))
             f_zeta, f_div, f_temp = self.hyper_forcing(s)
             heat = self.viscous_heating(s, psi, chi, f_zeta, f_div) / CP_DRY if self.hyper_heating else 0.0
             tend = SigmaState(
@@ -437,6 +441,38 @@ class SigmaPrimitiveEquations(nn.Module):
                                        else hyp(lnps_bal)),
             )
         return tend
+
+    # ------------------------------------------------------------- reference state (design.md §46)
+    reference_state = None  # design.md §46: "standard" = departures from the US standard atmosphere
+
+    def set_reference_state(self, reference_state: str | None) -> None:
+        if reference_state not in (None, "standard"):
+            raise ValueError(f"reference_state must be None or 'standard', got {reference_state!r}")
+        self.reference_state = reference_state
+
+    def reference_departures(self, s: SigmaState, tv: torch.Tensor):
+        """(T_v − T_r(σpₛ), Φₛ − Φ_r(pₛ)) for the pressure-gradient force."""
+        from ncore.dynamics import reference
+
+        ps = torch.exp(s.lnps)
+        tr = reference.temperature(self.sigma[:, None] * ps.unsqueeze(-2))
+        return tv - tr, self.orography - reference.geopotential(ps)
+
+    def diffused_temperature(self, s: SigmaState) -> torch.Tensor:
+        """The temperature the ∇⁴ acts on: T − T_r(σpₛ) with the reference state, the balanced T otherwise."""
+        if self.reference_state is None:
+            return self.balanced_temperature(s)
+        from ncore.dynamics import reference
+
+        return s.temp - reference.temperature(self.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2))
+
+    def diffused_lnps(self, s: SigmaState, tv: torch.Tensor) -> torch.Tensor:
+        """ln pₛ − ln p_r(Φₛ) with the reference state; ln pₛ + Φₛ/(R T_v,lowest) (sea-level reduction) otherwise."""
+        if self.reference_state is None:
+            return s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+        from ncore.dynamics import reference
+
+        return s.lnps - reference.log_pressure_of_geopotential(self.orography)
 
     def balanced_temperature(self, s: SigmaState) -> torch.Tensor:
         """T − (∂T/∂ln σ)(ln pₛ − mean): T carried from the σ leaf to the pressure surface of the layer's mean
@@ -450,7 +486,7 @@ class SigmaPrimitiveEquations(nn.Module):
         lap = self.ops.laplacian
         kil = lambda x: lap(x) + self.mu1 * x  # noqa: E731
         hyp = lambda x: lap(lap(x - x.mean(-1, keepdim=True)))  # noqa: E731
-        t_bal = self.balanced_temperature(s)
+        t_bal = self.diffused_temperature(s)
         if self.cover is not None and self.cover_dissipation > 0:
             f_zeta = -self.zeta_hyper_scale * self.nu * self._cover_hyper(s.zeta)
             f_div = -self.nu * self._cover_hyper(s.div)
@@ -520,7 +556,7 @@ class SigmaPrimitiveEquations(nn.Module):
         if not (self.flux_continuity and self.nu > 0):
             return 0.0
         tv = self.virtual_temperature(s.temp, s.q)
-        lnps_bal = s.lnps + self.orography / (R_DRY * tv[..., -1, :].detach())
+        lnps_bal = self.diffused_lnps(s, tv)
         return -self.nu * torch.exp(s.lnps) * self._conservative_lnps_diffusion(s, lnps_bal)
 
     def mass_tendency(self, x: SigmaState, tend: SigmaState) -> torch.Tensor:

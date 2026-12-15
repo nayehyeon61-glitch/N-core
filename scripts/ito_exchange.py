@@ -44,7 +44,7 @@ SPEC_LEVELS = (250, 500, 850)
 MODEL_KEYS = ("pi_field", "energy_exchange", "commutator", "column_physics", "condensation", "heat_field",
               "partition", "partition_nu", "continuous_mesh", "output_remap", "transport_correction", "input_remap",
               "poisson_correction", "sigma_boundaries", "spectral_cover", "cover_poisson", "cover_dissipation", "cover_eta",
-              "dual_variables")
+              "dual_variables", "reference_state")
 
 
 def main():

@@ -528,3 +528,68 @@ def load_partition(path: str, radius: float | None = None) -> SphereMesh:
     if not consistent_orientation(z["faces"]) or inverted_faces(z["xyz"], z["faces"]).any():
         raise ValueError(f"{path}: not a consistently outward-oriented triangulation of the sphere")
     return SphereMesh.from_simplicial(z["xyz"].astype(np.float64), z["faces"].astype(np.int64), radius or EARTH_RADIUS)
+
+
+def centred_partition(level: int = 4, iters: int = 400, start: np.ndarray | None = None,
+                      tol: float = 1e-14) -> tuple[np.ndarray, np.ndarray, dict]:
+    """The icosahedral connectivity with the vertices moved so that every edge of the triangulation A and the edge of
+    the circumcentric dual B that crosses it bisect each other (Heikes & Randall 1995; design.md §46).
+
+    On the bisected icosahedron the A edge crosses its B edge at the A edge's midpoint (B is the perpendicular
+    bisector), but not at the B edge's midpoint: the offset is up to 9.7 % of the B edge at every level, and the TRiSK
+    divergence, kinetic energy and Coriolis reconstruction lose consistency there (§44.1; Peixoto 2016). Minimises
+    Σ_e |m_A − m_B|² / |c₁ − c₂|² (m_A, m_B the midpoints of the A edge and of its B edge c₁c₂) over the vertex
+    positions with L-BFGS; the 12 vertices of the icosahedron stay fixed (they are fixed points of its symmetry group,
+    which the objective shares, so the optimum keeps the mesh's symmetry up to round-off)."""
+    import torch
+
+    if start is None:
+        v, f = icosahedral_points(level)
+    else:
+        v, f = np.asarray(start, dtype=np.float64), icosahedral_points(level)[1]
+    a, b, c, d, f1, f2 = edge_table(f)
+    F = torch.as_tensor(f, dtype=torch.long)
+    A_, B_ = torch.as_tensor(a), torch.as_tensor(b)
+    F1, F2 = torch.as_tensor(f1), torch.as_tensor(f2)
+    y = torch.tensor(v, dtype=torch.float64, requires_grad=True)
+    free = torch.ones(len(v), 1, dtype=torch.float64)
+    free[:12] = 0.0  # _icosahedron's 12 vertices come first in the subdivision
+
+    def parts(yv):
+        x = yv / yv.norm(dim=1, keepdim=True)
+        p0, p1, p2 = x[F[:, 0]], x[F[:, 1]], x[F[:, 2]]
+        n = torch.linalg.cross(p1 - p0, p2 - p0, dim=1)
+        cc = n / n.norm(dim=1, keepdim=True)
+        mA = x[A_] + x[B_]
+        mA = mA / mA.norm(dim=1, keepdim=True)
+        mB = cc[F1] + cc[F2]
+        mB = mB / mB.norm(dim=1, keepdim=True)
+        dv2 = ((cc[F1] - cc[F2]) ** 2).sum(1)
+        return x, ((mA - mB) ** 2).sum(1) / dv2
+
+    def offset_stats(yv):
+        with torch.no_grad():
+            r = parts(yv)[1].sqrt()
+        return float(r.mean()), float(r.max())
+
+    before = offset_stats(y)
+    opt = torch.optim.LBFGS([y], lr=1.0, max_iter=iters, tolerance_change=tol, tolerance_grad=1e-12,
+                            history_size=50, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        loss = parts(y)[1].mean()
+        loss.backward()
+        y.grad.mul_(free)
+        return loss
+
+    opt.step(closure)
+    after = offset_stats(y)
+    x = (y / y.norm(dim=1, keepdim=True)).detach().numpy()
+    faces = orient(x, f)
+    if not consistent_orientation(faces) or inverted_faces(x, faces).any():
+        raise ValueError("the optimised mesh folded")
+    info = {"offset_over_dv_mean_before": before[0], "offset_over_dv_max_before": before[1],
+            "offset_over_dv_mean": after[0], "offset_over_dv_max": after[1],
+            "moved_max_over_dc": float(np.linalg.norm(x - v, axis=1).max() / np.mean(np.linalg.norm(v[a] - v[b], axis=1)))}
+    return x, faces, info

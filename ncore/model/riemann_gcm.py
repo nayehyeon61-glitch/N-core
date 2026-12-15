@@ -96,6 +96,7 @@ class RiemannianGCM(nn.Module):
         partition_nu: str = "physical",
         continuous_mesh: bool = False,
         transport_correction: float = 0.0,
+        reference_state: str | None = None,
         poisson_correction: float = 0.0,
         output_remap: str = "p1",
         input_remap: str = "p1",
@@ -240,6 +241,11 @@ class RiemannianGCM(nn.Module):
             self.ops.coboundary_form = True
             self.core.flux_continuity = True
             self.core.exact_harmonic = True
+        if reference_state is not None:
+            if vertical != "sigma":
+                raise ValueError("reference_state is implemented for the σ cores")
+            # pressure-gradient force and ∇⁴ of T, ln pₛ on the departures from the US standard atmosphere (§46)
+            self.core.set_reference_state(reference_state)
         if transport_correction:
             if vertical != "sigma":
                 raise ValueError("transport_correction is implemented for the σ core")

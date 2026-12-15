@@ -82,11 +82,28 @@ def rel(err, ref):
     return float(np.sqrt(np.mean(err**2)) / np.sqrt(np.mean(ref**2))), float(np.abs(err).max() / np.abs(ref).max())
 
 
-def operators(levels):
+MESH_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "results", "mesh")
+
+
+def make_mesh(level, kind="icosahedral"):
+    """The bisected icosahedron, or (``kind="centred"``) the same connectivity with the A and B edges bisecting each
+    other (``ncore.manifold.partition.centred_partition``, design.md §46), cached in docs/results/mesh/."""
+    if kind == "icosahedral":
+        return SphereMesh.icosahedral(level)
+    from ncore.manifold.partition import centred_partition, load_partition, save_partition
+    path = os.path.join(MESH_DIR, f"centred_L{level}.npz")
+    if not os.path.exists(path):
+        os.makedirs(MESH_DIR, exist_ok=True)
+        x, f, info = centred_partition(level, iters=2000)
+        save_partition(path, x, f, **{k: np.float64(v) for k, v in info.items()})
+    return load_partition(path)
+
+
+def operators(levels, kind="icosahedral"):
     out = {}
     for lev in levels:
         t0 = time.time()
-        mesh = SphereMesh.icosahedral(lev)
+        mesh = make_mesh(lev, kind)
         d = DualMesh(mesh)
         x, cB, mid, n_e, t_e = d.x, d.cB, d.mid, d.n_e, d.t_e
         v_m, _, _ = wind(mid)
@@ -161,7 +178,7 @@ def operators(levels):
     return {"levels": out, "order_l2_linf": order}
 
 
-def vertex_operators(levels, correction=1 / (4 * np.sqrt(3))):
+def vertex_operators(levels, correction=1 / (4 * np.sqrt(3)), kind="icosahedral"):
     """The same measurement for the vertex core (``corer``): every variable at A's vertices, cotangent (Hodge-star)
     stiffness, Arakawa Jacobian ⋆(da∧db), weak-form ∇·(a∇b), face-to-vertex kinetic energy and wind, weak-form (ζ, δ)
     of the input wind; ``correction``: the same-vertex Jacobian correction J(ψ, x) → J(ψ, x + cKx) of §33.6."""
@@ -173,7 +190,7 @@ def vertex_operators(levels, correction=1 / (4 * np.sqrt(3))):
     out = {}
     for lev in levels:
         t0 = time.time()
-        mesh = SphereMesh.icosahedral(lev)
+        mesh = make_mesh(lev, kind)
         ops = ManifoldOperators(mesh, dtype=torch.float64, poisson=False, dense=False)
         x = mesh.xyz / mesh.radius
         T = lambda a: torch.as_tensor(a, dtype=torch.float64)  # noqa: E731
@@ -228,6 +245,46 @@ def vertex_operators(levels, correction=1 / (4 * np.sqrt(3))):
 
 
 # ----------------------------------------------------------------------------- the two cores of the forecast worlds
+# wind ∇⁴ coefficient (m⁴/s) of the two cores on the icosahedral mesh, kept on the centred mesh: ν = 1/(τ λ²) with
+# λ of the mesh would otherwise move with the partition (λ_wind −3.4 %, vertex λ_max −0.7 % on centred_L4)
+NU_ICO = {"cored": 6.349047e15, "corer": 8.813003e16}
+
+
+def column_specs():
+    """The two-manifold core with the continuous columns of §47 on both meshes (``cored_cols``, ``cored_c_cols``)."""
+    from ncore.forecast import core_d
+    path = os.path.join(MESH_DIR, "centred_L4.npz")
+    make_mesh(4, "centred")
+    base = core_d()
+    dv = {**base["dual_variables"], "continuous_columns": "median"}
+    tau = 3.0 * 6.800233e15 / NU_ICO["cored"]
+    return {"cored_cols": "core:" + json.dumps({**base, "dual_variables": dv}),
+            "cored_c_cols": "core:" + json.dumps({**base, "dual_variables": dv, "partition": path,
+                                                  "partition_nu": "grid", "hyperdiffusion_tau_h": tau})}
+
+
+def core_specs(mesh="icosahedral", reference=False):
+    """World specs of the two pure cores on the icosahedral mesh (the world names) or on the centred mesh of §46;
+    ``reference``: with the standard-atmosphere reference state of §46 (names get "_ref")."""
+    from ncore.forecast import core_d, core_r
+    if mesh == "icosahedral":
+        if not reference:
+            return {"cored": "cored", "corer": "corer"}
+        return {"cored_ref": "core:" + json.dumps({**core_d(), "reference_state": "standard"}),
+                "corer_ref": "core:" + json.dumps({**core_r(), "reference_state": "standard"})}
+    path = os.path.join(MESH_DIR, "centred_L4.npz")
+    make_mesh(4, "centred")
+    # τ scaled so that the wind ν equals the icosahedral one (measured: dual ν 6.80e15 → 6.35e15 with τ × 1.0711,
+    # vertex 8.94e16 → 8.81e16 with τ × 1.0150)
+    tau = {"cored": 3.0 * 6.800233e15 / NU_ICO["cored"], "corer": 3.0 * 8.944793e16 / NU_ICO["corer"]}
+    ref = {"reference_state": "standard"} if reference else {}
+    sfx = "_ref" if reference else ""
+    return {"cored_c" + sfx: "core:" + json.dumps({**core_d(), "partition": path, "partition_nu": "grid",
+                                                   "hyperdiffusion_tau_h": tau["cored"], **ref}),
+            "corer_c" + sfx: "core:" + json.dumps({**core_r(), "partition": path, "partition_nu": "grid",
+                                                   "hyperdiffusion_tau_h": tau["corer"], **ref})}
+
+
 def build_cores(names=("cored", "corer")):
     """``names``: world names, or a dict name → world spec (``"core:{JSON}"``)."""
     from ncore.forecast import Forecaster
@@ -323,7 +380,7 @@ def jw_steady(days, substeps=16, names=("cored", "corer"), dual_wind_nu="own", p
         q = torch.zeros(1, L, V)
         def bump(la, lo):
             if not perturb:
-                return 0.0
+                return np.zeros_like(la)
             lc, pc = np.pi / 9, 2 * np.pi / 9
             r = np.arccos(np.clip(np.sin(pc) * np.sin(la) + np.cos(pc) * np.cos(la) * np.cos(lo - lc), -1, 1))
             return np.exp(-(r * 10) ** 2)
@@ -387,12 +444,23 @@ def standard_atmosphere_T(p):
     return np.where(p >= p11, T0 * (p / 101325.0) ** (Rd * lapse / G0), 216.65)
 
 
-def rest(days, substeps=16, nu_off=False):
+# resting profiles that differ from the reference state of §46: (T at sea level K, lapse rate K/m, T_min K)
+POLYTROPES = {"tropical": (300.0, 0.0060, 195.0),  # +12 K at the surface, +13 K at 500 hPa, −17 K at 100 hPa
+              "polar": (255.0, 0.0040, 215.0),  # −33 K at the surface, −17 K at 500 hPa
+              "lapse": (288.15, 0.0065, 0.0)}  # the standard troposphere with no tropopause (no kink in T(ln p))
+
+
+def rest(days, substeps=16, nu_off=False, names=("cored", "corer"), profile="standard"):
+    """``profile``: "standard" (the US standard atmosphere, T = T(p), pₛ = p(z_s): the reference state of §46 itself),
+    "isothermal" (T = 250 K, pₛ = 1013.25 hPa · exp(−g z_s/(R · 250 K)): exactly at rest in both cores even without
+    the reference, since T is constant along σ surfaces), or "tropical" / "polar" (``POLYTROPES``: another lapse rate,
+    so T varies along σ surfaces over terrain and departs from the reference by 10–35 K: the test of what the
+    reference subtraction leaves)."""
     import torch
     from ncore.dynamics.sigma import SigmaState
     from ncore.dynamics.sigma_dual import SigmaDualState
     torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
-    cores = build_cores()
+    cores = build_cores(names)
     res = {}
     T0, G0, Rd, lapse = 288.15, 9.80665, 287.05, 0.0065
     for name, core in cores.items():
@@ -401,15 +469,25 @@ def rest(days, substeps=16, nu_off=False):
         lat, lon, east, north = east_north(xyz)
         sig = core.sigma.double().numpy()
         zs = core.orography.double().numpy() / G0
-        ps = 101325.0 * (1 - lapse * zs / T0) ** (G0 / (Rd * lapse))
-        temp = standard_atmosphere_T(sig[:, None] * ps[None])
+        if profile == "standard":
+            from ncore.dynamics import reference
+            ps = 101325.0 * (1 - lapse * zs / T0) ** (G0 / (Rd * lapse))
+            temp = reference.temperature(torch.as_tensor(sig[:, None] * ps[None])).numpy()
+        elif profile in POLYTROPES:  # a constant lapse rate Γ from T₀ at sea level down to T_min, isothermal above
+            t0, gam, tmin = POLYTROPES[profile]
+            ps = 101325.0 * (1 - gam * zs / t0) ** (G0 / (Rd * gam))
+            p = sig[:, None] * ps[None]
+            temp = np.maximum(t0 * (p / 101325.0) ** (Rd * gam / G0), tmin)
+        else:
+            ps = 101325.0 * np.exp(-G0 * zs / (Rd * 250.0))
+            temp = np.full((len(sig), len(zs)), 250.0)
         V, L = len(lat), len(sig)
         if nu_off:
             core.nu = 0.0
         tt = torch.as_tensor(temp, dtype=torch.float32)[None]
         lnps = torch.as_tensor(np.log(ps), dtype=torch.float32)[None]
         q = torch.zeros(1, L, V)
-        if name == "cored":
+        if hasattr(core, "dual"):
             s = SigmaDualState(torch.zeros(1, L, core.dual.n_edges), tt, q, lnps)
         else:
             s = SigmaState(torch.zeros(1, L, V), torch.zeros(1, L, V), tt, q, lnps)
@@ -451,9 +529,11 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     o = sub.add_parser("operators")
     o.add_argument("--levels", type=int, nargs="+", default=[2, 3, 4, 5, 6])
+    o.add_argument("--mesh", default="icosahedral", choices=["icosahedral", "centred"])
     o.add_argument("--out", required=True)
     ov = sub.add_parser("vertex-operators", help="the same truncation errors for the vertex core's operators")
     ov.add_argument("--levels", type=int, nargs="+", default=[2, 3, 4, 5, 6])
+    ov.add_argument("--mesh", default="icosahedral", choices=["icosahedral", "centred"])
     ov.add_argument("--out", required=True)
     j = sub.add_parser("jw")
     j.add_argument("--days", type=int, default=30)
@@ -462,21 +542,30 @@ def main():
     j.add_argument("--dual-wind-nu", default="own", choices=["own", "vertex"],
                    help="vertex: the dual core's wind ∇⁴ at the vertex core's strength (scalars unchanged); the "
                         "explicit ∇⁴ then needs --substeps 128 (ν λ² Δt = 6.9 at 90 minutes)")
+    j.add_argument("--mesh", default="icosahedral", choices=["icosahedral", "centred"], help="centred: both cores on §46's mesh")
+    j.add_argument("--perturb", action="store_true", help="JW06's 1 m/s bump (the baroclinic wave)")
     j.add_argument("--out", required=True)
     r_ = sub.add_parser("rest")
+    r_.add_argument("--mesh", default="icosahedral", choices=["icosahedral", "centred"])
+    r_.add_argument("--profile", default="standard", choices=["standard", "isothermal", "tropical", "polar", "lapse"])
+    r_.add_argument("--reference", action="store_true", help="both cores with reference_state='standard' (§46)")
+    r_.add_argument("--columns", action="store_true", help="the two-manifold core with continuous columns (§47), "
+                    "on both meshes (--mesh is ignored)")
     r_.add_argument("--days", type=int, default=10)
     r_.add_argument("--nu-off", action="store_true", help="no ∇⁴ (pressure-gradient error alone)")
     r_.add_argument("--out", required=True)
     a = ap.parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     if a.cmd == "operators":
-        res = operators(a.levels)
+        res = operators(a.levels, kind=a.mesh)
     elif a.cmd == "vertex-operators":
-        res = vertex_operators(a.levels)
+        res = vertex_operators(a.levels, kind=a.mesh)
     elif a.cmd == "jw":
-        res = jw_steady(a.days, substeps=a.substeps, names=tuple(a.cores), dual_wind_nu=a.dual_wind_nu)
+        names = core_specs("centred") if a.mesh == "centred" else tuple(a.cores)
+        res = jw_steady(a.days, substeps=a.substeps, names=names, dual_wind_nu=a.dual_wind_nu, perturb=a.perturb)
     else:
-        res = rest(a.days, nu_off=a.nu_off)
+        names = column_specs() if a.columns else core_specs(a.mesh, reference=a.reference)
+        res = rest(a.days, nu_off=a.nu_off, names=names, profile=a.profile)
     json.dump(res, open(a.out, "w"), indent=1)
     print(json.dumps(res.get("order_l2_linf", {}), indent=None))
 
