@@ -27,3 +27,22 @@ def interp_fixed_source(x: torch.Tensor, src: torch.Tensor, tgt: torch.Tensor):
     lo = torch.gather(x, -2, idx - 1)
     hi = torch.gather(x, -2, idx)
     return lo + w * (hi - lo), tgt < src[0], tgt > src[-1]
+
+
+def interp_column_source(x: torch.Tensor, src: torch.Tensor, tgt: torch.Tensor):
+    """``interp_fixed_source`` with a source coordinate per column: ``src`` [..., Ls, V] increasing along −2 (a hybrid
+    core's ln p of its levels). Returns (values [..., Lt, V], tgt < src[0] (above the top level), tgt > src[-1]
+    (below the lowest)), in the order of ``interp_fixed_source``."""
+    Ls = src.shape[-2]
+    lead = torch.broadcast_shapes(src.shape[:-2], tgt.shape[:-2], x.shape[:-2])
+    src = src.expand(*lead, *src.shape[-2:])
+    tgt = tgt.expand(*lead, *tgt.shape[-2:])
+    x = x.expand(*lead, *x.shape[-2:])
+    lo_b, hi_b = src[..., :1, :], src[..., -1:, :]
+    t = torch.minimum(torch.maximum(tgt, lo_b), hi_b)
+    idx = torch.searchsorted(src.transpose(-1, -2).contiguous(), t.transpose(-1, -2).contiguous(), right=False)
+    idx = idx.transpose(-1, -2).clamp(1, Ls - 1)
+    x0, x1 = torch.gather(src, -2, idx - 1), torch.gather(src, -2, idx)
+    w = (t - x0) / (x1 - x0)
+    lo, hi = torch.gather(x, -2, idx - 1), torch.gather(x, -2, idx)
+    return lo + w * (hi - lo), tgt < lo_b, tgt > hi_b

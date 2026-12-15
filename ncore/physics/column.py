@@ -181,11 +181,16 @@ class ColumnPhysics(nn.Module):
     # ------------------------------------------------------------------ helpers
     def _layers(self, temp, q, lnps):
         ps = torch.exp(lnps)  # [B, V]
-        ph = self.bnd[:, None] * ps.unsqueeze(-2)  # [B, L+1, V] boundary pressures
-        p = self.core.sigma[:, None] * ps.unsqueeze(-2)  # [B, L, V]
+        ph = self.core.interface_pressure(ps)  # [B, L+1, V] boundary pressures (σ or hybrid layers)
+        p = self.core.layer_pressure(ps)  # [B, L, V]
         m = (ph[:, 1:] - ph[:, :-1]) / GRAVITY  # kg/m²
-        phi = self.core.geopotential(temp, q)  # [B, L, V]
+        phi = self._geopotential(temp, q, lnps)  # [B, L, V]
         return ps, ph, p, m, phi
+
+    def _geopotential(self, temp, q, lnps):
+        if getattr(self.core, "hybrid", None) is not None:
+            return self.core.geopotential(temp, q, lnps=lnps)
+        return self.core.geopotential(temp, q)
 
     def _stability(self, ri):
         """Louis-type stability function of the bulk Richardson number (Satoh 11.3.3 universal functions)."""
@@ -368,8 +373,8 @@ class ColumnPhysics(nn.Module):
         (convective plumes) and the grid-mean affinity is negative; the diagnostic reports both parts.
         """
         ps = torch.exp(lnps)
-        p = self.core.sigma[:, None] * ps.unsqueeze(-2)
-        m = self.core.dsigma[:, None] * ps.unsqueeze(-2) / GRAVITY
+        p = self.core.layer_pressure(ps)
+        m = self.core.layer_dp(ps) / GRAVITY
         c = m * (q_pre - q)  # kg/m² condensed per layer this step
         f_bot = torch.cumsum(c, 1).clamp_min(0)  # flux through the bottom of each layer (index 0 = top)
         f_top = torch.cat([torch.zeros_like(f_bot[:, :1]), f_bot[:, :-1]], 1)
@@ -404,7 +409,7 @@ class ColumnPhysics(nn.Module):
         U = torch.stack(U[::-1], 1)
         # shortwave: absorbed with τ_sw = τ_s0 (p/pₛ)², no atmospheric reflection
         s_top = (1 - o.albedo) * insolation
-        S = s_top.unsqueeze(1) * torch.exp(-o.sw_tau0 * (self.bnd[:, None] ** 2))  # [B, L+1, V]
+        S = s_top.unsqueeze(1) * torch.exp(-o.sw_tau0 * ((ph / ps.unsqueeze(1)) ** 2))  # [B, L+1, V]
         net_up = U - D - S  # net upward flux at the boundaries
         heat = (net_up[:, 1:] - net_up[:, :-1])  # W/m² absorbed by each layer
         dT = heat * dt / (CP_DRY * m)
@@ -415,7 +420,7 @@ class ColumnPhysics(nn.Module):
     def held_suarez_teq(self, lnps):
         """T_eq(φ, p) and k_T(φ, σ) of Held & Suarez (1994) on the σ levels, [B, L, V]."""
         o = self.opt
-        p = self.core.sigma[:, None] * torch.exp(lnps).unsqueeze(-2)
+        p = self.core.layer_pressure(torch.exp(lnps))
         sin2 = torch.sin(self.lat) ** 2
         cos2 = 1 - sin2
         teq = (315.0 - o.hs_dty * sin2 - o.hs_dthz * torch.log(p / 1e5) * cos2) * (p / 1e5) ** KAPPA
@@ -434,7 +439,7 @@ class ColumnPhysics(nn.Module):
     def climatology_teq(self, lnps, t_ref_p, ln_p):
         """Day-of-year climatological T on the σ levels: linear in ln p from the pressure levels ln_p (ascending),
         held constant beyond the first and last level; k_T as Held & Suarez."""
-        lnp = torch.log(self.core.sigma[:, None] * torch.exp(lnps).unsqueeze(-2))  # [B, L, V]
+        lnp = torch.log(self.core.layer_pressure(torch.exp(lnps)))  # [B, L, V]
         B, L, V = lnp.shape
         lp = ln_p.to(lnp.dtype)
         x = lnp.clamp(lp[0], lp[-1])
@@ -451,7 +456,7 @@ class ColumnPhysics(nn.Module):
         else:
             teq, kt = self.held_suarez_teq(lnps)
         t1 = (temp + dt * kt * teq) / (1 + dt * kt)  # implicit
-        m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
+        m = self.core.layer_dp(torch.exp(lnps)) / GRAVITY
         return t1, {"newtonian_heating": (CP_DRY * (t1 - temp) * m).sum(1) / dt}
 
     def dry_adjustment(self, temp):
@@ -461,6 +466,8 @@ class ColumnPhysics(nn.Module):
         T_u Δσ_u + T_l Δσ_l unchanged (enthalpy; in a hydrostatic column that is internal + potential energy).
         Even and odd pairs alternate, ``dry_adjustment_sweeps`` times; a stable column is returned unchanged.
         """
+        if getattr(self.core, "hybrid", None) is not None:
+            raise NotImplementedError("the dry adjustment is written for σ layers")
         pik = self.core.sigma**KAPPA
         ds = self.core.dsigma
         n = temp.shape[-2]
@@ -494,9 +501,9 @@ class ColumnPhysics(nn.Module):
             temp, q, fl = self.convection(temp, q, lnps, dt)
             fluxes.update(fl)
         if o.condensation:
-            p = core.sigma[:, None] * torch.exp(lnps).unsqueeze(-2)
+            p = core.layer_pressure(torch.exp(lnps))
             q1, t1 = saturation_adjustment(q, temp, p)
-            m = self.core.dsigma[:, None] * torch.exp(lnps).unsqueeze(-2) / GRAVITY
+            m = self.core.layer_dp(torch.exp(lnps)) / GRAVITY
             fluxes["ls_precip"] = ((q - q1) * m).sum(1) / dt
             q, temp = q1, t1
         if o.rain_friction and (o.convection or o.condensation):

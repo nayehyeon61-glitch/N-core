@@ -84,7 +84,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
                  output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False,
                  cfl_max: float | None = None, fourth_rotation: float | None = None, fourth_gamma: float = 0.0,
-                 reference_state: str | None = None, continuous_columns: str | None = None, **kw):
+                 reference_state: str | None = None, continuous_columns: str | None = None,
+                 hybrid: dict | None = None, columns_pgf_form: str = "point", columns_diffusion: bool = True, **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
         ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
         γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
@@ -111,7 +112,17 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         same pressure (the middle of the edge's path): the pressure-gradient force −[Φ̃₂ − Φ̃₁](p*)/dc, the first
         Laplacian of T's ∇⁴ from [T̃₂ − T̃₁](p*), and the first Laplacian of ln pₛ's ∇⁴ from the two columns' ln p at
         the same height (the middle of the two surfaces). "median": T̃ follows a change of lapse rate between two
-        levels (the tropopause); "linear": straight between the levels. None: the σ-leaf forms."""
+        levels (the tropopause); "linear": straight between the levels. None: the σ-leaf forms.
+        ``hybrid`` = {"eta_top": η_t, "exponent": r}: hybrid σ–p layers (Simmons & Burridge 1981; design.md §48), the
+        layer boundaries p_{k+½} = a_{k+½} + b_{k+½} pₛ with η the σ boundaries, b = ((η − η_t)/(1 − η_t))^r above η_t
+        and 0 below it, a = (η − b) p₀: pure pressure surfaces above η_t, σ at the ground, and p = η p₀ where
+        pₛ = p₀ = 1000 hPa. The same discretisation as the σ layers with p in place of σ pₛ (it is the σ core for
+        η_t = 0, r = 1): Φ by the trapezoid in ln p between full levels, ω/p from the same coefficients (energy), the
+        mass flux Δp u, the semi-implicit operator linearised about the same resting state at p₀. None: σ layers.
+        ``columns_pgf_form`` = "lin" (hybrid + continuous columns): the pressure-gradient force of the ground-following
+        layers as Lin's (1997) contour integral around the layer between the two columns (``lin_pgf``) instead of the
+        point difference at p*; ``columns_diffusion`` = False: the continuous columns for the pressure-gradient force
+        only (the T ∇⁴ then takes CAM's correction to pressure surfaces)."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -207,17 +218,253 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         if continuous_columns is not None and reference_state is not None:
             raise ValueError("continuous_columns and reference_state are two forms of the same terms: pick one")
         self.continuous_columns = continuous_columns
-        self.columns_pgf = self.columns_diffusion = continuous_columns is not None  # which terms use them
+        self.columns_pgf = continuous_columns is not None  # which terms use them
+        self.columns_diffusion = continuous_columns is not None and bool(columns_diffusion)
+        # "point": −[Φ̃₂ − Φ̃₁](p*)/dc at the middle of the edge's path (§47); "lin": Lin's (1997) contour integral
+        # of Φ dln p around the layer's quadrilateral between the two columns (hybrid layers only; design.md §48)
+        if columns_pgf_form not in ("point", "lin") or (columns_pgf_form == "lin" and hybrid is None):
+            raise ValueError(f"columns_pgf_form {columns_pgf_form!r} (\"lin\" needs the hybrid layers)")
+        self.columns_pgf_form = columns_pgf_form
         reg("dc_edge", d.dc)
+        self.hybrid = None
+        if hybrid is not None:
+            if partner_tau_s is not None or fourth_rotation or reference_state is not None:
+                raise NotImplementedError("the hybrid layers run without the partners, the fourth rotation and the "
+                                          "reference state")
+            self._setup_hybrid(dict(hybrid), kw.get("boundaries"), kw.get("t_ref"))
+
+    # ------------------------------------------------------------- hybrid σ–p layers (design.md §48)
+    def _setup_hybrid(self, opt: dict, boundaries, t_ref) -> None:
+        eta_t = float(opt.pop("eta_top", 0.2))
+        r = float(opt.pop("exponent", 1.2))
+        ps_min = float(opt.pop("ps_min", 4.0e4))
+        if opt:
+            raise ValueError(f"unknown hybrid options {sorted(opt)}")
+        p0 = 1.0e5
+        eta = np.concatenate([[0.0], np.cumsum(self.dsigma.double().cpu().numpy())])
+        eta[-1] = 1.0
+        b = np.where(eta > eta_t, ((eta - eta_t) / (1 - eta_t)).clip(0, None) ** r, 0.0)
+        b[-1] = 1.0
+        a = (eta - b) * p0
+        dp_min = np.diff(a) + np.diff(b) * ps_min
+        if np.any(dp_min <= 0):
+            raise ValueError(f"hybrid layers fold at pₛ = {ps_min / 100:.0f} hPa (Δp = {dp_min.min():.1f} Pa): lower "
+                             f"the exponent or raise eta_top")
+        self.hybrid = {"eta_top": eta_t, "exponent": r, "ps_min": ps_min}
+        dt = self.dsigma.dtype
+        reg = lambda n, x: self.register_buffer(n, torch.as_tensor(np.asarray(x), dtype=dt), persistent=False)  # noqa: E731
+        reg("hybrid_a", a)
+        reg("hybrid_b", b)
+        reg("hybrid_db", np.diff(b))
+        # ---- the semi-implicit operator about rest at pₛ = p₀ with T_ref(p) (as the σ core, p in place of σ pₛ)
+        L = len(eta) - 1
+        t_ref = self.t_ref.double().cpu().numpy() if t_ref is None else np.asarray(t_ref, dtype=np.float64)
+
+        def column(lnps):
+            P = a + b * np.exp(lnps)
+            p = 0.5 * (P[1:] + P[:-1])
+            lnp = np.log(p)
+            alpha = np.append(0.5 * np.diff(lnp), lnps - lnp[-1])
+            H = np.zeros((L, L))
+            for k in range(L):
+                H[k, k] = alpha[k]
+                for j in range(k + 1, L):
+                    H[k, j] = alpha[j] + alpha[j - 1]
+            return np.diff(P), p, lnp, alpha, H
+
+        lnp0 = np.log(p0)
+        dp, p, lnp, alpha, H = column(lnp0)
+        eps = 1e-4
+        g = lambda x: column(x)[4] @ t_ref + t_ref * column(x)[2]  # noqa: E731  Φ/R + T_ref ln p at T = T_ref
+        c = R_DRY * (g(lnp0 + eps) - g(lnp0 - eps)) / (2 * eps)  # ∂(Φ + R T_ref ln p)/∂ln pₛ
+        Cs = np.tril(np.ones((L, L))) * dp[None, :]  # f_k = Σ_{j≤k} Δp_j δ_j
+        aC = alpha[:, None] * Cs
+        Om = (aC + np.vstack([np.zeros((1, L)), aC[:-1]])) / dp[:, None]
+        Mh = -Cs[: L - 1] + np.outer(b[1:L], dp)  # mass flux through the L−1 internal boundaries
+        w = Mh / np.diff(p)[:, None]
+
+        def vadv_np(wv, x):
+            pr = np.concatenate([[0.0], wv * np.diff(x), [0.0]])
+            return -0.5 * (pr[1:] + pr[:-1])
+
+        A = np.stack([-KAPPA * t_ref * (Om @ e) + vadv_np(w @ e, t_ref) for e in np.eye(L)], 1)
+        b_lin = -dp / p0
+        Gv = R_DRY * H @ A + np.outer(c, b_lin)
+        lam, E = np.linalg.eig(Gv)
+        assert np.allclose(lam.imag, 0, atol=1e-6 * np.abs(lam).max()), lam
+        assert np.all(lam.real < 1e-5 * np.abs(lam).max()), lam
+        lam, E = np.minimum(lam.real, 0.0), E.real
+        reg("Hm", H)
+        reg("A_lin", A)
+        reg("b_lin", b_lin)
+        reg("c_lin", c)
+        reg("vm_E", E)
+        reg("vm_Einv", np.linalg.inv(E))
+        reg("vm_c2", -lam)
+
+    def linear_geopotential(self, temp: torch.Tensor, lnps: torch.Tensor) -> torch.Tensor:
+        if self.hybrid is None:
+            return super().linear_geopotential(temp, lnps)
+        return R_DRY * self._vmat(self.Hm, temp) + self.c_lin[:, None] * lnps.unsqueeze(-2)
+
+    def hybrid_column(self, lnps: torch.Tensor):
+        """(Δp, ln p, α) of every layer [..., L, V]: α_k = ½ ln(p_{k+1}/p_k), α_{L−1} = ln(pₛ/p_{L−1})."""
+        P = self.interface_pressure(torch.exp(lnps))
+        dp = P[..., 1:, :] - P[..., :-1, :]
+        lnp = torch.log(0.5 * (P[..., 1:, :] + P[..., :-1, :]))
+        alpha = torch.cat([0.5 * (lnp[..., 1:, :] - lnp[..., :-1, :]), lnps.unsqueeze(-2) - lnp[..., -1:, :]], -2)
+        return dp, lnp, alpha
+
+    @staticmethod
+    def _hydrostatic(alpha: torch.Tensor, tv: torch.Tensor) -> torch.Tensor:
+        """Σ_j H_kj T_j: α_k T_k + Σ_{j>k} (α_j + α_{j−1}) T_j (the trapezoid in ln p between full levels)."""
+        w = (alpha + torch.cat([torch.zeros_like(alpha[..., :1, :]), alpha[..., :-1, :]], -2)) * tv
+        rc = torch.flip(torch.cumsum(torch.flip(w, [-2]), -2), [-2])  # Σ_{j≥k}
+        return alpha * tv + torch.cat([rc[..., 1:, :], torch.zeros_like(rc[..., :1, :])], -2)
+
+    def geopotential(self, temp: torch.Tensor, q: torch.Tensor | None = None,
+                     lnps: torch.Tensor | None = None) -> torch.Tensor:
+        """Φ at the full levels; the hybrid layers need ln pₛ (their α depend on it)."""
+        if self.hybrid is None:
+            return super().geopotential(temp, q)
+        if lnps is None:
+            raise ValueError("the hybrid layers' geopotential needs ln pₛ")
+        tv = temp if q is None else self.virtual_temperature(temp, q)
+        return self.orography + R_DRY * self._hydrostatic(self.hybrid_column(lnps)[2], tv)
+
+    def balanced_temperature(self, s: SigmaDualState) -> torch.Tensor:
+        """T carried from the model surface to the pressure surface of the layer's mean ln p (first order):
+        T − (∂T/∂ln p)(ln p − mean); the σ core's form for σ layers."""
+        if self.hybrid is None:
+            return super().balanced_temperature(s)
+        dT, lnp = self._dT_dlnp(s)
+        return s.temp - dT * (lnp - lnp.mean(-1, keepdim=True))
+
+    def _dT_dlnp(self, s: SigmaDualState):
+        """(p ∂T/∂p detached, ln p) on the hybrid levels."""
+        p = self.layer_pressure(torch.exp(s.lnps))
+        lnp = torch.log(p)
+        T = s.temp
+        # p ∂T/∂p, second order on the column's non-uniform levels (the σ core's σ Ds T)
+        hm, hp = p[..., 1:-1, :] - p[..., :-2, :], p[..., 2:, :] - p[..., 1:-1, :]
+        mid = (-hp / (hm * (hm + hp)) * T[..., :-2, :] + (hp - hm) / (hm * hp) * T[..., 1:-1, :]
+               + hm / (hp * (hm + hp)) * T[..., 2:, :])
+        top = (T[..., 1:2, :] - T[..., :1, :]) / (p[..., 1:2, :] - p[..., :1, :])
+        bot = (T[..., -1:, :] - T[..., -2:-1, :]) / (p[..., -1:, :] - p[..., -2:-1, :])
+        return (p * torch.cat([top, mid, bot], -2)).detach(), lnp
+
+    _GAUSS3 = ((-0.7745966692414834, 5 / 9), (0.0, 8 / 9), (0.7745966692414834, 5 / 9))
+
+    def lin_pgf(self, c1: ContinuousColumns, c2: ContinuousColumns, lnps: torch.Tensor) -> torch.Tensor:
+        """Lin (1997): the pressure-gradient force of layer k on the edge as the contour integral −∮Φ dπ / ∮x dπ
+        (π = ln p) around the quadrilateral of the layer's two interfaces in the two columns: along each column the
+        exact ∫Φ̃ dπ of that column's own layer (3-point Gauss; no value under either column's ground is used), along
+        the two interfaces (the hybrid leaves between the columns) Φ = the lower-ground column's Φ̃(π) plus the corners'
+        mismatch interpolated linearly in π (Lin's linear distribution corrected by the profile: exact for a resting
+        atmosphere whose T is one function of p that the columns carry, and nothing under a ground is read).
+        Layers whose upper interface is p = 0 come out as nan (use the point form there)."""
+        i1, i2 = self.edge_i1, self.edge_i2
+        P = self.interface_pressure(torch.exp(lnps))  # [B, L+1, V]
+        xi_i = torch.log(P.clamp_min(1e-6)) - lnps.unsqueeze(-2)  # ξ of the interfaces, 0 at the ground
+        xa1, xb1 = xi_i[..., :-1, i1], xi_i[..., 1:, i1]  # upper / lower interface of each layer, column 1
+        xa2, xb2 = xi_i[..., :-1, i2], xi_i[..., 1:, i2]
+        g1 = c1.geopotential(torch.cat([xa1, xb1], -2))
+        g2 = c2.geopotential(torch.cat([xa2, xb2], -2))
+        L = xa1.shape[-2]
+        pu1, pl1, pu2, pl2 = g1[..., :L, :], g1[..., L:, :], g2[..., :L, :], g2[..., L:, :]
+
+        def side(c, xa, xb):  # ∫_{xa}^{xb} Φ̃ dξ, 3-point Gauss
+            h, m = 0.5 * (xb - xa), 0.5 * (xb + xa)
+            nodes = torch.cat([m + t * h for t, _ in self._GAUSS3], -2)
+            g = c.geopotential(nodes)
+            return h * sum(w * g[..., j * L:(j + 1) * L, :] for j, (_, w) in enumerate(self._GAUSS3))
+
+        l1, l2 = lnps[..., i1].unsqueeze(-2), lnps[..., i2].unsqueeze(-2)
+        pa1, pb1, pa2, pb2 = xa1 + l1, xb1 + l1, xa2 + l2, xb2 + l2  # π = ln p of the four corners
+        low2 = l2 >= l1  # column 2 has the lower ground: its atmosphere covers every π of both interfaces
+
+        def phi_low(pi):  # Φ̃ of the lower-ground column at π (never under its ground)
+            return torch.where(low2, c2.geopotential(pi - l2), c1.geopotential(pi - l1))
+
+        def slant(pa, fa, pb, fb):  # ∫ Φ dπ from corner a to b along an interface between the columns:
+            # Φ = Φ̃_low(π) + the corners' mismatch interpolated linearly in π (exact where Φ is one function of π)
+            h, m = 0.5 * (pb - pa), 0.5 * (pb + pa)
+            g = phi_low(torch.cat([m + t * h for t, _ in self._GAUSS3] + [pa, pb], -2))
+            prof = h * sum(w * g[..., j * L:(j + 1) * L, :] for j, (_, w) in enumerate(self._GAUSS3))
+            return prof + 0.5 * ((fa - g[..., 3 * L:4 * L, :]) + (fb - g[..., 4 * L:, :])) * (pb - pa)
+
+        loop = slant(pa1, pu1, pa2, pu2) + side(c2, xa2, xb2) + slant(pb2, pl2, pb1, pl1) - side(c1, xa1, xb1)
+        area = self.dc_edge * 0.5 * ((pb2 - pa2) + (pb1 - pa1))
+        return -loop / area
+
+    def _tendency_hybrid(self, s: SigmaDualState) -> SigmaDualState:
+        """``tendency`` on the hybrid layers: the σ forms with Δp_k = Δa_k + Δb_k pₛ in place of Δσ_k pₛ."""
+        u, T, q = s.u, s.temp, s.q
+        ps = torch.exp(s.lnps)
+        dp, lnp, alpha = self.hybrid_column(s.lnps)
+        dp_e = self.C2E(dp)
+        F = dp_e * u
+        D = self.DIV(F)
+        Dsum = D.sum(-2)
+        dlnps = -Dsum / ps
+        f = torch.cumsum(D, -2)  # Σ_{j≤k} D_j
+        M = -f[..., :-1, :] + self.hybrid_b[1:-1, None] * Dsum.unsqueeze(-2)  # mass flux down through k+½
+        w = M / (torch.exp(lnp[..., 1:, :]) - torch.exp(lnp[..., :-1, :]))
+        glnp = self.GRAD(lnp)
+        u_grad = 2 * self.KE(F * glnp) / dp
+        af = alpha * f
+        omega_p = u_grad - (af + torch.cat([torch.zeros_like(af[..., :1, :]), af[..., :-1, :]], -2)) / dp
+        tv = self.virtual_temperature(T, q)
+        cor = self.coriolis(u, F, ps, dp_v=self.C2V(dp))
+        K = self.KE(u * u)
+        if self.continuous_columns is not None and self.columns_pgf:
+            c1, c2, x1, x2 = self.edge_columns(tv, s.lnps)
+            pgf = -(c2.geopotential(x2) - c1.geopotential(x1)) / self.dc_edge
+            if self.columns_pgf_form == "lin":
+                lay = self.hybrid_db > 0  # the layers that follow the ground
+                pgf = torch.where(lay[:, None], self.lin_pgf(c1, c2, s.lnps), pgf)
+            du = cor - self.GRAD(K) + pgf
+        else:
+            phi = self.orography + R_DRY * self._hydrostatic(alpha, tv)
+            du = cor - self.GRAD(K + phi) - R_DRY * self.C2E(tv) * glnp
+        dT = (T * D - self.DIV(F * self.scalar_edge(T))) / dp + KAPPA * T * omega_p
+        dq = (q * D - self.DIV(F * self.scalar_edge(q))) / dp
+        if self.include_vertical_advection:
+            vadv = lambda wv, x: -self._to_centres(wv * (x[..., 1:, :] - x[..., :-1, :]))  # noqa: E731
+            du = du + vadv(self.C2E(w), u)
+            dT = dT + vadv(w, T)
+            dq = dq + vadv(w, q)
+        if self.nu > 0:
+            f_u, f_T = self.hyper_forcing(s)
+            nu_s = self.nu * self.nu_scalar_ratio
+            mw = self._mass_weight(s)
+            lnps_bal = tv if (self.continuous_columns is not None and self.columns_diffusion) else self.diffused_lnps(s, tv)
+            hyp = lambda x: self.lap_cells(self.lap_cells(x - self.cell_mean(x)[..., None]))  # noqa: E731
+            du = du + f_u
+            dT = dT + self._layer_conserving(f_T, dp)
+            dq = dq - self._layer_conserving(nu_s * mw * hyp(q), dp)
+            dlnps = dlnps - nu_s * self._conservative_lnps_diffusion(s, lnps_bal)
+        return SigmaDualState(du, dT, dq, dlnps)
+
+    def _layer_conserving(self, f: torch.Tensor, dp: torch.Tensor) -> torch.Tensor:
+        """f − Σ_i A_i Δp_i f_i / Σ_i A_i Δp_i in every layer: a tendency that leaves ∫Δp x of the layer unchanged."""
+        w = self.area_cell * dp
+        return f - ((w * f).sum(-1, keepdim=True) / w.sum(-1, keepdim=True))
 
     # ------------------------------------------------------------- continuous columns (design.md §47)
     def edge_columns(self, temp: torch.Tensor, lnps: torch.Tensor, geopotential: bool = True):
         """The two columns of every edge as continuous functions and ξ = ln(p*/pₛ) of the path's middle pressure
         p* = σ_k √(pₛ₁pₛ₂) in each: (columns₁, columns₂, ξ₁ [B, L, E], ξ₂)."""
         i1, i2 = self.edge_i1, self.edge_i2
+        oro = (lambda i: self.orography[i]) if geopotential else (lambda i: None)  # noqa: E731
+        if self.hybrid is not None:  # p* = √(p_k,1 p_k,2): the middle of the path along the hybrid leaf
+            xc = torch.log(self.layer_pressure(torch.exp(lnps))) - lnps.unsqueeze(-2)  # ξ_k = ln(p_k/pₛ)
+            lnp_star = 0.5 * (xc[..., i1] + lnps[..., i1].unsqueeze(-2) + xc[..., i2] + lnps[..., i2].unsqueeze(-2))
+            c1 = ContinuousColumns(None, temp[..., i1], oro(i1), self.continuous_columns, xi=xc[..., i1])
+            c2 = ContinuousColumns(None, temp[..., i2], oro(i2), self.continuous_columns, xi=xc[..., i2])
+            return c1, c2, lnp_star - lnps[..., i1].unsqueeze(-2), lnp_star - lnps[..., i2].unsqueeze(-2)
         half = 0.5 * (lnps[..., i2] - lnps[..., i1]).unsqueeze(-2)
         xi = torch.log(self.sigma)[:, None]
-        oro = (lambda i: self.orography[i]) if geopotential else (lambda i: None)  # noqa: E731
         c1 = ContinuousColumns(self.sigma, temp[..., i1], oro(i1), self.continuous_columns)
         c2 = ContinuousColumns(self.sigma, temp[..., i2], oro(i2), self.continuous_columns)
         return c1, c2, xi + half, xi - half
@@ -232,8 +479,13 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         """Δ_A of ln p along height surfaces: DIV of the two columns' ln p at the height of the middle of their two
         surfaces over dc (zero for a resting atmosphere, whatever the terrain)."""
         i1, i2 = self.edge_i1, self.edge_i2
-        c1 = ContinuousColumns(self.sigma, tv[..., i1], self.orography[i1], self.continuous_columns)
-        c2 = ContinuousColumns(self.sigma, tv[..., i2], self.orography[i2], self.continuous_columns)
+        xc = None
+        if self.hybrid is not None:
+            xc = torch.log(self.layer_pressure(torch.exp(lnps))) - lnps.unsqueeze(-2)
+        c1 = ContinuousColumns(self.sigma, tv[..., i1], self.orography[i1], self.continuous_columns,
+                               xi=None if xc is None else xc[..., i1])
+        c2 = ContinuousColumns(self.sigma, tv[..., i2], self.orography[i2], self.continuous_columns,
+                               xi=None if xc is None else xc[..., i2])
         mid = (0.5 * (self.orography[i1] + self.orography[i2])).expand(lnps[..., i1].shape).unsqueeze(-2)
         d = (lnps[..., i2] + c2.xi_of_geopotential(mid).squeeze(-2)) - (lnps[..., i1] + c1.xi_of_geopotential(mid).squeeze(-2))
         return self.DIV(d / self.dc_edge)
@@ -290,6 +542,9 @@ class SigmaDualCore(SigmaPrimitiveEquations):
 
     # ------------------------------------------------------------- tendencies
     def _mass_weight(self, s):
+        # p̄/pₛ on the hybrid layers too (the conservative weight there would be mean(Δp_k)/Δp_k, up to 3.4 in the
+        # thin lowest layers over Tibet: the explicit ∇⁴ of T then blew up at the 90-minute step, design.md §48);
+        # ``_layer_conserving`` restores the layer's ∫Δp x
         ps = torch.exp(s.lnps)
         pbar = self.cell_mean(ps)
         return (pbar[..., None] / ps).unsqueeze(-2)
@@ -311,6 +566,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         return -self.nu * self.nu_scalar_ratio * torch.exp(s.lnps) * self._conservative_lnps_diffusion(s, lnps_bal)
 
     def tendency(self, s: SigmaDualState) -> SigmaDualState:
+        if self.hybrid is not None:
+            return self._tendency_hybrid(s)
         u, T, q = s.u, s.temp, s.q
         ps = torch.exp(s.lnps - self.ln_p0)  # [B, V], in units of 1000 hPa
         ps_c = ps.unsqueeze(-2)
@@ -356,11 +613,12 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             dlnps = dlnps - nu_s * self._conservative_lnps_diffusion(s, lnps_bal)
         return SigmaDualState(du, dT, dq, dlnps)
 
-    def coriolis(self, u: torch.Tensor, F: torch.Tensor, ps: torch.Tensor) -> torch.Tensor:
+    def coriolis(self, u: torch.Tensor, F: torch.Tensor, ps: torch.Tensor, dp_v: torch.Tensor | None = None) -> torch.Tensor:
         """Q⊥(F) = ½[q_e W F + W(q_e F)] with q = (CURL u + f)/pₛ at B's vertices (anticipated with ``apvm_tau``):
-        Σ_e dc dv F_e Q⊥(F)_e = 0 for any q_e (dc dv W is skew)."""
+        Σ_e dc dv F_e Q⊥(F)_e = 0 for any q_e (dc dv W is skew). ``dp_v``: the layer thickness at B's vertices
+        (hybrid layers; q = η/Δp with F = Δp_e u)."""
         eta = self.CURL(u) + self.f_v
-        qv = eta / self.C2V(ps).unsqueeze(-2)
+        qv = eta / (self.C2V(ps).unsqueeze(-2) if dp_v is None else dp_v)
         qe = self.pv_edge(qv)
         if self.apvm_tau > 0:
             ut = self.W(u)  # the tangential wind (along t = k × n)
@@ -377,6 +635,13 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         f_u = -self.nu * (self.zeta_hyper_scale * lr + ld)
         if self.continuous_columns is not None and self.columns_diffusion:
             g = self.isobaric_roughness_gradient(s.temp, s.lnps)
+        elif self.hybrid is not None:
+            # CAM's partial correction to pressure surfaces (difcor): ∇⁴T − (∂T/∂ln p) ∇⁴ln p with the vertical
+            # derivative OUTSIDE the ∇⁴. The σ core's ∇⁴[T − (∂T/∂ln p)(ln p − mean)] differentiates the frozen
+            # ∂T/∂ln p four times along the leaf; over Tibet's thin hybrid layers that fed a 2Δz mode (design.md §48)
+            dT, lnp = self._dT_dlnp(s)
+            h4 = lambda x: self.lap_cells(self.lap_cells(x - self.cell_mean(x)[..., None]))  # noqa: E731
+            g = h4(s.temp) - dT * h4(lnp)
         else:
             t_bal = self.diffused_temperature(s)
             g = self.lap_cells(self.lap_cells(t_bal - self.cell_mean(t_bal)[..., None]))
@@ -442,6 +707,10 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         G = self.implicit_terms
         ps0 = torch.exp(s.lnps)
         ps0_e = self.C2E(ps0).unsqueeze(-2)
+        hyb = self.hybrid is not None
+        if hyb:
+            dp0 = self.layer_dp(ps0)
+            dp0_e = self.C2E(dp0)
         ys, f, g = [s], [F(s)], [G(s)]
         for i in range(1, 4):
             y = s
@@ -462,17 +731,27 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                 out = out + f[j].scale(dt * b_ex[j])
             if b_im[j]:
                 out = out + g[j].scale(dt * b_im[j])
-            L_j = -(self.DIV(ps0_e * ys[j].u) * self.dsigma[:, None]).sum(-2)
+            if hyb:
+                L_j = -self.DIV(dp0_e * ys[j].u).sum(-2)
+            else:
+                L_j = -(self.DIV(ps0_e * ys[j].u) * self.dsigma[:, None]).sum(-2)
             if b_ex[j]:
                 ps_j = torch.exp(ys[j].lnps)
                 P_j = ps_j * (f[j].lnps + g[j].lnps)
                 dps = dps + b_ex[j] * (P_j - L_j)
                 Pq = P_j - self.lnps_diffusion_mass(ys[j])
-                dQ = dQ + b_ex[j] * (ps_j.unsqueeze(-2) * f[j].q + ys[j].q * Pq.unsqueeze(-2))
+                if hyb:  # Δp_k q_k: Δp_k f_q + q_k Δb_k ∂pₛ/∂t
+                    dQ = dQ + b_ex[j] * (self.layer_dp(ps_j) * f[j].q
+                                         + ys[j].q * self.hybrid_db[:, None] * Pq.unsqueeze(-2))
+                else:
+                    dQ = dQ + b_ex[j] * (ps_j.unsqueeze(-2) * f[j].q + ys[j].q * Pq.unsqueeze(-2))
             if b_im[j]:
                 dps = dps + b_im[j] * L_j
         ps1 = (ps0 + dt * dps).clamp_min(1e3)
-        q1 = (ps0.unsqueeze(-2) * s.q + dt * dQ) / ps1.unsqueeze(-2)
+        if hyb:
+            q1 = (dp0 * s.q + dt * dQ) / self.layer_dp(ps1)
+        else:
+            q1 = (ps0.unsqueeze(-2) * s.q + dt * dQ) / ps1.unsqueeze(-2)
         u1, T1 = out.u, out.temp
         if self.partner_gamma is not None and self.nu > 0:
             u1, dT = self.partner_step(u1, ps1, dt)
@@ -672,20 +951,25 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         return (torch.exp(s.lnps) * self.area_cell).sum(-1) / GRAVITY
 
     def kinetic_energy_total(self, s: SigmaDualState) -> torch.Tensor:
+        if self.hybrid is not None:
+            dm = self.C2E(self.layer_dp(torch.exp(s.lnps))) / GRAVITY
+            return (dm * s.u * s.u * self.area_edge).sum((-2, -1))
         ps_e = self.C2E(torch.exp(s.lnps)).unsqueeze(-2)
         dm = ps_e * self.dsigma[:, None] / GRAVITY
         return (dm * s.u * s.u * self.area_edge).sum((-2, -1))
 
     def total_energy(self, s: SigmaDualState) -> torch.Tensor:
         ps = torch.exp(s.lnps)
-        dm = ps.unsqueeze(-2) * self.dsigma[:, None] / GRAVITY
+        dm = self.layer_dp(ps) / GRAVITY
         col = (dm * CP_DRY * s.temp).sum(-2) + self.orography * ps / GRAVITY
         return self.kinetic_energy_total(s) + (col * self.area_cell).sum(-1)
 
     def potential_enstrophy(self, s: SigmaDualState) -> torch.Tensor:
         """½ Σ_v A_v pₛ,v Δσ q² per layer summed (q = η/pₛ at B's vertices)."""
-        ps_v = self.C2V(torch.exp(s.lnps)).unsqueeze(-2)
         eta = self.CURL(s.u) + self.f_v
+        if self.hybrid is not None:  # ½ Σ A_v Δp q², q = η/Δp
+            return 0.5 * ((eta * eta / self.C2V(self.layer_dp(torch.exp(s.lnps)))) * self.area_tri).sum((-2, -1))
+        ps_v = self.C2V(torch.exp(s.lnps)).unsqueeze(-2)
         return 0.5 * ((eta * eta / ps_v) * self.dsigma[:, None] * self.area_tri).sum((-2, -1))
 
 

@@ -47,22 +47,26 @@ def _median3(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
 
 class ContinuousColumns:
     """T̃ and Φ̃ of N columns. ``tv`` [..., L, N] at the full levels ``sigma`` [L] (top first), ``phis`` [N] or
-    [..., N] the surface geopotential (None: the temperature alone)."""
+    [..., N] the surface geopotential (None: the temperature alone). ``xi`` [..., L, N]: the levels' ξ = ln(p/pₛ) per
+    column instead (a hybrid σ–p core, design.md §48; ``sigma`` is then ignored)."""
 
-    def __init__(self, sigma: torch.Tensor, tv: torch.Tensor, phis: torch.Tensor | None, limiter: str = "median"):
+    def __init__(self, sigma: torch.Tensor | None, tv: torch.Tensor, phis: torch.Tensor | None, limiter: str = "median",
+                 xi: torch.Tensor | None = None):
         if limiter not in ("median", "linear"):
             raise ValueError(limiter)
         self.limiter = limiter
         self.dtype = tv.dtype  # computed in float64, handed back in the caller's precision
         tv = tv.double()
         phis = None if phis is None else phis.double()
-        xi = torch.log(sigma.double())  # [L], increasing toward the surface, all < 0
-        self.xi, self.L, self.tv = xi, len(sigma), tv
+        if xi is None:
+            xi = torch.log(sigma.double())[:, None]  # [L, 1], increasing toward the surface, all < 0
+        xi = xi.double().expand(tv.shape).contiguous()  # [..., L, N]
+        self.xi, self.L, self.tv = xi, tv.shape[-2], tv
+        self.xi_t = xi.transpose(-1, -2).contiguous()  # [..., N, L] for the per-column search
         y = torch.log(tv)
         self.y = y
-        col = lambda v: v[:, None]  # noqa: E731  ([L−1] → [L−1, 1], broadcasting over columns)
-        d = xi[1:] - xi[:-1]
-        s = (y[..., 1:, :] - y[..., :-1, :]) / col(d)  # [..., L−1, N] the chords' slopes (d ln T / dξ)
+        d = xi[..., 1:, :] - xi[..., :-1, :]
+        s = (y[..., 1:, :] - y[..., :-1, :]) / d  # [..., L−1, N] the chords' slopes (d ln T / dξ)
         # below the lowest level: the lowest chord's slope, held between isothermal and dry adiabatic
         self.b = torch.clamp(s[..., -1, :], 0.0, KAPPA)
         if limiter == "median":
@@ -73,7 +77,7 @@ class ContinuousColumns:
         else:
             sl, sr = s, s
         t0, t1 = y[..., :-1, :], y[..., 1:, :]
-        x0, x1 = col(xi[:-1]), col(xi[1:])
+        x0, x1 = xi[..., :-1, :], xi[..., 1:, :]
         den = sl - sr
         ok = den.abs() > 1e-6
         xk = torch.where(ok, (t1 - t0 + sl * x0 - sr * x1) / torch.where(ok, den, torch.ones_like(den)), x0)
@@ -83,7 +87,7 @@ class ContinuousColumns:
         J = self._interval_integral(m, x0.expand(s.shape), x1.expand(s.shape))
         self.phi = None
         if phis is not None:
-            h = -xi[-1]  # ξ from the lowest level down to the surface
+            h = -xi[..., -1, :]  # ξ from the lowest level down to the surface
             tl = tv[..., -1, :]
             phi_l = phis + R_DRY * h * _logmean(tl, tl * torch.exp(self.b * h))  # the lowest full level
             above = torch.flip(torch.cumsum(torch.flip(J, [-2]), -2), [-2])  # Σ_{j ≥ m} J_j
@@ -96,7 +100,7 @@ class ContinuousColumns:
     def _interval_T(self, m: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """T̃ at ξ = x inside the interval m (0 … L−2), both [..., K, N]."""
         y0, y1 = self._g(self.y[..., :-1, :], m), self._g(self.y[..., 1:, :], m)
-        x0, x1 = self.xi[:-1][m], self.xi[1:][m]
+        x0, x1 = self._g(self.xi[..., :-1, :], m), self._g(self.xi[..., 1:, :], m)
         chord = y0 + self._g(self.s, m) * (x - x0)
         if self.limiter == "linear":
             return torch.exp(chord)
@@ -110,7 +114,9 @@ class ContinuousColumns:
 
     # --------------------------------------------------------------- any pressure
     def _locate(self, x: torch.Tensor):
-        k = torch.bucketize(x.detach().contiguous(), self.xi, right=True) - 1  # ξ_k ≤ x < ξ_k+1; −1 above, L−1 below the nodes
+        # ξ_k ≤ x < ξ_k+1 in every column; −1 above, L−1 below the nodes
+        xq = x.detach().expand(*self.xi.shape[:-2], *x.shape[-2:]).transpose(-1, -2).contiguous()
+        k = torch.searchsorted(self.xi_t, xq, right=True).transpose(-1, -2) - 1
         return k, k.clamp(0, self.L - 2)
 
     def temperature(self, x: torch.Tensor) -> torch.Tensor:
@@ -123,16 +129,16 @@ class ContinuousColumns:
 
     def _temperature(self, x: torch.Tensor) -> torch.Tensor:
         k, m = self._locate(x)
-        xi0, xil = self.xi[0], self.xi[-1]
+        xi0, xil = self.xi[..., :1, :], self.xi[..., -1:, :]
         inside = self._interval_T(m, torch.minimum(torch.maximum(x, xi0), xil))
         low = self.tv[..., -1:, :] * torch.exp(self.b.unsqueeze(-2) * (x - xil))
         return torch.where(k < 0, self.tv[..., :1, :].expand_as(inside), torch.where(k >= self.L - 1, low, inside))
 
     def _geopotential(self, x: torch.Tensor) -> torch.Tensor:
         k, m = self._locate(x)
-        xi0, xil = self.xi[0], self.xi[-1]
+        xi0, xil = self.xi[..., :1, :], self.xi[..., -1:, :]
         xin = torch.minimum(torch.maximum(x, xi0), xil)
-        inside = self._g(self.phi[..., 1:, :], m) + R_DRY * self._interval_integral(m, xin, self.xi[1:][m].expand_as(xin))
+        inside = self._g(self.phi[..., 1:, :], m) + R_DRY * self._interval_integral(m, xin, self._g(self.xi[..., 1:, :], m))
         top = self.phi[..., :1, :] + R_DRY * self.tv[..., :1, :] * (xi0 - x)
         dx = x - xil
         tl = self.tv[..., -1:, :]
@@ -143,7 +149,7 @@ class ContinuousColumns:
         """ξ = ln(p/pₛ) at which Φ̃ = phi [..., K, N] (above or under the ground), by Newton steps from the
         isothermal guess (Φ̃ is monotone with dΦ̃/dξ = −R T̃)."""
         phi = phi.double()
-        x = -(phi - self.phi[..., -1:, :]) / (R_DRY * self.tv[..., -1:, :]) + self.xi[-1]
+        x = -(phi - self.phi[..., -1:, :]) / (R_DRY * self.tv[..., -1:, :]) + self.xi[..., -1:, :]
         for _ in range(n_newton):
             x = x + (self._geopotential(x) - phi) / (R_DRY * self._temperature(x))
         return x.to(self.dtype)

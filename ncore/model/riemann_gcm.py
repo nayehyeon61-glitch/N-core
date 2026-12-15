@@ -39,7 +39,7 @@ from ncore.dynamics.initialization import machenhauer
 from ncore.dynamics.moisture import saturation_adjustment
 from ncore.dynamics.primitive import GRAVITY, R_DRY
 from ncore.dynamics.sigma import DEFAULT_BOUNDARIES, DEFAULT_SIGMA, SigmaPrimitiveEquations, SigmaState
-from ncore.dynamics.vertical import interp_fixed_source
+from ncore.dynamics.vertical import interp_column_source, interp_fixed_source
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.manifold.remap import LatLonRemap
 from ncore.manifold.symmetry import polar_rotation
@@ -412,7 +412,7 @@ class RiemannianGCM(nn.Module):
         """Pressure-level columns → σ levels at p = σ pₛ (linear in ln p; lapse-rate T below 1000 hPa)."""
         sc = self.remap_in if self.input_remap == "face" else self.remap  # the map of the scalars
         lnps = torch.log(sc.scalar_to_mesh(x["sp"]))
-        tgt = (self.ln_sigma[:, None] + lnps.unsqueeze(-2))  # [B, Lσ, V] ln p of the σ levels
+        tgt = self._ln_layer_pressure(lnps)  # [B, Lσ, V] ln p of the model levels
         src = self.ln_p_levels
 
         def col(f):  # f: [B, Lp, V]
@@ -432,7 +432,7 @@ class RiemannianGCM(nn.Module):
 
             u_p = self.remap_in.winds_to_dual_edges(x["u"], x["v"])  # [B, Lp, E]
             lnps_e = self.core.C2E(lnps)
-            u, _, _ = interp_fixed_source(u_p, src, self.ln_sigma[:, None] + lnps_e.unsqueeze(-2))
+            u, _, _ = interp_fixed_source(u_p, src, self._ln_layer_pressure(lnps_e))
             return SigmaDualState(u, temp, q, lnps)
         if self.remap_in is not None:
             # winds as a 1-form on the rhombi (design.md §33.7): circulation along and flux across every dual edge on
@@ -453,25 +453,40 @@ class RiemannianGCM(nn.Module):
         zeta, div = self.ops.vort_div(u_xyz)
         return SigmaState(zeta, div, temp, q, lnps)
 
+    def _ln_layer_pressure(self, lnps: torch.Tensor) -> torch.Tensor:
+        """ln p of the model levels over a column of surface pressure exp(lnps) [B, N] → [B, L, N]: ln σ + ln pₛ for
+        σ layers, ln(a + b pₛ) for hybrid ones (design.md §48)."""
+        if getattr(self.core, "hybrid", None) is None:
+            return self.ln_sigma[:, None] + lnps.unsqueeze(-2)
+        return torch.log(self.core.layer_pressure(torch.exp(lnps)))
+
     def _diagnose_sigma(self, s: SigmaState) -> dict[str, torch.Tensor]:
-        """σ levels → ERA5 pressure levels (u, v, t, z, q) and sp, on the mesh."""
+        """σ (or hybrid) levels → ERA5 pressure levels (u, v, t, z, q) and sp, on the mesh."""
         u_xyz, zeta_v, div_v = self.core.vertex_kinematics(s)
-        phi = self.core.geopotential(s.temp, s.q)
+        hybrid = getattr(self.core, "hybrid", None) is not None
+        phi = self.core.geopotential(s.temp, s.q, lnps=s.lnps) if hybrid else self.core.geopotential(s.temp, s.q)
         tv = self.core.virtual_temperature(s.temp, s.q)
-        src = self.ln_sigma
-        tgt = self.ln_p_levels[:, None] - s.lnps.unsqueeze(-2)  # ln σ of each pressure level, [B, Lp, V]
+        tgt = self.ln_p_levels[:, None] - s.lnps.unsqueeze(-2)  # ln(P/pₛ) of each pressure level, [B, Lp, V]
+        if hybrid:  # ln(p_k/pₛ) of the model levels differs between columns
+            src = self._ln_layer_pressure(s.lnps) - s.lnps.unsqueeze(-2)
+            interp = interp_column_source
+            src_top, src_bot = src[..., :1, :], src[..., -1:, :]
+        else:
+            src = self.ln_sigma
+            interp = interp_fixed_source
+            src_top, src_bot = src[0], src[-1]
 
         def col(f):
-            val, _, _ = interp_fixed_source(f, src, tgt)
+            val, _, _ = interp(f, src, tgt)
             return val
 
-        t, above, below = interp_fixed_source(s.temp, src, tgt)  # above: P < p_1 ; below: P > p_L
+        t, above, below = interp(s.temp, src, tgt)  # above: P < p_1 ; below: P > p_L
         phi_p = col(phi)
         TL, TvL, phiL = s.temp[..., -1:, :], tv[..., -1:, :], phi[..., -1:, :]
-        ratio = torch.exp(_EXP * (tgt - src[-1]))  # (P/p_L)^{RΓ/g}
+        ratio = torch.exp(_EXP * (tgt - src_bot))  # (P/p_L)^{RΓ/g}
         t = torch.where(below, TL * ratio, t)
         phi_p = torch.where(below, phiL + (GRAVITY * TvL / LAPSE) * (1 - ratio), phi_p)
-        phi_p = torch.where(above, phi[..., :1, :] + R_DRY * tv[..., :1, :] * (src[0] - tgt), phi_p)
+        phi_p = torch.where(above, phi[..., :1, :] + R_DRY * tv[..., :1, :] * (src_top - tgt), phi_p)
         q = col(s.q)
         u = torch.stack([col(u_xyz[..., i]) for i in range(3)], -1)
         out = {"u_xyz": u, "t": t, "q": q, "z": phi_p, "sp": torch.exp(s.lnps)}

@@ -263,6 +263,29 @@ def column_specs():
                                                   "partition_nu": "grid", "hyperdiffusion_tau_h": tau})}
 
 
+def hybrid_specs(mesh="icosahedral", eta_top=0.2, exponent=1.2, columns=(False, True, "lin")):
+    """The two-manifold core on hybrid σ–p layers (design.md §48), without and with the continuous columns of §47:
+    ``cored_h``, ``cored_h_cols`` (``cored_c_h``, ``cored_c_h_cols`` on the centred mesh of §46); "lin": ``cored_h_lin``,
+    the columns for Lin's contour-integral pressure-gradient force alone (the T ∇⁴ with CAM's correction)."""
+    from ncore.forecast import core_d
+    base = core_d()
+    extra, pre = {}, "cored_"
+    if mesh == "centred":
+        path = os.path.join(MESH_DIR, "centred_L4.npz")
+        make_mesh(4, "centred")
+        extra = {"partition": path, "partition_nu": "grid", "hyperdiffusion_tau_h": 3.0 * 6.800233e15 / NU_ICO["cored"]}
+        pre = "cored_c_"
+    hyb = {"eta_top": float(eta_top), "exponent": float(exponent)}
+    out = {}
+    for cols in columns:
+        dv = {**base["dual_variables"], "hybrid": hyb, **({"continuous_columns": "median"} if cols else {})}
+        if cols == "lin":
+            dv.update(columns_pgf_form="lin", columns_diffusion=False)
+        sfx = {False: "", True: "_cols", "lin": "_lin"}[cols]
+        out[pre + "h" + sfx] = "core:" + json.dumps({**base, "dual_variables": dv, **extra})
+    return out
+
+
 def core_specs(mesh="icosahedral", reference=False):
     """World specs of the two pure cores on the icosahedral mesh (the world names) or on the centred mesh of §46;
     ``reference``: with the standard-atmosphere reference state of §46 (names get "_ref")."""
@@ -469,14 +492,16 @@ def rest(days, substeps=16, nu_off=False, names=("cored", "corer"), profile="sta
         lat, lon, east, north = east_north(xyz)
         sig = core.sigma.double().numpy()
         zs = core.orography.double().numpy() / G0
+        # the levels' pressures: σ pₛ, or a + b pₛ on hybrid layers (design.md §48)
+        lev_p = lambda ps_: core.layer_pressure(torch.as_tensor(ps_, dtype=core.sigma.dtype)).double().numpy()  # noqa: E731
         if profile == "standard":
             from ncore.dynamics import reference
             ps = 101325.0 * (1 - lapse * zs / T0) ** (G0 / (Rd * lapse))
-            temp = reference.temperature(torch.as_tensor(sig[:, None] * ps[None])).numpy()
+            temp = reference.temperature(torch.as_tensor(lev_p(ps))).numpy()
         elif profile in POLYTROPES:  # a constant lapse rate Γ from T₀ at sea level down to T_min, isothermal above
             t0, gam, tmin = POLYTROPES[profile]
             ps = 101325.0 * (1 - gam * zs / t0) ** (G0 / (Rd * gam))
-            p = sig[:, None] * ps[None]
+            p = lev_p(ps)
             temp = np.maximum(t0 * (p / 101325.0) ** (Rd * gam / G0), tmin)
         else:
             ps = 101325.0 * np.exp(-G0 * zs / (Rd * 250.0))
@@ -544,6 +569,7 @@ def main():
                         "explicit ∇⁴ then needs --substeps 128 (ν λ² Δt = 6.9 at 90 minutes)")
     j.add_argument("--mesh", default="icosahedral", choices=["icosahedral", "centred"], help="centred: both cores on §46's mesh")
     j.add_argument("--perturb", action="store_true", help="JW06's 1 m/s bump (the baroclinic wave)")
+    j.add_argument("--hybrid", action="store_true", help="the two-manifold core on hybrid σ–p layers (§48)")
     j.add_argument("--out", required=True)
     r_ = sub.add_parser("rest")
     r_.add_argument("--mesh", default="icosahedral", choices=["icosahedral", "centred"])
@@ -551,6 +577,12 @@ def main():
     r_.add_argument("--reference", action="store_true", help="both cores with reference_state='standard' (§46)")
     r_.add_argument("--columns", action="store_true", help="the two-manifold core with continuous columns (§47), "
                     "on both meshes (--mesh is ignored)")
+    r_.add_argument("--hybrid", action="store_true", help="the two-manifold core on hybrid σ–p layers (§48), "
+                    "without and with the continuous columns")
+    r_.add_argument("--hybrid-forms", nargs="+", default=["plain", "cols"], choices=["plain", "cols", "lin"],
+                    help="which hybrid variants: plain (cored_h), cols (cored_h_cols), lin (cored_h_lin)")
+    r_.add_argument("--eta-top", type=float, default=0.2)
+    r_.add_argument("--exponent", type=float, default=1.2)
     r_.add_argument("--days", type=int, default=10)
     r_.add_argument("--nu-off", action="store_true", help="no ∇⁴ (pressure-gradient error alone)")
     r_.add_argument("--out", required=True)
@@ -562,9 +594,15 @@ def main():
         res = vertex_operators(a.levels, kind=a.mesh)
     elif a.cmd == "jw":
         names = core_specs("centred") if a.mesh == "centred" else tuple(a.cores)
+        if a.hybrid:
+            names = hybrid_specs(a.mesh, columns=(False, True))
         res = jw_steady(a.days, substeps=a.substeps, names=names, dual_wind_nu=a.dual_wind_nu, perturb=a.perturb)
     else:
-        names = column_specs() if a.columns else core_specs(a.mesh, reference=a.reference)
+        if a.hybrid:
+            forms = tuple({"plain": False, "cols": True, "lin": "lin"}[f] for f in a.hybrid_forms)
+            names = hybrid_specs(a.mesh, a.eta_top, a.exponent, columns=forms)
+        else:
+            names = column_specs() if a.columns else core_specs(a.mesh, reference=a.reference)
         res = rest(a.days, nu_off=a.nu_off, names=names, profile=a.profile)
     json.dump(res, open(a.out, "w"), indent=1)
     print(json.dumps(res.get("order_l2_linf", {}), indent=None))

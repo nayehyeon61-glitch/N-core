@@ -300,7 +300,33 @@ class SigmaPrimitiveEquations(nn.Module):
         return self.orography + R_DRY * self._vmat(self.Hm, tv)
 
     def pressure(self, s: SigmaState) -> torch.Tensor:
-        return self.sigma[:, None] * torch.exp(s.lnps).unsqueeze(-2)
+        return self.layer_pressure(torch.exp(s.lnps))
+
+    # ------------------------------------------------------------- the vertical coordinate (σ or hybrid σ–p)
+    # a hybrid core registers the buffers hybrid_a ([L+1] or [L+1, V], Pa) and hybrid_b ([L+1]): the interface
+    # pressures p_{k+½} = a_{k+½} + b_{k+½} pₛ (``SigmaDualCore(hybrid=...)``, design.md §48)
+
+    def interface_pressure(self, ps: torch.Tensor) -> torch.Tensor:
+        """p at the L+1 layer boundaries [..., L+1, V] (top first): σ_{k+½} pₛ, or a + b pₛ (hybrid)."""
+        if getattr(self, "hybrid_a", None) is None:
+            bnd = torch.cat([torch.zeros_like(self.dsigma[:1]), torch.cumsum(self.dsigma, 0)])
+            return bnd[:, None] * ps.unsqueeze(-2)
+        a = self.hybrid_a if self.hybrid_a.dim() == 2 else self.hybrid_a[:, None]
+        return a + self.hybrid_b[:, None] * ps.unsqueeze(-2)
+
+    def layer_dp(self, ps: torch.Tensor) -> torch.Tensor:
+        """Δp of the L layers [..., L, V] (the layer masses × g)."""
+        if getattr(self, "hybrid_a", None) is None:
+            return self.dsigma[:, None] * ps.unsqueeze(-2)
+        p = self.interface_pressure(ps)
+        return p[..., 1:, :] - p[..., :-1, :]
+
+    def layer_pressure(self, ps: torch.Tensor) -> torch.Tensor:
+        """p of the L full levels [..., L, V]: σ_k pₛ, or the mean of the layer's two boundaries (hybrid)."""
+        if getattr(self, "hybrid_a", None) is None:
+            return self.sigma[:, None] * ps.unsqueeze(-2)
+        p = self.interface_pressure(ps)
+        return 0.5 * (p[..., 1:, :] + p[..., :-1, :])
 
     def _tc(self, x: torch.Tensor) -> torch.Tensor:
         """The transported field with the phase-speed correction, x + c K x (identity when it is off)."""
