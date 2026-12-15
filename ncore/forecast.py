@@ -20,7 +20,7 @@ core v6 refitted on it, ``"corel"`` / ``"corel17"`` / ``"corer17"`` = that pure 
 of §34 (absorbing layer under the lid and surface coupling at every latitude; the same on 17 layers; 17 layers alone;
 the 17-layer worlds with the dry convective adjustment), ``"core6l17x4"`` = core v6 refitted on corel17 (§34.9),
 ``"cored"`` / ``"coredl"`` = the pure core with both manifolds carrying variables (wind on the rhombi, §38; without and
-with the long-range conditions), ``"core6dx4"`` = core v6 refitted on cored (§41),
+with the long-range conditions), ``"core6dx4"`` = core v6 refitted on cored (§41), ``"core6dkx4"`` = that with the lowest-layer kick fixed (§42),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -168,6 +168,23 @@ def core_v6d(members: int = 1) -> dict:
               pi_field={"tables": PI_TABLES_V6D, "evolution": "flow", "noise": PI_NOISE_V6D, "members": int(members)})
     return kw
 
+
+
+# core v6d with the lowest-layer kick fixed (design.md §42): the Lorenz γ of the Itô exchange from each column's own
+# temperature profile (the global reference profile put the lowest layer at its floor and over-counted the polar
+# surface APE 2–3×), and each column's reservoir given back to its layers by their mass; Π refitted on 2015–2017 with
+# that exchange by the same rule as §41 (c = 1 kept)
+PI_TABLES_V6DK = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6dk.pt")
+PI_NOISE_V6DK = 0.693
+
+
+def core_v6dk(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6d with the kick fix of design.md §42 (``stability="local"``,
+    ``release_profile="mass"``) and its own Π tables."""
+    kw = core_v6d(members)
+    kw["energy_exchange"] = {**kw["energy_exchange"], "stability": "local", "release_profile": "mass"}
+    kw["pi_field"] = {**kw["pi_field"], "tables": PI_TABLES_V6DK, "noise": PI_NOISE_V6DK}
+    return kw
 
 # core v6 refitted on corel17 (design.md §34.9): the same collection, fit and fraction rule as §33.8 on the 17-layer
 # core with the long-range conditions (2015–2017: the Itô ensemble's covariance at full strength reaches 3.49 times the
@@ -368,6 +385,9 @@ class Forecaster:
         if spec == "core6l17" or (spec.startswith("core6l17x") and spec[9:].isdigit()):
             # core v6 refitted on corel17 (design.md §34.9); core6l17xM: M members per initial state
             return self._build(**core_v6l17(int(spec[9:]) if spec != "core6l17" else 1))
+        if spec == "core6dk" or (spec.startswith("core6dkx") and spec[8:].isdigit()):
+            # core v6d with the lowest-layer kick fixed and Π refitted (design.md §42); core6dkxM: M members
+            return self._build(**core_v6dk(int(spec[8:]) if spec != "core6dk" else 1))
         if spec == "core6d" or (spec.startswith("core6dx") and spec[7:].isdigit()):
             # core v6 on the dual core (design.md §41); core6dxM: M members per initial state
             return self._build(**core_v6d(int(spec[7:]) if spec != "core6d" else 1))
