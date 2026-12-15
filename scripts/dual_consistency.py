@@ -3,6 +3,8 @@
     python -I scripts/dual_consistency.py operators --out docs/results/weak/operators.json
         truncation error of the C-grid operators on the bisected icosahedral mesh, levels 2–6, for smooth analytic
         fields (harmonic polynomials, l = 2–4): does each operator converge, and where is its largest error?
+    python -I scripts/dual_consistency.py vertex-operators --out docs/results/weak/operators_vertex.json
+        the same for the vertex core (cotangent Laplacian, Arakawa Jacobian, weak ∇·(a∇b), kinetic energy, wind)
 
     python -I scripts/dual_consistency.py jw --days 30 --out docs/results/weak/jw_steady.json
         Jablonowski & Williamson (2006) steady state (balanced baroclinic jet, uniform pₛ) on the two cores of the
@@ -156,6 +158,72 @@ def operators(levels):
     for k in keys:
         order[k] = {f"{a_}-{b_}": [round(float(np.log2(out[a_][k][j] / out[b_][k][j])), 2) for j in (0, 1)]
                     for a_, b_ in zip(levels[:-1], levels[1:])}
+    return {"levels": out, "order_l2_linf": order}
+
+
+def vertex_operators(levels, correction=1 / (4 * np.sqrt(3))):
+    """The same measurement for the vertex core (``corer``): every variable at A's vertices, cotangent (Hodge-star)
+    stiffness, Arakawa Jacobian ⋆(da∧db), weak-form ∇·(a∇b), face-to-vertex kinetic energy and wind, weak-form (ζ, δ)
+    of the input wind; ``correction``: the same-vertex Jacobian correction J(ψ, x) → J(ψ, x + cKx) of §33.6."""
+    import torch
+
+    from ncore.dynamics.primitive import OMEGA
+    from ncore.manifold.operators import ManifoldOperators
+
+    out = {}
+    for lev in levels:
+        t0 = time.time()
+        mesh = SphereMesh.icosahedral(lev)
+        ops = ManifoldOperators(mesh, dtype=torch.float64, poisson=False, dense=False)
+        x = mesh.xyz / mesh.radius
+        T = lambda a: torch.as_tensor(a, dtype=torch.float64)  # noqa: E731
+        psi, chi = U * A * psi_f(x), U * A * chi_f(x)
+        v, zeta, div = wind(x)
+        gp, gc = U * tangent(x, psi_g(x)), U * tangent(x, chi_g(x))
+        f = 2 * OMEGA * x[:, 2]
+        gf = 2 * OMEGA / A * tangent(x, np.broadcast_to([0.0, 0.0, 1.0], x.shape))
+        r = {}
+        r["LAP_psi"] = rel(ops.laplacian(T(psi)).numpy() - zeta, zeta)
+        r["LAP_chi"] = rel(ops.laplacian(T(chi)).numpy() - div, div)
+        jac_ref = np.einsum("vi,vi->v", x, np.cross(gp, gc))
+        jac = ops.jacobian(T(psi), T(chi)).numpy()
+        r["J_sign"] = float(np.sign(np.dot(jac, jac_ref)))
+        r["J"] = rel(r["J_sign"] * jac - jac_ref, jac_ref)
+        jf_ref = np.einsum("vi,vi->v", x, np.cross(gp, gf))  # J(ψ, f): the Coriolis term of the vorticity equation
+        jf = r["J_sign"] * ops.jacobian(T(psi), T(f)).numpy()
+        r["J_psi_f"] = rel(jf - jf_ref, jf_ref)
+        fc = f + correction * ops.stiffness(T(f)).numpy()
+        r["J_psi_f_corrected"] = rel(r["J_sign"] * ops.jacobian(T(psi), T(fc)).numpy() - jf_ref, jf_ref)
+        dfx_ref = f * div + np.einsum("vi,vi->v", gf, gc)  # ∇·(f∇χ)
+        r["DIVFLUX_f_chi"] = rel(ops.div_flux(T(f), T(chi)).numpy() - dfx_ref, dfx_ref)
+        ke_ref = 0.5 * np.einsum("vi,vi->v", v, v)
+        r["KE"] = rel(ops.kinetic_energy(T(psi), T(chi)).numpy() - ke_ref, ke_ref)
+        vel = ops.velocity_xyz(T(psi), T(chi)).numpy()
+        r["WIND"] = rel(np.linalg.norm(vel - v, axis=1), np.linalg.norm(v, axis=1))
+        z_in, d_in = ops.vort_div(T(v))
+        r["VORT_input"] = rel(z_in.numpy() - zeta, zeta)
+        r["DIV_input"] = rel(d_in.numpy() - div, div)
+        val = np.bincount(mesh.faces.ravel(), minlength=len(x))
+        pent = x[val == 5]
+        dc = np.mean(np.linalg.norm(x[mesh.faces[:, 0]] - x[mesh.faces[:, 1]], axis=1))
+        dist = np.arccos(np.clip(x @ pent.T, -1, 1)).min(1) / dc
+
+        def near(err):
+            bins = [(0, 1.5), (1.5, 4), (4, 1e9)]
+            return {f"{a_}-{b_}": float(np.sqrt(np.mean(err[m_] ** 2))) if (m_ := (dist >= a_) & (dist < b_)).any() else None
+                    for a_, b_ in bins}
+
+        r["near_pentagon_rms"] = {"LAP_chi": near(ops.laplacian(T(chi)).numpy() - div),
+                                  "KE": near(ops.kinetic_energy(T(psi), T(chi)).numpy() - ke_ref),
+                                  "J_psi_f": near(jf - jf_ref)}
+        r["vertices"] = len(x)
+        r["seconds"] = time.time() - t0
+        out[lev] = r
+        print(lev, {k: v_ for k, v_ in r.items() if k != "near_pentagon_rms"}, flush=True)
+    keys = ["LAP_psi", "LAP_chi", "J", "J_psi_f", "J_psi_f_corrected", "DIVFLUX_f_chi", "KE", "WIND", "VORT_input",
+            "DIV_input"]
+    order = {k: {f"{a_}-{b_}": [round(float(np.log2(out[a_][k][j] / out[b_][k][j])), 2) for j in (0, 1)]
+                 for a_, b_ in zip(levels[:-1], levels[1:])} for k in keys}
     return {"levels": out, "order_l2_linf": order}
 
 
@@ -384,6 +452,9 @@ def main():
     o = sub.add_parser("operators")
     o.add_argument("--levels", type=int, nargs="+", default=[2, 3, 4, 5, 6])
     o.add_argument("--out", required=True)
+    ov = sub.add_parser("vertex-operators", help="the same truncation errors for the vertex core's operators")
+    ov.add_argument("--levels", type=int, nargs="+", default=[2, 3, 4, 5, 6])
+    ov.add_argument("--out", required=True)
     j = sub.add_parser("jw")
     j.add_argument("--days", type=int, default=30)
     j.add_argument("--substeps", type=int, default=16)
@@ -400,6 +471,8 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     if a.cmd == "operators":
         res = operators(a.levels)
+    elif a.cmd == "vertex-operators":
+        res = vertex_operators(a.levels)
     elif a.cmd == "jw":
         res = jw_steady(a.days, substeps=a.substeps, names=tuple(a.cores), dual_wind_nu=a.dual_wind_nu)
     else:
