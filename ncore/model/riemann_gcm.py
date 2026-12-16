@@ -42,7 +42,7 @@ from ncore.dynamics.sigma import DEFAULT_BOUNDARIES, DEFAULT_SIGMA, SigmaPrimiti
 from ncore.dynamics.vertical import interp_column_source, interp_fixed_source
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.manifold.remap import LatLonRemap
-from ncore.manifold.symmetry import polar_rotation
+from ncore.manifold.symmetry import orientation_matrix
 from ncore.physics import ColumnPhysics, daily_insolation
 
 VARS = ("u", "v", "t", "z", "q")
@@ -76,7 +76,7 @@ class RiemannianGCM(nn.Module):
         saturation_adjustment: bool = False,
         q_max=None,
         conservation: tuple[str, ...] = (),
-        mesh_orientation: str = "default",
+        mesh_orientation: str | list = "default",
         column_physics: dict | None = None,
         lsm=None,
         casimir_tau_s: float = 0.0,
@@ -137,11 +137,11 @@ class RiemannianGCM(nn.Module):
         if init_diabatic not in (None, "none", "column", "all"):
             raise ValueError(f"init_diabatic must be None, 'column' or 'all', got {init_diabatic!r}")
         self.init_diabatic = None if init_diabatic == "none" else init_diabatic
-        if mesh_orientation not in ("default", "pole_vertex"):
-            raise ValueError(f"mesh_orientation must be 'default' or 'pole_vertex', got {mesh_orientation!r}")
         # "pole_vertex": an icosahedron vertex on the Earth's axis, so the mesh keeps the 5-fold subgroup C5 of the
-        # SO(2) that the Coriolis term leaves (the default orientation keeps only C2; design.md §13)
-        rot = polar_rotation() if mesh_orientation == "pole_vertex" else None
+        # SO(2) that the Coriolis term leaves (the default orientation keeps only C2; design.md §13). Any other
+        # rotation (a rotation vector or a 3×3 matrix): one point of the orientation space SO(3)/I (design.md §51)
+        rot = orientation_matrix(mesh_orientation)
+        self.mesh_rotation = rot
         if partition is None:
             self.mesh = SphereMesh.icosahedral(mesh_level, rotation=rot)
         else:
@@ -296,6 +296,7 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("pi_field is implemented for the σ core")
             from ncore.stochastic.pifield import PiField
 
+            self.core.mesh_rotation = rot  # the Π tables hold fields on the vertices of the default mesh
             self.core.pi = PiField(self.core, **dict(pi_field))
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]

@@ -64,3 +64,59 @@ def polar_rotation() -> np.ndarray:
     z = np.array([0.0, 0.0, 1.0])
     ax = np.cross(a, z)
     return _axis_rotation(ax, np.arccos(np.clip(a @ z, -1, 1)))
+
+
+def orientation_matrix(spec) -> np.ndarray | None:
+    """A mesh orientation as a rotation matrix: ``"default"`` (None), ``"pole_vertex"``, a rotation vector [3]
+    (axis × angle in radians) or a 3×3 matrix (9 numbers). design.md §51: the orientations of the icosahedral mesh
+    are the points of SO(3)/I (the Poincaré sphere, S³/2I with 2I the 600-cell's vertex group); a forecast averaged
+    over several of them is a quadrature of the group integral over that space."""
+    if spec is None or (isinstance(spec, str) and spec == "default"):
+        return None
+    if isinstance(spec, str):
+        if spec == "pole_vertex":
+            return polar_rotation()
+        raise ValueError(f"unknown mesh orientation {spec!r}")
+    a = np.asarray(spec, dtype=np.float64).ravel()
+    if a.size == 3:
+        angle = float(np.linalg.norm(a))
+        return np.eye(3) if angle == 0 else _axis_rotation(a, angle)
+    if a.size == 9:
+        r = a.reshape(3, 3)
+        if np.abs(r @ r.T - np.eye(3)).max() > 1e-8 or np.linalg.det(r) < 0:
+            raise ValueError("the mesh orientation matrix is not a rotation")
+        return r
+    raise ValueError("a mesh orientation is a rotation vector [3] or a matrix [3, 3]")
+
+
+def interpolate_vertex_field(xyz: np.ndarray, faces: np.ndarray, values: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Piecewise-linear (barycentric) interpolation of vertex values [..., V] of a spherical triangulation to unit
+    points [N, 3] → [..., N]; each point is located in the triangle that contains its radial projection."""
+    from scipy.spatial import cKDTree
+
+    x = np.asarray(xyz, dtype=np.float64)
+    x = x / np.linalg.norm(x, axis=1, keepdims=True)
+    p = np.asarray(points, dtype=np.float64)
+    p = p / np.linalg.norm(p, axis=1, keepdims=True)
+    tri = x[faces]  # [F, 3, 3]
+    cen = tri.mean(1)
+    cen /= np.linalg.norm(cen, axis=1, keepdims=True)
+    _, cand = cKDTree(cen).query(p, k=min(8, len(faces)))
+    best = np.full(len(p), -1)
+    bary = np.zeros((len(p), 3))
+    worst = np.full(len(p), -np.inf)
+    for j in range(cand.shape[1]):
+        t = tri[cand[:, j]]  # [N, 3, 3]
+        # barycentric coordinates of the ray through p on the plane of the triangle: solve [a b c] w = p
+        w = np.linalg.solve(np.transpose(t, (0, 2, 1)), p[..., None])[..., 0]
+        w = w / w.sum(1, keepdims=True)
+        m = w.min(1)
+        take = m > worst
+        worst = np.where(take, m, worst)
+        best = np.where(take, cand[:, j], best)
+        bary = np.where(take[:, None], w, bary)
+    if worst.min() < -1e-6:
+        raise ValueError("a point was not located in the triangulation")
+    v = np.asarray(values)
+    idx = faces[best]  # [N, 3]
+    return (v[..., idx] * bary).sum(-1)

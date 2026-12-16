@@ -48,6 +48,7 @@ from __future__ import annotations
 import math
 import os
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -146,6 +147,27 @@ def fit_operator(xh: torch.Tensor, dh: torch.Tensor, deg: torch.Tensor, n_max: i
     return B, Q, r2
 
 
+
+def rotate_vertex_tables(tables: dict, xyz: np.ndarray) -> dict:
+    """The Π tables' per-vertex fields (``xbar``, ``src``, ``drift`` [..., V], fitted on the default icosahedral mesh)
+    read at the vertices ``xyz`` [V, 3] of a turned mesh of the same level."""
+    from ncore.manifold.mesh import SphereMesh
+    from ncore.manifold.symmetry import interpolate_vertex_field
+
+    V = int(xyz.shape[0])
+    level = int(round(np.log((V - 2) / 10) / np.log(4)))
+    base = SphereMesh.icosahedral(level)
+    if base.n_vertices != V:
+        raise ValueError(f"the Π tables need an icosahedral mesh (got {V} vertices)")
+    out = dict(tables)
+    for k in ("xbar", "src", "drift"):
+        if k in tables:
+            v = torch.as_tensor(tables[k])
+            r = interpolate_vertex_field(base.xyz, base.faces, v.double().numpy(), xyz)
+            out[k] = torch.as_tensor(r, dtype=v.dtype)
+    out["mesh_rotation"] = "interpolated"
+    return out
+
 class PiField(nn.Module):
     def __init__(self, core, tables: dict | str, gain: float = 1.0, noise: float = 1.0, source: float = 1.0,
                  members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
@@ -184,6 +206,12 @@ class PiField(nn.Module):
             tables = torch.load(tables, map_location="cpu", weights_only=False)
         if evolution not in ("day", "flow"):
             raise ValueError(f"evolution must be 'day' or 'flow', got {evolution!r}")
+        rot = getattr(core, "mesh_rotation", None)
+        if rot is not None and tables.get("mesh_rotation") is None:
+            # tables fitted on the default orientation, used on a turned mesh (design.md §51): the per-vertex
+            # fields (seasonal mean, source, drift) are read at the turned vertices by linear interpolation on the
+            # default mesh; the per-degree law B_n, Q_n does not depend on the orientation
+            tables = rotate_vertex_tables(tables, np.asarray(core.ops.mesh.xyz))
         law = tables.get(evolution, tables)
         if "B" not in law:
             raise ValueError(f"the tables hold no law for evolution={evolution!r}")
