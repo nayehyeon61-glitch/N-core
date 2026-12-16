@@ -1,10 +1,11 @@
 """Figure of design.md §51: the orientation group integral.
 
-    python scripts/plot_group.py OUT.png JW.json PURE_DESIGN.json PURE_RANDOM_VS_DESIGN.json [V6.json [V6G.json]]
+    python scripts/plot_group.py OUT.png JW.json PURE_DESIGN.json PURE_RANDOM_VS_DESIGN.json [V6.json [V6G.json [K]]]
 
 Panels: (a) the JW steady state: rms departure of pₛ of one orientation and of 4-orientation means; (b) pure core z500
 RMSE gain of the 4-orientation mean over the default orientation (paired, 95 %); (c, optional) v6 ensembles built of
-one-member runs: orientation members against seed-only members (ensemble mean and CRPS)."""
+one-member runs of the hybrid v6 world (Π·Itô fitted over 4 orientations): orientation members against
+seed-only members (ensemble mean and CRPS of 4 members; V6G: ensemble mean of K members, K = 6 or 8)."""
 import json
 import sys
 
@@ -21,6 +22,7 @@ def main():
     out, jw, pd, prd = sys.argv[1:5]
     v6 = sys.argv[5] if len(sys.argv) > 5 else None
     v6g = sys.argv[6] if len(sys.argv) > 6 else None
+    K6 = int(sys.argv[7]) if len(sys.argv) > 7 else 6  # members of the V6G ensembles
     n = 3 if v6 else 2
     fig, ax = plt.subplots(1, n, figsize=(4.6 * n, 3.8), dpi=150)
     j = json.load(open(jw))
@@ -55,16 +57,17 @@ def main():
         for key, col, mk, lab in (("mean", BLUE, "o-", "ensemble mean"), ("crps", GREEN, "s--", "CRPS")):
             v = np.array(s[key])
             ax[2].errorbar(x[:len(v)], v[:, 0], yerr=[v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]], color=col, fmt=mk,
-                           ms=4, lw=1.5, capsize=2, label=f"{lab}: orientations − seeds")
+                           ms=4, lw=1.5, capsize=2, label=f"{lab} of 4")
         if v6g:
             s = json.load(open(v6g))["z500"]["paired"]
             v = np.array(s["mean"])
             ax[2].errorbar(x[:len(v)] + 0.15, v[:, 0], yerr=[v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]], color=ORANGE,
-                           fmt="^-.", ms=4, lw=1.5, capsize=2, label="ensemble mean: group-fitted Π − old Π")
+                           fmt="^-.", ms=4, lw=1.5, capsize=2,
+                           label=f"ensemble mean of {K6}: orientations − seeds")
         ax[2].axhline(0, color="k", lw=0.6)
         ax[2].set_xlabel("lead (days)")
         ax[2].set_ylabel("Δ z500 (m²/s²)")
-        ax[2].set_title("(c) v6 with Π, 4 one-member runs", loc="left", fontsize=10)
+        ax[2].set_title("(c) hybrid v6 with Π: orientations − seeds", loc="left", fontsize=10)
         ax[2].legend(fontsize=7, frameon=False)
     for a in ax:
         a.spines[["top", "right"]].set_visible(False)
