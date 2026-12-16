@@ -53,6 +53,7 @@ import torch
 from torch import nn
 
 from ncore.dynamics.sigma import CP_DRY, GRAVITY
+from ncore.stochastic.exchange import layer_dp
 
 __all__ = ["PiField", "PiForcing", "season_basis", "fit_seasonal", "fit_operator", "degrees", "FIELDS", "ALL_FIELDS",
            "past_momentum", "day_mean_momentum", "LEDGER_BANDS"]
@@ -502,7 +503,7 @@ class PiField(nn.Module):
         """Kinetic, total and latent energy (J) of a state (the first two as ``core.total_energy``)."""
         psi, chi = core.streamfunctions(s)
         ps = torch.exp(s.lnps)
-        dm = ps.unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+        dm = layer_dp(core, ps) / GRAVITY
         k = core.ops.integrate((dm * core.ops.kinetic_energy(psi, chi)).sum(-2))
         h = core.ops.integrate((dm * CP_DRY * s.temp).sum(-2) + core.orography * ps / GRAVITY)
         lat = core.ops.integrate((dm * LATENT * s.q).sum(-2))

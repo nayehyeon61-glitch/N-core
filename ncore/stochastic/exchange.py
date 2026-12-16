@@ -69,6 +69,13 @@ from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA
 __all__ = ["ItoEnergyExchange", "DualItoExchange"]
 
 
+
+def layer_dp(core, ps: torch.Tensor) -> torch.Tensor:
+    """Δp of the layers [..., L, V]: pₛΔσ on σ layers, ΔA + ΔB pₛ on the hybrid layers (design.md §48, §51)."""
+    if getattr(core, "hybrid_a", None) is None:
+        return ps.unsqueeze(-2) * core.dsigma.to(ps.dtype)[:, None]
+    return core.layer_dp(ps)
+
 class ItoEnergyExchange(nn.Module):
     def __init__(self, core, tau_b_h: float = 24.0, band: tuple[int, int] = (6, 24), slope: float = 0.0,
                  coherent: float = 0.0, vertical_coherence: float = 0.75, c_visc: float = 1.0, c_ape: float = 1.0,
@@ -169,13 +176,12 @@ class ItoEnergyExchange(nn.Module):
     @staticmethod
     def _dm(core, s) -> torch.Tensor:
         """Mass of each (layer, vertex) cell, kg, float64."""
-        return (torch.exp(s.lnps.double()).unsqueeze(-2) * core.dsigma.double()[:, None] * core.ops.mass.double()
-                / GRAVITY)
+        return layer_dp(core, torch.exp(s.lnps.double())) * core.ops.mass.double() / GRAVITY
 
     @staticmethod
     def _mpa(core, s) -> torch.Tensor:
         """Mass per unit area of each layer, pₛΔσ/g (kg/m²), [B, L, V]."""
-        return torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+        return layer_dp(core, torch.exp(s.lnps)) / GRAVITY
 
     def energy(self, core=None, s=None) -> torch.Tensor:
         """∫∫ k dm (J), [B]."""
@@ -493,12 +499,14 @@ class DualItoExchange(ItoEnergyExchange):
         return core.lap_cells
 
     def _dm(self, core, s) -> torch.Tensor:
-        return (torch.exp(s.lnps.double()).unsqueeze(-2) * core.dsigma.double()[:, None] * self._area / GRAVITY)
+        return layer_dp(core, torch.exp(s.lnps.double())) * self._area / GRAVITY
 
     @staticmethod
     def _mpa_edge(core, s) -> torch.Tensor:
         """Mass per unit area of each layer on the rhombi, pₛ,e Δσ/g [B, L, E] (the dual core's kinetic energy)."""
-        return core.C2E(torch.exp(s.lnps)).unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+        if getattr(core, "hybrid_a", None) is None:
+            return core.C2E(torch.exp(s.lnps)).unsqueeze(-2) * core.dsigma[:, None] / GRAVITY
+        return core.C2E(core.layer_dp(torch.exp(s.lnps))) / GRAVITY
 
     def available_energy(self, core, s) -> torch.Tensor:
         tb = core.balanced_temperature(s)

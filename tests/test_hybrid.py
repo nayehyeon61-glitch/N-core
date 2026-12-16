@@ -113,3 +113,17 @@ def test_resting_profiles_with_columns(name):
     tend = c.tendency(s)
     assert float(tend.u.abs().max()) < 1e-9, float(tend.u.abs().max())
     assert float(tend.temp.abs().max()) < 1e-9 and float(tend.lnps.abs().max()) < 1e-12
+
+
+def test_ito_and_pi_masses_follow_the_hybrid_layers():
+    """The Itô reservoir and the Π budget weigh each layer by its own Δp (ΔA + ΔB pₛ), not by pₛΔσ (design.md §51)."""
+    from ncore.stochastic.exchange import ItoEnergyExchange, layer_dp
+
+    c, c0 = core(), core(None)
+    s = state(c)
+    ps = torch.exp(s.lnps)
+    assert torch.allclose(layer_dp(c, ps), c.layer_dp(ps))
+    assert torch.allclose(layer_dp(c0, ps), ps.unsqueeze(-2) * c0.dsigma[:, None])
+    assert torch.allclose(ItoEnergyExchange._mpa(c, s) * GRAVITY, c.layer_dp(ps))
+    over = layer_dp(c, ps)[..., 0, :] / layer_dp(c0, ps)[..., 0, :]  # top layer: pressure-based on the hybrid core
+    assert float(over.max() / over.min()) > 1.01
