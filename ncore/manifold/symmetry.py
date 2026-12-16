@@ -117,6 +117,14 @@ def interpolate_vertex_field(xyz: np.ndarray, faces: np.ndarray, values: np.ndar
         bary = np.where(take[:, None], w, bary)
     if worst.min() < -1e-6:
         raise ValueError("a point was not located in the triangulation")
+    if values is None:
+        return faces[best], bary
     v = np.asarray(values)
     idx = faces[best]  # [N, 3]
     return (v[..., idx] * bary).sum(-1)
+
+
+def interpolation_weights(xyz: np.ndarray, faces: np.ndarray, points: np.ndarray):
+    """(idx [N, 3], weights [N, 3]) of ``interpolate_vertex_field``: values[..., idx] · weights summed over the
+    last axis reads vertex values [..., V] at the points."""
+    return interpolate_vertex_field(xyz, faces, None, points)

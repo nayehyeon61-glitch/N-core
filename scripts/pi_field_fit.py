@@ -56,8 +56,29 @@ def core_spec() -> str:
 @torch.no_grad()
 def collect(a):
     os.makedirs(a.out, exist_ok=True)
-    fc = Forecaster(a.data, {"base": a.world or core_spec()})
-    model = fc.models["base"]
+    world = a.world or core_spec()
+    orients = json.load(open(a.orientations)) if a.orientations else None
+    if orients is None:
+        fc = Forecaster(a.data, {"base": world})
+        models = [fc.models["base"]]
+    else:
+        # design.md §51: the days are shared out over several orientations of the mesh (points of SO(3)/I), batch by
+        # batch, so that the law is fitted on the group average of the residuals and not on one mesh's imprint. The
+        # samples are read at the vertices of the default orientation (the first one, which must be the identity)
+        if not world.startswith("core:") or np.abs(np.asarray(orients[0], dtype=float)).max() > 0:
+            raise ValueError("--orientations needs a core:{JSON} world and the identity as its first orientation")
+        kw = json.loads(world[5:])
+        fc = Forecaster(a.data, {f"o{k}": "core:" + json.dumps({**kw, "mesh_orientation": rv}) for k, rv in
+                                 enumerate(orients)})
+        models = [fc.models[f"o{k}"] for k in range(len(orients))]
+    model = models[0]
+    from ncore.manifold.symmetry import interpolation_weights
+
+    x0_ = np.asarray(model.core.ops.mesh.xyz)
+    maps = [None] + [tuple(torch.as_tensor(w) for w in interpolation_weights(np.asarray(m.core.ops.mesh.xyz),
+                                                                             m.core.ops.mesh.faces, x0_))
+                     for m in models[1:]]
+    to_default = lambda v, k: v if maps[k] is None else (v[..., maps[k][0]] * maps[k][1].to(v)).sum(-1)  # noqa: E731
     days = []
     for y in a.years:
         n = (dt.date(y + 1, 1, 1) - dt.date(y, 1, 1)).days
@@ -91,6 +112,9 @@ def collect(a):
     t_start = time.time()
     for i0 in range(0, len(todo), a.batch):
         dd = todo[i0:i0 + a.batch]
+        ko = (i0 // a.batch) % len(models)
+        model = models[ko]
+        view = getattr(model.core, "vertex_view", None)
         x0, t0 = fc.initial_state([d.isoformat() for d in dd])
         x1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in dd])
         if getattr(model, "condensation", None) is not None:  # one-day forecasts: lead 1 for the residual closure
@@ -101,21 +125,24 @@ def collect(a):
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}
             ym = model(xm, {"time": t0.repeat_interleave(M, 0), "cosz_offsets_h": fc.cosz})
-            Fm = pack(model._last[1] if cont else model.encode(ym)).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
+            Fm = pack(model._last[1] if cont else model.encode(ym))
+            Fm = to_default(Fm, ko).view(len(dd), M, -1, fwd.shape[0])  # [n, M, P, V]
             F = Fm.mean(1)
             E = (Fm - F[:, None]) @ fwd  # [n, M, P, modes]: the members' deviations from their mean
         else:
             y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
-            F = pack(model._last[1] if cont else model.encode(y))  # the forecast, as the next day's step will read it
+            F = to_default(pack(model._last[1] if cont else model.encode(y)), ko)  # as the next day's step reads it
         s0 = model.balance(model.encode(x0))
-        X = pack(s0)
-        D = pack(model.encode(x1)) - F
+        X = to_default(pack(s0), ko)
+        D = to_default(pack(model.encode(x1)), ko) - F
         ok = torch.isfinite(D).flatten(1).all(1)
         done["dates"] += [d.isoformat() for d, k in zip(dd, ok.tolist()) if k]
         done["X"].append(X[ok].float())
         done["D"].append(D[ok].float())
         done["F"].append(F[ok].float())
         done["t"].append(t0[ok])
+        if len(models) > 1:
+            done.setdefault("orientation", []).extend([ko] * int(ok.sum()))
         if M > 1:
             done["E"].append(E[ok].float())
         log(f"{i0 + len(dd)}/{len(todo)} ({time.time() - t_start:.0f} s), failed {int((~ok).sum())}, "
@@ -625,6 +652,8 @@ def main():
     c.add_argument("--n-max", type=int, default=30, help="degrees kept for the member deviations")
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--world", default=None, help="forecast world spec instead of the pure core (e.g. a hybrid checkpoint)")
+    c.add_argument("--orientations", default=None,
+                   help="JSON list of mesh rotation vectors (the first = [0, 0, 0]): batches cycle over them (§51)")
     c.add_argument("--fields", default=",".join(FIELDS),
                    help="state components of the law, layered fields then lnps (all: zeta,div,temp,q,lnps)")
     f = sub.add_parser("fit")
