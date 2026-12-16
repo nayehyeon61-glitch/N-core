@@ -21,6 +21,7 @@ of §34 (absorbing layer under the lid and surface coupling at every latitude; t
 the 17-layer worlds with the dry convective adjustment), ``"core6l17x4"`` = core v6 refitted on corel17 (§34.9),
 ``"cored"`` / ``"coredl"`` = the pure core with both manifolds carrying variables (wind on the rhombi, §38; without and
 with the long-range conditions), ``"core6dx4"`` = core v6 refitted on cored (§41), ``"core6dkx4"`` = that with the lowest-layer kick fixed (§42),
+``"core6dox4"`` = that with the orographic drag and Π·Itô refitted on it (§49–50),
 ``"core:{JSON}"`` = the
 pure core with other RiemannianGCM kwargs, a ``*.pt`` path = a hybrid checkpoint (its own model_kw), ``"clim"`` = the
 day-of-year climatology of the climatology years. Channels C = u, v, t, z, q × 13 levels, then sp (``CHANNELS``).
@@ -184,6 +185,22 @@ def core_v6dk(members: int = 1) -> dict:
     kw = core_v6d(members)
     kw["energy_exchange"] = {**kw["energy_exchange"], "stability": "local", "release_profile": "mass"}
     kw["pi_field"] = {**kw["pi_field"], "tables": PI_TABLES_V6DK, "noise": PI_NOISE_V6DK}
+    return kw
+
+
+# core v6dk with the orographic drag of design.md §49 (blocking + gravity waves, both ×2) and Π·Itô refitted on that core
+# (§50): the same collection (2015–2017, every other day in pairs, 549 days × 4 members) and fraction rule (Itô's share
+# of the one-day residual ≤ 0.69 at every degree → c = 1); the random force closes the larger one-day KE deficit
+OROGRAPHIC_DRAG = {"oro_blocking": 2.0, "oro_gwd": 2.0}
+PI_TABLES_V6DO = os.path.join(os.path.dirname(PI_TABLES), "pi_field_v6do.pt")
+PI_NOISE_V6DO = 0.8601
+
+
+def core_v6do(members: int = 1) -> dict:
+    """RiemannianGCM kwargs of core v6dk with the orographic drag (design.md §49) and its own Π tables (§50)."""
+    kw = core_v6dk(members)
+    kw["column_physics"] = {**kw["column_physics"], **OROGRAPHIC_DRAG}
+    kw["pi_field"] = {**kw["pi_field"], "tables": PI_TABLES_V6DO, "noise": PI_NOISE_V6DO}
     return kw
 
 # core v6 refitted on corel17 (design.md §34.9): the same collection, fit and fraction rule as §33.8 on the 17-layer
@@ -387,6 +404,9 @@ class Forecaster:
         if spec == "core6l17" or (spec.startswith("core6l17x") and spec[9:].isdigit()):
             # core v6 refitted on corel17 (design.md §34.9); core6l17xM: M members per initial state
             return self._build(**core_v6l17(int(spec[9:]) if spec != "core6l17" else 1))
+        if spec == "core6do" or (spec.startswith("core6dox") and spec[8:].isdigit()):
+            # core v6dk with the orographic drag and Π·Itô refitted on it (design.md §49–50); core6doxM: M members
+            return self._build(**core_v6do(int(spec[8:]) if spec != "core6do" else 1))
         if spec == "core6dk" or (spec.startswith("core6dkx") and spec[8:].isdigit()):
             # core v6d with the lowest-layer kick fixed and Π refitted (design.md §42); core6dkxM: M members
             return self._build(**core_v6dk(int(spec[8:]) if spec != "core6dk" else 1))
