@@ -7,7 +7,10 @@ every l ≥ 6 would be the full group integral over SO(3)/I (the Poincaré spher
 for all l; this script minimises Σ_l w_l r_l² over the K − 1 free rotations, with the kernel
 ⟨h_l, h_l∘g⟩ ∝ Σ_{R, R'∈I} P_l(Ra · gR'a) of a generic axis a.
 
-    python scripts/orientation_design.py OUT.json [--K 2,4] [--trials 16]
+    python scripts/orientation_design.py OUT.json [--K 2,4] [--trials 16] [--fixed ROTVECS.json]
+
+``--fixed``: a JSON list of rotation vectors (the first [0, 0, 0]) kept as the first points; only the other K − len
+points are optimised (nested designs: K = 8 that contains the K = 4 points already run).
 """
 import json
 import sys
@@ -33,6 +36,9 @@ def main():
             opt[x[2:]] = next(it)
     Ks = [int(k) for k in opt.get("K", "2,4").split(",")]
     trials = int(opt.get("trials", 16))
+    fixed = [np.eye(3)]
+    if "fixed" in opt:
+        fixed = list(Rotation.from_rotvec(np.array(json.load(open(opt["fixed"])), dtype=float)).as_matrix())
     I = np.array(icosahedral_rotations())
     a = np.array([0.3, -0.5, 0.81])
     A = I @ (a / np.linalg.norm(a))
@@ -47,21 +53,22 @@ def main():
                 for l in LS}
 
     def mats(p, K):
-        return [np.eye(3)] + list(Rotation.from_rotvec(p.reshape(K - 1, 3)).as_matrix())
+        return fixed + list(Rotation.from_rotvec(p.reshape(K - len(fixed), 3)).as_matrix())
 
     out = {"degrees": LS, "weights": W}
     for K in Ks:
         best = None
         for t in range(trials):
-            p0 = Rotation.random(K - 1, random_state=1000 * K + t).as_rotvec().ravel()
+            p0 = Rotation.random(K - len(fixed), random_state=1000 * K + t).as_rotvec().ravel()
             r = minimize(lambda p: sum(W[l] * v ** 2 for l, v in resid(mats(p, K)).items()), p0, method="L-BFGS-B")
             best = r if best is None or r.fun < best.fun else best
         rots = mats(best.x, K)
-        rnd = [resid(mats(Rotation.random(K - 1, random_state=s).as_rotvec().ravel(), K)) for s in range(50)]
+        rnd = [resid(mats(Rotation.random(K - len(fixed), random_state=s).as_rotvec().ravel(), K)) for s in range(50)]
         rvec = [Rotation.from_matrix(m).as_rotvec().tolist() for m in rots]
         out[str(K)] = {"rotvec": rvec, "residual": resid(rots),
                        "random_mean": {l: float(np.mean([x[l] for x in rnd])) for l in LS},
-                       "random_rotvec": [[0.0, 0.0, 0.0]] + Rotation.random(K - 1, random_state=7).as_rotvec().tolist()}
+                       "random_rotvec": [Rotation.from_matrix(m).as_rotvec().tolist() for m in fixed]
+                       + Rotation.random(K - len(fixed), random_state=7).as_rotvec().tolist()}
         print(K, {l: round(v, 3) for l, v in out[str(K)]["residual"].items()}, "random",
               {l: round(v, 3) for l, v in out[str(K)]["random_mean"].items()}, flush=True)
     json.dump(out, open(args[0], "w"), indent=1)
