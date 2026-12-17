@@ -77,13 +77,13 @@ def _v6(world: str, tables: str, noise: float) -> dict:
     return v
 
 
-def _law(tables: str, split: str) -> dict:
+def _law(tables: str, split: str, **drive) -> dict:
     """design.md §54: the v6do world whose Π random force carries the Itô part (one stochastic law; its reservoir comes
-    with it, no kick of its own)."""
+    with it, no kick of its own). ``drive``: more keys of ``noise_drive`` (§55: rbar, closure, reservoir)."""
     v = _json("docs/results/pifield/world_v6do.json")
     v.pop("energy_exchange", None)
     v["pi_field"] = {"tables": tables, "evolution": "flow", "noise": 1.0, "noise_q": "residual",
-                     "noise_drive": {"split": split}}
+                     "noise_drive": {"split": split, **drive}}
     return v
 
 
@@ -104,6 +104,16 @@ def _registry() -> dict[str, World]:
         World("v6law_ons", "v6law with the least-dissipation (Onsager) refit of the Π law (under test)", "§54",
               variant=_law("docs/results/pifield/pi_field_v6do_onsager.pt",
                            "docs/results/pifield/noise_split_v6do_onsager.pt"),
+              members=4, warm_start=True),
+        World("v6law_pw", "v6law whose reservoir pays, on every path, the energy its share of the random force injects "
+              "(backscatter efficiency 0.17; under test)", "§55",
+              variant=_law("docs/results/pifield/pi_field_v6do.pt", "docs/results/pifield/noise_split_v6do.pt",
+                           rbar=0.134, reservoir={"ledger": "pathwise", "c_visc": 0.17, "c_ape": 0.17}),
+              members=4, warm_start=True),
+        World("v6law_full", "v6law closed as one GENERIC ledger: annihilation and the resolved dissipation fill the "
+              "reservoir, which pumps the stimulated creation and pays all of the random force (under test)", "§55",
+              variant=_law("docs/results/pifield/pi_field_v6do.pt", "docs/results/pifield/noise_split_v6do.pt",
+                           rbar=1.95, closure="full"),
               members=4, warm_start=True),
         World("pure", "the pure core: two manifolds on hybrid σ–p layers, orographic drag, boundary-layer heat, "
               "planetary damping (5 d), a mesh vertex on the pole; no Π field, no noise (deterministic)", "§49 (c3)",
