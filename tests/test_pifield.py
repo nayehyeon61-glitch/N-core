@@ -2,6 +2,7 @@
 its increment has no net circulation and makes no mass, its random force has the fitted covariance and is centred
 over the members of an initial state."""
 
+import math
 import numpy as np
 import pytest
 import torch
@@ -629,3 +630,24 @@ def test_transfer_mu_coupling_and_noise_gain(setup):
     p1 = PiField(core, tb, evolution="flow", members=1, ledger_every=0)
     p2 = PiField(core, tb, evolution="flow", members=1, ledger_every=0, noise_gain={"gain": 2 * torch.ones(8)})
     assert torch.allclose(p2.Cm, 2 * p1.Cm)
+
+
+def test_transfer_balance_term(setup):
+    """§59.7: the balance term with A_nm = I adds μ/(μ² + μ₀²)·d for a field inside the transfer's harmonics."""
+    from scipy.special import sph_harm_y
+
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    nm = np.array([(n, m) for n in range(7) for m in range(n + 1)])
+    P = PiField(core, tb, evolution="flow").P
+    eye = torch.eye(P, dtype=torch.complex128)[None].repeat(len(nm), 1, 1)
+    pi = PiField(core, tb, evolution="flow", members=1, ledger_every=0,
+                 transfer={"nm": nm, "h": torch.ones(len(nm), P), "finv_u": eye, "finv_v": eye})
+    xyz = np.asarray(core.ops.mesh.xyz, dtype=np.float64)
+    xyz = xyz / np.linalg.norm(xyz, axis=-1, keepdims=True)
+    th, ph = np.arccos(np.clip(xyz[:, 2], -1, 1)), np.arctan2(xyz[:, 1], xyz[:, 0])
+    d = torch.as_tensor(np.real(sph_harm_y(3, 2, th, ph)))[None, None, :].repeat(1, P, 1)
+    mu = torch.as_tensor(xyz[:, 2])
+    ref = d * (1 + mu / (mu**2 + math.sin(math.radians(15.0)) ** 2))
+    out = pi.apply_transfer(d)
+    assert float((out - ref).abs().max()) < 0.05 * float(ref.abs().max())

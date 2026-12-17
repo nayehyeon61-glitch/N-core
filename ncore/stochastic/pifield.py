@@ -467,7 +467,23 @@ class PiField(nn.Module):
                 self.register_buffer("tr_mu_u", mu_u, persistent=False)
                 self.register_buffer("tr_mu_v", mu_v, persistent=False)
             self.register_buffer("tr_mu", torch.as_tensor(xyz[:, 2].copy()), persistent=False)  # [V] sin φ
-            self.transfer = {k: v for k, v in tr.items() if k not in ("h", "mu_u", "mu_v")} if isinstance(tr, dict) else {}
+            # the balance generator (design.md §59.7): a mass forcing smaller than the deformation radius is radiated
+            # away unless it comes with its balanced wind, f ζ ≈ ∇²Φ, so the vorticity forcing gets a term through 1/f,
+            # regularised at the equator: μ/(μ² + μ₀²), μ₀ = sin 15°; with a row-mixing factor A = U Vᴴ (low rank) that
+            # carries the hydrostatic sum over the layers and ∇² per degree
+            mu0 = math.sin(math.radians(15.0))
+            self.register_buffer("tr_finv", torch.as_tensor(xyz[:, 2] / (xyz[:, 2] ** 2 + mu0 ** 2)), persistent=False)
+            if not (isinstance(tr, dict) and tr.get("finv_u") is not None):
+                self.tr_finv_u = None
+            else:
+                fu = torch.as_tensor(tr["finv_u"]).to(torch.complex128)
+                fv = torch.as_tensor(tr["finv_v"]).to(torch.complex128)
+                if fu.shape[:2] != (len(nm), self.P) or fv.shape != fu.shape:
+                    raise ValueError(f"transfer finv_u/finv_v have shapes {tuple(fu.shape)}, {tuple(fv.shape)}")
+                self.register_buffer("tr_finv_u", fu, persistent=False)
+                self.register_buffer("tr_finv_v", fv, persistent=False)
+            self.transfer = ({k: v for k, v in tr.items() if k not in ("h", "mu_u", "mu_v", "finv_u", "finv_v")}
+                             if isinstance(tr, dict) else {})
         # the random force split into annihilation and reservoir parts (design.md §54)
         self.drive = None
         self._exchange: list = []  # the Itô exchange whose release drives the reservoir part (not a submodule)
@@ -704,6 +720,11 @@ class PiField(nn.Module):
             t = torch.einsum("kqr,bqk->brk", self.tr_mu_v.conj(), c)
             a = torch.einsum("kpr,brk->bpk", self.tr_mu_u, t)
             out = out + self.tr_mu * (a.real @ self.tr_y_re - a.imag @ self.tr_y_im)
+        if getattr(self, "tr_finv_u", None) is not None:
+            c = torch.complex(cr, ci)
+            t = torch.einsum("kqr,bqk->brk", self.tr_finv_v.conj(), c)
+            a = torch.einsum("kpr,brk->bpk", self.tr_finv_u, t)
+            out = out + self.tr_finv * (a.real @ self.tr_y_re - a.imag @ self.tr_y_im)
         return d + out.to(d.dtype)
 
     def project_noise(self, cx: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

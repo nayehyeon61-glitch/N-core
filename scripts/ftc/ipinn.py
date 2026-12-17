@@ -45,7 +45,8 @@ def log(msg):
 
 class IntegralPINN(nn.Module):
     def __init__(self, nm: torch.Tensor, h0: torch.Tensor, P: int, R: int, n_max: int, sd, sx, rank: int = 2,
-                 hidden: int = 32, mu_rank: int = 0, row_scale=None, freeze_n: int = 0):
+                 hidden: int = 32, mu_rank: int = 0, row_scale=None, freeze_n: int = 0, finv_rank: int = 0,
+                 zrow=None):
         super().__init__()
         self.freeze_n = freeze_n
         self.register_buffer("nm", nm.long())
@@ -74,6 +75,15 @@ class IntegralPINN(nn.Module):
         self.mu_rank = mu_rank
         self.register_buffer("row_scale", torch.ones(P, dtype=torch.float64) if row_scale is None
                              else torch.as_tensor(row_scale).double())
+        self.finv_rank = finv_rank
+        self.register_buffer("zrow", torch.ones(P, dtype=torch.float64) if zrow is None else zrow.double())
+        if finv_rank > 0:
+            self.fi_u_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(), nn.Linear(hidden, hidden),
+                                          nn.Tanh(), nn.Linear(hidden, 2 * P * finv_rank)).double()
+            nn.init.zeros_(self.fi_u_net[-1].weight)
+            nn.init.zeros_(self.fi_u_net[-1].bias)
+            self.fi_v_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(),
+                                          nn.Linear(hidden, 2 * P * finv_rank)).double()
         if mu_rank > 0:
             self.mu_u_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(), nn.Linear(hidden, hidden),
                                           nn.Tanh(), nn.Linear(hidden, 2 * P * mu_rank)).double()
@@ -81,6 +91,17 @@ class IntegralPINN(nn.Module):
             nn.init.zeros_(self.mu_u_net[-1].bias)
             self.mu_v_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(),
                                           nn.Linear(hidden, 2 * P * mu_rank)).double()
+
+    def finv_coupling(self):
+        """(U, V) of the balance term (1/f regularised): U only on the vorticity rows (the balanced wind of a mass
+        forcing), V reads every row; physical rows like ``mu_coupling``."""
+        K = self.feats.shape[0]
+        u = self.fi_u_net(self.feats).view(K, 2, self.P, self.finv_rank)
+        v = self.fi_v_net(self.feats).view(K, 2, self.P, self.finv_rank)
+        n0 = (self.nm[:, 0] <= max(0, self.freeze_n))[:, None, None]
+        U = torch.complex(u[:, 0], u[:, 1]).masked_fill(n0, 0) * (self.row_scale * self.zrow)[None, :, None]
+        V = torch.complex(v[:, 0], v[:, 1]) / self.row_scale[None, :, None] / self.P
+        return U, V
 
     def mu_coupling(self):
         """(U, V) [K, P, r] complex in physical rows: A = U Vᴴ maps a forcing's coefficients to the μ-multiplied part."""
@@ -124,6 +145,11 @@ def install(pi: PiField, net: IntegralPINN, Bm0: torch.Tensor):
         for name, v in (("tr_mu_u", U), ("tr_mu_v", V)):
             pi._buffers.pop(name, None)
             object.__setattr__(pi, name, v)
+    if net.finv_rank > 0:
+        U, V = net.finv_coupling()
+        for name, v in (("tr_finv_u", U), ("tr_finv_v", V)):
+            pi._buffers.pop(name, None)
+            object.__setattr__(pi, name, v)
     pi._buffers.pop("Bm", None)
     object.__setattr__(pi, "Bm", Bm0 + net.delta_B()[pi.deg.long()].to(Bm0.dtype))
 
@@ -150,6 +176,10 @@ def main():
                    help="with --config: also split each field at this degree (planetary n ≤ split vs the rest)")
     p.add_argument("--pushforward", type=float, default=0.0,
                    help="share of steps whose loss is on day 2 from the core's own (detached) day 1")
+    p.add_argument("--finv-rank", type=int, default=0,
+                   help="rank of the balance term (1/f regularised, writes the vorticity rows only; 0: none)")
+    p.add_argument("--init-from", default=None,
+                   help="start θ from another run's ipinn.pt (the parts that match; new parts start at zero)")
     p.add_argument("--mu-rank", type=int, default=0, help="rank of the μ = sin φ row coupling (0: none)")
     p.add_argument("--metric", default="variance", choices=["variance", "energy"],
                    help="loss measure: 1/variance per mode, or the law's energy metric (hm²)")
@@ -175,6 +205,9 @@ def main():
     sums = torch.load(a.sums, weights_only=False)["acc"]
     row_scale = (sums["DD"][1:].sum(0) / sums["count"][1:].sum()).clamp_min(1e-300).sqrt()  # rms residual per row [P]
     h0 = torch.as_tensor(h0f["h"]).to(torch.complex128)
+    zrow = torch.zeros(pi.P, dtype=torch.float64)
+    if "zeta" in pi.rows:
+        zrow[torch.arange(pi.P)[pi.rows["zeta"]]] = 1.0
     if a.h0_mode == "ones":
         h0 = torch.ones_like(h0)
     elif a.h0_mode == "phase6":
@@ -185,7 +218,8 @@ def main():
         h0 = torch.where(n_ <= 5, torch.ones_like(h0),
                          torch.where(n_ <= 12, torch.polar(torch.ones_like(h0.real), h0.angle()), h0))
     net = IntegralPINN(h0f["nm"], h0, pi.P, Bm0.shape[-1], int(h0f["nm"][:, 0].max()), law["sd"], law["sx"],
-                       rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale, freeze_n=a.freeze_n)
+                       rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale, freeze_n=a.freeze_n,
+                       finv_rank=a.finv_rank, zrow=zrow)
     for prm in core.parameters():
         prm.requires_grad_(False)
     view = getattr(core, "vertex_view", None)
@@ -244,6 +278,13 @@ def main():
                 out[f"{f} {b}"] = round(float(1 - (cD[:, r][..., sel] - cR[:, r][..., sel]).square().sum() / DD), 4)
         return out
 
+    if a.init_from and not os.path.exists(os.path.join(a.out, "ipinn.pt")):
+        src = torch.load(a.init_from, weights_only=False)["net"]
+        own = net.state_dict()
+        took = [k for k, v in src.items() if k in own and own[k].shape == v.shape]
+        own.update({k: src[k] for k in took})
+        net.load_state_dict(own)
+        log(f"θ from {a.init_from}: {len(took)} of {len(own)} tensors")
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
     mom: dict = {}  # M-ConFIG momenta per group
     groups = {}
@@ -307,6 +348,8 @@ def main():
         loss_prior = out.square().mean() + net.u_net(net.nfeats).square().mean()
         if net.mu_rank > 0:
             loss_prior = loss_prior + net.mu_u_net(net.feats).square().mean()
+        if net.finv_rank > 0:
+            loss_prior = loss_prior + net.fi_u_net(net.feats).square().mean()
         loss = loss_int + a.prior * loss_prior
         if not torch.isfinite(loss):
             log(f"step {step}: loss not finite, skipped ({[d.isoformat() for d in dd]})")
@@ -362,6 +405,9 @@ def main():
                 if net.mu_rank > 0:
                     U, V = net.mu_coupling()
                     hout.update(mu_u=U.detach(), mu_v=V.detach())
+                if net.finv_rank > 0:
+                    U, V = net.finv_coupling()
+                    hout.update(finv_u=U.detach(), finv_v=V.detach())
                 torch.save(hout, os.path.join(a.out, "h_ipinn.pt"))
                 dB = net.delta_B() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
                 tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}}
