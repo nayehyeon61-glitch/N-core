@@ -128,9 +128,12 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         rotational part, P = p(L̂), L̂ = SKEW∘CURL/λ_r (≥ 0, self-adjoint in the rhombus areas, zero on gradients, λ_r its
         largest eigenvalue), p(x) = 1 + Σ c_k x^k, around the Coriolis term: Q⊥ → P∘Q⊥∘P. Σ dc dv F·P Q⊥(P F) =
         Σ dc dv (P F)·Q⊥(P F) = 0, so it still does no work; P maps gradients to themselves and SKEW ψ to SKEW p(L_B)ψ,
-        so the discrete geostrophic modes stay steady; mass is untouched. "pv": q ← p_B(L_B/λ_r) q at B's vertices before
-        the edge values (L_B = CURL∘SKEW). Fitted on level 4 so that Rossby waves at rest and in a 40 m/s solid-body
-        flow have the sphere's frequencies to n ≈ 24 (TRiSK alone: 0.91 at n = 12, 0.77 at n = 20). None: off."""
+        so the discrete geostrophic modes stay steady; mass is untouched. "pv": ζ ← p_B(L_B/λ_r) ζ at B's vertices (the
+        relative vorticity only, so f = 2Ωz stays exact) before q and its edge values (L_B = CURL∘SKEW). "keep_l1":
+        P is 1 on B's discrete rigid rotations (the l = 1 sector, ⋆ of dx, dy, dz), not only ≈ 1. Fitted on level 4
+        so that Rossby waves at rest and in a 40 m/s solid-body flow have the sphere's frequencies to n ≈ 20–24 (TRiSK
+        alone: 0.91 at n = 12, 0.77 at n = 20); p ≤ 1.25–1.35 keeps the 45-minute step stable (p ≤ 2 blows up on day
+        1: the grid-scale Coriolis and vorticity advection grow by p²). None: off."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -209,6 +212,22 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             self.hodge_pv = [float(c) for c in hodge_poly.get("pv", [])]
             KR = (sp.diags(np.sqrt(d.area_edge)) @ (d.SKEW @ d.CURL) @ sp.diags(1 / np.sqrt(d.area_edge))).tocsr()
             self.hodge_lambda = float(spl.eigsh(0.5 * (KR + KR.T), k=1, which="LA", tol=1e-6)[0][0])
+            self.hodge_keep_l1 = bool(hodge_poly.get("keep_l1", False))
+            if self.hodge_keep_l1:
+                # the l = 1 sector (the discrete rigid rotations, ⋆ of dx, dy, dz): B's three lowest non-zero
+                # eigenvectors e_k of CURL∘SKEW, r_k = SKEW e_k orthonormal in the rhombus areas; P is reset to 1 on them
+                Kb = sp.diags(d.area_tri) @ (d.CURL @ d.SKEW)
+                Kb = 0.5 * (Kb + Kb.T)
+                sb = np.sqrt(d.area_tri)
+                w_, v_ = spl.eigsh((sp.diags(1 / sb) @ Kb @ sp.diags(1 / sb)).tocsc(), k=4,
+                                   sigma=-1e-3 / d.radius**2, which="LM")
+                e = (v_[:, np.argsort(w_)[1:4]] / sb[:, None]).T  # [3, Vb]
+                r = np.stack([d.SKEW @ ek for ek in e])  # [3, E]
+                g = (r * d.area_edge) @ r.T
+                r = np.linalg.solve(np.linalg.cholesky(g), r)  # orthonormal: Σ_e area r_k r_l = δ_kl
+                reg("hodge_r1", r)
+                x1 = self.mu1 / self.hodge_lambda
+                self.hodge_p1 = 1.0 + sum(c * x1 ** (k + 1) for k, c in enumerate(self.hodge_flux))
         reg("dc2_6", d.dc**2 / 6)
         self.output_sharpen = float(output_sharpen)
         self.dbar2 = float((d.dc**2).mean())
@@ -631,10 +650,11 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         """Q⊥(F) = ½[q_e W F + W(q_e F)] with q = (CURL u + f)/pₛ at B's vertices (anticipated with ``apvm_tau``):
         Σ_e dc dv F_e Q⊥(F)_e = 0 for any q_e (dc dv W is skew). ``dp_v``: the layer thickness at B's vertices
         (hybrid layers; q = η/Δp with F = Δp_e u)."""
-        eta = self.CURL(u) + self.f_v
+        zeta = self.CURL(u)
+        if self.hodge_pv:  # on the relative vorticity only: f = 2Ωz (the dz of the embedding) stays exact
+            zeta = self._hodge(zeta, self.hodge_pv, lambda x: self.CURL(self.SKEW(x)))
+        eta = zeta + self.f_v
         qv = eta / (self.C2V(ps).unsqueeze(-2) if dp_v is None else dp_v)
-        if self.hodge_pv:
-            qv = self._hodge(qv, self.hodge_pv, lambda x: self.CURL(self.SKEW(x)))
         qe = self.pv_edge(qv)
         if self.apvm_tau > 0:
             ut = self.W(u)  # the tangential wind (along t = k × n)
@@ -646,11 +666,16 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         return 0.5 * (qe * self.W(F) + self.W(qe * F))
 
     def _hodge(self, x: torch.Tensor, coef: list, op) -> torch.Tensor:
-        """p(op/λ_r) x with p(y) = 1 + Σ_k c_k y^k (Horner)."""
+        """p(op/λ_r) x with p(y) = 1 + Σ_k c_k y^k (Horner); on the rhombi with ``keep_l1`` the rigid rotations keep
+        p = 1 (P + (1 − p(x₁)) Π₁, Π₁ the area-orthogonal projector on them: still self-adjoint and commuting)."""
         out = coef[-1] * x
         for c in reversed(coef[:-1]):
             out = c * x + op(out) / self.hodge_lambda
-        return x + op(out) / self.hodge_lambda
+        out = x + op(out) / self.hodge_lambda
+        if getattr(self, "hodge_keep_l1", False) and x.shape[-1] == self.hodge_r1.shape[-1] and coef is self.hodge_flux:
+            a = torch.einsum("...e,ke->...k", x * self.area_edge, self.hodge_r1)
+            out = out + (1.0 - self.hodge_p1) * torch.einsum("...k,ke->...e", a, self.hodge_r1)
+        return out
 
     def hyper_forcing(self, s: SigmaDualState):
         """(f_u, f_T): the wind's −ν[c_ζ L_r(L_r + μ₁) + L_d(L_d + μ₁)]u and the scalars' −ν_s (p̄/pₛ) Δ_A² T_bal."""

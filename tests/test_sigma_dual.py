@@ -419,3 +419,19 @@ def test_hodge_polynomial_coriolis_does_no_work_and_keeps_gradients():
     assert torch.allclose(c._hodge(g, c.hodge_flux, rot), g, atol=1e-12 * float(g.abs().max()))
     r = c.SKEW(torch.randn(1, 1, c.dual.cB.shape[0], dtype=torch.float64))
     assert float(c.DIV(c._hodge(r, c.hodge_flux, rot)).abs().max()) < 1e-10 * float(r.abs().max())
+
+
+def test_hodge_polynomial_keeps_the_rigid_rotations():
+    """§56 keep_l1: P is exactly 1 on B's discrete rigid rotations (SKEW of the l = 1 eigenvectors) and still no work."""
+    mesh = SphereMesh.icosahedral(3)
+    ops = ManifoldOperators(mesh, dtype=torch.float64)
+    c = SigmaDualCore(ops, torch.zeros(len(mesh.xyz), dtype=torch.float64), pv_order=4,
+                      hodge_poly={"flux": [1.5882, 2.1136, -28.6153, 48.6366, -23.6116], "keep_l1": True})
+    rot = lambda x: c.SKEW(c.CURL(x))  # noqa: E731
+    r = c.hodge_r1.unsqueeze(0)  # [1, 3, E]
+    assert torch.allclose(c._hodge(r, c.hodge_flux, rot), r, atol=1e-10 * float(r.abs().max()))
+    s = state(c)
+    ps = torch.exp(s.lnps - c.ln_p0)
+    F = c.C2E(ps).unsqueeze(-2) * s.u
+    cor = c.coriolis(s.u, F, ps)
+    assert abs(float((c.area_edge * F * cor).sum())) < 1e-12 * float((c.area_edge * F.abs() * cor.abs()).sum())
