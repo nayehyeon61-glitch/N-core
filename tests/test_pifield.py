@@ -604,3 +604,28 @@ def test_transfer_phase_moves_the_forcing_east(setup):
     assert torch.allclose(pi1.apply_transfer(d), d, atol=1e-12)
     with pytest.raises(ValueError):
         PiField(core, tb, evolution="day", transfer={"nm": nm, "h": h})
+
+
+def test_transfer_mu_coupling_and_noise_gain(setup):
+    """§59: the μ = sin φ term with A_nm = I (rank P) adds μ·d for a field inside the transfer's harmonics; a noise gain
+    of 2 on every degree doubles the random force."""
+    from scipy.special import sph_harm_y
+
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    nm = np.array([(n, m) for n in range(7) for m in range(n + 1)])
+    P = PiField(core, tb, evolution="flow").P
+    eye = torch.eye(P, dtype=torch.complex128)[None].repeat(len(nm), 1, 1)
+    pi = PiField(core, tb, evolution="flow", members=1, ledger_every=0,
+                 transfer={"nm": nm, "h": torch.ones(len(nm), P), "mu_u": eye, "mu_v": eye})
+    xyz = np.asarray(core.ops.mesh.xyz, dtype=np.float64)
+    xyz = xyz / np.linalg.norm(xyz, axis=-1, keepdims=True)
+    th, ph = np.arccos(np.clip(xyz[:, 2], -1, 1)), np.arctan2(xyz[:, 1], xyz[:, 0])
+    f = np.real(sph_harm_y(3, 2, th, ph))
+    d = torch.as_tensor(f)[None, None, :].repeat(1, P, 1)
+    out = pi.apply_transfer(d)
+    ref = d * (1 + torch.as_tensor(xyz[:, 2]))
+    assert float((out - ref).abs().max()) < 0.05 * float(ref.abs().max())
+    p1 = PiField(core, tb, evolution="flow", members=1, ledger_every=0)
+    p2 = PiField(core, tb, evolution="flow", members=1, ledger_every=0, noise_gain={"gain": 2 * torch.ones(8)})
+    assert torch.allclose(p2.Cm, 2 * p1.Cm)
