@@ -161,7 +161,8 @@ def main() -> None:
 
     w = np.cos(np.deg2rad(lat))[:, None]
     w = w / w.mean()
-    ics = np.linspace(0, len(ds) - 1, a.n_ics).astype(int)
+    # the initial dates of scripts/ito_exchange.py (365-day years: a leap year keeps the same dates)
+    ics = np.linspace(0, min(len(ds), 365 - a.days) - 1, a.n_ics).astype(int)
     keys = ("u", "v", "t", "z", "q", "sp")
     sq = {k: np.zeros((a.days, len(lev) if k != "sp" else 1)) for k in keys}
     name = f"dinosaur_{a.grid}" + ("" if a.no_dfi else "+dfi")

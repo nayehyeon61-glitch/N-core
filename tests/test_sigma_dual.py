@@ -315,3 +315,25 @@ def test_fourth_rotation_exchanges_energy_and_spares_zonal_wind():
     assert np.sqrt(np.mean(leak**2)) < 0.02 * np.sqrt(np.mean(expected**2))
     assert np.abs(leak).max() < 0.06 * np.abs(expected).max()
     c.reset_partner()
+
+
+def test_fixed_amplitude_control_releases_the_same_power_everywhere_and_books_nothing():
+    """§52 control: without the reservoir (``fixed_specific``, c_visc = c_ape = 0) every column is kicked as if it
+    held k J/kg: the expected release is Σ Δm k dt/τ_b, the kick is divergence-free, the (empty) pool stays empty."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s = state(c)
+    k, tau, dt = 8.0, 6.0, 1800.0
+    ex = DualItoExchange(c, tau_b_h=tau, band=(2, 8), init="zero", c_visc=0.0, c_ape=0.0, spread_km=0.0,
+                         release_profile="mass", fixed_specific=k)
+    ex.generator = torch.Generator().manual_seed(0)
+    s = ex.feed(c, s, dt)
+    assert float(ex.pool.abs().max()) == 0.0
+    s1 = ex.release(c, s, dt)
+    dm = ex._dm(c, s)
+    want = (dm * k * dt / (tau * 3600.0)).sum()
+    assert abs(float(ex.book["expected"].sum() / want - 1)) < 1e-9
+    assert float(ex.book["quadratic"].sum()) > 0
+    assert float(ex.pool.abs().max()) == 0.0
+    assert float(c.DIV(s1.u - s.u).abs().max()) < 1e-12 * float((s1.u - s.u).abs().max())

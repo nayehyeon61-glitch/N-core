@@ -174,7 +174,7 @@ class PiField(nn.Module):
                  members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
                  write: list | tuple | None = None, latent: str = "remove", metric: str = "full",
                  metric_gain: float = 1.0, metric_fields: list | tuple | None = None,
-                 metric_bounds: list | tuple = (0.5, 2.0)):
+                 metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -197,7 +197,9 @@ class PiField(nn.Module):
         its trace, the u(1) part: every component of a degree moves by the same factor 1 + κ_n, a change of the
         clock rate of the degree that keeps the energy itself) or "off";
         ``metric_gain`` scales it; ``metric_fields`` keeps only the block of K and E on these fields (a principal
-        block of a Hermitian deformation is one again: the other fields move by the core alone)."""
+        block of a Hermitian deformation is one again: the other fields move by the core alone).
+        ``law_parts``: keep only these Kähler parts of the law (``kahler.PARTS``; they add up to the fitted law), e.g.
+        ("conversion", "annihilation") for the control without creation of design.md §52 (with source = noise = 0)."""
         super().__init__()
         if isinstance(tables, str):
             if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
@@ -320,6 +322,13 @@ class PiField(nn.Module):
             self.metric_rotation = "dc" in self.kinds and bool(En.abs().max() > 0)
             # the seasonal mean of the core's own one-day change (its drift): the law reads the anomaly of the change
             reg("cdrift", tables["drift"] if "drift" in tables else torch.zeros_like(torch.as_tensor(tables["xbar"])))
+        if law_parts is not None:  # a control: the law reduced to some of its Kähler parts
+            bad = set(law_parts) - set(PARTS)
+            if bad:
+                raise ValueError(f"unknown law parts {sorted(bad)}; the parts are {PARTS}")
+            keep_p = torch.stack([parts[PARTS.index(p)] for p in law_parts]).sum(0)  # [N+1, P, R]
+            reg("Bm", keep_p[self.deg])
+        self.law_parts = None if law_parts is None else tuple(law_parts)
         reg("hm", hw[self.deg].T)  # [P, M]
         reg("Bparts", parts[:, self.deg])  # [parts, M, P, R]
         band = torch.stack([(self.deg >= lo) & (self.deg <= hi) for lo, hi in LEDGER_BANDS.values()], -1)

@@ -380,3 +380,24 @@ def test_latent_convert_moves_the_laws_water_along_constant_moist_enthalpy(setup
     assert dm.abs().max() < 1e-9 * (LATENT * out["convert"].q).abs().max()
     with pytest.raises(ValueError):
         PiField(core, tables5(core), latent="convert", write=["zeta", "temp", "lnps"])
+
+
+def test_law_parts_add_up_and_the_annihilation_part_only_removes_energy(setup):
+    """§52 control: the Kähler parts of the law add up to it; the law reduced to conversion + annihilation does no
+    positive work in the energy metric (its symmetric part is negative semidefinite)."""
+    from ncore.stochastic.kahler import PARTS
+
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=4)
+    full = PiField(core, tb, noise=0.0)
+    split = [PiField(core, tb, noise=0.0, law_parts=[p]) for p in PARTS]
+    assert torch.allclose(sum(p.Bm for p in split), full.Bm, rtol=1e-9, atol=1e-12 * float(full.Bm.abs().max()))
+    ann = PiField(core, tb, noise=0.0, law_parts=["conversion", "annihilation"])
+    P = full.P
+    for m in range(1, ann.Bm.shape[0]):
+        h = ann.hm[:, m]
+        a = h[:, None] * ann.Bm[m, :, :P] / h[None, :]
+        ev = torch.linalg.eigvalsh((a + a.T) / 2)
+        assert float(ev.max()) <= 1e-9 * float(ev.abs().max() + 1e-300)
+    with pytest.raises(ValueError):
+        PiField(core, tb, noise=0.0, law_parts=["creation"])

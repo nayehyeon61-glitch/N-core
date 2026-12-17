@@ -82,7 +82,8 @@ class ItoEnergyExchange(nn.Module):
                  c_drag: float = 0.0, tau_heat_h: float | None = None, init: str = "equilibrium",
                  max_draw: float = 0.5, max_alpha: float = 0.1, transport_h: float = 0.0,
                  max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
-                 terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer"):
+                 terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer",
+                 fixed_specific: float | None = None):
         """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
         noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
         amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
@@ -105,8 +106,12 @@ class ItoEnergyExchange(nn.Module):
         T contrast holds that much less available energy). Both floored at a fifth of the isothermal stability.
         ``release_profile``: how a column's reservoir is given back over its layers: "layer" = each layer its own
         (k of the layer sets the kick), "mass" = the column's reservoir by the layers' mass (the column mean of k
-        sets the kick of every layer; dual core only, design.md §42)."""
+        sets the kick of every layer; dual core only, design.md §42). ``fixed_specific``: a control without the
+        reservoir (design.md §52): every column releases as if it held this many J/kg, everywhere and always, and
+        nothing is debited (with c_visc = c_ape = 0 nothing is booked either: additive noise of fixed amplitude in
+        the same band, SKEB-like; dual core only)."""
         super().__init__()
+        self.fixed_k = None if fixed_specific is None else float(fixed_specific)
         if stability not in ("reference", "local"):
             raise ValueError(f"stability must be 'reference' or 'local', got {stability!r}")
         if release_profile not in ("layer", "mass"):
@@ -336,6 +341,8 @@ class ItoEnergyExchange(nn.Module):
         """Give the reservoir's share back: dψ = α P_band ψ + b ΔW, and debit the kinetic energy actually added."""
         if self.release_profile != "layer":
             raise ValueError("release_profile 'mass' is implemented for the dual core (DualItoExchange)")
+        if self.fixed_k is not None:
+            raise ValueError("fixed_specific is implemented for the dual core (DualItoExchange)")
         if self.pool is None:
             return s
         k = self.specific(core, s)  # J/kg
@@ -579,6 +586,8 @@ class DualItoExchange(ItoEnergyExchange):
         if self.release_profile == "mass":  # the column's reservoir, given back by the layers' mass
             mpa = self._mpa(core, s)
             k = (self.pool.sum(-2, keepdim=True) / mpa.sum(-2, keepdim=True)).expand_as(mpa)
+        if self.fixed_k is not None:  # the control without the reservoir: the same kick everywhere, nothing debited
+            k = torch.full_like(self.pool, self.fixed_k)
         R = k * min(dt / self.tau_b, 1.0)
         me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
         u = s.u
@@ -603,8 +612,9 @@ class DualItoExchange(ItoEnergyExchange):
             Q, Lm = a**2 * Q, a * Lm
             self._note("limited", over.double())
         dK = Lm + Q
-        r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
-        self.pool = k_own * self._mpa(core, s) * r[:, None, None].to(k.dtype)
+        if self.fixed_k is None:
+            r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+            self.pool = k_own * self._mpa(core, s) * r[:, None, None].to(k.dtype)
         self._note("expected", (dm * R.double()).sum((-1, -2)))
         self._note("realised", dK)
         self._note("quadratic", Q)
