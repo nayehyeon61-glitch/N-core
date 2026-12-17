@@ -1,0 +1,74 @@
+{
+ "1": {
+  "grad_lumped": 0.99936,
+  "grad_whitney": 0.99881,
+  "rot_lumped": 0.99984,
+  "rot_whitney": 0.99904,
+  "Y_lumped": 1.0,
+  "Y_P1": 0.99737
+ },
+ "2": {
+  "grad_lumped": 0.99794,
+  "grad_whitney": 0.99738,
+  "rot_lumped": 0.99936,
+  "rot_whitney": 0.99808,
+  "Y_lumped": 1.0,
+  "Y_P1": 0.99449
+ },
+ "4": {
+  "grad_lumped": 0.99319,
+  "grad_whitney": 0.99264,
+  "rot_lumped": 0.99747,
+  "rot_whitney": 0.99509,
+  "Y_lumped": 1.00037,
+  "Y_P1": 0.98477
+ },
+ "8": {
+  "grad_lumped": 0.9748,
+  "grad_whitney": 0.97426,
+  "rot_lumped": 0.99139,
+  "rot_whitney": 0.9831,
+  "Y_lumped": 0.99993,
+  "Y_P1": 0.9486
+ },
+ "12": {
+  "grad_lumped": 0.9461,
+  "grad_whitney": 0.94558,
+  "rot_lumped": 0.98359,
+  "rot_whitney": 0.96575,
+  "Y_lumped": 0.99816,
+  "Y_P1": 0.89278
+ },
+ "16": {
+  "grad_lumped": 0.90806,
+  "grad_whitney": 0.90756,
+  "rot_lumped": 0.96945,
+  "rot_whitney": 0.93949,
+  "Y_lumped": 1.00027,
+  "Y_P1": 0.82328
+ },
+ "20": {
+  "grad_lumped": 0.86101,
+  "grad_whitney": 0.86053,
+  "rot_lumped": 0.95273,
+  "rot_whitney": 0.90917,
+  "Y_lumped": 1.00024,
+  "Y_P1": 0.74217
+ },
+ "24": {
+  "grad_lumped": 0.8067,
+  "grad_whitney": 0.80625,
+  "rot_lumped": 0.93699,
+  "rot_whitney": 0.87567,
+  "Y_lumped": 0.99751,
+  "Y_P1": 0.65478
+ },
+ "30": {
+  "grad_lumped": 0.7159,
+  "grad_whitney": 0.7155,
+  "rot_lumped": 0.89979,
+  "rot_whitney": 0.81403,
+  "Y_lumped": 1.00228,
+  "Y_P1": 0.53082
+ }
+}

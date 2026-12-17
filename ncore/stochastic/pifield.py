@@ -220,7 +220,7 @@ class PiField(nn.Module):
                  write: list | tuple | None = None, latent: str = "remove", metric: str = "full",
                  metric_gain: float = 1.0, metric_fields: list | tuple | None = None,
                  metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None,
-                 noise_q: str = "fitted", noise_drive: dict | None = None):
+                 noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = ()):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -402,6 +402,15 @@ class PiField(nn.Module):
         reg("lam", (float(core.ops.mesh.radius) ** 2) * core.ops.unit_xyz[:, 2])  # a² sin φ
         lag1 = torch.as_tensor(law["lag1"]).double() if "lag1" in law else torch.zeros(self.n_max + 1, dtype=torch.float64)
         self.register_buffer("lag1", lag1.clamp(0.0, 0.95), persistent=False)
+        # projection of the random force onto the manifold of the conservation laws (design.md §56.6, after Valente et
+        # al. 2025): "l1" = no vorticity in the l = 1 modes (the three rigid rotations, ⋆ of dx, dy, dz: the angular
+        # momentum L_x, L_y, L_z stays), "energy" = no first-order work on the anomaly in the law's energy metric
+        # (⟨x̃, W δ⟩ = 0: the GENERIC condition Bᵀ∇E = 0; only the Itô term ½⟨δ, W δ⟩ remains to be paid)
+        self.noise_project = tuple(noise_project or ())
+        if not set(self.noise_project) <= {"l1", "energy"}:
+            raise ValueError(f"noise_project must be in ('l1', 'energy'), got {self.noise_project}")
+        if self.noise_project and evolution != "flow":
+            raise ValueError("noise_project needs evolution='flow'")
         # the random force split into annihilation and reservoir parts (design.md §54)
         self.drive = None
         self._exchange: list = []  # the Itô exchange whose release drives the reservoir part (not a submodule)
@@ -624,6 +633,30 @@ class PiField(nn.Module):
             z = ((z - z.mean(1, keepdim=True)) * (K / (K - 1)) ** 0.5).reshape(batch, P, M)
         return z
 
+    def project_noise(self, cx: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """The random force y [B, P, M] (modes) projected onto the tangent space of the conservation laws chosen in
+        ``noise_project``, orthogonally in the law's energy metric W = hm² (min ‖y′ − y‖_W subject to the laws):
+        "l1" zeroes the vorticity rows on the l = 1 modes; "energy" removes the part along the anomaly x̃ = cx,
+        with x̃ taken without its l = 1 vorticity so that both hold at once."""
+        y = y.clone()
+        zr = self.rows.get("zeta")
+        l1 = self.deg == 1
+        if "l1" in self.noise_project and zr is not None:
+            yz = y[:, zr]
+            yz[..., l1] = 0.0
+            y[:, zr] = yz
+        if "energy" in self.noise_project:
+            W = self.hm**2
+            xp = cx.clone()
+            if "l1" in self.noise_project and zr is not None:
+                xz = xp[:, zr]
+                xz[..., l1] = 0.0
+                xp[:, zr] = xz
+            num = (cx * W * y).sum((-2, -1))
+            den = (cx * W * xp).sum((-2, -1)).clamp_min(1e-30)
+            y = y - (num / den)[:, None, None] * xp
+        return y
+
     def sample(self, batch: int) -> torch.Tensor:
         """One-day random force y [batch, P, V], y ~ N(0, Q_n) on every mode; centred over the members."""
         return torch.einsum("mpq,bqm->bpm", self.Cm, self._z(batch)) @ self.inv
@@ -768,7 +801,11 @@ class PiForcing:
                 y = pi.ar
                 if pi.drive is not None:  # the random force's two sources (design.md §54)
                     y = pi.ar * pi.drive_scale(cx, self.reg)[:, None, :]
+                if pi.noise_project:  # onto the conservation laws' manifold (§56.6)
+                    y = pi.project_noise(cx, y)
+                if pi.drive is not None or pi.noise_project:
                     self.rand = pi.noise * (y @ pi.inv)
+                if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
                 d = det_m + self.src_m + (pi.noise * y if pi.noise > 0 else 0)  # the written fields)

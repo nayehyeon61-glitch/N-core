@@ -557,3 +557,25 @@ def test_harmonic_degrees_give_complete_degrees(setup):
     assert pi.degree_map == "harmonic" and int(pi.deg.max()) == N_MAX
     with pytest.raises(ValueError):
         mode_degrees(core, "nonsense")
+
+
+def test_noise_projection_keeps_angular_momentum_and_does_no_first_order_work(setup):
+    """§56.6: noise_project ("l1", "energy"): no vorticity on the l = 1 modes and ⟨x̃, W y′⟩ = 0, with y′ the closest
+    point to y in the energy metric W = hm² (projecting twice changes nothing)."""
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    pi = PiField(core, tb, evolution="flow", members=1, ledger_every=0, noise_project=["l1", "energy"])
+    g = torch.Generator().manual_seed(2)
+    M = pi.hm.shape[-1]
+    y = torch.randn(3, pi.P, M, generator=g, dtype=F64)
+    cx = torch.randn(3, pi.P, M, generator=g, dtype=F64)
+    yp = pi.project_noise(cx, y)
+    l1 = pi.deg == 1
+    assert int(l1.sum()) == 3
+    assert float(yp[:, pi.rows["zeta"]][..., l1].abs().max()) == 0.0
+    W = pi.hm**2
+    work = (cx * W * yp).sum((-2, -1))
+    assert float(work.abs().max()) < 1e-10 * float((cx.abs() * W * yp.abs()).sum((-2, -1)).max())
+    assert torch.allclose(pi.project_noise(cx, yp), yp, atol=1e-12)
+    with pytest.raises(ValueError):
+        PiField(core, tb, evolution="day", noise_project=["energy"])
