@@ -298,6 +298,12 @@ class RiemannianGCM(nn.Module):
 
             self.core.mesh_rotation = rot  # the Π tables hold fields on the vertices of the default mesh
             self.core.pi = PiField(self.core, **dict(pi_field))
+            if self.core.pi.drive is not None:  # design.md §54: the Itô reservoir's release drives the random force
+                if self.exchange is not None and getattr(self.exchange, "route", "kick") == "pi":
+                    self.core.pi.set_exchange(self.exchange)
+                elif self.exchange is not None:
+                    raise ValueError("pi_field noise_drive with an Itô exchange needs energy_exchange route='pi' "
+                                     "(the kick and the random force would both give the reservoir back)")
         # textbook column physics on the fibres (ncore.physics, design.md §14); needs the land–sea mask and, at
         # run time, the surface temperature x["t2m"] (held as a boundary condition) and forcings["time"]
         self.column = None

@@ -232,6 +232,7 @@ def score(year: int, d: str, out: str, cores: list[str], data6h: str, data_daily
     for name, (fc, times) in forecasts.items():
         rm = {v: [] for v in VARS}
         acc = {v: [] for v in VARS}
+        mse_d = {v: [] for v in VARS}  # [lead][date]: for paired / bootstrap comparisons between models and years
         for k in range(DAYS):
             for vi, v in enumerate(VARS):
                 se, num, den1, den2 = [], [], [], []
@@ -246,8 +247,9 @@ def score(year: int, d: str, out: str, cores: list[str], data6h: str, data_daily
                     den1.append((w * fa**2).mean())
                     den2.append((w * ta**2).mean())
                 rm[v].append(float(np.sqrt(np.mean(se))))
+                mse_d[v].append([round(float(x), 3) for x in se])
                 acc[v].append(float(np.mean(np.array(num) / np.sqrt(np.array(den1) * np.array(den2) + 1e-30))))
-        res["models"][name] = {"rmse": rm, "acc": acc, "times_per_day": times.sum(1).tolist()}
+        res["models"][name] = {"rmse": rm, "acc": acc, "times_per_day": times.sum(1).tolist(), "mse_by_date": mse_d}
         print(f"{name:20s} z500 " + " ".join(f"{x:6.0f}" for x in rm["z500"]) + "  t850 " +
               " ".join(f"{x:5.2f}" for x in rm["t850"]) + f"  ACC z500 d5/d10 {acc['z500'][4]:.3f}/{acc['z500'][9]:.3f}",
               flush=True)

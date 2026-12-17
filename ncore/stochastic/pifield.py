@@ -174,7 +174,8 @@ class PiField(nn.Module):
                  members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
                  write: list | tuple | None = None, latent: str = "remove", metric: str = "full",
                  metric_gain: float = 1.0, metric_fields: list | tuple | None = None,
-                 metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None):
+                 metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None,
+                 noise_q: str = "fitted", noise_drive: dict | None = None):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -199,7 +200,17 @@ class PiField(nn.Module):
         ``metric_gain`` scales it; ``metric_fields`` keeps only the block of K and E on these fields (a principal
         block of a Hermitian deformation is one again: the other fields move by the core alone).
         ``law_parts``: keep only these Kähler parts of the law (``kahler.PARTS``; they add up to the fitted law), e.g.
-        ("conversion", "annihilation") for the control without creation of design.md §52 (with source = noise = 0)."""
+        ("conversion", "annihilation") for the control without creation of design.md §52 (with source = noise = 0).
+        ``noise_q``: the covariance of the random force: "fitted" (``Q``: the residual less the spread the Itô kicks
+        of the sampled runs made) or "residual" (``Q_residual``: all of the residual, for a world whose Itô part is
+        this random force, ``noise_drive``). ``noise_drive`` (design.md §54, "flow" only): the random force of degree
+        n split into its two physical sources, Q_n · [α_n ((1 − κ) + κ A_n(t)/Ā_n) + (1 − α_n) R(t)/R̄]:
+        ``split`` = the file of scripts/pi_noise_split.py (α_n = ``share``, the part that gives back what the law's
+        annihilation removes, Ā_n = ``abar`` its climatological power), ``kappa`` = κ (how much of that part follows
+        the annihilation power A_n(t) of the forecast state), ``rbar`` = R̄ (W/m²), the climatological release of the
+        Itô reservoir, whose release R(t) (DualItoExchange(route="pi"), linked by the model) drives the rest;
+        ``cap`` bounds both ratios. The factors are means over the members of an initial state, so the members'
+        random forces stay centred."""
         super().__init__()
         if isinstance(tables, str):
             if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
@@ -274,7 +285,12 @@ class PiField(nn.Module):
         # the law in physical units, one matrix per mode: d = Bm x, y = Cm z
         Bp = sd[None, :, None] * B / sx[None, None, :]
         Bp[0] = 0  # the law has no n = 0 part: no net circulation, no mass, no mean heating from the state
-        Qs = torch.as_tensor(law["Q"]).double()
+        if noise_q not in ("fitted", "residual"):
+            raise ValueError(f"noise_q must be 'fitted' or 'residual', got {noise_q!r}")
+        if noise_q == "residual" and "Q_residual" not in law:
+            raise ValueError("these tables hold no Q_residual")
+        self.noise_q = noise_q
+        Qs = torch.as_tensor(law["Q_residual" if noise_q == "residual" else "Q"]).double()
         eye = torch.eye(self.P, dtype=torch.float64)
         chol = torch.stack([torch.linalg.cholesky(q + 1e-10 * (q.diagonal().mean() + 1e-30) * eye) for q in Qs])
         chol[0] = 0
@@ -338,6 +354,28 @@ class PiField(nn.Module):
         reg("lam", (float(core.ops.mesh.radius) ** 2) * core.ops.unit_xyz[:, 2])  # a² sin φ
         lag1 = torch.as_tensor(law["lag1"]).double() if "lag1" in law else torch.zeros(self.n_max + 1, dtype=torch.float64)
         self.register_buffer("lag1", lag1.clamp(0.0, 0.95), persistent=False)
+        # the random force split into annihilation and reservoir parts (design.md §54)
+        self.drive = None
+        self._exchange: list = []  # the Itô exchange whose release drives the reservoir part (not a submodule)
+        self.drive_log: list = []
+        if noise_drive is not None:
+            if evolution != "flow":
+                raise ValueError("noise_drive is implemented for evolution='flow'")
+            nd = dict(noise_drive)
+            sp = nd["split"]
+            if isinstance(sp, str):
+                if not os.path.exists(sp):
+                    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                    sp = os.path.join(root, sp)
+                sp = torch.load(sp, map_location="cpu", weights_only=False)
+            share = torch.as_tensor(sp["share"]).double()
+            abar = torch.as_tensor(sp["abar"]).double()
+            if share.shape[0] != self.n_max + 1:
+                raise ValueError(f"the split is for n_max = {share.shape[0] - 1}, the law has {self.n_max}")
+            self.register_buffer("drive_share", share, persistent=False)
+            self.register_buffer("drive_abar", abar.clamp_min(1e-300), persistent=False)
+            self.drive = {"kappa": float(nd.get("kappa", 0.0)), "rbar": float(nd.get("rbar", 1.0)),
+                          "cap": float(nd.get("cap", 4.0))}
         self.generator: torch.Generator | None = None
         self.book: dict = {}
         self.ar: torch.Tensor | None = None  # the random force of "flow" in mode space [B, P, M], a state of the module
@@ -414,6 +452,38 @@ class PiField(nn.Module):
         self._c_last = c_raw
 
     # ------------------------------------------------------------------ annihilation, creation
+    # ------------------------------------------------------------------ the random force's two sources (§54)
+    def set_exchange(self, exchange):
+        """Link the Itô exchange (route "pi") whose release drives the reservoir part of the random force."""
+        self._exchange = [] if exchange is None else [exchange]
+
+    def drive_scale(self, cx: torch.Tensor, reg: torch.Tensor) -> torch.Tensor:
+        """Amplitude factor [B, M] of the random force: √(α_n ((1 − κ) + κ A_n/Ā_n) + (1 − α_n) R/R̄), with A_n the
+        power the law's annihilation takes from the state now (energy metric) and R the reservoir's last release;
+        both are means over the members of an initial state."""
+        from ncore.stochastic.kahler import PARTS
+
+        d = self.drive
+        B = cx.shape[0]
+        Ba = self.Bparts[PARTS.index("annihilation")]
+        ann = -((self.hm**2)[None] * cx * torch.einsum("mpr,brm->bpm", Ba, reg)).sum(1).double()  # [B, M]
+        A = torch.zeros(B, self.n_max + 1, dtype=torch.float64, device=cx.device).index_add_(1, self.deg.long(), ann)
+        a = (A / self.drive_abar).clamp(0.0, d["cap"])
+        ex = self._exchange[0] if self._exchange else None
+        rate = getattr(ex, "rate", None) if ex is not None else None
+        if rate is None or rate.shape[0] != B:
+            rho = torch.zeros(B, dtype=torch.float64, device=cx.device)
+        else:
+            rho = (rate.double() / d["rbar"]).clamp(0.0, d["cap"])
+        K = self.members
+        if K > 1 and B % K == 0:
+            a = a.view(B // K, K, -1).mean(1, keepdim=True).expand(B // K, K, a.shape[-1]).reshape(B, -1)
+            rho = rho.view(B // K, K).mean(1, keepdim=True).expand(B // K, K).reshape(B)
+        al = self.drive_share[None]
+        sc = al * ((1 - d["kappa"]) + d["kappa"] * a) + (1 - al) * rho[:, None]  # [B, N+1]
+        self.drive_log.append((float(a[:, 1:].mean()), float(rho.mean()), float(sc[:, 1:].mean())))
+        return sc.sqrt()[:, self.deg.long()].to(cx.dtype)
+
     def law(self, core, xa: torch.Tensor) -> torch.Tensor:
         """B_n[x′, ∂_λx′] as a field [B, P, V]: annihilation where it damps, stimulated creation where it amplifies."""
         return torch.einsum("mpr,brm->bpm", self.Bm, self.regressors(core, xa)) @ self.inv
@@ -506,6 +576,7 @@ class PiField(nn.Module):
         self.book = {}
         self.ar = None
         self.mom, self._c_last, self._d_last = None, None, None
+        self.drive_log = []
 
     @staticmethod
     def energies(core, s):
@@ -565,10 +636,15 @@ class PiForcing:
             self.reg = pi.regressors(core, xa, cx)
             det_m = pi.gain * torch.einsum("mpr,brm->bpm", pi.Bm, self.reg)
             self.det = det_m @ pi.inv + self.src
+            y = None
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)
+                y = pi.ar
+                if pi.drive is not None:  # the random force's two sources (design.md §54)
+                    y = pi.ar * pi.drive_scale(cx, self.reg)[:, None, :]
+                    self.rand = pi.noise * (y @ pi.inv)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
-                d = det_m + self.src_m + (pi.noise * pi.ar if pi.noise > 0 else 0)  # the written fields)
+                d = det_m + self.src_m + (pi.noise * y if pi.noise > 0 else 0)  # the written fields)
                 if set(pi.write) != set(pi.fields):
                     keep = torch.zeros(pi.P, dtype=d.dtype, device=d.device)
                     for f in pi.write:

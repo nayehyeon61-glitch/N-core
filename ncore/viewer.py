@@ -137,6 +137,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
+<meta name="claude:search" content="Forecast viewer of a weather model: maps of the forecast, the ERA5 analysis and their difference by lead day, a zonal-mean section, and RMSE / anomaly-correlation charts against reference forecasts. Pick a field, date and lead, press play, and build a run configuration. A one-file forecast verification dashboard.">
 <style>
 .viz-root {
   color-scheme: light;

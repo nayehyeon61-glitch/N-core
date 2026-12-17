@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--ic-batch", type=int, default=12)
+    ap.add_argument("--ic-stride", type=int, default=1, help="keep every k-th of the --n-ics dates (a subset of the same dates)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--variants", nargs="+", required=True, metavar="NAME=JSON|none")
     ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
@@ -102,6 +103,7 @@ def main():
     n_days = 365 - a.days
     ics = np.linspace(0, n_days - 1, a.n_ics).astype(int)
     dates = [(dt.date(a.year, 1, 1) + dt.timedelta(days=int(i))).isoformat() for i in ics]
+    dates = dates[::a.ic_stride]
     ref = next(iter(fc.models.values()))
     spec = ModalSpectrum(ref.ops)
     deg = spec.degree
@@ -209,6 +211,10 @@ def main():
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
                 pi_books.append({k: v.numpy() for k, v in model.pi.book.items() if k != "seconds"})
+            if model.pi is not None and getattr(model.pi, "drive", None) is not None and model.pi.drive_log:
+                dl = np.array(model.pi.drive_log)  # per sub-step: A/Ā, R/R̄, the mean variance factor (§54)
+                log(f"{name}: noise drive A/Abar {dl[:, 0].mean():.3f} R/Rbar {dl[:, 1].mean():.3f} "
+                    f"factor {dl[:, 2].mean():.3f} (last day {dl[-len(dl) // max(D, 1):, 2].mean():.3f})")
             tr = truth_of(i0, t0)
             if model.exchange is not None:
                 bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(

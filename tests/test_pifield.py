@@ -401,3 +401,54 @@ def test_law_parts_add_up_and_the_annihilation_part_only_removes_energy(setup):
         assert float(ev.max()) <= 1e-9 * float(ev.abs().max() + 1e-300)
     with pytest.raises(ValueError):
         PiField(core, tb, noise=0.0, law_parts=["creation"])
+
+
+def test_noise_drive_splits_the_random_force_into_annihilation_and_reservoir_parts(setup):
+    """§54: the random force of degree n has the variance factor α_n ((1 − κ) + κ A_n/Ā_n) + (1 − α_n) R/R̄. With
+    κ = 0 and no reservoir it is √α_n times the undriven force (same draws); with the reservoir at its mean release
+    it is the undriven force; the members stay centred; the annihilation power read from the state is ≥ 0."""
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    tb["Q_residual"] = 2.0 * tb["Q"]
+    share = torch.linspace(0.2, 1.0, N_MAX + 1, dtype=F64)
+    split = {"share": share, "abar": torch.full((N_MAX + 1,), 1e30, dtype=F64)}
+    K, s = 4, state(8, seed=7)
+    doy = torch.tensor([100] * 8)
+
+    def rand(**kw):
+        pi = PiField(core, tb, evolution="flow", members=K, ledger_every=0, **kw)
+        pi.generator = torch.Generator().manual_seed(3)
+        f = pi.forcing(core, s, doy, 86400.0, 8)
+        return pi, f.rand
+
+    def close(a, b):
+        return float((a - b).abs().max()) <= 1e-9 * float(b.abs().max())
+
+    base_pi, base = rand()
+    _, resid = rand(noise_q="residual")
+    assert close(resid @ base_pi.fwd, 2**0.5 * (base @ base_pi.fwd))
+    pi, r0 = rand(noise_drive={"split": split, "kappa": 0.0, "rbar": 0.5})
+    want = (base @ pi.fwd) * share.sqrt()[pi.deg.long()].to(base.dtype)
+    assert close(r0 @ pi.fwd, want)
+    assert float((r0.view(2, K, *r0.shape[1:]).sum(1)).abs().max()) < 1e-9 * float(r0.abs().max())
+
+    class Reservoir:
+        route = "pi"
+        rate = torch.full((8,), 0.5, dtype=F64)
+
+    pi = PiField(core, tb, evolution="flow", members=K, ledger_every=0,
+                 noise_drive={"split": split, "kappa": 0.0, "rbar": 0.5})
+    pi.set_exchange(Reservoir())
+    pi.generator = torch.Generator().manual_seed(3)
+    r1 = pi.forcing(core, s, doy, 86400.0, 8).rand
+    assert close(r1, base)
+    # the annihilation power of a state (energy metric) is never negative
+    xa = pi.pack_state(s) - pi.seasonal(pi.xbar, doy)
+    cx = xa @ pi.fwd
+    from ncore.stochastic.kahler import PARTS
+    reg = pi.regressors(core, xa, cx)
+    ann = -((pi.hm**2)[None] * cx * torch.einsum("mpr,brm->bpm", pi.Bparts[PARTS.index("annihilation")], reg)).sum(1)
+    A = torch.zeros(8, N_MAX + 1, dtype=F64).index_add_(1, pi.deg.long(), ann.double())
+    assert float(A.min()) >= -1e-9 * float(A.abs().max())
+    with pytest.raises(ValueError):
+        PiField(core, tb, evolution="day", noise_drive={"split": split})

@@ -83,7 +83,7 @@ class ItoEnergyExchange(nn.Module):
                  max_draw: float = 0.5, max_alpha: float = 0.1, transport_h: float = 0.0,
                  max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
                  terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer",
-                 fixed_specific: float | None = None):
+                 fixed_specific: float | None = None, route: str = "kick"):
         """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
         noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
         amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
@@ -109,8 +109,17 @@ class ItoEnergyExchange(nn.Module):
         sets the kick of every layer; dual core only, design.md §42). ``fixed_specific``: a control without the
         reservoir (design.md §52): every column releases as if it held this many J/kg, everywhere and always, and
         nothing is debited (with c_visc = c_ape = 0 nothing is booked either: additive noise of fixed amplitude in
-        the same band, SKEB-like; dual core only)."""
+        the same band, SKEB-like; dual core only). ``route``: where the release goes: "kick" = the rotational kick in
+        ``band`` (as above); "pi" = no kick of its own: the reservoir is debited by its release R = k Δt/τ_b and the
+        release rate (``rate``, W/m² per batch entry) drives the reservoir share of the Π field's random force
+        (PiField(noise_drive=...), design.md §54: the Itô part becomes part of the law; dual core only)."""
         super().__init__()
+        if route not in ("kick", "pi"):
+            raise ValueError(f"route must be 'kick' or 'pi', got {route!r}")
+        if route == "pi" and fixed_specific is not None:
+            raise ValueError("route='pi' releases the reservoir itself; fixed_specific has no reservoir")
+        self.route = route
+        self.rate: torch.Tensor | None = None  # the last release rate (W/m²) for route = "pi"
         self.fixed_k = None if fixed_specific is None else float(fixed_specific)
         if stability not in ("reference", "local"):
             raise ValueError(f"stability must be 'reference' or 'local', got {stability!r}")
@@ -174,6 +183,7 @@ class ItoEnergyExchange(nn.Module):
         self.pool = None
         self.book = {}
         self._z = None
+        self.rate = None
 
     def _note(self, name: str, val: torch.Tensor):
         self.book[name] = self.book.get(name, torch.zeros_like(val)) + val
@@ -343,6 +353,8 @@ class ItoEnergyExchange(nn.Module):
             raise ValueError("release_profile 'mass' is implemented for the dual core (DualItoExchange)")
         if self.fixed_k is not None:
             raise ValueError("fixed_specific is implemented for the dual core (DualItoExchange)")
+        if self.route != "kick":
+            raise ValueError("route='pi' is implemented for the dual core (DualItoExchange)")
         if self.pool is None:
             return s
         k = self.specific(core, s)  # J/kg
@@ -589,6 +601,16 @@ class DualItoExchange(ItoEnergyExchange):
         if self.fixed_k is not None:  # the control without the reservoir: the same kick everywhere, nothing debited
             k = torch.full_like(self.pool, self.fixed_k)
         R = k * min(dt / self.tau_b, 1.0)
+        if self.route == "pi":  # the release goes to the Π field's random force (design.md §54): debit, no kick
+            e_pool = (dm * k.double()).sum((-1, -2))
+            rel = (dm * R.double()).sum((-1, -2))  # J per batch entry
+            r = torch.where(e_pool > 0, 1 - rel / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+            self.pool = k_own * self._mpa(core, s) * r[:, None, None].to(k.dtype)
+            self.rate = rel / (dt * float(self._area.sum()))  # W/m²
+            self._note("expected", rel)
+            self._note("realised", rel)
+            self._note("quadratic", torch.zeros_like(rel))
+            return s
         me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
         u = s.u
         w = ((torch.sqrt(k.clamp_min(0)) * self.pattern(u.shape[0], u.shape[1], 1.0, step=dt)) @ self.fwd_band) \

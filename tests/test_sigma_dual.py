@@ -337,3 +337,25 @@ def test_fixed_amplitude_control_releases_the_same_power_everywhere_and_books_no
     assert float(ex.book["quadratic"].sum()) > 0
     assert float(ex.pool.abs().max()) == 0.0
     assert float(c.DIV(s1.u - s.u).abs().max()) < 1e-12 * float((s1.u - s.u).abs().max())
+
+
+def test_dual_ito_exchange_route_pi_debits_the_release_without_a_kick():
+    """§54: route="pi" leaves the state alone, debits the reservoir by exactly its release R = k Δt/τ_b and reports
+    the release rate (W/m²) that drives the Π field's random force."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s = state(c)
+    ex = DualItoExchange(c, tau_b_h=6.0, band=(2, 8), init="zero", c_visc=1.0, c_ape=1.0, spread_km=0.0,
+                         stability="local", release_profile="mass", route="pi")
+    dt = 1800.0
+    s = ex.feed(c, s, dt)
+    e0 = ex.energy()
+    s1 = ex.release(c, s, dt)
+    assert s1 is s
+    rel = ex.book["expected"]
+    assert torch.allclose(e0 - ex.energy(), rel, rtol=1e-9)
+    assert torch.allclose(ex.rate, rel / (dt * float(c.area_cell.double().sum())), rtol=1e-12)
+    assert float(rel.min()) > 0
+    with pytest.raises(ValueError):
+        DualItoExchange(c, route="pi", fixed_specific=1.0)
