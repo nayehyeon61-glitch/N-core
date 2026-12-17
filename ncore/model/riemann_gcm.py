@@ -285,7 +285,7 @@ class RiemannianGCM(nn.Module):
             # so the Itô exchange no longer has to be built into the world by hand
             energy_exchange = {"tau_b_h": 24.0, "init": "zero", "c_visc": 1.0, "c_ape": 1.0, "stability": "local",
                                "release_profile": "mass", "members": int(pi_field.get("members", 1)),
-                               **dict(nd.get("reservoir") or {}), "route": "pi"}
+                               "prefill_wm2": "rbar", **dict(nd.get("reservoir") or {}), "route": "pi"}
         if energy_exchange is not None:
             if vertical != "sigma":
                 raise ValueError("energy_exchange is implemented for the σ core")
@@ -293,7 +293,11 @@ class RiemannianGCM(nn.Module):
 
             # the dual core (design.md §41): losses read on the rhombi, the kick a wind on the rhombi
             exchange_cls = DualItoExchange if dual_variables else ItoEnergyExchange
-            self.exchange = exchange_cls(self.core, **dict(energy_exchange))
+            ex_kw = dict(energy_exchange)
+            if ex_kw.get("prefill_wm2") == "rbar":  # §54: start with the climatological reservoir of the Π law
+                ex_kw["prefill_wm2"] = 0.0
+                self._prefill_from_pi = True
+            self.exchange = exchange_cls(self.core, **ex_kw)
         # Π field (design.md §22): creation and annihilation of ζ, T, ln pₛ anomalies as a Gaussian transition law
         # fitted to the core's past one-day residuals (kwargs of ncore.stochastic.pifield.PiField, ``tables`` = the
         # file written by scripts/pi_field_fit.py). It is part of the core (``self.core.pi``, core v5 of §22.7): the
@@ -308,6 +312,8 @@ class RiemannianGCM(nn.Module):
             if self.core.pi.drive is not None:  # design.md §54: the Itô reservoir's release drives the random force
                 if self.exchange is not None and getattr(self.exchange, "route", "kick") == "pi":
                     self.core.pi.set_exchange(self.exchange)
+                    if getattr(self, "_prefill_from_pi", False):
+                        self.exchange.prefill = self.exchange._prefill_left = self.core.pi.drive["rbar"]
                 elif self.exchange is not None:
                     raise ValueError("pi_field noise_drive with an Itô exchange needs energy_exchange route='pi' "
                                      "(the kick and the random force would both give the reservoir back)")

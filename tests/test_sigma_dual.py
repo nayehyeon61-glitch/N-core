@@ -359,3 +359,13 @@ def test_dual_ito_exchange_route_pi_debits_the_release_without_a_kick():
     assert float(rel.min()) > 0
     with pytest.raises(ValueError):
         DualItoExchange(c, route="pi", fixed_specific=1.0)
+    # a reservoir that starts with its climatological content: released at that rate, decaying with τ_b
+    pre = DualItoExchange(c, tau_b_h=6.0, band=(2, 8), init="zero", c_visc=1.0, c_ape=1.0, spread_km=0.0,
+                          stability="local", release_profile="mass", route="pi", prefill_wm2=0.8)
+    s2 = pre.feed(c, state(c), dt)
+    pre.release(c, s2, dt)
+    rel = pre.book["expected"]
+    assert torch.allclose(pre.rate, rel / (dt * float(c.area_cell.double().sum())) + 0.8, rtol=1e-12)
+    assert abs(pre._prefill_left - 0.8 * (1 - dt / (6 * 3600))) < 1e-12
+    pre.reset()
+    assert pre._prefill_left == 0.8

@@ -39,6 +39,7 @@ def test_driven_law_brings_its_own_reservoir():
     assert m.exchange is not None and m.exchange.route == "pi" and m.exchange.members == 2
     assert m.core.pi._exchange and m.core.pi._exchange[0] is m.exchange
     assert m.core.pi.drive == {"kappa": 0.2, "rbar": 0.5, "cap": 4.0}
+    assert m.exchange.prefill == 0.5 and m.exchange._prefill_left == 0.5  # starts with the climatological reservoir
     none = _model(pi_field={"tables": tb, "evolution": "flow", "noise_drive": {"split": split, "reservoir": False}})
     assert none.exchange is None
     plain = _model(pi_field={"tables": tb, "evolution": "flow"})

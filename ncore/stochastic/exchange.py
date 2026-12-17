@@ -83,7 +83,7 @@ class ItoEnergyExchange(nn.Module):
                  max_draw: float = 0.5, max_alpha: float = 0.1, transport_h: float = 0.0,
                  max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
                  terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer",
-                 fixed_specific: float | None = None, route: str = "kick"):
+                 fixed_specific: float | None = None, route: str = "kick", prefill_wm2: float = 0.0):
         """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
         noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
         amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
@@ -112,13 +112,18 @@ class ItoEnergyExchange(nn.Module):
         the same band, SKEB-like; dual core only). ``route``: where the release goes: "kick" = the rotational kick in
         ``band`` (as above); "pi" = no kick of its own: the reservoir is debited by its release R = k Δt/τ_b and the
         release rate (``rate``, W/m² per batch entry) drives the reservoir share of the Π field's random force
-        (PiField(noise_drive=...), design.md §54: the Itô part becomes part of the law; dual core only)."""
+        (PiField(noise_drive=...), design.md §54: the Itô part becomes part of the law; dual core only).
+        ``prefill_wm2`` (route "pi"): the reservoir starts with its climatological content, released at this rate at
+        the start and decaying with τ_b (exp(−t/τ_b)) while the reservoir fed by the state fills; the reported
+        ``rate`` is the sum (0 = start empty, as "zero")."""
         super().__init__()
         if route not in ("kick", "pi"):
             raise ValueError(f"route must be 'kick' or 'pi', got {route!r}")
         if route == "pi" and fixed_specific is not None:
             raise ValueError("route='pi' releases the reservoir itself; fixed_specific has no reservoir")
         self.route = route
+        self.prefill = float(prefill_wm2)
+        self._prefill_left = self.prefill  # W/m² of the climatological content still being released (route "pi")
         self.rate: torch.Tensor | None = None  # the last release rate (W/m²) for route = "pi"
         self.fixed_k = None if fixed_specific is None else float(fixed_specific)
         if stability not in ("reference", "local"):
@@ -184,6 +189,7 @@ class ItoEnergyExchange(nn.Module):
         self.book = {}
         self._z = None
         self.rate = None
+        self._prefill_left = self.prefill
 
     def _note(self, name: str, val: torch.Tensor):
         self.book[name] = self.book.get(name, torch.zeros_like(val)) + val
@@ -606,7 +612,8 @@ class DualItoExchange(ItoEnergyExchange):
             rel = (dm * R.double()).sum((-1, -2))  # J per batch entry
             r = torch.where(e_pool > 0, 1 - rel / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
             self.pool = k_own * self._mpa(core, s) * r[:, None, None].to(k.dtype)
-            self.rate = rel / (dt * float(self._area.sum()))  # W/m²
+            self.rate = rel / (dt * float(self._area.sum())) + self._prefill_left  # W/m²
+            self._prefill_left *= 1.0 - min(dt / self.tau_b, 1.0)
             self._note("expected", rel)
             self._note("realised", rel)
             self._note("quadratic", torch.zeros_like(rel))
