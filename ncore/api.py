@@ -77,6 +77,16 @@ def _v6(world: str, tables: str, noise: float) -> dict:
     return v
 
 
+def _law(tables: str, split: str) -> dict:
+    """design.md §54: the v6do world whose Π random force carries the Itô part (one stochastic law; its reservoir comes
+    with it, no kick of its own)."""
+    v = _json("docs/results/pifield/world_v6do.json")
+    v.pop("energy_exchange", None)
+    v["pi_field"] = {"tables": tables, "evolution": "flow", "noise": 1.0, "noise_q": "residual",
+                     "noise_drive": {"split": split}}
+    return v
+
+
 def _registry() -> dict[str, World]:
     worlds = [
         World("v6do", "core v6: two icosahedral manifolds + Itô energy exchange + Π field, orographic drag, Π·Itô "
@@ -86,6 +96,14 @@ def _registry() -> dict[str, World]:
               scores={"year": 2018, "z500_ens_mean": {"d1": 144, "d3": 357, "d5": 547, "d7": 682, "d10": 778}}),
         World("v6dh", "core v6 on hybrid σ–p layers, Π·Itô refitted over four mesh orientations", "§51",
               variant=_v6("docs/results/pifield/world_v6dh.json", "docs/results/pifield/pi_field_v6dh.pt", 0.9009),
+              members=4, warm_start=True),
+        World("v6law", "core v6do with Π and Itô as one stochastic law: the Itô reservoir's release and the law's "
+              "annihilation drive the Π random force (under test)", "§54",
+              variant=_law("docs/results/pifield/pi_field_v6do.pt", "docs/results/pifield/noise_split_v6do.pt"),
+              members=4, warm_start=True),
+        World("v6law_ons", "v6law with the least-dissipation (Onsager) refit of the Π law (under test)", "§54",
+              variant=_law("docs/results/pifield/pi_field_v6do_onsager.pt",
+                           "docs/results/pifield/noise_split_v6do_onsager.pt"),
               members=4, warm_start=True),
         World("pure", "the pure core: two manifolds on hybrid σ–p layers, orographic drag, boundary-layer heat, "
               "planetary damping (5 d), a mesh vertex on the pole; no Π field, no noise (deterministic)", "§49 (c3)",
