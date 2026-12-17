@@ -279,6 +279,13 @@ class RiemannianGCM(nn.Module):
         # given back as a random rotational kick (kwargs of ncore.stochastic.exchange.ItoEnergyExchange). The
         # reservoir is state of the module: call ``self.exchange.reset()`` before a new forecast.
         self.exchange = None
+        nd = (pi_field or {}).get("noise_drive") if isinstance(pi_field, dict) else None
+        if energy_exchange is None and nd is not None and nd.get("reservoir", True) is not False and dual_variables:
+            # design.md §54: a Π law whose random force carries the Itô part brings its own reservoir (route "pi"),
+            # so the Itô exchange no longer has to be built into the world by hand
+            energy_exchange = {"tau_b_h": 24.0, "init": "zero", "c_visc": 1.0, "c_ape": 1.0, "stability": "local",
+                               "release_profile": "mass", "members": int(pi_field.get("members", 1)),
+                               **dict(nd.get("reservoir") or {}), "route": "pi"}
         if energy_exchange is not None:
             if vertical != "sigma":
                 raise ValueError("energy_exchange is implemented for the σ core")

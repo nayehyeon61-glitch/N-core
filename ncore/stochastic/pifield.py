@@ -209,8 +209,10 @@ class PiField(nn.Module):
         annihilation removes, Ā_n = ``abar`` its climatological power), ``kappa`` = κ (how much of that part follows
         the annihilation power A_n(t) of the forecast state), ``rbar`` = R̄ (W/m²), the climatological release of the
         Itô reservoir, whose release R(t) (DualItoExchange(route="pi"), linked by the model) drives the rest;
-        ``cap`` bounds both ratios. The factors are means over the members of an initial state, so the members'
-        random forces stay centred."""
+        ``cap`` bounds both ratios (``kappa`` and ``rbar`` default to the split file's, if it holds them). The factors
+        are means over the members of an initial state, so the members' random forces stay centred. On the dual core a
+        driven law brings its own reservoir (RiemannianGCM builds DualItoExchange(route="pi") unless the world gives
+        one; ``reservoir`` = its kwargs, False = none)."""
         super().__init__()
         if isinstance(tables, str):
             if not os.path.exists(tables):  # a path relative to the repository (as the forecast specs give it)
@@ -374,8 +376,8 @@ class PiField(nn.Module):
                 raise ValueError(f"the split is for n_max = {share.shape[0] - 1}, the law has {self.n_max}")
             self.register_buffer("drive_share", share, persistent=False)
             self.register_buffer("drive_abar", abar.clamp_min(1e-300), persistent=False)
-            self.drive = {"kappa": float(nd.get("kappa", 0.0)), "rbar": float(nd.get("rbar", 1.0)),
-                          "cap": float(nd.get("cap", 4.0))}
+            self.drive = {"kappa": float(nd.get("kappa", sp.get("kappa", 0.0))),
+                          "rbar": float(nd.get("rbar", sp.get("rbar", 1.0))), "cap": float(nd.get("cap", 4.0))}
         self.generator: torch.Generator | None = None
         self.book: dict = {}
         self.ar: torch.Tensor | None = None  # the random force of "flow" in mode space [B, P, M], a state of the module

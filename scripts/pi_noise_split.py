@@ -36,6 +36,9 @@ def main():
     ap.add_argument("--modes", required=True, help="mode-space samples written by scripts/pinn_pi_fit.py prep")
     ap.add_argument("--data", default="data/era5_5p625_daily")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--kappa", type=float, default=0.3, help="default κ stored with the split")
+    ap.add_argument("--rbar", type=float, default=0.985, help="climatological Itô release R̄ (W/m²) stored with the split "
+                    "(default: the §50 v6do mean release on 2018)")
     a = ap.parse_args()
     from ncore.forecast import Forecaster
     from ncore.stochastic.kahler import PARTS
@@ -69,7 +72,8 @@ def main():
     share = (2 * abar / nbar.clamp_min(1e-300)).clamp(0.0, 1.0)
     share[0] = 0.0
     out = {"abar": abar, "nbar": nbar, "share": share, "tables": a.tables, "samples": len(x),
-           "explained_energy": expl, "a_cv": (A.std(0) / A.mean(0).abs().clamp_min(1e-300))}
+           "explained_energy": expl, "a_cv": (A.std(0) / A.mean(0).abs().clamp_min(1e-300)),
+           "kappa": a.kappa, "rbar": a.rbar}
     torch.save(out, a.out)
     rows = {int(n): {"share": round(float(share[n]), 3), "2A/N": round(float(2 * abar[n] / nbar[n]), 3),
                      "A_cv": round(float(out["a_cv"][n]), 3)} for n in (1, 2, 3, 5, 8, 12, 16, 20, 25, 30)}
