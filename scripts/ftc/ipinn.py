@@ -278,6 +278,16 @@ def main():
         core.pi = pi
     cD = (Tv - F0v) @ fwd
     cD_other = (Tv_other - F0v) @ fwd
+    with torch.no_grad():  # the core's own one-day ln pₛ change over terrain without Π (a mass drain, §59.8)
+        X0v = truth(xv, "balanced")
+        oro = getattr(core, "orography", None)
+        if oro is not None and oro.numel() == X0v.shape[-1]:
+            hgt = oro.double() / 9.80665
+            ch = (F0v - X0v)[:, pi.rows["lnps"]].mean((0, 1))
+            for lo, hi in ((0, 200), (200, 1000), (1000, 2500), (2500, 9000)):
+                sel = (hgt >= lo) & (hgt < hi)
+                log(f"core alone, ln pₛ one-day change over terrain {lo}–{hi} m: {float(ch[sel].mean()):+.2e} "
+                    f"({int(sel.sum())} vertices)")
     with torch.no_grad():  # how much of the raw residual is the fixed unbalanced part, per field and band
         for f, r in pi.rows.items():
             for b, (lo, hi) in BANDS.items():
