@@ -400,3 +400,22 @@ def test_dual_ito_exchange_pathwise_ledger_pays_what_the_force_injected():
     assert float(ex2.energy().abs().max()) == 0.0 and float(ex2.book["overdraft"].min()) > 0
     with pytest.raises(ValueError):
         DualItoExchange(c, ledger="pathwise")  # the kick route already pays on every path
+
+
+def test_hodge_polynomial_coriolis_does_no_work_and_keeps_gradients():
+    """§56: P∘Q⊥∘P with P = p(SKEW CURL/λ_r) is still work-free; P maps a gradient to itself and SKEW ψ into SKEW(·)."""
+    mesh = SphereMesh.icosahedral(3)
+    ops = ManifoldOperators(mesh, dtype=torch.float64)
+    c = SigmaDualCore(ops, torch.zeros(len(mesh.xyz), dtype=torch.float64), apvm_tau=3600.0, pv_order=4,
+                      hodge_poly={"flux": [1.366, 5.052, -9.361, 2.943], "pv": [-1.0915, 1.0915]})
+    s = state(c)
+    ps = torch.exp(s.lnps - c.ln_p0)
+    F = c.C2E(ps).unsqueeze(-2) * s.u
+    cor = c.coriolis(s.u, F, ps)
+    work = (c.area_edge * F * cor).sum()
+    assert abs(float(work)) < 1e-12 * float((c.area_edge * F.abs() * cor.abs()).sum())
+    rot = lambda x: c.SKEW(c.CURL(x))  # noqa: E731
+    g = c.GRAD(torch.randn(1, 1, c.dual.n_cells, dtype=torch.float64))
+    assert torch.allclose(c._hodge(g, c.hodge_flux, rot), g, atol=1e-12 * float(g.abs().max()))
+    r = c.SKEW(torch.randn(1, 1, c.dual.cB.shape[0], dtype=torch.float64))
+    assert float(c.DIV(c._hodge(r, c.hodge_flux, rot)).abs().max()) < 1e-10 * float(r.abs().max())

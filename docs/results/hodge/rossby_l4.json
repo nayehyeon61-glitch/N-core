@@ -1,0 +1,62 @@
+{
+ "2,1": {
+  "omega_ratio": 0.9954,
+  "lap_only_ratio": -1.0008,
+  "rayleigh_over_nn1": -0.9992
+ },
+ "4,2": {
+  "omega_ratio": 0.9878,
+  "lap_only_ratio": -1.0023,
+  "rayleigh_over_nn1": -0.9977
+ },
+ "6,3": {
+  "omega_ratio": 0.9749,
+  "lap_only_ratio": -1.0048,
+  "rayleigh_over_nn1": -0.9952
+ },
+ "8,4": {
+  "omega_ratio": 0.958,
+  "lap_only_ratio": -1.0088,
+  "rayleigh_over_nn1": -0.9913
+ },
+ "10,5": {
+  "omega_ratio": 0.9367,
+  "lap_only_ratio": -1.0146,
+  "rayleigh_over_nn1": -0.9856
+ },
+ "12,6": {
+  "omega_ratio": 0.9108,
+  "lap_only_ratio": -1.0208,
+  "rayleigh_over_nn1": -0.9797
+ },
+ "16,8": {
+  "omega_ratio": 0.8482,
+  "lap_only_ratio": -1.0354,
+  "rayleigh_over_nn1": -0.9658
+ },
+ "20,10": {
+  "omega_ratio": 0.7715,
+  "lap_only_ratio": -1.0539,
+  "rayleigh_over_nn1": -0.9488
+ },
+ "6,6": {
+  "omega_ratio": 0.9751,
+  "lap_only_ratio": -1.0055,
+  "rayleigh_over_nn1": -0.9945
+ },
+ "12,12": {
+  "omega_ratio": 0.9105,
+  "lap_only_ratio": -1.021,
+  "rayleigh_over_nn1": -0.9795
+ },
+ "12,2": {
+  "omega_ratio": 0.9092,
+  "lap_only_ratio": -1.0212,
+  "rayleigh_over_nn1": -0.9793
+ },
+ "20,4": {
+  "omega_ratio": 0.7662,
+  "lap_only_ratio": -1.0521,
+  "rayleigh_over_nn1": -0.9505
+ }
+}

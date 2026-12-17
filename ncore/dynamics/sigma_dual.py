@@ -85,7 +85,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                  output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False,
                  cfl_max: float | None = None, fourth_rotation: float | None = None, fourth_gamma: float = 0.0,
                  reference_state: str | None = None, continuous_columns: str | None = None,
-                 hybrid: dict | None = None, columns_pgf_form: str = "point", columns_diffusion: bool = True, **kw):
+                 hybrid: dict | None = None, columns_pgf_form: str = "point", columns_diffusion: bool = True,
+                 hodge_poly: dict | None = None, **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
         ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
         γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
@@ -122,7 +123,14 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         ``columns_pgf_form`` = "lin" (hybrid + continuous columns): the pressure-gradient force of the ground-following
         layers as Lin's (1997) contour integral around the layer between the two columns (``lin_pgf``) instead of the
         point difference at p*; ``columns_diffusion`` = False: the continuous columns for the pressure-gradient force
-        only (the T ∇⁴ then takes CAM's correction to pressure surfaces)."""
+        only (the T ∇⁴ then takes CAM's correction to pressure surfaces).
+        ``hodge_poly`` = {"flux": [c₁…c_K], "pv": [b₁…b_J]} (design.md §56): a learned non-diagonal Hodge star on the
+        rotational part, P = p(L̂), L̂ = SKEW∘CURL/λ_r (≥ 0, self-adjoint in the rhombus areas, zero on gradients, λ_r its
+        largest eigenvalue), p(x) = 1 + Σ c_k x^k, around the Coriolis term: Q⊥ → P∘Q⊥∘P. Σ dc dv F·P Q⊥(P F) =
+        Σ dc dv (P F)·Q⊥(P F) = 0, so it still does no work; P maps gradients to themselves and SKEW ψ to SKEW p(L_B)ψ,
+        so the discrete geostrophic modes stay steady; mass is untouched. "pv": q ← p_B(L_B/λ_r) q at B's vertices before
+        the edge values (L_B = CURL∘SKEW). Fitted on level 4 so that Rossby waves at rest and in a 40 m/s solid-body
+        flow have the sphere's frequencies to n ≈ 24 (TRiSK alone: 0.91 at n = 12, 0.77 at n = 20). None: off."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -195,6 +203,12 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         lam_s = self.lambda_cells if scalar_nu == "cells" else self.lambda_wind
         self.nu_scalar_ratio = (lam_w / lam_s) ** 2  # ν_scalar / ν (ν = 0 turns both off)
         self.scalar_order, self.pv_order = int(scalar_order), int(pv_order)
+        self.hodge_flux, self.hodge_pv = [], []
+        if hodge_poly:
+            self.hodge_flux = [float(c) for c in hodge_poly.get("flux", [])]
+            self.hodge_pv = [float(c) for c in hodge_poly.get("pv", [])]
+            KR = (sp.diags(np.sqrt(d.area_edge)) @ (d.SKEW @ d.CURL) @ sp.diags(1 / np.sqrt(d.area_edge))).tocsr()
+            self.hodge_lambda = float(spl.eigsh(0.5 * (KR + KR.T), k=1, which="LA", tol=1e-6)[0][0])
         reg("dc2_6", d.dc**2 / 6)
         self.output_sharpen = float(output_sharpen)
         self.dbar2 = float((d.dc**2).mean())
@@ -619,11 +633,24 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         (hybrid layers; q = η/Δp with F = Δp_e u)."""
         eta = self.CURL(u) + self.f_v
         qv = eta / (self.C2V(ps).unsqueeze(-2) if dp_v is None else dp_v)
+        if self.hodge_pv:
+            qv = self._hodge(qv, self.hodge_pv, lambda x: self.CURL(self.SKEW(x)))
         qe = self.pv_edge(qv)
         if self.apvm_tau > 0:
             ut = self.W(u)  # the tangential wind (along t = k × n)
             qe = qe - 0.5 * self.apvm_tau * (u * self.GRAD(self.V2C(qv)) + ut * self.SKEW(qv))
+        if self.hodge_flux:
+            rot = lambda x: self.SKEW(self.CURL(x))  # noqa: E731
+            Fp = self._hodge(F, self.hodge_flux, rot)
+            return self._hodge(0.5 * (qe * self.W(Fp) + self.W(qe * Fp)), self.hodge_flux, rot)
         return 0.5 * (qe * self.W(F) + self.W(qe * F))
+
+    def _hodge(self, x: torch.Tensor, coef: list, op) -> torch.Tensor:
+        """p(op/λ_r) x with p(y) = 1 + Σ_k c_k y^k (Horner)."""
+        out = coef[-1] * x
+        for c in reversed(coef[:-1]):
+            out = c * x + op(out) / self.hodge_lambda
+        return x + op(out) / self.hodge_lambda
 
     def hyper_forcing(self, s: SigmaDualState):
         """(f_u, f_T): the wind's −ν[c_ζ L_r(L_r + μ₁) + L_d(L_d + μ₁)]u and the scalars' −ν_s (p̄/pₛ) Δ_A² T_bal."""
