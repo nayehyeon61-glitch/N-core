@@ -46,9 +46,11 @@ def log(msg):
 class IntegralPINN(nn.Module):
     def __init__(self, nm: torch.Tensor, h0: torch.Tensor, P: int, R: int, n_max: int, sd, sx, rank: int = 2,
                  hidden: int = 32, mu_rank: int = 0, row_scale=None, freeze_n: int = 0, finv_rank: int = 0,
-                 zrow=None):
+                 zrow=None, contract_n: int = 0, contract_beta: float = 8.0):
         super().__init__()
         self.freeze_n = freeze_n
+        # small-scale contraction (design.md §59.10): |h| ≤ 1 by construction at n ≥ contract_n, a smooth min(log|h|, 0)
+        self.contract_n, self.contract_beta = contract_n, contract_beta
         self.register_buffer("nm", nm.long())
         self.register_buffer("loga0", h0.abs().clamp_min(1e-6).log().T.contiguous())  # [P, K]
         self.register_buffer("phi0", torch.angle(h0).T.contiguous())
@@ -119,6 +121,10 @@ class IntegralPINN(nn.Module):
         if self.freeze_n > 0:  # the planetary irreducible bands are held at the start (the group's fixed part)
             out = out.masked_fill((self.nm[:, 0] <= self.freeze_n)[None, :], 0.0)
         loga, phi = self.loga0 + out[:self.P], self.phi0 + out[self.P:]
+        if self.contract_n > 0:  # the learned integral structure may damp but never amplify the small-scale forcing
+            b = self.contract_beta
+            small = (self.nm[:, 0] >= self.contract_n)[None, :]
+            loga = torch.where(small, -torch.nn.functional.softplus(-b * loga) / b, loga)
         mod = loga.exp()
         re, im = mod * torch.cos(phi) - 1, mod * torch.sin(phi)
         n0 = (self.nm[:, 0] == 0)[None, :]
@@ -180,6 +186,9 @@ def main():
                    help="rank of the balance term (1/f regularised, writes the vorticity rows only; 0: none)")
     p.add_argument("--init-from", default=None,
                    help="start θ from another run's ipinn.pt (the parts that match; new parts start at zero)")
+    p.add_argument("--contract-n", type=int, default=0,
+                   help="|h| ≤ 1 by construction from this degree up (0: off): a contractive, denoising small-scale "
+                        "transfer (long-rollout stability, arXiv:2605.30184)")
     p.add_argument("--mu-rank", type=int, default=0, help="rank of the μ = sin φ row coupling (0: none)")
     p.add_argument("--truth", default="raw", choices=["raw", "balanced"],
                    help="the next day's truth the integral residual is measured against: the encoded ERA5 (raw), or "
@@ -224,7 +233,7 @@ def main():
                          torch.where(n_ <= 12, torch.polar(torch.ones_like(h0.real), h0.angle()), h0))
     net = IntegralPINN(h0f["nm"], h0, pi.P, Bm0.shape[-1], int(h0f["nm"][:, 0].max()), law["sd"], law["sx"],
                        rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale, freeze_n=a.freeze_n,
-                       finv_rank=a.finv_rank, zrow=zrow)
+                       finv_rank=a.finv_rank, zrow=zrow, contract_n=a.contract_n)
     for prm in core.parameters():
         prm.requires_grad_(False)
     view = getattr(core, "vertex_view", None)
