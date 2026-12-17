@@ -36,7 +36,7 @@ from ncore.dynamics.primitive import GRAVITY  # noqa: E402
 from ncore.forecast import CORE_E2, Forecaster  # noqa: E402
 from ncore.stochastic.kahler import P_REF, T_REF  # noqa: E402,F401
 from ncore.stochastic.kahler import energy_weights as _energy_weights  # noqa: E402
-from ncore.stochastic.pifield import (FIELDS, PiField, day_mean_momentum, degrees, fit_operator, fit_seasonal,  # noqa: E402
+from ncore.stochastic.pifield import (FIELDS, PiField, day_mean_momentum, degrees, fit_operator, mode_degrees, fit_seasonal,  # noqa: E402
                                       layout, past_momentum, season_basis)
 
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -169,13 +169,14 @@ def seasonal(coef, doy):
 class Law:
     """The pieces of the fit on one set of samples (the mesh quantities come from the core)."""
 
-    def __init__(self, core, n_max: int, fields=FIELDS):
+    def __init__(self, core, n_max: int, fields=FIELDS, degree_map: str = "eigen"):
         self.core, self.n_max = core, n_max
         self.L = core.sigma.shape[0]
         self.fields = tuple(fields)
         self.rows = layout(self.fields, self.L)
         self.P = self.rows["lnps"].stop
-        deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
+        self.degree_map = degree_map
+        deg = mode_degrees(core, degree_map)  # design.md §56: "harmonic" = the true degree of each mode
         sel = deg <= n_max
         self.deg = deg[sel]
         self.fwd, self.inv = core.hm_fwd[:, sel].double(), core.hm_inv[sel].double()
@@ -408,7 +409,7 @@ def fit(a):
     fc = Forecaster(a.data, {"base": world})
     core = fc.models["base"].core
     fields = tuple(smp.get("fields", FIELDS))
-    law = Law(core, a.n_max, fields)
+    law = Law(core, a.n_max, fields, a.degree_map)
     L, P = law.L, law.P
     groups = dict(law.rows)
     report = {"samples": len(X), "n_max": a.n_max, "components": P, "fields": list(fields)}
@@ -482,7 +483,7 @@ def fit(a):
 
     # ---- the laws from all years
     xbar0, src = law.mean_fields(X, D, doy)
-    tables = {"n_max": a.n_max, "xbar": xbar0.float(), "src": src.float(), "years": sorted(set(year.tolist())),
+    tables = {"n_max": a.n_max, "degree_map": a.degree_map, "xbar": xbar0.float(), "src": src.float(), "years": sorted(set(year.tolist())),
               "core": core_spec(), "fields": list(fields)}
     # an ensemble world (core v6: the Itô exchange makes its own spread): covariance of the members about their mean
     # per degree, physical units [n_max+1, P, P]. The Π field's random force then has to supply only the rest:
@@ -661,6 +662,8 @@ def main():
     f.add_argument("--out", required=True)
     f.add_argument("--tables", required=True)
     f.add_argument("--n-max", type=int, default=30)
+    f.add_argument("--degree-map", default="eigen", choices=("eigen", "harmonic"),
+                   help="degree of each mode: from its eigenvalue, or the true spherical-harmonic degree (§56)")
     f.add_argument("--every", type=int, default=1, help="use every k-th sample only (a quick test)")
     f.add_argument("--ridges", type=float, nargs="+", default=[0.01, 0.05, 0.2, 1.0])
     f.add_argument("--ridge", type=float, default=None, help="override the ridge chosen on the test year")

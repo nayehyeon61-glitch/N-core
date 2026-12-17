@@ -534,3 +534,26 @@ def test_full_closure_gates_the_stimulated_creation_and_books_the_law(setup):
     assert float(pw(part("annihilation")).max()) <= 0 and float(pw(part("stimulated")).min()) >= 0
     with pytest.raises(ValueError):
         PiField(core, tb, evolution="flow", noise_drive={"split": split, "closure": "nonsense"})
+
+
+def test_harmonic_degrees_give_complete_degrees(setup):
+    """§56: the true degree of each eigenmode (spherical-harmonic content with the cell-area quadrature) is
+    non-decreasing along the eigenvalues and gives exactly 2n + 1 modes per degree where the mesh resolves the
+    harmonics; the eigenvalue formula already merges degrees there. Tables carry their degree map to the Π field."""
+    from ncore.stochastic.pifield import degrees, harmonic_degrees, mode_degrees
+
+    mesh, ops, core, state, lat, lon = setup
+    h = harmonic_degrees(core)
+    assert bool((h[1:] >= h[:-1]).all())
+    for n in range(0, 13):
+        assert int((h == n).sum()) == 2 * n + 1
+    e = degrees(core.hm_mu, float(core.ops.mesh.radius))
+    assert any(int((e == n).sum()) != 2 * n + 1 for n in range(8, 16))
+    assert torch.equal(mode_degrees(core, "harmonic"), h)
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    assert PiField(core, tb, evolution="flow").degree_map == "eigen"
+    tb["degree_map"] = "harmonic"
+    pi = PiField(core, tb, evolution="flow")
+    assert pi.degree_map == "harmonic" and int(pi.deg.max()) == N_MAX
+    with pytest.raises(ValueError):
+        mode_degrees(core, "nonsense")

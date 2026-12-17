@@ -122,6 +122,51 @@ def degrees(mu: torch.Tensor, radius: float) -> torch.Tensor:
     return torch.round((-1 + torch.sqrt(1 + 4 * mu.double().clamp_min(0) * radius**2)) / 2).long()
 
 
+_HARMONIC_CACHE: dict = {}
+
+
+def harmonic_degrees(core, n_cap: int | None = None) -> torch.Tensor:
+    """The true total wavenumber of each eigenmode of the mesh Laplacian (design.md §56): the degree of the spherical
+    harmonics that hold most of its energy, ∫ mode Y_nm dA with the cells' areas as the quadrature, made
+    non-decreasing along the eigenvalue order (so a degree range is a prefix of the modes). The discrete eigenvalues
+    fall below n(n+1)/a² as n grows (second-order operators: 0.95 at n = 12, 0.71 at n = 30 on level 4), so
+    ``degrees`` puts the true degrees 13 + 14 into one bin, 38–49 into "30", and the per-degree law stops being
+    isotropic; on level 4 this map gives exactly 2n + 1 modes for every n ≤ 30."""
+    from scipy.special import sph_harm_y
+
+    x = core.ops.unit_xyz.double().cpu().numpy()
+    if n_cap is None:  # as many harmonics as cells: (n_cap + 1)² ≈ V
+        n_cap = int(np.sqrt(x.shape[0]))
+    key = (x.shape[0], round(float(x[:7].sum()), 12), int(n_cap))
+    if key not in _HARMONIC_CACHE:
+        area = getattr(core, "area_cell", core.ops.mass).double().cpu().numpy()
+        modes = core.hm_inv.double().cpu().numpy()  # [M, V]: the mode fields
+        lat, lon = np.arcsin(np.clip(x[:, 2], -1, 1)), np.arctan2(x[:, 1], x[:, 0])
+        a2 = float(area.sum()) / (4 * np.pi)  # radius² (the modes are orthonormal in the cell areas)
+        energy = np.zeros((n_cap + 1, modes.shape[0]))
+        for n in range(n_cap + 1):
+            Y = []
+            for m in range(n + 1):  # real harmonics, orthonormal on the unit sphere
+                y = sph_harm_y(n, m, np.pi / 2 - lat, lon)
+                Y.append(y.real * (np.sqrt(2) if m > 0 else 1.0))
+                if m > 0:
+                    Y.append(y.imag * np.sqrt(2))
+            c = np.array(Y) @ (area[:, None] * modes.T)  # [2n+1, M] = ∫ Y mode dA
+            energy[n] = (c**2).sum(0) / a2  # the share of the mode's energy in degree n
+        deg = np.maximum.accumulate(energy.argmax(0))
+        _HARMONIC_CACHE[key] = torch.as_tensor(deg, dtype=torch.long)
+    return _HARMONIC_CACHE[key].to(core.hm_mu.device)
+
+
+def mode_degrees(core, degree_map: str = "eigen") -> torch.Tensor:
+    """The degree of each mode: "eigen" = from the eigenvalue (``degrees``), "harmonic" = ``harmonic_degrees``."""
+    if degree_map == "eigen":
+        return degrees(core.hm_mu, float(core.ops.mesh.radius))
+    if degree_map == "harmonic":
+        return harmonic_degrees(core)
+    raise ValueError(f"degree_map must be 'eigen' or 'harmonic', got {degree_map!r}")
+
+
 def fit_operator(xh: torch.Tensor, dh: torch.Tensor, deg: torch.Tensor, n_max: int, ridge: float = 0.05):
     """Per-degree Gaussian transition law d = B_n x + y, y ~ N(0, Q_n).
 
@@ -238,7 +283,8 @@ class PiField(nn.Module):
         if self.fields[-1] != "lnps" or not set(self.fields) <= set(ALL_FIELDS):
             raise ValueError(f"unknown field layout {self.fields}")
         dtype = core.hm_inv.dtype
-        deg = degrees(core.hm_mu, float(core.ops.mesh.radius))
+        self.degree_map = str(tables.get("degree_map", "eigen"))  # design.md §56: as the tables were fitted
+        deg = mode_degrees(core, self.degree_map)
         sel = deg <= self.n_max
         self.L = core.sigma.shape[0]
         # the dual core (design.md §41): the law reads its states through the vertex view of the rhombus wind
