@@ -144,6 +144,28 @@ def complex_basis(D: torch.Tensor, tol: float = 0.25):
     return U[:, pos], m[pos], U0.real.double()
 
 
+WB2_LEVELS = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)
+
+
+def exergy_factor(m: dict) -> torch.Tensor:
+    """[P]: factor from the total-energy norm's temperature weight c_p/T_r (Ehrendorfer et al. 1999) to Lorenz's
+    available potential energy c_p γ, γ = κ/max(κT − ∂T/∂ln σ, κT/5) on the US standard atmosphere at the 13 σ = p/p₀
+    levels (the stability the Itô reservoir books its APE loss with; cf. Marquet's moist-air exergy norm). 1 elsewhere."""
+    from ncore.dynamics.primitive import KAPPA, standard_atmosphere_temperature
+    from ncore.stochastic.kahler import T_REF
+
+    lo, hi = m["rows"]["temp"]
+    if hi - lo != len(WB2_LEVELS):
+        raise ValueError(f"exergy metric expects {len(WB2_LEVELS)} temperature layers, got {hi - lo}")
+    p = np.array(WB2_LEVELS, dtype=np.float64) * 100.0
+    T = standard_atmosphere_temperature(p)
+    dT = np.gradient(T, np.log(p))
+    gam = KAPPA / np.maximum(KAPPA * T - dT, 0.2 * KAPPA * T)
+    f = torch.ones(int(m["P"]), dtype=torch.float64)
+    f[lo:hi] = torch.as_tensor(gam * T_REF)
+    return f
+
+
 class Data:
     """Per-degree complex coefficients in the metric coordinates: ẑ [T, j, P] for the zonal wavenumbers m_j > 0 and the
     real m = 0 coefficients; the law acts on them as G(m) (∂_λ ↦ i m)."""
@@ -166,7 +188,9 @@ class Data:
             d = m["d"][:, :, sel].double().permute(0, 2, 1)
             f = m["f"][:, :, sel].double().permute(0, 2, 1)
             w = self.W[n]
-            if metric == "energy":
+            if metric == "exergy":  # design.md §55: T weighted by Lorenz's c_p γ (the reservoir's APE) instead of c_p/T_r
+                w = w * exergy_factor(m)
+            if metric in ("energy", "exergy"):
                 T = torch.diag(w.sqrt())
             elif metric == "clim":
                 C = torch.einsum("tmp,tmq->pq", x[tr], x[tr]) / (x[tr].shape[0] * x.shape[1])
