@@ -45,8 +45,9 @@ def log(msg):
 
 class IntegralPINN(nn.Module):
     def __init__(self, nm: torch.Tensor, h0: torch.Tensor, P: int, R: int, n_max: int, sd, sx, rank: int = 2,
-                 hidden: int = 32, mu_rank: int = 0, row_scale=None):
+                 hidden: int = 32, mu_rank: int = 0, row_scale=None, freeze_n: int = 0):
         super().__init__()
+        self.freeze_n = freeze_n
         self.register_buffer("nm", nm.long())
         self.register_buffer("loga0", h0.abs().clamp_min(1e-6).log().T.contiguous())  # [P, K]
         self.register_buffer("phi0", torch.angle(h0).T.contiguous())
@@ -86,7 +87,7 @@ class IntegralPINN(nn.Module):
         K = self.feats.shape[0]
         u = self.mu_u_net(self.feats).view(K, 2, self.P, self.mu_rank)
         v = self.mu_v_net(self.feats).view(K, 2, self.P, self.mu_rank)
-        n0 = (self.nm[:, 0] == 0)[:, None, None]
+        n0 = (self.nm[:, 0] <= max(0, self.freeze_n))[:, None, None]
         U = torch.complex(u[:, 0], u[:, 1]).masked_fill(n0, 0) * self.row_scale[None, :, None]
         V = torch.complex(v[:, 0], v[:, 1]) / self.row_scale[None, :, None] / self.P
         return U, V
@@ -94,6 +95,8 @@ class IntegralPINN(nn.Module):
     def transfer(self):
         """(h − 1) as [P, K] real and imaginary parts (what PiField.apply_transfer reads)."""
         out = self.h_net(self.feats).T  # [2P, K]
+        if self.freeze_n > 0:  # the planetary irreducible bands are held at the start (the group's fixed part)
+            out = out.masked_fill((self.nm[:, 0] <= self.freeze_n)[None, :], 0.0)
         loga, phi = self.loga0 + out[:self.P], self.phi0 + out[self.P:]
         mod = loga.exp()
         re, im = mod * torch.cos(phi) - 1, mod * torch.sin(phi)
@@ -104,7 +107,10 @@ class IntegralPINN(nn.Module):
         """ΔBp [N+1, P, R] in the law's physical units (Bp = sd B / sx); none at n = 0."""
         U = self.u_net(self.nfeats).view(-1, self.P, self.rank)
         dB = torch.einsum("npr,nqr->npq", U, self.V) * self.sd[None, :, None] / self.sx[None, None, :]
-        return torch.cat([torch.zeros_like(dB[:1]), dB[1:]])
+        dB = torch.cat([torch.zeros_like(dB[:1]), dB[1:]])
+        if self.freeze_n > 0:
+            dB = torch.cat([torch.zeros_like(dB[:self.freeze_n + 1]), dB[self.freeze_n + 1:]])
+        return dB
 
 
 def install(pi: PiField, net: IntegralPINN, Bm0: torch.Tensor):
@@ -137,9 +143,16 @@ def main():
     p.add_argument("--val-days", type=int, default=8)
     p.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016])
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--freeze-n", type=int, default=0,
+                   help="θ leaves the degrees n ≤ this as they start (transfer, law change and μ coupling)")
+    p.add_argument("--config", action="store_true", help="M-ConFIG: conflict-free update across the fields")
+    p.add_argument("--config-split", type=int, default=0,
+                   help="with --config: also split each field at this degree (planetary n ≤ split vs the rest)")
     p.add_argument("--pushforward", type=float, default=0.0,
                    help="share of steps whose loss is on day 2 from the core's own (detached) day 1")
     p.add_argument("--mu-rank", type=int, default=0, help="rank of the μ = sin φ row coupling (0: none)")
+    p.add_argument("--metric", default="variance", choices=["variance", "energy"],
+                   help="loss measure: 1/variance per mode, or the law's energy metric (hm²)")
     p.add_argument("--field-balance", action="store_true", help="each field (ζ, T, ln pₛ …) weighs the same in the loss")
     p.add_argument("--h0-mode", default="full", choices=["full", "ones", "phase6", "hybrid"],
                    help="start: closed-form h⁰, h = 1, the phase of h⁰ for n ≥ 6 only (|h| = 1), or hybrid "
@@ -172,7 +185,7 @@ def main():
         h0 = torch.where(n_ <= 5, torch.ones_like(h0),
                          torch.where(n_ <= 12, torch.polar(torch.ones_like(h0.real), h0.angle()), h0))
     net = IntegralPINN(h0f["nm"], h0, pi.P, Bm0.shape[-1], int(h0f["nm"][:, 0].max()), law["sd"], law["sx"],
-                       rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale)
+                       rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale, freeze_n=a.freeze_n)
     for prm in core.parameters():
         prm.requires_grad_(False)
     view = getattr(core, "vertex_view", None)
@@ -180,11 +193,22 @@ def main():
     deg = pi.deg.long()
     wdeg = (sums["count"][:, None] / sums["DD"].clamp_min(1e-300))  # 1 / (mean |D|² per mode) [N, P]
     wdeg[0] = 0
-    if a.field_balance:  # every field the same total weight, whatever its number of rows
+    wdeg0 = wdeg.clone()
+    if a.metric == "energy":
+        # the physical measure: the law's energy metric W = hm² (kinetic + available potential + surface pressure
+        # energy per mode, design.md §28), the same measure the GENERIC ledger uses; normalised to the same total
+        Wm = (pi.hm.double() ** 2).T  # [M, P]
+        Wm[deg == 0] = 0
+        wdeg = None
+    if a.field_balance and wdeg is not None:  # every field the same total weight, whatever its number of rows
         for f, r in pi.rows.items():
             idx = torch.arange(pi.P)[r]
             wdeg[:, idx] *= pi.P / (len(pi.rows) * len(idx))
-    W = wdeg[deg].T.contiguous()  # [P, M]
+    if wdeg is not None:
+        W = wdeg[deg].T.contiguous()  # [P, M]
+    else:
+        W = Wm.T.contiguous()
+        W = W * ((wdeg0[deg].T.sum()) / W.sum())
     fwd = pi.fwd.double()
 
     def run(x0, t0, grad: bool):
@@ -221,6 +245,15 @@ def main():
         return out
 
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
+    mom: dict = {}  # M-ConFIG momenta per group
+    groups = {}
+    for f, r in pi.rows.items():
+        idx = torch.arange(pi.P)[r]
+        if a.config_split > 0:
+            groups[f + " planetary"] = (idx, (deg <= a.config_split).double())
+            groups[f + " rest"] = (idx, (deg > a.config_split).double())
+        else:
+            groups[f] = (idx, torch.ones_like(deg, dtype=torch.float64))
     hist = []
     ck = os.path.join(a.out, "ipinn.pt")
     step0 = 0
@@ -278,10 +311,41 @@ def main():
         if not torch.isfinite(loss):
             log(f"step {step}: loss not finite, skipped ({[d.isoformat() for d in dd]})")
             continue
-        loss.backward()
+        if a.config:
+            # M-ConFIG (Liu, Chu & Thuerey, ICLR 2025): one field's loss per step (cycling), a momentum per field, and the
+            # update along the direction that has the same positive cosine with every field's momentum, so that no
+            # field (ζ, T, ln pₛ) pays for another
+            # groups: the fields, or the fields × {planetary n ≤ n_split, the rest} (the scale split of the SO(3)
+            # irreducible bands, so that the few planetary modes are not paid for the many synoptic ones)
+            fields = list(groups)
+            k = fields[step % len(fields)]
+            idx, msk = groups[k]
+            lk = (W[idx][None] * (e[:, idx] * msk).square()).sum() / (W.shape[0] * e.shape[0] * (deg > 0).sum())
+            params = [q for q in net.parameters() if q.requires_grad]
+            gk = torch.autograd.grad(lk + a.prior * loss_prior / len(fields), params, allow_unused=True)
+            gk = torch.cat([(g if g is not None else torch.zeros_like(q)).reshape(-1) for g, q in zip(gk, params)])
+            mom[k] = gk if mom.get(k) is None else 0.9 * mom[k] + 0.1 * gk
+            G = torch.stack([mom[f] for f in fields if mom.get(f) is not None], 1)  # [d, m]
+            Un = G / G.norm(dim=0, keepdim=True).clamp_min(1e-30)
+            gv = torch.linalg.lstsq(Un.T, torch.ones(Un.shape[1], 1, dtype=Un.dtype)).solution[:, 0]
+            gv = gv / gv.norm().clamp_min(1e-30)
+            gc = (G.T @ gv).sum() * gv
+            off = 0
+            for q in params:
+                q.grad = gc[off:off + q.numel()].view_as(q).clone()
+                off += q.numel()
+        else:
+            loss.backward()
         gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0))
         opt.step()
+        with torch.no_grad():  # the training loss per field (to tell a trade between fields from noise)
+            per = {}
+            for f, r in pi.rows.items():
+                ii = torch.arange(pi.P)[r]
+                per[f] = round(float((W[ii][None] * e[:, ii].square()).sum() / (e.shape[0] * len(ii) * (deg > 0).sum())
+                                     / (pi.P / (len(pi.rows) * len(ii)) if a.field_balance else 1.0)), 4)
         hist.append({"step": step, "loss": float(loss), "loss_int": float(loss_int), "grad_norm": gn, "day2": two,
+                     "per_field": per,
                      "days": [d.isoformat() for d in dd]})
         log(f"step {step} loss {float(loss_int):.4f} (+prior {float(loss - loss_int):.2e}) |g| {gn:.3g} "
             f"({time.time() - t_start:.0f} s)")

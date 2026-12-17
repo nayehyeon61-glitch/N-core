@@ -47,6 +47,9 @@ def main():
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--noise-gain", default=None, help="a gain already in use (the result multiplies it)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--pi-noise", type=float, default=None, help="override the Π noise (0: the Itô kicks alone)")
+    p.add_argument("--no-ito", action="store_true", help="drop the Itô energy exchange (the Π noise alone)")
+    p.add_argument("--warm", action="store_true", help="start the Π random force warm (as the 10-day runs do)")
     p.add_argument("--max-gain", type=float, default=2.5)
     p.add_argument("--min-gain", type=float, default=0.4)
     a = p.parse_args()
@@ -58,7 +61,11 @@ def main():
         kw["pi_field"]["noise_gain"] = a.noise_gain
     if kw.get("energy_exchange") is not None:
         kw["energy_exchange"] = {**kw["energy_exchange"], "members": M}
-    warm = bool(kw.pop("warm_start", False))
+    warm = bool(kw.pop("warm_start", False)) or a.warm
+    if a.pi_noise is not None:
+        kw["pi_field"]["noise"] = a.pi_noise
+    if a.no_ito:
+        kw.pop("energy_exchange", None)
     fc = Forecaster(a.data, {"w": "core:" + json.dumps(kw)})
     model = fc.models["w"]
     core = model.core
