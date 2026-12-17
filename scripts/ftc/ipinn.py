@@ -181,6 +181,11 @@ def main():
     p.add_argument("--init-from", default=None,
                    help="start θ from another run's ipinn.pt (the parts that match; new parts start at zero)")
     p.add_argument("--mu-rank", type=int, default=0, help="rank of the μ = sin φ row coupling (0: none)")
+    p.add_argument("--truth", default="raw", choices=["raw", "balanced"],
+                   help="the next day's truth the integral residual is measured against: the encoded ERA5 (raw), or "
+                        "that state projected on the core's own slow manifold by the same initialisation (NNMI) the "
+                        "forecast starts from (balanced). The raw truth holds a fixed unbalanced part over steep "
+                        "terrain that the dynamics radiate away within hours (design.md §59.8)")
     p.add_argument("--metric", default="variance", choices=["variance", "energy"],
                    help="loss measure: 1/variance per mode, or the law's energy metric (hm²)")
     p.add_argument("--field-balance", action="store_true", help="each field (ζ, T, ln pₛ …) weighs the same in the loss")
@@ -245,6 +250,12 @@ def main():
         W = W * ((wdeg0[deg].T.sum()) / W.sum())
     fwd = pi.fwd.double()
 
+    def truth(x, kind=None):  # the packed next-day truth: encoded ERA5, or its slow-manifold projection (§59.8)
+        st = model.encode(x)
+        if (kind or a.truth) == "balanced":
+            st = model.balance(st)
+        return pack(st).double()
+
     def run(x0, t0, grad: bool):
         with torch.set_grad_enabled(grad):
             install(pi, net, Bm0)
@@ -259,23 +270,42 @@ def main():
     xv, tv = fc.initial_state([d.isoformat() for d in val])
     xv1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in val])
     with torch.no_grad():
-        Tv = pack(model.encode(xv1)).double()
+        Tv = truth(xv1)
+        Tv_other = truth(xv1, "raw" if a.truth == "balanced" else "balanced")
         core.pi = None
         model(xv, {"time": tv, "cosz_offsets_h": fc.cosz})
         F0v = pack(model._last[1]).double()
         core.pi = pi
     cD = (Tv - F0v) @ fwd
+    cD_other = (Tv_other - F0v) @ fwd
+    with torch.no_grad():  # how much of the raw residual is the fixed unbalanced part, per field and band
+        for f, r in pi.rows.items():
+            for b, (lo, hi) in BANDS.items():
+                sel = (deg >= lo) & (deg <= hi)
+                raw, bal = (cD, cD_other) if a.truth == "raw" else (cD_other, cD)
+                log(f"truth {f} {b}: |balanced residual|²/|raw residual|² = "
+                    f"{float(bal[:, r][..., sel].square().sum() / raw[:, r][..., sel].square().sum()):.3f}")
+
+    other_val = {}
 
     def validate():
+        """Realised explained fraction per field and band against the chosen truth; the other truth's in other_val."""
         with torch.no_grad():
             R = run(xv, tv, False).double() - F0v
         cR = R @ fwd
         out = {}
-        for f, r in pi.rows.items():
-            for b, (lo, hi) in BANDS.items():
-                sel = (deg >= lo) & (deg <= hi)
-                DD = cD[:, r][..., sel].square().sum()
-                out[f"{f} {b}"] = round(float(1 - (cD[:, r][..., sel] - cR[:, r][..., sel]).square().sum() / DD), 4)
+        for key, cDv in (("main", cD), ("other", cD_other)):
+            o = {}
+            for f, r in pi.rows.items():
+                for b, (lo, hi) in BANDS.items():
+                    sel = (deg >= lo) & (deg <= hi)
+                    DD = cDv[:, r][..., sel].square().sum()
+                    o[f"{f} {b}"] = round(float(1 - (cDv[:, r][..., sel] - cR[:, r][..., sel]).square().sum() / DD), 4)
+            if key == "main":
+                out = o
+            else:
+                other_val.clear()
+                other_val.update(o)
         return out
 
     if a.init_from and not os.path.exists(os.path.join(a.out, "ipinn.pt")):
@@ -315,15 +345,16 @@ def main():
         hist.append({"step": 0, "val_h1": v1})
         log(f"step 0 val h=1 {json.dumps(v1)}")
         v = validate()
-        hist.append({"step": 0, "val": v})
+        hist.append({"step": 0, "val": v, "val_other_truth": dict(other_val)})
         log(f"step 0 val {json.dumps(v)}")
+        log(f"step 0 val ({'raw' if a.truth == 'balanced' else 'balanced'} truth) {json.dumps(other_val)}")
     t_start = time.time()
     for step in range(step0 + 1, a.steps + 1):
         dd = rng.sample(train, a.batch)
         x0, t0 = fc.initial_state([d.isoformat() for d in dd])
         x1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in dd])
         with torch.no_grad():
-            T1 = pack(model.encode(x1)).double()
+            T1 = truth(x1)
         opt.zero_grad()
         two = a.pushforward > 0 and rng.random() < a.pushforward
         if two:
@@ -334,7 +365,7 @@ def main():
                 last = model._last
             x2, _ = fc.initial_state([(d + dt.timedelta(days=2)).isoformat() for d in dd])
             with torch.no_grad():
-                T1 = pack(model.encode(x2)).double()
+                T1 = truth(x2)
             with torch.enable_grad():
                 install(pi, net, Bm0)
                 model._last = last
@@ -394,8 +425,9 @@ def main():
             f"({time.time() - t_start:.0f} s)")
         if step % a.val_every == 0 or step == a.steps:
             v = validate()
-            hist.append({"step": step, "val": v})
+            hist.append({"step": step, "val": v, "val_other_truth": dict(other_val)})
             log(f"step {step} val {json.dumps(v)}")
+            log(f"step {step} val ({'raw' if a.truth == 'balanced' else 'balanced'} truth) {json.dumps(other_val)}")
             torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist}, ck + ".tmp")
             os.replace(ck + ".tmp", ck)
             with torch.no_grad():

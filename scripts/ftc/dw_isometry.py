@@ -50,6 +50,9 @@ def main():
     p.add_argument("--pi-noise", type=float, default=None, help="override the Π noise (0: the Itô kicks alone)")
     p.add_argument("--no-ito", action="store_true", help="drop the Itô energy exchange (the Π noise alone)")
     p.add_argument("--warm", action="store_true", help="start the Π random force warm (as the 10-day runs do)")
+    p.add_argument("--truth", default="raw", choices=["raw", "balanced"],
+                   help="the next day's truth: encoded ERA5 (raw) or its projection on the core's slow manifold by "
+                        "the forecast's own initialisation (balanced; design.md §59.8)")
     p.add_argument("--max-gain", type=float, default=2.5)
     p.add_argument("--min-gain", type=float, default=0.4)
     a = p.parse_args()
@@ -96,8 +99,11 @@ def main():
         with torch.no_grad():
             model(xm, {"time": tm, "cosz_offsets_h": fc.cosz})
             X = pack(model._last[1]).double() @ fwd  # [M, P, K]
-            T = pack(model.encode(x1)).double() @ fwd  # [1, P, K]
-            X0 = pack(model.encode(x0)).double() @ fwd
+            st1, st0 = model.encode(x1), model.encode(x0)
+            if a.truth == "balanced":  # the same slow-manifold projection the forecast starts from
+                st1, st0 = model.balance(st1), model.balance(st0)
+            T = pack(st1).double() @ fwd  # [1, P, K]
+            X0 = pack(st0).double() @ fwd
         if not torch.isfinite(X).all():
             log(f"{d}: not finite, skipped")
             continue
