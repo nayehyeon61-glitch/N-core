@@ -484,7 +484,30 @@ class PiField(nn.Module):
         al = self.drive_share[None]
         sc = al * ((1 - d["kappa"]) + d["kappa"] * a) + (1 - al) * rho[:, None]  # [B, N+1]
         self.drive_log.append((float(a[:, 1:].mean()), float(rho.mean()), float(sc[:, 1:].mean())))
+        # the reservoir's share of the variance of each mode: what it pays for under ledger "pathwise" (§55)
+        self._res_frac = ((1 - al) * rho[:, None] / sc.clamp_min(1e-300))[:, self.deg.long()]  # [B, M]
         return sc.sqrt()[:, self.deg.long()].to(cx.dtype)
+
+    def pay_noise(self, cx: torch.Tensor, y: torch.Tensor, h: float, seconds: float):
+        """Ledger "pathwise" (design.md §55): the energy the reservoir share of the random force puts into the flow
+        in a sub-step of h seconds, ⟨x̃, W δ⟩ + ½⟨δ, W δ⟩ with δ = noise × y × h/seconds per mode (the written
+        fields only), booked to the exchange, which pays it at its next release. Energy metric of the law (anomaly
+        x̃ from the seasonal mean, weights hm²), J per batch entry."""
+        ex = self._exchange[0] if self._exchange else None
+        if ex is None or getattr(ex, "ledger", "rate") != "pathwise" or getattr(self, "_res_frac", None) is None:
+            return None
+        dl = self.noise * y * (h / seconds)
+        if set(self.write) != set(self.fields):
+            keep = torch.zeros(self.P, dtype=dl.dtype, device=dl.device)
+            for f in self.write:
+                keep[self.rows[f]] = 1
+            dl = dl * keep[:, None]
+        e_m = ((self.hm**2)[None] * (cx * dl + 0.5 * dl**2)).sum(1).double()  # [B, M]
+        e = (self._res_frac * e_m).sum(-1)
+        ex.debit(e)
+        self.book["noise_paid"] = self.book.get("noise_paid", 0.0) + e
+        self.book["noise_injected"] = self.book.get("noise_injected", 0.0) + e_m.sum(-1)
+        return e
 
     def law(self, core, xa: torch.Tensor) -> torch.Tensor:
         """B_n[x′, ∂_λx′] as a field [B, P, V]: annihilation where it damps, stimulated creation where it amplifies."""
@@ -579,6 +602,7 @@ class PiField(nn.Module):
         self.ar = None
         self.mom, self._c_last, self._d_last = None, None, None
         self.drive_log = []
+        self._res_frac = None
 
     @staticmethod
     def energies(core, s):
@@ -606,6 +630,7 @@ class PiForcing:
         self.src = pi.source * pi.seasonal(pi.src, doy)
         self.k = 0
         self.fresh = True
+        self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
         self.rand = None
         self.reg = None  # the regressors of the law in mode space [B, R, M] (flow form)
         self.xbar_m = self.src_m = self.d_m = None
@@ -645,6 +670,7 @@ class PiForcing:
                 if pi.drive is not None:  # the random force's two sources (design.md §54)
                     y = pi.ar * pi.drive_scale(cx, self.reg)[:, None, :]
                     self.rand = pi.noise * (y @ pi.inv)
+                    pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
                 d = det_m + self.src_m + (pi.noise * y if pi.noise > 0 else 0)  # the written fields)
                 if set(pi.write) != set(pi.fields):
@@ -663,6 +689,7 @@ class PiForcing:
         """Called by ``core.integrate`` before every sub-step."""
         pi = self.pi
         if pi.evolution == "flow" and not self.fresh:
+            self._dt = float(dt)
             self._refresh(core, s)
         self.fresh = False
         if pi.ledger_every and self.k % pi.ledger_every == 0:

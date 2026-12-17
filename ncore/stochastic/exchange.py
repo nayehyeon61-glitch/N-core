@@ -83,7 +83,8 @@ class ItoEnergyExchange(nn.Module):
                  max_draw: float = 0.5, max_alpha: float = 0.1, transport_h: float = 0.0,
                  max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
                  terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer",
-                 fixed_specific: float | None = None, route: str = "kick", prefill_wm2: float = 0.0):
+                 fixed_specific: float | None = None, route: str = "kick", prefill_wm2: float = 0.0,
+                 ledger: str = "rate"):
         """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
         noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
         amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
@@ -115,13 +116,26 @@ class ItoEnergyExchange(nn.Module):
         (PiField(noise_drive=...), design.md §54: the Itô part becomes part of the law; dual core only).
         ``prefill_wm2`` (route "pi"): the reservoir starts with its climatological content, released at this rate at
         the start and decaying with τ_b (exp(−t/τ_b)) while the reservoir fed by the state fills; the reported
-        ``rate`` is the sum (0 = start empty, as "zero")."""
+        ``rate`` is the sum (0 = start empty, as "zero").
+        ``ledger`` (route "pi"): how the reservoir pays for the random force it drives. "rate": it is debited by its
+        release R = k Δt/τ_b, the release rate sets the amplitude, and what the force actually injects is not booked
+        (the energy closes only on average). "pathwise" (design.md §55): the Π field books, every sub-step and for
+        every member, the energy its reservoir share of the random force puts into the flow, ⟨x, W δ⟩ + ½⟨δ, W δ⟩ in
+        the law's energy metric (``debit``), and the reservoir pays exactly that (a negative injection is paid back):
+        flow + reservoir is conserved by the noise on every path (stochastic GENERIC, Bᵀ∇E_total = 0). The rate is
+        then the content over τ_b (no debit of its own), and ``prefill_wm2`` is real content: the reservoir starts
+        with τ_b × prefill_wm2 (J/m²) spread by mass."""
         super().__init__()
         if route not in ("kick", "pi"):
             raise ValueError(f"route must be 'kick' or 'pi', got {route!r}")
         if route == "pi" and fixed_specific is not None:
             raise ValueError("route='pi' releases the reservoir itself; fixed_specific has no reservoir")
-        self.route = route
+        if ledger not in ("rate", "pathwise"):
+            raise ValueError(f"ledger must be 'rate' or 'pathwise', got {ledger!r}")
+        if ledger == "pathwise" and route != "pi":
+            raise ValueError("ledger='pathwise' is for route='pi' (the kick already pays its own energy on every path)")
+        self.route, self.ledger = route, ledger
+        self._pending: torch.Tensor | None = None  # J per batch entry the Π field has injected since the last release
         self.prefill = float(prefill_wm2)
         self._prefill_left = self.prefill  # W/m² of the climatological content still being released (route "pi")
         self.rate: torch.Tensor | None = None  # the last release rate (W/m²) for route = "pi"
@@ -190,6 +204,13 @@ class ItoEnergyExchange(nn.Module):
         self._z = None
         self.rate = None
         self._prefill_left = self.prefill
+        self._pending = None
+
+    def debit(self, e: torch.Tensor):
+        """Book energy (J per batch entry, float64) the Π field's reservoir share of the random force has put into the
+        flow (ledger "pathwise"); the reservoir pays it at the next ``release``."""
+        e = e.double()
+        self._pending = e if self._pending is None or self._pending.shape != e.shape else self._pending + e
 
     def _note(self, name: str, val: torch.Tensor):
         self.book[name] = self.book.get(name, torch.zeros_like(val)) + val
@@ -570,6 +591,9 @@ class DualItoExchange(ItoEnergyExchange):
             self.book = {}
             self.pool = self.tau_b * rate * mpa if self.init == "equilibrium" else torch.zeros_like(rate)
             self.spread_pool(core, self.tau_b)
+            if self.ledger == "pathwise" and self.prefill > 0:  # the climatological content, spread by mass
+                w = mpa.double() / (mpa.double() * self._area).sum((-1, -2), keepdim=True)
+                self.pool = self.pool + (self.tau_b * self.prefill * float(self._area.sum()) * w).to(self.pool.dtype)
             self._note("initial", self.energy())
         bad = ~torch.isfinite(self.pool).flatten(1).all(1)
         if bad.any():
@@ -598,6 +622,18 @@ class DualItoExchange(ItoEnergyExchange):
 
     def release(self, core, s, dt: float):
         if self.pool is None:
+            return s
+        if self.route == "pi" and self.ledger == "pathwise":  # pay what the Π field's force injected (§55)
+            e_pool = self.energy()
+            paid = self._pending if self._pending is not None else torch.zeros_like(e_pool)
+            self._pending = None
+            r = torch.where(e_pool > 0, 1 - paid / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+            self._note("overdraft", (paid - e_pool).clamp_min(0) * (paid > 0))
+            self.pool = self.pool * r.clamp_min(0)[:, None, None].to(self.pool.dtype)
+            self.rate = self.energy() / (self.tau_b * float(self._area.sum()))  # W/m²: content / τ_b
+            self._note("expected", self.rate * dt * float(self._area.sum()))
+            self._note("realised", paid)
+            self._note("quadratic", torch.zeros_like(paid))
             return s
         k_own = k = self.specific(core, s)  # J/kg on A's cells
         dm = self._dm(core, s)

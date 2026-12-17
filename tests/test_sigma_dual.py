@@ -369,3 +369,34 @@ def test_dual_ito_exchange_route_pi_debits_the_release_without_a_kick():
     assert abs(pre._prefill_left - 0.8 * (1 - dt / (6 * 3600))) < 1e-12
     pre.reset()
     assert pre._prefill_left == 0.8
+
+
+def test_dual_ito_exchange_pathwise_ledger_pays_what_the_force_injected():
+    """§55: ledger="pathwise" starts the reservoir with τ_b × prefill as real content, pays exactly what the Π field
+    booked (``debit``, either sign), reports content/τ_b as the rate and books an overdraft instead of a negative pool."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s = state(c)
+    dt, tau, pre = 1800.0, 6.0, 0.8
+    area = float(c.area_cell.double().sum())
+    kw = dict(tau_b_h=tau, band=(2, 8), init="zero", c_visc=0.0, c_ape=0.0, spread_km=0.0, stability="local",
+              release_profile="mass", route="pi", prefill_wm2=pre, ledger="pathwise")
+    ex = DualItoExchange(c, **kw)
+    s = ex.feed(c, s, dt)
+    # c_visc = c_ape = 0 feeds nothing: the reservoir is its prefill (built on the first feed with a loss)
+    ex2 = DualItoExchange(c, **{**kw, "c_visc": 1e-30})
+    ex2.feed(c, state(c), dt)
+    e0 = ex2.energy()
+    assert torch.allclose(e0, torch.full_like(e0, tau * 3600 * pre * area), rtol=1e-6)
+    pay = torch.tensor([0.1, -0.05], dtype=torch.float64)[: e0.shape[0]] * e0
+    ex2.debit(pay)
+    ex2.release(c, state(c), dt)
+    assert torch.allclose(ex2.energy(), e0 - pay, rtol=1e-9)
+    assert torch.allclose(ex2.rate, ex2.energy() / (tau * 3600 * area), rtol=1e-12)
+    assert torch.allclose(ex2.book["realised"], pay, rtol=1e-12)
+    ex2.debit(2 * ex2.energy())  # more than it holds: empty, and the overdraft is booked
+    ex2.release(c, state(c), dt)
+    assert float(ex2.energy().abs().max()) == 0.0 and float(ex2.book["overdraft"].min()) > 0
+    with pytest.raises(ValueError):
+        DualItoExchange(c, ledger="pathwise")  # the kick route already pays on every path

@@ -452,3 +452,43 @@ def test_noise_drive_splits_the_random_force_into_annihilation_and_reservoir_par
     assert float(A.min()) >= -1e-9 * float(A.abs().max())
     with pytest.raises(ValueError):
         PiField(core, tb, evolution="day", noise_drive={"split": split})
+
+
+def test_pathwise_ledger_books_the_energy_of_the_reservoir_share(setup):
+    """§55: under ledger "pathwise" every refresh of the random force books ⟨x̃, W δ⟩ + ½⟨δ, W δ⟩ of its reservoir
+    share (variance share (1 − α_n)ρ / sc_n per mode) with the exchange; nothing is booked with an empty reservoir."""
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    tb["Q_residual"] = 2.0 * tb["Q"]
+    share = torch.linspace(0.2, 1.0, N_MAX + 1, dtype=F64)
+    split = {"share": share, "abar": torch.full((N_MAX + 1,), 1e30, dtype=F64)}
+    K, s = 4, state(8, seed=7)
+    doy = torch.tensor([100] * 8)
+
+    class Reservoir:
+        route, ledger = "pi", "pathwise"
+
+        def __init__(self, rate):
+            self.rate, self.paid = torch.full((8,), rate, dtype=F64), torch.zeros(8, dtype=F64)
+
+        def debit(self, e):
+            self.paid = self.paid + e
+
+    for rate in (0.5, 0.0):
+        pi = PiField(core, tb, evolution="flow", members=K, ledger_every=0,
+                     noise_drive={"split": split, "kappa": 0.0, "rbar": 0.5})
+        ex = Reservoir(rate)
+        pi.set_exchange(ex)
+        pi.generator = torch.Generator().manual_seed(3)
+        f = pi.forcing(core, s, doy, 86400.0, 8)
+        xa = pi.pack_state(s) - pi.seasonal(pi.xbar, doy)
+        cx = xa @ pi.fwd
+        dl = pi.noise * (f.rand @ pi.fwd) * (1.0 / 8)
+        e_m = ((pi.hm**2)[None] * (cx * dl + 0.5 * dl**2)).sum(1).double()
+        frac = ((1 - share) * (rate / 0.5) / (share + (1 - share) * rate / 0.5))[pi.deg.long()]
+        want = (frac[None] * e_m).sum(-1)
+        assert torch.allclose(ex.paid, want, rtol=1e-6, atol=1e-12 * float(e_m.abs().max()))
+        if rate == 0.0:
+            assert float(ex.paid.abs().max()) == 0.0
+        else:
+            assert float(ex.paid.abs().max()) > 0
