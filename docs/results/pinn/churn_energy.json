@@ -1,0 +1,72 @@
+{
+ "0.0": {
+  "explained": {
+   "zeta": 0.0823,
+   "temp": 0.1732,
+   "lnps": 0.1397,
+   "all": 0.1173
+  },
+  "annihilation_wm2": 1.023,
+  "stimulated_wm2": 1.149
+ },
+ "0.01": {
+  "explained": {
+   "zeta": 0.0781,
+   "temp": 0.1642,
+   "lnps": 0.1307,
+   "all": 0.1112
+  },
+  "annihilation_wm2": 0.621,
+  "stimulated_wm2": 0.758
+ },
+ "0.03": {
+  "explained": {
+   "zeta": 0.0728,
+   "temp": 0.1545,
+   "lnps": 0.1158,
+   "all": 0.1041
+  },
+  "annihilation_wm2": 0.472,
+  "stimulated_wm2": 0.617
+ },
+ "0.1": {
+  "explained": {
+   "zeta": 0.0646,
+   "temp": 0.14,
+   "lnps": 0.0896,
+   "all": 0.0931
+  },
+  "annihilation_wm2": 0.299,
+  "stimulated_wm2": 0.449
+ },
+ "0.3": {
+  "explained": {
+   "zeta": 0.0564,
+   "temp": 0.1266,
+   "lnps": 0.065,
+   "all": 0.0827
+  },
+  "annihilation_wm2": 0.173,
+  "stimulated_wm2": 0.313
+ },
+ "1.0": {
+  "explained": {
+   "zeta": 0.047,
+   "temp": 0.1151,
+   "lnps": 0.0451,
+   "all": 0.0722
+  },
+  "annihilation_wm2": 0.086,
+  "stimulated_wm2": 0.196
+ },
+ "3.0": {
+  "explained": {
+   "zeta": 0.0384,
+   "temp": 0.1081,
+   "lnps": 0.034,
+   "all": 0.0642
+  },
+  "annihilation_wm2": 0.041,
+  "stimulated_wm2": 0.109
+ }
+}

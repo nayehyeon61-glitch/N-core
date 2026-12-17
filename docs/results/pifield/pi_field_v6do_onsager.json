@@ -1,0 +1,101 @@
+{
+ "lam": 0.01,
+ "ridge": 0.01,
+ "by_degree": {
+  "1": {
+   "explained_energy": 0.3072
+  },
+  "2": {
+   "explained_energy": 0.279
+  },
+  "3": {
+   "explained_energy": 0.227
+  },
+  "4": {
+   "explained_energy": 0.2324
+  },
+  "5": {
+   "explained_energy": 0.2202
+  },
+  "6": {
+   "explained_energy": 0.1978
+  },
+  "7": {
+   "explained_energy": 0.184
+  },
+  "8": {
+   "explained_energy": 0.1723
+  },
+  "9": {
+   "explained_energy": 0.1555
+  },
+  "10": {
+   "explained_energy": 0.1339
+  },
+  "11": {
+   "explained_energy": 0.1189
+  },
+  "12": {
+   "explained_energy": 0.0949
+  },
+  "13": {
+   "explained_energy": 0.0758
+  },
+  "14": {
+   "explained_energy": 0.0608
+  },
+  "15": {
+   "explained_energy": 0.0548
+  },
+  "16": {
+   "explained_energy": 0.05
+  },
+  "17": {
+   "explained_energy": 0.0486
+  },
+  "18": {
+   "explained_energy": 0.0458
+  },
+  "19": {
+   "explained_energy": 0.0438
+  },
+  "20": {
+   "explained_energy": 0.0439
+  },
+  "21": {
+   "explained_energy": 0.0432
+  },
+  "22": {
+   "explained_energy": 0.0448
+  },
+  "23": {
+   "explained_energy": 0.0451
+  },
+  "24": {
+   "explained_energy": 0.0482
+  },
+  "25": {
+   "explained_energy": 0.0496
+  },
+  "26": {
+   "explained_energy": 0.474
+  },
+  "27": {
+   "explained_energy": 0.4968
+  },
+  "28": {
+   "explained_energy": 0.4838
+  },
+  "29": {
+   "explained_energy": 0.4834
+  },
+  "30": {
+   "explained_energy": 0.4519
+  }
+ },
+ "churn_wm2": {
+  "annihilation": 0.543,
+  "stimulated": 0.72
+ },
+ "explained_energy_mean": 0.1789
+}

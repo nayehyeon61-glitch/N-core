@@ -13,3 +13,6 @@ JSON files in `docs/results/pinn/`. Train 2015–16, test 2017; NLL per real deg
 | ledger.py | one-day energy ledger (core loss, law mean part, noise, annihilation) | ledger_clim.json |
 | ann_gain.py | noise amplitude driven by the law's annihilated energy (κ) | ann_gain_clim.json |
 | einstein.py | energy of each Kähler part vs the noise (energy metric, v6do tables) | einstein_v6do.json |
+| port.py | explained share of each Kähler part of the v6do law alone / GENERIC subsets | port_v6do.json |
+| churn.py | Onsager least-dissipation price λ: explained (2017) vs energy churned (W/m²) | churn_energy.json |
+| check_tables.py | explained energy of a Π table through PiField (sanity check of a refit) | — |
