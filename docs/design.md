@@ -6291,3 +6291,36 @@ t850 CRPS는 d1–2에서 유의하게 좋다(−0.008 K).
 격자 자국 Peixoto & Barros 2013 https://www.ime.usp.br/~pedrosp/papers/PeixotoBarros2013.pdf; JW 회전 시험 Nair et al. 2010
 https://doaj.org/article/eaba452a99994a1cbf9d93377d891026; Fu, Algebraic Integral Geometry, arXiv:1103.6256; 레이놀즈 연산자(군 평균)
 https://en.wikipedia.org/wiki/Reynolds_operator; σ 기압경도력 오차와 하이브리드 좌표 https://dtcenter.ucar.edu/eval/ensembles/hyb_vert_coord.
+
+## 53. 사용자 인터페이스: 객체·설정 파일·명령행·보기 화면 (2026-12-17)
+
+감자(12-17 10:42 KST): "N core도 시장에서 작동하는 다른 dynamic core처럼 인터페이스나 UI추가가 가능할까? 우선 현재 시장에 나온 다른
+dynamic core를 웹에서 찾아보고 기능적 부분 추가".
+
+### 53.1 공개 코어들의 입구 (웹 조사)
+
+| 코어/도구 | 입구 | 가져온 것 |
+|---|---|---|
+| NeuralGCM (JAX; PyTorch 이식판도 있음) | `from_checkpoint` → `encode` / `advance`(`unroll`) / `decode`, xarray 입출력 | 객체 하나, `encode`·`step`, xarray |
+| SpeedyWeather.jl | 격자 → 구성요소 → 모델 → `initialize!` → `run!`, NetCDF 출력 | 세계를 이름으로 고르고 바로 실행 |
+| anemoi-inference (ECMWF) | YAML 하나(checkpoint, date, lead_time, input, output) + `anemoi-inference run` | 설정 파일 + 명령행, NetCDF/Zarr |
+| Earth2Studio (NVIDIA) | prognostic 모델(`input_coords`, `output_coords`, `create_iterator`) + data source + IO backend, `run.deterministic` | (다음 단계: 어댑터) |
+| MPAS-Atmosphere | namelist(무엇을) + XML streams(무엇을 읽고 쓸지) | 설정과 출력의 분리 |
+| WeatherBench2 | `(time, prediction_timedelta, level, latitude, longitude)`, ERA5 변수 이름 | 출력 형식 |
+| PlaSim | Model Starter(구성·인자 고르기) + 실행 중 보기 GUI(지도, 동서 평균 단면, 시계열) | 보기 화면 + 설정 만들기 |
+
+### 53.2 구현
+
+- `ncore/api.py`: `NCore(world, data, members, seed, threads, warm_start)`. 등록 세계 `v6do`(§50, 4구성원, 웜스타트),
+  `v6dh`(§51), `pure`(§49 c3), `climatology`; 그 밖에 `core:{JSON}`·Forecaster 이름·kwargs JSON 파일. `forecast(dates, days,
+  keep_members)` → xarray(WeatherBench2 이름, CF 단위, valid_time, 속성에 세계·커밋·씨앗), `score(ds)` → z500/t850/u250 RMSE·ACC,
+  `initial_state`, `inputs_from_xarray`, `encode`, `step`, `truth`. 세계는 scripts/ito_exchange.py와 똑같이 만든다(§50 점수 재현).
+- `ncore/__main__.py`: `python -m ncore worlds | config | run CONFIG [--set k=v] | view FORECAST.nc`. 설정 키는 `DEFAULT_CONFIG`.
+- `ncore/viewer.py`: HTML 한 장(외부 스크립트 없음). 지도(예보/ERA5/오차, 날짜·선행일·재생), 기온·동서바람의 동서 평균 단면,
+  선행일별 RMSE·ACC 그래프와 표(WeatherBench2 기준선 6개 + 지속·기후값 점선), 설정 만들기(YAML). 밝은/어두운 화면, 휴대폰 폭.
+- `scripts/wb2_baselines.py`(§52): 같은 48일·같은 일평균 기준의 WeatherBench2 기준선 표, `docs/results/verify/wb2_2020.json`.
+- 시험 `tests/test_api.py`(설정, 등록 세계, xarray 배치, 보기 화면). 2일 순수 코어 실행으로 끝에서 끝까지 확인.
+
+### 53.3 다음
+
+Earth2Studio 어댑터(24시간 걸음, 일평균이라는 점을 좌표에 밝힘), Zarr 스트리밍 출력, 구성원 지도, 신경망 Π를 넣을 때의 같은 입구.

@@ -12,6 +12,32 @@ pip install -e ".[test,forecast]"      # torch, numpy, xarray, netCDF4, pytest
 pytest                                  # 65개 테스트
 ```
 
+## 0.5 한눈에: 객체 하나, 설정 파일 하나, 보기 화면 하나 (design.md §53)
+
+공개 코어들(NeuralGCM, SpeedyWeather, anemoi-inference, Earth2Studio, MPAS)과 같은 모양의 입구입니다.
+
+```bash
+pip install -e ".[forecast]"                 # xarray, netCDF4, pyyaml
+python -m ncore worlds                       # 등록된 세계: v6do (§50, 4구성원), v6dh (§51), pure (§49 c3), climatology
+python -m ncore config --world v6do > run.yaml
+python -m ncore run run.yaml                 # → forecast.nc (+ forecast_scores.json, viewer.html)
+python -m ncore run run.yaml --set dates=[2020-03-01,2020-03-08] --set lead_days=5 --set viewer=v.html
+python -m ncore view forecast.nc --out viewer.html --data data/era5_5p625_daily \
+    --baselines docs/results/verify/wb2_2020.json   # 지도·단면·점수 그래프·설정 만들기가 든 HTML 한 장
+```
+
+```python
+from ncore.api import NCore
+m = NCore("v6do", data="data/era5_5p625_daily")       # 세계 이름, "core:{JSON}", 또는 kwargs JSON 파일
+ds = m.forecast(["2020-03-01"], days=10)              # xarray: time, prediction_timedelta, level, latitude, longitude
+print(m.score(ds))                                    # z500 / t850 / u250의 RMSE·ACC (일평균, ERA5 대비)
+x0, t0 = m.initial_state("2020-03-01"); s = m.encode(x0); y = m.step(x0, t0)   # 낮은 수준: 메시 상태, 하루
+```
+
+- 출력 변수와 차원 이름은 WeatherBench2와 같아서(geopotential, temperature …; time, prediction_timedelta) 그쪽 평가 도구에 바로 넣을 수 있습니다. 값은 유효 날짜의 일평균입니다.
+- 설정 키: world, data, dates(목록 또는 {start, end, every_days}), lead_days, members, warm_start, seed, threads, output.path(.nc/.zarr), output.keep_members, verify, viewer.
+- 기준선 표: `python -I scripts/wb2_baselines.py fetch --year 2020 --out DIR` 다음 `score --dir DIR --out TABLE.json --core NAME=MEAN.npy`.
+
 ## 1. 데이터 (ERA5 5.625°, WeatherBench2, 인증 불필요)
 
 ```bash
