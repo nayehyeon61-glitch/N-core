@@ -1,0 +1,98 @@
+{
+ "zeta n1-5": {
+  "gain R/P": 0.5601776235941429,
+  "corr(R,P)": 0.6837938503689087,
+  "explained by P (intended)": 0.5537926282450885,
+  "explained by R (realised)": 0.33767751071334584,
+  "|R|/|P|": 0.81922003728452,
+  "explained by R2 (second law)": 0.26065623289904594
+ },
+ "zeta n6-12": {
+  "gain R/P": 0.7048208066594794,
+  "corr(R,P)": 0.7172385326230417,
+  "explained by P (intended)": 0.25264227094843217,
+  "explained by R (realised)": 0.22162018944627748,
+  "|R|/|P|": 0.9826867556625145,
+  "explained by R2 (second law)": 0.1913323600084672
+ },
+ "zeta n13-20": {
+  "gain R/P": 0.5256624788948331,
+  "corr(R,P)": 0.5991574218887202,
+  "explained by P (intended)": 0.155912410306837,
+  "explained by R (realised)": 0.12096750727270367,
+  "|R|/|P|": 0.8773361719158722,
+  "explained by R2 (second law)": 0.0901137790133909
+ },
+ "zeta n21-30": {
+  "gain R/P": 0.38796686393357865,
+  "corr(R,P)": 0.6455282923140199,
+  "explained by P (intended)": 0.31306870322926106,
+  "explained by R (realised)": 0.19458618634994673,
+  "|R|/|P|": 0.6010067545495753,
+  "explained by R2 (second law)": 0.22963158973306264
+ },
+ "temp n1-5": {
+  "gain R/P": 0.6467282259578643,
+  "corr(R,P)": 0.8553932671828927,
+  "explained by P (intended)": 0.7015463473990238,
+  "explained by R (realised)": 0.4840162211492357,
+  "|R|/|P|": 0.756059523460788,
+  "explained by R2 (second law)": 0.45195639422876
+ },
+ "temp n6-12": {
+  "gain R/P": 0.6006445667471118,
+  "corr(R,P)": 0.7945648687068427,
+  "explained by P (intended)": 0.4496490770593313,
+  "explained by R (realised)": 0.3337350852183255,
+  "|R|/|P|": 0.755941510130775,
+  "explained by R2 (second law)": 0.3246022042667822
+ },
+ "temp n13-20": {
+  "gain R/P": 0.4388613284837168,
+  "corr(R,P)": 0.6696017486623882,
+  "explained by P (intended)": 0.3024454901681386,
+  "explained by R (realised)": 0.22776606883597184,
+  "|R|/|P|": 0.6554064850642882,
+  "explained by R2 (second law)": 0.2543584872304634
+ },
+ "temp n21-30": {
+  "gain R/P": 0.22743058437181088,
+  "corr(R,P)": 0.46000571982893695,
+  "explained by P (intended)": 0.3227677369128996,
+  "explained by R (realised)": 0.13455111213586346,
+  "|R|/|P|": 0.4944081661775551,
+  "explained by R2 (second law)": 0.18944961635085467
+ },
+ "lnps n1-5": {
+  "gain R/P": 0.43595664000685896,
+  "corr(R,P)": 0.7063015435670867,
+  "explained by P (intended)": 0.7607208142785051,
+  "explained by R (realised)": 0.3924445616193407,
+  "|R|/|P|": 0.617238690722825,
+  "explained by R2 (second law)": 0.3562099927050847
+ },
+ "lnps n6-12": {
+  "gain R/P": 0.2625488840283065,
+  "corr(R,P)": 0.5434842956287516,
+  "explained by P (intended)": 0.595443970739342,
+  "explained by R (realised)": 0.20233663666980273,
+  "|R|/|P|": 0.48308458246169983,
+  "explained by R2 (second law)": 0.237322599388596
+ },
+ "lnps n13-20": {
+  "gain R/P": 0.07147948954611243,
+  "corr(R,P)": 0.31181535177304426,
+  "explained by P (intended)": 0.6419911618758247,
+  "explained by R (realised)": 0.07583256035538133,
+  "|R|/|P|": 0.2292365951184437,
+  "explained by R2 (second law)": 0.09008722366865896
+ },
+ "lnps n21-30": {
+  "gain R/P": 0.015112275463299693,
+  "corr(R,P)": 0.21639274417228263,
+  "explained by P (intended)": 0.9339849268165125,
+  "explained by R (realised)": 0.024968552503586428,
+  "|R|/|P|": 0.06983725596301857,
+  "explained by R2 (second law)": 0.02825691094127536
+ }
+}
