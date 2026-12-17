@@ -44,3 +44,18 @@ def test_driven_law_brings_its_own_reservoir():
     assert none.exchange is None
     plain = _model(pi_field={"tables": tb, "evolution": "flow"})
     assert plain.exchange is None
+
+
+def test_full_closure_builds_a_pathwise_reservoir_and_pays_the_law():
+    """§55: closure "full" builds the reservoir with ledger "pathwise" and needs the whole law."""
+    core = _model().core
+    tb = _tables(core)
+    split = {"share": torch.linspace(0.3, 1.0, 5, dtype=F64), "abar": torch.ones(5, dtype=F64), "kappa": 0.2,
+             "rbar": 0.5}
+    m = _model(pi_field={"tables": tb, "evolution": "flow", "members": 2, "noise_q": "residual",
+                         "noise_drive": {"split": split, "closure": "full"}})
+    assert m.exchange.ledger == "pathwise" and m.core.pi.drive["closure"] == "full"
+    import pytest
+    with pytest.raises(ValueError):
+        _model(pi_field={"tables": tb, "evolution": "flow", "law_parts": ["conversion"],
+                         "noise_drive": {"split": split, "closure": "full"}})

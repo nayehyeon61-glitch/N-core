@@ -492,3 +492,45 @@ def test_pathwise_ledger_books_the_energy_of_the_reservoir_share(setup):
             assert float(ex.paid.abs().max()) == 0.0
         else:
             assert float(ex.paid.abs().max()) > 0
+
+
+def test_full_closure_gates_the_stimulated_creation_and_books_the_law(setup):
+    """§55: closure "full": the law's increment is B − (1 − g) B_stimulated with g = rate / R̄ per member, and the
+    energy booked with the reservoir is (h/T) gain (⟨x̃, W d_ann⟩ + g ⟨x̃, W d_stim⟩ + ⟨x̃, W d_odd⟩)."""
+    from ncore.stochastic.kahler import PARTS
+
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    tb["Q_residual"] = 2.0 * tb["Q"]
+    split = {"share": torch.linspace(0.2, 1.0, N_MAX + 1, dtype=F64), "abar": torch.ones(N_MAX + 1, dtype=F64)}
+    s = state(8, seed=7)
+    doy = torch.tensor([100] * 8)
+    g = torch.linspace(0.0, 2.0, 8, dtype=F64)
+
+    class Reservoir:
+        route, ledger = "pi", "pathwise"
+        rate = 0.5 * g
+
+        def __init__(self):
+            self.paid = torch.zeros(8, dtype=F64)
+
+        def debit(self, e):
+            self.paid = self.paid + e
+
+    pi = PiField(core, tb, evolution="flow", members=4, ledger_every=0, noise=0.0,
+                 noise_drive={"split": split, "rbar": 0.5, "closure": "full"})
+    ex = Reservoir()
+    pi.set_exchange(ex)
+    xa = pi.pack_state(s) - pi.seasonal(pi.xbar, doy)
+    cx = xa @ pi.fwd
+    reg = pi.regressors(core, xa, cx)
+    det = pi.pay_law(cx, reg, 3600.0, 86400.0)
+    part = lambda n: torch.einsum("mpr,brm->bpm", pi.Bparts[PARTS.index(n)], reg)  # noqa: E731
+    want = pi.gain * (torch.einsum("mpr,brm->bpm", pi.Bm, reg) - (1 - g)[:, None, None] * part("stimulated"))
+    assert float((det - want).abs().max()) <= 1e-12 * float(want.abs().max())
+    pw = lambda d: ((pi.hm**2)[None] * cx * d).sum((1, 2)).double()  # noqa: E731
+    e = pi.gain * (pw(part("annihilation")) + g * pw(part("stimulated")) + pw(part("odd"))) / 24
+    assert torch.allclose(ex.paid, e, rtol=1e-9)
+    assert float(pw(part("annihilation")).max()) <= 0 and float(pw(part("stimulated")).min()) >= 0
+    with pytest.raises(ValueError):
+        PiField(core, tb, evolution="flow", noise_drive={"split": split, "closure": "nonsense"})

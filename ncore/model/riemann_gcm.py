@@ -285,7 +285,10 @@ class RiemannianGCM(nn.Module):
             # so the Itô exchange no longer has to be built into the world by hand
             energy_exchange = {"tau_b_h": 24.0, "init": "zero", "c_visc": 1.0, "c_ape": 1.0, "stability": "local",
                                "release_profile": "mass", "members": int(pi_field.get("members", 1)),
-                               "prefill_wm2": "rbar", **dict(nd.get("reservoir") or {}), "route": "pi"}
+                               "prefill_wm2": "rbar",
+                               # design.md §55: the full closure pays every exchange on the path
+                               **({"ledger": "pathwise"} if nd.get("closure") == "full" else {}),
+                               **dict(nd.get("reservoir") or {}), "route": "pi"}
         if energy_exchange is not None:
             if vertical != "sigma":
                 raise ValueError("energy_exchange is implemented for the σ core")

@@ -378,6 +378,13 @@ class PiField(nn.Module):
             self.register_buffer("drive_abar", abar.clamp_min(1e-300), persistent=False)
             self.drive = {"kappa": float(nd.get("kappa", sp.get("kappa", 0.0))),
                           "rbar": float(nd.get("rbar", sp.get("rbar", 1.0))), "cap": float(nd.get("cap", 4.0))}
+            closure = nd.get("closure", "noise")
+            if closure not in ("noise", "full"):
+                raise ValueError(f"noise_drive closure must be 'noise' or 'full', got {closure!r}")
+            if closure == "full":  # design.md §55: the law's non-conservative parts also go through the reservoir
+                if self.law_parts is not None:
+                    raise ValueError("noise_drive closure 'full' needs the whole law (law_parts=None)")
+                self.drive["closure"] = "full"
         self.generator: torch.Generator | None = None
         self.book: dict = {}
         self.ar: torch.Tensor | None = None  # the random force of "flow" in mode space [B, P, M], a state of the module
@@ -496,18 +503,61 @@ class PiField(nn.Module):
         ex = self._exchange[0] if self._exchange else None
         if ex is None or getattr(ex, "ledger", "rate") != "pathwise" or getattr(self, "_res_frac", None) is None:
             return None
-        dl = self.noise * y * (h / seconds)
-        if set(self.write) != set(self.fields):
-            keep = torch.zeros(self.P, dtype=dl.dtype, device=dl.device)
-            for f in self.write:
-                keep[self.rows[f]] = 1
-            dl = dl * keep[:, None]
+        dl = self._written(self.noise * y * (h / seconds))
         e_m = ((self.hm**2)[None] * (cx * dl + 0.5 * dl**2)).sum(1).double()  # [B, M]
-        e = (self._res_frac * e_m).sum(-1)
+        full = self.drive is not None and self.drive.get("closure") == "full"
+        e = e_m.sum(-1) if full else (self._res_frac * e_m).sum(-1)  # "full": the reservoir pays all of it
         ex.debit(e)
         self.book["noise_paid"] = self.book.get("noise_paid", 0.0) + e
         self.book["noise_injected"] = self.book.get("noise_injected", 0.0) + e_m.sum(-1)
         return e
+
+    def _written(self, d: torch.Tensor) -> torch.Tensor:
+        """Mode increments [B, P, M] with the components the Π field does not write set to zero."""
+        if set(self.write) == set(self.fields):
+            return d
+        keep = torch.zeros(self.P, dtype=d.dtype, device=d.device)
+        for f in self.write:
+            keep[self.rows[f]] = 1
+        return d * keep[:, None]
+
+    def law_gate(self, batch: int, dtype, device) -> torch.Tensor:
+        """Closure "full" (design.md §55): the gate g [B] of the stimulated creation, the reservoir's content over its
+        reference (rate / R̄, per member; 1 before the first release, when the reservoir holds its prefill)."""
+        ex = self._exchange[0] if self._exchange else None
+        rate = getattr(ex, "rate", None) if ex is not None else None
+        if rate is None or rate.shape[0] != batch:
+            return torch.ones(batch, dtype=dtype, device=device)
+        return (rate.double() / self.drive["rbar"]).clamp(0.0, self.drive["cap"]).to(dtype)
+
+    def pay_law(self, cx: torch.Tensor, reg: torch.Tensor, h: float, seconds: float):
+        """Closure "full" (design.md §55): the law's non-conservative parts exchange their energy with the reservoir.
+        Annihilation (sym part, ≤ 0) gives what it takes from the flow to the reservoir; the stimulated creation
+        (sym part, ≥ 0) is pumped by the reservoir, gated by g = content / reference, and paid by it; the odd part
+        (i m anti, either sign) is paid at its net. Conversion conserves the flow's energy by itself (the L of
+        GENERIC). Returns the gated generator increment of the law [B, P, M] (per day). Energy metric of the law,
+        first order in the sub-step (⟨x̃, W d⟩ h/seconds), J per batch entry, booked with ``debit``."""
+        from ncore.stochastic.kahler import PARTS
+
+        ex = self._exchange[0] if self._exchange else None
+        if ex is None or getattr(ex, "ledger", "rate") != "pathwise":
+            raise ValueError("noise_drive closure 'full' needs the exchange with ledger='pathwise'")
+        B = cx.shape[0]
+        g = self.law_gate(B, cx.dtype, cx.device)
+        part = lambda name: torch.einsum("mpr,brm->bpm", self.Bparts[PARTS.index(name)], reg)  # noqa: E731
+        d_an, d_st, d_od = part("annihilation"), part("stimulated"), part("odd")
+        det = self.gain * (torch.einsum("mpr,brm->bpm", self.Bm, reg) - (1 - g)[:, None, None] * d_st)
+        w = (self.hm**2)[None]
+        pw = lambda d: (w * cx * self._written(d)).sum((1, 2)).double()  # noqa: E731   ⟨x̃, W d⟩ per day
+        p_an, p_st, p_od = pw(d_an), pw(d_st), pw(d_od)
+        f = self.gain * h / seconds
+        e = f * (p_an + g.double() * p_st + p_od)
+        ex.debit(e)
+        for name, v in (("law_paid_annihilation", f * p_an), ("law_paid_stimulated", f * g.double() * p_st),
+                        ("law_paid_odd", f * p_od)):
+            self.book[name] = self.book.get(name, 0.0) + v
+        self.book["law_gate_time"] = self.book.get("law_gate_time", 0.0) + g.double() * h
+        return det
 
     def law(self, core, xa: torch.Tensor) -> torch.Tensor:
         """B_n[x′, ∂_λx′] as a field [B, P, V]: annihilation where it damps, stimulated creation where it amplifies."""
@@ -661,7 +711,10 @@ class PiForcing:
             if pi.momentum:
                 pi.advance_momentum(cx + self.xbar_m, self.n_steps)
             self.reg = pi.regressors(core, xa, cx)
-            det_m = pi.gain * torch.einsum("mpr,brm->bpm", pi.Bm, self.reg)
+            if pi.drive is not None and pi.drive.get("closure") == "full":  # creation pumped by the reservoir (§55)
+                det_m = pi.pay_law(cx, self.reg, self._dt, self.seconds)
+            else:
+                det_m = pi.gain * torch.einsum("mpr,brm->bpm", pi.Bm, self.reg)
             self.det = det_m @ pi.inv + self.src
             y = None
             if pi.noise > 0:
