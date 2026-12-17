@@ -579,3 +579,28 @@ def test_noise_projection_keeps_angular_momentum_and_does_no_first_order_work(se
     assert torch.allclose(pi.project_noise(cx, yp), yp, atol=1e-12)
     with pytest.raises(ValueError):
         PiField(core, tb, evolution="day", noise_project=["energy"])
+
+
+def test_transfer_phase_moves_the_forcing_east(setup):
+    """§58: transfer h_nm = e^{−imα} turns a forcing into the same forcing moved east by α (zonal group SO(2));
+    h = 1 changes nothing."""
+    from scipy.special import sph_harm_y
+
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.3, seed=5)
+    nm = np.array([(n, m) for n in range(7) for m in range(n + 1)])
+    alpha = 0.4
+    h = torch.as_tensor(np.exp(-1j * nm[:, 1] * alpha))[:, None].repeat(1, PiField(core, tb, evolution="flow").P)
+    pi = PiField(core, tb, evolution="flow", members=1, ledger_every=0, transfer={"nm": nm, "h": h})
+    xyz = np.asarray(core.ops.mesh.xyz, dtype=np.float64)
+    xyz = xyz / np.linalg.norm(xyz, axis=-1, keepdims=True)
+    th, ph = np.arccos(np.clip(xyz[:, 2], -1, 1)), np.arctan2(xyz[:, 1], xyz[:, 0])
+    f = lambda p: np.real(sph_harm_y(4, 3, th, p)) + 0.3 * np.real(sph_harm_y(2, 0, th, p))  # noqa: E731
+    d = torch.as_tensor(f(ph))[None, None, :].repeat(1, pi.P, 1)
+    out = pi.apply_transfer(d)
+    ref = torch.as_tensor(f(ph - alpha))[None, None, :]
+    assert float((out - ref).abs().max()) < 0.05 * float(ref.abs().max())
+    pi1 = PiField(core, tb, evolution="flow", transfer={"nm": nm, "h": torch.ones(len(nm), pi.P)})
+    assert torch.allclose(pi1.apply_transfer(d), d, atol=1e-12)
+    with pytest.raises(ValueError):
+        PiField(core, tb, evolution="day", transfer={"nm": nm, "h": h})

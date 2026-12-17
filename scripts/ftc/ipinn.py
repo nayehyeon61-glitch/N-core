@@ -1,0 +1,230 @@
+"""The integral PINN (design.md §59): learn the Π law and the one-day integral operator through the core.
+
+A PINN learns a field by penalising the residual of its differential equation. Here the differential structure of the
+manifold is exact (d = Stokes, the dual core's operators), and what is learned is its integral: the parameters θ act
+on the Π forcing, the core integrates it over the day (the Duhamel integral along its own flow), and the loss is what
+the one-day integral leaves against ERA5, ||x₁ − Φ_Π,θ(x₀)||² (normalised per degree and row by the residual of the
+core without Π, so that the loss is Σ (1 − explained)). The gradient comes from differentiating the core's day
+(PyTorch autograd through the sub-steps).
+
+The parameters carry the groups of §58:
+  h_nm(θ) = h⁰_nm · exp(a + iφ)(n, m, parity of n − m) per row: a complex transfer per true harmonic Y_nm, an MLP of
+            (n, m) (SO(2) × Z₂ equivariant: depends on |m| and the parity, h_{n,−m} = conj h_nm for a real field),
+            applied to the deterministic forcing at every refresh (pi_field.transfer). h⁰: the closed form of
+            dt_so2.py; the MLP starts at zero.
+  ΔB_n(θ)  = sd ∘ U_n(θ) V_nᵀ ∘ 1/sx: a rank-r change of the Π law per degree (SO(3) equivariant: depends on n only),
+            U an MLP of n (starts at zero), V free.
+ℓ = 0 vorticity and mass stay exact (the core's Stokes and the zero-mean pressure tendency).
+
+    python -I scripts/ftc/ipinn.py --world WORLD.json --h0 H.pt --sums SUMS.pt --out DIR [--steps 400 --batch 2]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import random
+import sys
+import time
+
+import torch
+from torch import nn
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from ncore.forecast import Forecaster  # noqa: E402
+from ncore.stochastic.pifield import PiField  # noqa: E402
+
+BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30)}
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+class IntegralPINN(nn.Module):
+    def __init__(self, nm: torch.Tensor, h0: torch.Tensor, P: int, R: int, n_max: int, sd, sx, rank: int = 2,
+                 hidden: int = 32):
+        super().__init__()
+        self.register_buffer("nm", nm.long())
+        self.register_buffer("loga0", h0.abs().clamp_min(1e-6).log().T.contiguous())  # [P, K]
+        self.register_buffer("phi0", torch.angle(h0).T.contiguous())
+        n, m = nm[:, 0].double(), nm[:, 1].double()
+        feats = torch.stack([n / n_max, m / n_max, m / n.clamp_min(1), ((nm[:, 0] - nm[:, 1]) % 2).double(),
+                             torch.sqrt(n * (n + 1)) / n_max], -1)
+        self.register_buffer("feats", feats)
+        self.h_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh(),
+                                   nn.Linear(hidden, 2 * P)).double()
+        nn.init.zeros_(self.h_net[-1].weight)
+        nn.init.zeros_(self.h_net[-1].bias)
+        self.P, self.R, self.rank, self.n_max = P, R, rank, n_max
+        nf = torch.stack([torch.arange(n_max + 1).double() / n_max, torch.sqrt(torch.arange(n_max + 1.0) *
+                                                                                torch.arange(1.0, n_max + 2)) / n_max], -1)
+        self.register_buffer("nfeats", nf)
+        self.u_net = nn.Sequential(nn.Linear(2, hidden), nn.Tanh(), nn.Linear(hidden, P * rank)).double()
+        nn.init.zeros_(self.u_net[-1].weight)
+        nn.init.zeros_(self.u_net[-1].bias)
+        g = torch.Generator().manual_seed(0)
+        self.V = nn.Parameter(0.1 * torch.randn(n_max + 1, R, rank, generator=g, dtype=torch.float64))
+        self.register_buffer("sd", torch.as_tensor(sd).double())
+        self.register_buffer("sx", torch.as_tensor(sx).double())
+
+    def transfer(self):
+        """(h − 1) as [P, K] real and imaginary parts (what PiField.apply_transfer reads)."""
+        out = self.h_net(self.feats).T  # [2P, K]
+        loga, phi = self.loga0 + out[:self.P], self.phi0 + out[self.P:]
+        mod = loga.exp()
+        re, im = mod * torch.cos(phi) - 1, mod * torch.sin(phi)
+        n0 = (self.nm[:, 0] == 0)[None, :]
+        return re.masked_fill(n0, 0.0), im.masked_fill(n0, 0.0)  # ℓ = 0 untouched
+
+    def delta_B(self):
+        """ΔBp [N+1, P, R] in the law's physical units (Bp = sd B / sx); none at n = 0."""
+        U = self.u_net(self.nfeats).view(-1, self.P, self.rank)
+        dB = torch.einsum("npr,nqr->npq", U, self.V) * self.sd[None, :, None] / self.sx[None, None, :]
+        return torch.cat([torch.zeros_like(dB[:1]), dB[1:]])
+
+
+def install(pi: PiField, net: IntegralPINN, Bm0: torch.Tensor):
+    """Put θ into the Π field (plain attributes in place of its buffers, so that the graph reaches θ)."""
+    re, im = net.transfer()
+    for name, v in (("tr_h_re", re), ("tr_h_im", im)):
+        pi._buffers.pop(name, None)
+        object.__setattr__(pi, name, v)
+    pi._buffers.pop("Bm", None)
+    object.__setattr__(pi, "Bm", Bm0 + net.delta_B()[pi.deg.long()].to(Bm0.dtype))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data", default="data/era5_5p625_daily")
+    p.add_argument("--world", required=True)
+    p.add_argument("--h0", required=True, help="closed-form SO(2) transfer (dt_so2.py --out)")
+    p.add_argument("--sums", required=True, help="dt_transfer.py sums of the law without θ (loss weights)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--steps", type=int, default=400)
+    p.add_argument("--batch", type=int, default=2)
+    p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--rank", type=int, default=2)
+    p.add_argument("--val-every", type=int, default=25)
+    p.add_argument("--val-days", type=int, default=8)
+    p.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016])
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--prior", type=float, default=1e-3, help="weight of the local (strong-form) term: θ stays at the "
+                   "a priori generator unless the one-day integrals ask otherwise (PINNtegrate's semi-variational idea)")
+    a = p.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    h0f = torch.load(a.h0, weights_only=False)
+    kw = json.load(open(a.world))
+    kw = {k: v for k, v in kw.items() if k not in ("energy_exchange", "warm_start")}
+    kw["pi_field"] = {**kw["pi_field"], "noise": 0.0, "members": 1, "transfer": a.h0}
+    fc = Forecaster(a.data, {"w": "core:" + json.dumps(kw)})
+    model = fc.models["w"]
+    core = model.core
+    pi: PiField = core.pi
+    tab = torch.load(kw["pi_field"]["tables"], weights_only=False)
+    law = tab["flow"]
+    Bm0 = pi.Bm.detach().clone()
+    net = IntegralPINN(h0f["nm"], torch.as_tensor(h0f["h"]).to(torch.complex128), pi.P, Bm0.shape[-1],
+                       int(h0f["nm"][:, 0].max()), law["sd"], law["sx"], rank=a.rank)
+    for prm in core.parameters():
+        prm.requires_grad_(False)
+    view = getattr(core, "vertex_view", None)
+    pack = lambda st: PiField.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
+    deg = pi.deg.long()
+    sums = torch.load(a.sums, weights_only=False)["acc"]
+    wdeg = (sums["count"][:, None] / sums["DD"].clamp_min(1e-300))  # 1 / (mean |D|² per mode) [N, P]
+    wdeg[0] = 0
+    W = wdeg[deg].T.contiguous()  # [P, M]
+    fwd = pi.fwd.double()
+
+    def run(x0, t0, grad: bool):
+        with torch.set_grad_enabled(grad):
+            install(pi, net, Bm0)
+            pi.reset()
+            model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
+            return pack(model._last[1])
+
+    rng = random.Random(a.seed)
+    train = [dt.date(y, 1, 1) + dt.timedelta(days=i) for y in a.train_years for i in range(364)]
+    val = [dt.date(2017, 1, 5) + dt.timedelta(days=int(i * 360 / a.val_days)) for i in range(a.val_days)]
+    # the validation days: the residual of the core without Π (once) and with the law of θ = 0
+    xv, tv = fc.initial_state([d.isoformat() for d in val])
+    xv1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in val])
+    with torch.no_grad():
+        Tv = pack(model.encode(xv1)).double()
+        core.pi = None
+        model(xv, {"time": tv, "cosz_offsets_h": fc.cosz})
+        F0v = pack(model._last[1]).double()
+        core.pi = pi
+    cD = (Tv - F0v) @ fwd
+
+    def validate():
+        with torch.no_grad():
+            R = run(xv, tv, False).double() - F0v
+        cR = R @ fwd
+        out = {}
+        for f, r in pi.rows.items():
+            for b, (lo, hi) in BANDS.items():
+                sel = (deg >= lo) & (deg <= hi)
+                DD = cD[:, r][..., sel].square().sum()
+                out[f"{f} {b}"] = round(float(1 - (cD[:, r][..., sel] - cR[:, r][..., sel]).square().sum() / DD), 4)
+        return out
+
+    opt = torch.optim.Adam(net.parameters(), lr=a.lr)
+    hist = []
+    ck = os.path.join(a.out, "ipinn.pt")
+    step0 = 0
+    if os.path.exists(ck):
+        st = torch.load(ck, weights_only=False)
+        net.load_state_dict(st["net"])
+        opt.load_state_dict(st["opt"])
+        step0, hist = st["step"], st["hist"]
+        log(f"resumed at step {step0}")
+    if step0 == 0:
+        v = validate()
+        hist.append({"step": 0, "val": v})
+        log(f"step 0 val {json.dumps(v)}")
+    t_start = time.time()
+    for step in range(step0 + 1, a.steps + 1):
+        dd = rng.sample(train, a.batch)
+        x0, t0 = fc.initial_state([d.isoformat() for d in dd])
+        x1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in dd])
+        with torch.no_grad():
+            T1 = pack(model.encode(x1)).double()
+        opt.zero_grad()
+        F = run(x0, t0, True).double()
+        e = (T1 - F) @ fwd  # [B, P, M]
+        loss_int = (W[None] * e.square()).sum() / (W.shape[0] * e.shape[0] * (deg > 0).sum())
+        out = net.h_net(net.feats)
+        loss_prior = out.square().mean() + net.u_net(net.nfeats).square().mean()
+        loss = loss_int + a.prior * loss_prior
+        if not torch.isfinite(loss):
+            log(f"step {step}: loss not finite, skipped ({[d.isoformat() for d in dd]})")
+            continue
+        loss.backward()
+        gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0))
+        opt.step()
+        hist.append({"step": step, "loss": float(loss), "loss_int": float(loss_int), "grad_norm": gn,
+                     "days": [d.isoformat() for d in dd]})
+        log(f"step {step} loss {float(loss_int):.4f} (+prior {float(loss - loss_int):.2e}) |g| {gn:.3g} "
+            f"({time.time() - t_start:.0f} s)")
+        if step % a.val_every == 0 or step == a.steps:
+            v = validate()
+            hist.append({"step": step, "val": v})
+            log(f"step {step} val {json.dumps(v)}")
+            torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist}, ck + ".tmp")
+            os.replace(ck + ".tmp", ck)
+            with torch.no_grad():
+                re, im = net.transfer()
+                h = torch.complex(re + 1, im).T.contiguous()
+                torch.save({"nm": net.nm, "h": h, "from": "ipinn", "step": step}, os.path.join(a.out, "h_ipinn.pt"))
+                dB = net.delta_B() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
+                tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}}
+                torch.save(tab2, os.path.join(a.out, "pi_field_ipinn.pt"))
+    log("done")
+
+
+if __name__ == "__main__":
+    main()

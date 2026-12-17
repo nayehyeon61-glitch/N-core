@@ -48,8 +48,14 @@ def main():
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--tables2", default=None, help="a second law (e.g. from dt_invert.py) run on the same days: its "
                    "realised increment R₂ is scored against the same D")
+    p.add_argument("--transfer2", default=None, help="pi_field.transfer file for the second law (dt_so2.py)")
     p.add_argument("--fit-sums", action="store_true", help="also the regression sums of what the law leaves, L = D − R, "
                    "on its regressors at the mean state and on the season (for dt_picard.py)")
+    p.add_argument("--ynm", type=int, default=0, help="also the sums in true complex harmonics Y_nm, n ≤ this (the "
+                   "zonal group SO(2): one complex transfer per (n, m) and row, its phase = the shift of the forced "
+                   "pattern over the day)")
+    p.add_argument("--day2", action="store_true", help="the semigroup check: a second day from the Π forecast (the "
+                   "law's own states, not the analyses): R′ = Φ_Π(F_Π) − Φ₀(F_Π) against D′ = x₂ − Φ₀(F_Π)")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
     kw = json.load(open(a.world))
@@ -64,8 +70,9 @@ def main():
     if pi is None or pi.evolution != "flow":
         raise ValueError("the world needs a pi_field in the flow form")
     pi2 = None
-    if a.tables2:
-        pi2 = PiField(core, tables=a.tables2, evolution="flow", noise=0.0, members=1)
+    if a.tables2 or a.transfer2:
+        pi2 = PiField(core, tables=a.tables2 or kw["pi_field"]["tables"], evolution="flow", noise=0.0, members=1,
+                      transfer=a.transfer2)
     view = getattr(core, "vertex_view", None)
     pack = lambda st: pi.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
     cont = bool(getattr(model, "continuous_mesh", False))
@@ -79,10 +86,27 @@ def main():
         days = days[:a.limit]
     acc = None
     t_start = time.time()
+    Y = None
+    if a.ynm:
+        from scipy.special import sph_harm_y
+        xyz = torch.as_tensor(core.ops.mesh.xyz, dtype=torch.float64)
+        xyz = xyz / xyz.norm(dim=-1, keepdim=True)
+        theta, phi = torch.arccos(xyz[:, 2].clamp(-1, 1)).numpy(), torch.atan2(xyz[:, 1], xyz[:, 0]).numpy()
+        nm = [(n, m) for n in range(a.ynm + 1) for m in range(n + 1)]
+        import numpy as np
+        Y = torch.as_tensor(np.stack([sph_harm_y(n, m, theta, phi) for n, m in nm], -1))  # [V, K] complex
+        w = torch.as_tensor(np.asarray(core.ops.mass), dtype=torch.float64)
+        Yw = (Y.conj() * w[:, None] / w.sum() * 4 * np.pi)  # c = Σ_v w_v f_v conj(Y) (∫ f Y* dΩ)
+        nm_t = torch.tensor(nm)
 
     def forecast(x0, t0):
         y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
         return pack(model._last[1] if cont else model.encode(y))
+
+    def forecast_from(y, last, t):  # a day from where a forecast ended (the mesh state of a continuous-mesh world)
+        model._last = last
+        yy = model(y, {"time": t, "cosz_offsets_h": fc.cosz})
+        return pack(model._last[1] if cont else model.encode(yy))
 
     for i0 in range(0, len(days), a.batch):
         dd = days[i0:i0 + a.batch]
@@ -94,6 +118,17 @@ def main():
             core.pi = pi
             pi.reset()
             Fp = forecast(x0, t0)
+            if a.day2:
+                last_p = model._last
+                yp = last_p[0]
+                t1 = t0 + 86400
+                x2, _ = fc.initial_state([(d + dt.timedelta(days=2)).isoformat() for d in dd])
+                core.pi = None
+                G0 = forecast_from(yp, last_p, t1)
+                core.pi = pi
+                pi.reset()
+                Gp = forecast_from(yp, last_p, t1)
+                D2, R2d = pack(model.encode(x2)) - G0, Gp - G0
             if pi2 is not None:
                 core.pi = pi2
                 pi2.reset()
@@ -126,6 +161,29 @@ def main():
         for k, (u, v) in {"SRP": (cR, cP), "SPP": (cP, cP), "SDP": (cD, cP), "SDD": (cD, cD)}.items():
             acc[k].index_add_(0, deg, torch.einsum("bpm,bqm->mpq", u, v))
         acc["count"].index_add_(0, deg, torch.full((deg.numel(),), float(ok.sum()), dtype=torch.float64))
+        if a.day2:
+            ok2 = ok & torch.isfinite(D2).flatten(1).all(1) & torch.isfinite(R2d).flatten(1).all(1)
+            cD2, cRd = (v[ok2].double() @ pi.fwd.double() for v in (D2, R2d))
+            for k, (u, v) in {"D2D2": (cD2, cD2), "RdRd": (cRd, cRd), "D2Rd": (cD2, cRd)}.items():
+                acc.setdefault(k, torch.zeros(N, P, dtype=torch.float64)).index_add_(0, deg, (u * v).sum(0).T)
+        if Y is not None:
+            yD, yR, yP, yR2 = (v[ok].double().to(Yw.dtype) @ Yw for v in (D, R, Pint, R2))  # [B, P, K]
+            if "yDD" not in acc:
+                K = Yw.shape[1]
+                for k in ("yDD", "yRR", "yPP", "yR2R2"):  # [2, K, P]: even and odd batches (a split for checks)
+                    acc[k] = torch.zeros(2, K, P, dtype=torch.float64)
+                for k in ("yRP", "yDP", "yDR", "yDR2", "yR2P"):
+                    acc[k] = torch.zeros(2, K, P, dtype=torch.complex128)
+                acc["nm"] = nm_t
+            acc["yDD"][(i0 // a.batch) % 2] += yD.abs().square().sum(0).T
+            acc["yRR"][(i0 // a.batch) % 2] += yR.abs().square().sum(0).T
+            acc["yPP"][(i0 // a.batch) % 2] += yP.abs().square().sum(0).T
+            acc["yR2R2"][(i0 // a.batch) % 2] += yR2.abs().square().sum(0).T
+            acc["yRP"][(i0 // a.batch) % 2] += (yR * yP.conj()).sum(0).T
+            acc["yDP"][(i0 // a.batch) % 2] += (yD * yP.conj()).sum(0).T
+            acc["yDR"][(i0 // a.batch) % 2] += (yD * yR.conj()).sum(0).T
+            acc["yDR2"][(i0 // a.batch) % 2] += (yD * yR2.conj()).sum(0).T
+            acc["yR2P"][(i0 // a.batch) % 2] += (yR2 * yP.conj()).sum(0).T
         if a.fit_sums:
             L, r = cD - cR, reg[ok]
             sb = season_basis(doy[ok]).double()  # [B, 3]
@@ -167,6 +225,8 @@ def summarise(acc, rows):
                 "explained by R (realised)": 1 - (s["DD"] - 2 * s["DR"] + s["RR"]) / s["DD"],
                 "|R|/|P|": (s["RR"] / s["PP"]) ** 0.5,
                 "explained by R2 (second law)": 1 - (s["DD"] - 2 * s["DR2"] + s["R2R2"]) / s["DD"],
+                "day 2 explained by R′ (semigroup)": (1 - (s["D2D2"] - 2 * s["D2Rd"] + s["RdRd"]) / s["D2D2"])
+                if s.get("D2D2", 0) > 0 else None,
                 "corr(R, P at start)": s["RPs"] / (s["RR"] * s["PsPs"]) ** 0.5 if s.get("PsPs", 0) > 0 else None,
                 "corr(R, P at end)": s["RPe"] / (s["RR"] * s["PePe"]) ** 0.5 if s.get("PePe", 0) > 0 else None,
             }

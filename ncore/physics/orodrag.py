@@ -132,7 +132,9 @@ class OrographicDrag(torch.nn.Module):
         Zb = (H * (1 - self.hnc / Hn)).clamp_min(0.0)  # blocking height
         # 1. blocking drag: implicit in the local wind (|U| U form, linearised in the speed)
         below = (z < Zb.unsqueeze(1)).float()
-        fac = torch.sqrt(((Zb.unsqueeze(1) - z).clamp_min(0)) / (z + mu))
+        # (clamped at a tiny positive value, not 0: the same forward, since below = 0 there, and a finite gradient
+        # when the core is differentiated, design.md §59)
+        fac = torch.sqrt(((Zb.unsqueeze(1) - z).clamp_min(1e-20)) / (z + mu))
         sp_k = torch.sqrt((u**2).sum(-1) + 1e-2)
         kb = self.blocking * sig / (2 * mu) * fac * self.shape * sp_k / 2 * below * act  # 1/s
         du_b = -u * (dt * kb / (1 + dt * kb)).unsqueeze(-1)

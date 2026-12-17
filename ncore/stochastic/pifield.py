@@ -220,7 +220,8 @@ class PiField(nn.Module):
                  write: list | tuple | None = None, latent: str = "remove", metric: str = "full",
                  metric_gain: float = 1.0, metric_fields: list | tuple | None = None,
                  metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None,
-                 noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = ()):
+                 noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = (),
+                 transfer: str | dict | None = None):
         """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
@@ -411,6 +412,35 @@ class PiField(nn.Module):
             raise ValueError(f"noise_project must be in ('l1', 'energy'), got {self.noise_project}")
         if self.noise_project and evolution != "flow":
             raise ValueError("noise_project needs evolution='flow'")
+        # the inverse of the core's one-day transfer of the forcing in the zonal group SO(2) (design.md §58): a complex
+        # factor h per (n, m) and row of the true harmonics Y_nm, applied to the deterministic forcing (law + source)
+        # at every refresh; its phase moves the forcing so that the pattern the core carries over the day lands where
+        # the law meant it, its modulus makes up for what the core damps or radiates away
+        self.transfer = None
+        if transfer is not None:
+            if evolution != "flow":
+                raise ValueError("transfer needs evolution='flow'")
+            tr = torch.load(transfer, weights_only=False) if isinstance(transfer, str) else transfer
+            from scipy.special import sph_harm_y
+
+            xyz = np.asarray(core.ops.mesh.xyz, dtype=np.float64)
+            xyz = xyz / np.linalg.norm(xyz, axis=-1, keepdims=True)
+            theta, phi = np.arccos(np.clip(xyz[:, 2], -1, 1)), np.arctan2(xyz[:, 1], xyz[:, 0])
+            nm = np.asarray(tr["nm"])
+            Y = np.stack([sph_harm_y(int(n), int(m), theta, phi) for n, m in nm], -1)  # [V, K]
+            w = np.asarray(core.ops.mass, dtype=np.float64)
+            Yw = np.conj(Y) * (w / w.sum() * 4 * np.pi)[:, None]
+            Yr = Y * np.where(nm[:, 1] > 0, 2.0, 1.0)[None, :]  # a real field: m > 0 stands for ±m
+            h = torch.as_tensor(tr["h"]).to(torch.complex128)  # [K, P]
+            if h.shape != (len(nm), self.P):
+                raise ValueError(f"transfer h has shape {tuple(h.shape)}, expected {(len(nm), self.P)}")
+            self.register_buffer("tr_w_re", torch.as_tensor(Yw.real), persistent=False)
+            self.register_buffer("tr_w_im", torch.as_tensor(Yw.imag), persistent=False)
+            self.register_buffer("tr_y_re", torch.as_tensor(Yr.real).T.contiguous(), persistent=False)
+            self.register_buffer("tr_y_im", torch.as_tensor(Yr.imag).T.contiguous(), persistent=False)
+            self.register_buffer("tr_h_re", (h.real - 1).T.contiguous(), persistent=False)  # [P, K]: h − 1
+            self.register_buffer("tr_h_im", h.imag.T.contiguous(), persistent=False)
+            self.transfer = {k: v for k, v in tr.items() if k not in ("h",)} if isinstance(tr, dict) else {}
         # the random force split into annihilation and reservoir parts (design.md §54)
         self.drive = None
         self._exchange: list = []  # the Itô exchange whose release drives the reservoir part (not a submodule)
@@ -633,6 +663,16 @@ class PiField(nn.Module):
             z = ((z - z.mean(1, keepdim=True)) * (K / (K - 1)) ** 0.5).reshape(batch, P, M)
         return z
 
+    def apply_transfer(self, d: torch.Tensor) -> torch.Tensor:
+        """d [B, P, V] → d + Re Σ_nm (h_nm − 1) ⟨d, Y_nm⟩ Y_nm (``transfer``, design.md §58)."""
+        if self.transfer is None:
+            return d
+        dd = d.to(self.tr_w_re.dtype)
+        cr, ci = dd @ self.tr_w_re, dd @ self.tr_w_im  # [B, P, K]
+        ar = self.tr_h_re * cr - self.tr_h_im * ci  # (h − 1) c
+        ai = self.tr_h_re * ci + self.tr_h_im * cr
+        return d + (ar @ self.tr_y_re - ai @ self.tr_y_im).to(d.dtype)
+
     def project_noise(self, cx: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         """The random force y [B, P, M] (modes) projected onto the tangent space of the conservation laws chosen in
         ``noise_project``, orthogonally in the law's energy metric W = hm² (min ‖y′ − y‖_W subject to the laws):
@@ -795,6 +835,8 @@ class PiForcing:
             else:
                 det_m = pi.gain * torch.einsum("mpr,brm->bpm", pi.Bm, self.reg)
             self.det = det_m @ pi.inv + self.src
+            if pi.transfer is not None:
+                self.det = pi.apply_transfer(self.det)
             y = None
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)
