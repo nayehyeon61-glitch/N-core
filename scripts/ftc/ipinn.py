@@ -45,7 +45,7 @@ def log(msg):
 
 class IntegralPINN(nn.Module):
     def __init__(self, nm: torch.Tensor, h0: torch.Tensor, P: int, R: int, n_max: int, sd, sx, rank: int = 2,
-                 hidden: int = 32):
+                 hidden: int = 32, mu_rank: int = 0, row_scale=None):
         super().__init__()
         self.register_buffer("nm", nm.long())
         self.register_buffer("loga0", h0.abs().clamp_min(1e-6).log().T.contiguous())  # [P, K]
@@ -69,6 +69,27 @@ class IntegralPINN(nn.Module):
         self.V = nn.Parameter(0.1 * torch.randn(n_max + 1, R, rank, generator=g, dtype=torch.float64))
         self.register_buffer("sd", torch.as_tensor(sd).double())
         self.register_buffer("sx", torch.as_tensor(sx).double())
+        # μ = sin φ coupling (design.md §59): A_nm = U Vᴴ across rows, in rows scaled by row_scale
+        self.mu_rank = mu_rank
+        self.register_buffer("row_scale", torch.ones(P, dtype=torch.float64) if row_scale is None
+                             else torch.as_tensor(row_scale).double())
+        if mu_rank > 0:
+            self.mu_u_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(), nn.Linear(hidden, hidden),
+                                          nn.Tanh(), nn.Linear(hidden, 2 * P * mu_rank)).double()
+            nn.init.zeros_(self.mu_u_net[-1].weight)
+            nn.init.zeros_(self.mu_u_net[-1].bias)
+            self.mu_v_net = nn.Sequential(nn.Linear(feats.shape[1], hidden), nn.Tanh(),
+                                          nn.Linear(hidden, 2 * P * mu_rank)).double()
+
+    def mu_coupling(self):
+        """(U, V) [K, P, r] complex in physical rows: A = U Vᴴ maps a forcing's coefficients to the μ-multiplied part."""
+        K = self.feats.shape[0]
+        u = self.mu_u_net(self.feats).view(K, 2, self.P, self.mu_rank)
+        v = self.mu_v_net(self.feats).view(K, 2, self.P, self.mu_rank)
+        n0 = (self.nm[:, 0] == 0)[:, None, None]
+        U = torch.complex(u[:, 0], u[:, 1]).masked_fill(n0, 0) * self.row_scale[None, :, None]
+        V = torch.complex(v[:, 0], v[:, 1]) / self.row_scale[None, :, None] / self.P
+        return U, V
 
     def transfer(self):
         """(h − 1) as [P, K] real and imaginary parts (what PiField.apply_transfer reads)."""
@@ -92,6 +113,11 @@ def install(pi: PiField, net: IntegralPINN, Bm0: torch.Tensor):
     for name, v in (("tr_h_re", re), ("tr_h_im", im)):
         pi._buffers.pop(name, None)
         object.__setattr__(pi, name, v)
+    if net.mu_rank > 0:
+        U, V = net.mu_coupling()
+        for name, v in (("tr_mu_u", U), ("tr_mu_v", V)):
+            pi._buffers.pop(name, None)
+            object.__setattr__(pi, name, v)
     pi._buffers.pop("Bm", None)
     object.__setattr__(pi, "Bm", Bm0 + net.delta_B()[pi.deg.long()].to(Bm0.dtype))
 
@@ -111,6 +137,13 @@ def main():
     p.add_argument("--val-days", type=int, default=8)
     p.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016])
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--pushforward", type=float, default=0.0,
+                   help="share of steps whose loss is on day 2 from the core's own (detached) day 1")
+    p.add_argument("--mu-rank", type=int, default=0, help="rank of the μ = sin φ row coupling (0: none)")
+    p.add_argument("--field-balance", action="store_true", help="each field (ζ, T, ln pₛ …) weighs the same in the loss")
+    p.add_argument("--h0-mode", default="full", choices=["full", "ones", "phase6", "hybrid"],
+                   help="start: closed-form h⁰, h = 1, the phase of h⁰ for n ≥ 6 only (|h| = 1), or hybrid "
+                   "(n ≤ 5: 1, n 6–12: phase of h⁰, n ≥ 13: h⁰; what the in-core check of 12-17 21:36 KST kept)")
     p.add_argument("--prior", type=float, default=1e-3, help="weight of the local (strong-form) term: θ stays at the "
                    "a priori generator unless the one-day integrals ask otherwise (PINNtegrate's semi-variational idea)")
     a = p.parse_args()
@@ -126,16 +159,31 @@ def main():
     tab = torch.load(kw["pi_field"]["tables"], weights_only=False)
     law = tab["flow"]
     Bm0 = pi.Bm.detach().clone()
-    net = IntegralPINN(h0f["nm"], torch.as_tensor(h0f["h"]).to(torch.complex128), pi.P, Bm0.shape[-1],
-                       int(h0f["nm"][:, 0].max()), law["sd"], law["sx"], rank=a.rank)
+    sums = torch.load(a.sums, weights_only=False)["acc"]
+    row_scale = (sums["DD"][1:].sum(0) / sums["count"][1:].sum()).clamp_min(1e-300).sqrt()  # rms residual per row [P]
+    h0 = torch.as_tensor(h0f["h"]).to(torch.complex128)
+    if a.h0_mode == "ones":
+        h0 = torch.ones_like(h0)
+    elif a.h0_mode == "phase6":
+        h0 = torch.where((h0f["nm"][:, 0] >= 6)[:, None], torch.polar(torch.ones_like(h0.real), h0.angle()),
+                         torch.ones_like(h0))
+    elif a.h0_mode == "hybrid":
+        n_ = h0f["nm"][:, 0][:, None]
+        h0 = torch.where(n_ <= 5, torch.ones_like(h0),
+                         torch.where(n_ <= 12, torch.polar(torch.ones_like(h0.real), h0.angle()), h0))
+    net = IntegralPINN(h0f["nm"], h0, pi.P, Bm0.shape[-1], int(h0f["nm"][:, 0].max()), law["sd"], law["sx"],
+                       rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale)
     for prm in core.parameters():
         prm.requires_grad_(False)
     view = getattr(core, "vertex_view", None)
     pack = lambda st: PiField.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
     deg = pi.deg.long()
-    sums = torch.load(a.sums, weights_only=False)["acc"]
     wdeg = (sums["count"][:, None] / sums["DD"].clamp_min(1e-300))  # 1 / (mean |D|² per mode) [N, P]
     wdeg[0] = 0
+    if a.field_balance:  # every field the same total weight, whatever its number of rows
+        for f, r in pi.rows.items():
+            idx = torch.arange(pi.P)[r]
+            wdeg[:, idx] *= pi.P / (len(pi.rows) * len(idx))
     W = wdeg[deg].T.contiguous()  # [P, M]
     fwd = pi.fwd.double()
 
@@ -183,6 +231,15 @@ def main():
         step0, hist = st["step"], st["hist"]
         log(f"resumed at step {step0}")
     if step0 == 0:
+        # the same days with h = 1 (no transfer, θ's law change 0): what the closed-form h⁰ adds inside the core
+        keep = net.loga0.clone(), net.phi0.clone()
+        net.loga0.zero_()
+        net.phi0.zero_()
+        v1 = validate()
+        net.loga0.copy_(keep[0])
+        net.phi0.copy_(keep[1])
+        hist.append({"step": 0, "val_h1": v1})
+        log(f"step 0 val h=1 {json.dumps(v1)}")
         v = validate()
         hist.append({"step": 0, "val": v})
         log(f"step 0 val {json.dumps(v)}")
@@ -194,11 +251,29 @@ def main():
         with torch.no_grad():
             T1 = pack(model.encode(x1)).double()
         opt.zero_grad()
-        F = run(x0, t0, True).double()
+        two = a.pushforward > 0 and rng.random() < a.pushforward
+        if two:
+            # the semigroup Φ₂ = Φ₁∘Φ₁ with the pushforward trick (Brandstetter et al. 2022): the first day without
+            # gradient, so that θ learns to act on the core's own state of the day after, not only on an analysis
+            with torch.no_grad():
+                run(x0, t0, False)
+                last = model._last
+            x2, _ = fc.initial_state([(d + dt.timedelta(days=2)).isoformat() for d in dd])
+            with torch.no_grad():
+                T1 = pack(model.encode(x2)).double()
+            with torch.enable_grad():
+                install(pi, net, Bm0)
+                model._last = last
+                model(last[0], {"time": t0 + 86400.0, "cosz_offsets_h": fc.cosz})
+                F = pack(model._last[1]).double()
+        else:
+            F = run(x0, t0, True).double()
         e = (T1 - F) @ fwd  # [B, P, M]
         loss_int = (W[None] * e.square()).sum() / (W.shape[0] * e.shape[0] * (deg > 0).sum())
         out = net.h_net(net.feats)
         loss_prior = out.square().mean() + net.u_net(net.nfeats).square().mean()
+        if net.mu_rank > 0:
+            loss_prior = loss_prior + net.mu_u_net(net.feats).square().mean()
         loss = loss_int + a.prior * loss_prior
         if not torch.isfinite(loss):
             log(f"step {step}: loss not finite, skipped ({[d.isoformat() for d in dd]})")
@@ -206,7 +281,7 @@ def main():
         loss.backward()
         gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0))
         opt.step()
-        hist.append({"step": step, "loss": float(loss), "loss_int": float(loss_int), "grad_norm": gn,
+        hist.append({"step": step, "loss": float(loss), "loss_int": float(loss_int), "grad_norm": gn, "day2": two,
                      "days": [d.isoformat() for d in dd]})
         log(f"step {step} loss {float(loss_int):.4f} (+prior {float(loss - loss_int):.2e}) |g| {gn:.3g} "
             f"({time.time() - t_start:.0f} s)")
@@ -219,7 +294,11 @@ def main():
             with torch.no_grad():
                 re, im = net.transfer()
                 h = torch.complex(re + 1, im).T.contiguous()
-                torch.save({"nm": net.nm, "h": h, "from": "ipinn", "step": step}, os.path.join(a.out, "h_ipinn.pt"))
+                hout = {"nm": net.nm, "h": h, "from": "ipinn", "step": step}
+                if net.mu_rank > 0:
+                    U, V = net.mu_coupling()
+                    hout.update(mu_u=U.detach(), mu_v=V.detach())
+                torch.save(hout, os.path.join(a.out, "h_ipinn.pt"))
                 dB = net.delta_B() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
                 tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}}
                 torch.save(tab2, os.path.join(a.out, "pi_field_ipinn.pt"))
