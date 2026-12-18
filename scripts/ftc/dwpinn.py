@@ -66,7 +66,7 @@ class PathMeasure(nn.Module):
     (§60.2, the mix of the time scales path_taus_h); and the nonlinear amplitude g of the memory variables
     (``PathAmplitude``)."""
 
-    def __init__(self, n_max: int, K: int = 1, hidden: int = 16, amp: bool = False):
+    def __init__(self, n_max: int, K: int = 1, hidden: int = 16, amp: bool = False, n_feat: int = 8):
         super().__init__()
         from ncore.stochastic.exchange import PathAmplitude
         n = torch.arange(n_max + 1, dtype=torch.float64)
@@ -75,7 +75,7 @@ class PathMeasure(nn.Module):
         self.net = nn.Sequential(nn.Linear(2, hidden), nn.Tanh(), nn.Linear(hidden, 1 + K)).double()
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
-        self.amp = PathAmplitude() if amp else None
+        self.amp = PathAmplitude(n_feat=n_feat) if amp else None
 
     def log_spec(self):
         return 3.0 * torch.tanh(self.net(self.feats)[:, 0] / 3.0)
@@ -152,6 +152,8 @@ def main():
     p.add_argument("--path", action="store_true", help="learn the spectrum of the path structure's ξ (the world's "
                    "energy_exchange needs path_kappa > 0, design.md §60)")
     p.add_argument("--path-amp", action="store_true", help="learn the nonlinear amplitude g of the memory variables")
+    p.add_argument("--path-feats", type=int, default=8, help="features of g: 8 (memory, Ro, Courant, geometry) or 9 "
+                   "(+ log Eady growth rate, design.md §60.6); a --dw-init g with fewer inputs is extended by zero weights")
     p.add_argument("--window", type=int, default=0, help="truncated backpropagation: days per graph window "
                    "(0 = all --days in one graph); the carried states are cut at the window's end")
     a = p.parse_args()
@@ -185,12 +187,16 @@ def main():
     if a.path:
         if ex is None or getattr(ex, "path_kappa", 0.0) <= 0:
             raise SystemExit("--path needs energy_exchange.path_kappa > 0 in the world")
-        pnet = PathMeasure(int(ex.path_deg.max()), K=len(ex.path_taus), amp=a.path_amp)
+        pnet = PathMeasure(int(ex.path_deg.max()), K=len(ex.path_taus), amp=a.path_amp, n_feat=a.path_feats)
         ls0 = None if ex.path_log_spec is None else ex.path_log_spec.detach().double().clone()
         if a.dw_init:
             st0 = torch.load(a.dw_init, weights_only=False)
             if "pnet" in st0:
-                pnet.load_state_dict(st0["pnet"])
+                sd = dict(st0["pnet"])
+                w0 = sd.get("amp.net.0.weight")
+                if w0 is not None and pnet.amp is not None and w0.shape[1] < a.path_feats:  # new inputs start at 0
+                    sd["amp.net.0.weight"] = torch.cat([w0, w0.new_zeros(w0.shape[0], a.path_feats - w0.shape[1])], 1)
+                pnet.load_state_dict(sd)
         log(f"path structure: κ {ex.path_kappa:.0f} m²/s, degrees {int(ex.path_deg.min())}–{int(ex.path_deg.max())}, "
             f"state {ex.path_state}, memory τ {[round(t / 3600, 1) for t in ex.path_taus]} h, "
             f"nonlinear amplitude {a.path_amp}")

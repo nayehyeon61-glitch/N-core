@@ -598,6 +598,7 @@ class DualItoExchange(ItoEnergyExchange):
         self.path_log_spec: torch.Tensor | None = None
         self.path_mem_logits: torch.Tensor | None = None
         self.__dict__["path_amp_net"] = None  # not a submodule: it is learned and swapped from outside
+        self._eady_k = None  # the two layers (~850, ~500 hPa) of the Eady feature
         if path_memory_h > 0 and tuple(path_taus_h) == (0.0,):  # one red component (the older option)
             path_taus_h = (path_memory_h,)
         self.path_taus = [float(t) * 3600.0 for t in path_taus_h]
@@ -846,7 +847,27 @@ class DualItoExchange(ItoEnergyExchange):
         cour = torch.log((spd * dt / torch.sqrt(core.area_cell.double())).clamp_min(1e-3)).clamp(-5, 5)
         geo = self.path_geometry(core).to(kin.dtype).expand(kin.shape[0], -1, -1)
         dyn = torch.stack([lg(kc.double()), lg(mf.double()), lg(kin), ro, cour], -1)
-        return torch.cat([dyn, geo], -1)
+        return torch.cat([dyn, geo, self.path_eady(core, s, f).unsqueeze(-1)], -1)
+
+    def path_eady(self, core, s, f) -> torch.Tensor:
+        """log of the Eady growth rate σ_E = 0.31 |f| |∂u/∂z| / N between ~850 and ~500 hPa over its area mean (§60.6):
+        the inverse time of baroclinic error growth, where ensemble spread grows (z500 spread growth follows it,
+        r ≈ 0.9 in arXiv:2611.01614); the 9th feature of g (an 8-feature g reads only the first 8)."""
+        if self._eady_k is None:
+            sig = (core.layer_pressure(torch.full_like(s.lnps[:1], 1e5)) / 1e5).mean(-1)[0]  # [L] (σ, or hybrid mean)
+            self._eady_k = (int(torch.argmin((sig - 0.85).abs())), int(torch.argmin((sig - 0.5).abs())))
+        k1, k2 = self._eady_k
+        p = core.layer_pressure(torch.exp(s.lnps)).double()
+        p1, p2 = p[:, k1], p[:, k2]
+        t1, t2 = s.temp[:, k1].double(), s.temp[:, k2].double()
+        du = (s.u[:, k2] - s.u[:, k1]).unsqueeze(-2)
+        shear = torch.sqrt((2 * core.KE(du * du)[:, 0]).double().clamp_min(0))  # |Δu| on A's cells
+        dz = 287.04 * 0.5 * (t1 + t2) / 9.80665 * torch.log(p1 / p2)
+        th1, th2 = t1 * (1e5 / p1) ** KAPPA, t2 * (1e5 / p2) ** KAPPA
+        n2 = (9.80665 * 2 * (th2 - th1) / (th1 + th2) / dz).clamp_min(1e-6)
+        se = 0.31 * f * shear / dz / torch.sqrt(n2)
+        amean = (se * self._area).sum(-1, keepdim=True) / self._area.sum()
+        return torch.log((se / amean.clamp_min(1e-300)).clamp_min(1e-3)).clamp(-5, 5)
 
     def set_path_amp(self, net):
         """Install the nonlinear measure's g (a ``PathAmplitude``, learned outside: not registered as a submodule)."""
@@ -893,6 +914,7 @@ class DualItoExchange(ItoEnergyExchange):
                     mf = eps if self._mfast is None or self._mfast.shape != eps.shape else rf * self._mfast + (1 - rf) * eps
                     self._mfast = mf
                     feats = self.path_features(core, s, kc, mf, dt)
+                    feats = feats[..., : net.net[0].in_features]
                 a2 = base.double() * torch.exp(2 * net(feats))
                 base = a2 / amean(a2).clamp_min(1e-300)
             phi = phi * torch.sqrt(base).unsqueeze(-2).to(phi.dtype)
