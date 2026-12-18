@@ -154,6 +154,8 @@ def main():
     p.add_argument("--path-amp", action="store_true", help="learn the nonlinear amplitude g of the memory variables")
     p.add_argument("--path-feats", type=int, default=8, help="features of g: 8 (memory, Ro, Courant, geometry) or 9 "
                    "(+ log Eady growth rate, design.md §60.6); a --dw-init g with fewer inputs is extended by zero weights")
+    p.add_argument("--metric", default="rms", choices=["rms", "energy", "mix"], help="CRPS weights of the modes: 1/rms "
+                   "per degree and row (every mode alike), the energy metric (√hm²: large scales), or half each")
     p.add_argument("--window", type=int, default=0, help="truncated backpropagation: days per graph window "
                    "(0 = all --days in one graph); the carried states are cut at the window's end")
     a = p.parse_args()
@@ -247,6 +249,24 @@ def main():
         idx = torch.arange(pi.P)[r]
         wm[idx] *= pi.P / (len(pi.rows) * len(idx))
     wm = wm / wm.sum()
+    if a.metric != "rms":
+        # the energy measure (design.md §60.7): CRPS is linear in the amplitude, so the weight of a mode is the square
+        # root of the law's energy metric hm² (kinetic + available potential + surface pressure energy): the large
+        # scales carry the energy, as in a point-wise (spatial) CRPS; the per-mode 1/rms weights give every mode the
+        # same say, and the 2n+1 modes per degree hand the loss to the small scales. "mix" = half each (the spatial +
+        # spectral CRPS of FourCastNet 3, arXiv:2507.12144)
+        # weights of different fields have different units: put both measures on the same expected loss Σ w·rms
+        # (a CRPS is ~ its residual rms), so that "half each" is half of the loss and the prior keeps its weight
+        R = rms[deg].T.contiguous()  # [P, Mmodes]
+        R[:, deg == 0] = 0.0
+        we = pi.hm.double().clone()  # [P, Mmodes]
+        we[:, deg == 0] = 0.0
+        we = we * (wm * R).sum() / (we * R).sum()
+        wm = we if a.metric == "energy" else 0.5 * (wm + we)
+        cw = wm * R / (wm * R).sum()
+        log(f"loss measure {a.metric}: expected share of n 1–5 / 6–12 / 13–20 / 21–30 "
+            f"{[round(float(cw[:, (deg >= lo) & (deg <= hi)].sum()), 3) for lo, hi in BANDS.values()]}, of the fields "
+            f"{ {f: round(float(cw[r].sum()), 3) for f, r in pi.rows.items()} }")
     view = getattr(core, "vertex_view", None)
     pack = lambda st: PiField.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
     fwd = pi.fwd.double()
