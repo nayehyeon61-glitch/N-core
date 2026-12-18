@@ -162,6 +162,8 @@ def main():
     p.add_argument("--parcel", action="store_true", help="learn the non-advective flux through the air parcels' "
                    "surfaces (design.md §61: K_s for θ, q across A's edges, ν for B's loops; ParcelFlux of the path "
                    "features, needs --path)")
+    p.add_argument("--parcel-lr", type=float, default=0.1, help="learning rate of the parcel flux net (its output is a "
+                   "log-odds of K: 0.1 per step = ~10 %% of K per step near the start)")
     p.add_argument("--parcel-kmax", type=float, default=2.0e5, help="the parcel diffusivities' upper bound (m²/s)")
     p.add_argument("--accum", type=int, default=1, help="initial states per optimiser step, run one after another and "
                    "their gradients summed (memory of one; the CRPS signal of the measure near its optimum is < 1 %% "
@@ -433,7 +435,7 @@ def main():
     if pnet is not None:
         groups.append({"params": list(pnet.parameters()), "lr": a.lr})
     if parcel is not None:
-        groups.append({"params": list(parcel.parameters()), "lr": a.lr})
+        groups.append({"params": list(parcel.parameters()), "lr": a.parcel_lr})
     if dnet is not None:
         groups.append({"params": list(dnet.parameters()), "lr": a.dt_lr})
     opt = torch.optim.Adam(groups)
