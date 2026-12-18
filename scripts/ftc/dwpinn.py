@@ -165,6 +165,9 @@ def main():
     p.add_argument("--parcel-lr", type=float, default=0.1, help="learning rate of the parcel flux net (its output is a "
                    "log-odds of K: 0.1 per step = ~10 %% of K per step near the start)")
     p.add_argument("--parcel-kmax", type=float, default=2.0e5, help="the parcel diffusivities' upper bound (m²/s)")
+    p.add_argument("--parcel-energy", action="store_true", help="partition the parcels by energy intervals (design.md "
+                   "§61.3, Lorenz's available potential energy): q mixes inside one θ interval with K_∥, θ moves only "
+                   "across the intervals with K_⊥; the interval width per layer is learned (log_delta)")
     p.add_argument("--accum", type=int, default=1, help="initial states per optimiser step, run one after another and "
                    "their gradients summed (memory of one; the CRPS signal of the measure near its optimum is < 1 %% "
                    "of the loss, one date × 2 members per step is mostly gradient noise: design.md §60.9)")
@@ -224,13 +227,14 @@ def main():
         from ncore.stochastic.exchange import ParcelFlux
         if pnet is None:
             raise SystemExit("--parcel needs --path (it reads the path's features)")
-        parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax)
+        parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax, energy=a.parcel_energy)
         if a.dw_init:
             st0 = torch.load(a.dw_init, weights_only=False)
-            if "parcel" in st0:
+            if "parcel" in st0 and ("log_delta" in st0["parcel"]) == a.parcel_energy:
                 parcel.load_state_dict(st0["parcel"])
-        log(f"parcel flux: K_s, ν = {a.parcel_kmax:.0f} · sigmoid(out − 4) m²/s (start "
-            f"{a.parcel_kmax / (1 + math.exp(4)):.0f} m²/s)")
+        log(f"parcel flux: {'K_∥, K_⊥' if a.parcel_energy else 'K_s'}, ν = {a.parcel_kmax:.0f} · sigmoid(out − 4) m²/s "
+            f"(start {a.parcel_kmax / (1 + math.exp(4)):.0f} m²/s)" + (" with energy intervals δ = median |Δθ| × "
+            "exp(log_delta) per layer" if a.parcel_energy else ""))
     dnet, Bm0, law, tab = None, None, None, None
     if a.dt_ckpt:  # dt and dW in one network and one loss (design.md §59.11)
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -480,6 +484,10 @@ def main():
                 f"{[round(float(v), 0) for v in (ex.book.get('parcel_ks', torch.zeros(1)) / nsub)[:2]]}, ν "
                 f"{[round(float(v), 0) for v in (ex.book.get('parcel_nu', torch.zeros(1)) / nsub)[:2]]}; friction to the "
                 f"reservoir {[round(float(v) / nsub, 0) for v in ex.book.get('parcel_k', torch.zeros(1))[:2]]} J per sub-step")
+            if getattr(parcel, "energy", False):
+                log(f"step {step} energy intervals: K_⊥ {[round(float(v), 0) for v in (ex.book.get('parcel_kperp', torch.zeros(1)) / nsub)[:2]]} "
+                    f"m²/s, edges inside one interval {[round(float(v), 3) for v in (ex.book.get('parcel_inside', torch.zeros(1)) / nsub)[:2]]}, "
+                    f"δ/median {[round(float(v), 2) for v in torch.exp(parcel.log_delta.detach())]}")
         return sc, bs
 
     def save(step):
