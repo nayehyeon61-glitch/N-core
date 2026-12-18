@@ -535,6 +535,25 @@ class PathAmplitude(nn.Module):
         return 3.0 * torch.tanh(self.net(f.double())[..., 0] / 3.0)
 
 
+class ParcelFlux(nn.Module):
+    """The non-advective flux j_b through the surface of an air parcel (design.md §61; Frisius & Fraedrich, Weather
+    Dynamics, eqs. 1.7–1.8 and Bjerknes' theorem 1.275): of the parcel = A's cell, its surface = A's edges, its
+    material loop = B's triangle. The parcel features (the path's 9) → two diffusivities (m²/s) per column,
+    K = k_max · sigmoid(out − 4) ≥ 0 (second law: a flux down the gradient; zero output ≈ 0.018 k_max): K_s for θ and q
+    (a flux across the parcel surface, antisymmetric per edge so Gauss' theorem keeps ∫pₛθ and ∫pₛq exactly) and ν for
+    the circulation of the loops (Bjerknes' friction ∮ f_T·dr: rotational only, the divergence is not touched)."""
+
+    def __init__(self, n_feat: int = 9, hidden: int = 16, k_max: float = 2.0e5):
+        super().__init__()
+        self.k_max = float(k_max)
+        self.net = nn.Sequential(nn.Linear(n_feat, hidden), nn.Tanh(), nn.Linear(hidden, 2)).double()
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, f: torch.Tensor) -> torch.Tensor:
+        return self.k_max * torch.sigmoid(self.net(f.double()) - 4.0)  # [..., 2]: K_s, ν (m²/s)
+
+
 class DualItoExchange(ItoEnergyExchange):
     """The Itô exchange on the dual core (``ncore.dynamics.sigma_dual``, design.md §41): the reservoir sits on A's vertices
     (= B's cells, ``area_cell``), the losses are read where the dual core removes them
@@ -554,7 +573,8 @@ class DualItoExchange(ItoEnergyExchange):
 
     def __init__(self, core, path_kappa: float = 0.0, path_band: tuple[int, int] = (1, 30), path_slope: float = 0.0,
                  path_state: str = "reservoir", path_max_disp_km: float = 50.0, path_memory_h: float = 0.0,
-                 path_spectrum: str | None = None, path_taus_h: tuple = (0.0,), path_fast_h: float = 6.0, **kw):
+                 path_spectrum: str | None = None, path_taus_h: tuple = (0.0,), path_fast_h: float = 6.0,
+                 parcel_flux: str | None = None, **kw):
         """``path_kappa`` (m²/s, 0 = off): the path structure of dW (design.md §60). After the kick, every sub-step
         carries the whole primitive-equation state along a random, mass-preserving displacement d = ξ∘dW: the
         stochastic flow of diffeomorphisms dX = u dt + Σ_k ξ_k∘dW_k (location uncertainty, Mémin 2014; SALT, Holm 2015)
@@ -598,6 +618,13 @@ class DualItoExchange(ItoEnergyExchange):
         self.path_log_spec: torch.Tensor | None = None
         self.path_mem_logits: torch.Tensor | None = None
         self.__dict__["path_amp_net"] = None  # not a submodule: it is learned and swapped from outside
+        self.__dict__["parcel_net"] = None  # the parcel surface's non-advective flux (§61), learned outside
+        if parcel_flux:
+            f = torch.load(parcel_flux, weights_only=False)
+            w0 = f["state"]["net.0.weight"]
+            pn = ParcelFlux(n_feat=w0.shape[1], hidden=w0.shape[0], k_max=f.get("k_max", 2.0e5))
+            pn.load_state_dict(f["state"])
+            self.set_parcel_net(pn)
         self._eady_k = None  # the two layers (~850, ~500 hPa) of the Eady feature
         if path_memory_h > 0 and tuple(path_taus_h) == (0.0,):  # one red component (the older option)
             path_taus_h = (path_memory_h,)
@@ -873,6 +900,45 @@ class DualItoExchange(ItoEnergyExchange):
         """Install the nonlinear measure's g (a ``PathAmplitude``, learned outside: not registered as a submodule)."""
         self.__dict__["path_amp_net"] = net
 
+    def set_parcel_net(self, net):
+        """Install the parcel surface's non-advective flux (a ``ParcelFlux``, learned outside)."""
+        self.__dict__["parcel_net"] = net
+
+    def parcel_step(self, core, s, feats, dt: float):
+        """The budget of each air parcel over a sub-step, the terms the core and the path do not hold (design.md §61):
+        dB/dt = ∫ρḃ dV − ∮ j_b·n da (Frisius & Fraedrich 1.7). The resolved transport of the parcel is the core's flux
+        form, the random displacement of its surface the path (stochastic Reynolds transport, Mémin 2014), the source
+        ḃ the Π field; here the non-advective flux through the surface: j_θ = −K_s pₛ ∇θ, j_q = −K_s pₛ ∇q on A's edges
+        (DIV of an edge flux: ∫pₛθ, ∫pₛq kept exactly) and Bjerknes' friction on B's loops, du = −dt SKEW(ν CURL u)
+        (the rotational Laplacian with a variable ν; DIV∘SKEW = 0). K_s, ν ≥ 0: every term dissipates; the kinetic
+        energy the friction removes goes to the reservoir on every path (the GENERIC ledger stays closed)."""
+        net = self.parcel_net
+        if net is None:
+            return s
+        k = net(feats[..., : net.net[0].in_features])  # [B, V, 2]
+        dtype = s.u.dtype
+        ps = torch.exp(s.lnps - core.ln_p0)
+        ps_c = ps.unsqueeze(-2)
+        pe = core.C2E(ps_c)
+        ks = core.C2E(k[..., 0].unsqueeze(-2).to(dtype)) * dt  # [B, 1, E] (m²)
+        th = s.temp * ps_c ** (-KAPPA)
+        dT = (ps_c**KAPPA) * core.DIV(ks * pe * core.GRAD(th)) / ps_c
+        dq = core.DIV(ks * pe * core.GRAD(s.q)) / ps_c
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
+        dT = dT - (w * dT).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)  # θ at fixed pₛ: the enthalpy put back
+        nu = core.C2V(k[..., 1].unsqueeze(-2).to(dtype)) * dt  # [B, 1, F] (m²)
+        du = -core.SKEW(nu * core.CURL(s.u))
+        self._note("parcel_ks", k[..., 0].detach().double().mean(-1))
+        self._note("parcel_nu", k[..., 1].detach().double().mean(-1))
+        if self.pool is not None:
+            me = (self._mpa_edge(core, s) * core.area_edge).double()
+            dK = (me * (2 * s.u.double() * du.double() + du.double() ** 2)).sum((-1, -2))  # ≤ 0
+            e_pool = self.energy()
+            r = torch.where(e_pool > 0, 1 - dK.detach() / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+            self.pool = self.pool * r[:, None, None].to(self.pool.dtype)
+            self._note("parcel_k", dK.detach())
+        return type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
+
     @staticmethod
     def path_lie(core, s, D):
         """−£_d of the advected forms on the dual mesh for the mass-flux displacement D = p̄ SKEW(C2V φ) on A's edges
@@ -900,6 +966,7 @@ class DualItoExchange(ItoEnergyExchange):
         enthalpy of a layer is put back by a uniform shift (no work is done)."""
         if self.path_kappa <= 0:
             return s
+        feats_all = None
         phi = self.path_pattern(s.u.shape[0], dt)
         if self.path_state == "reservoir" and self.pool is not None:
             mpa = self._mpa(core, s)
@@ -907,14 +974,15 @@ class DualItoExchange(ItoEnergyExchange):
             kc = self.pool.sum(-2) / mpa.sum(-2)  # J/kg, column mean [B, V]
             base = (kc / amean(kc).clamp_min(1e-300)).clamp(0.0, 9.0)
             net = self.path_amp_net
-            if net is not None:  # the nonlinear measure: g of the column's memory variables (§60.2)
+            if net is not None or self.parcel_net is not None:  # the column's memory variables (§60.2)
                 with torch.no_grad():
                     eps = self._eps_col if self._eps_col is not None else torch.zeros_like(kc)
                     rf = float(np.exp(-dt / self.path_fast)) if self.path_fast > 0 else 0.0
                     mf = eps if self._mfast is None or self._mfast.shape != eps.shape else rf * self._mfast + (1 - rf) * eps
                     self._mfast = mf
-                    feats = self.path_features(core, s, kc, mf, dt)
-                    feats = feats[..., : net.net[0].in_features]
+                    feats_all = self.path_features(core, s, kc, mf, dt)
+            if net is not None:  # the nonlinear measure: g of the memory variables
+                feats = feats_all[..., : net.net[0].in_features]
                 a2 = base.double() * torch.exp(2 * net(feats))
                 base = a2 / amean(a2).clamp_min(1e-300)
             phi = phi * torch.sqrt(base).unsqueeze(-2).to(phi.dtype)
@@ -935,7 +1003,8 @@ class DualItoExchange(ItoEnergyExchange):
         Lm = (2 * me * s.u.double() * du.double()).sum((-1, -2))
         self._note("path_disp_km", rms.squeeze(-1).detach() / 1e3)
         if self.pool is None:
-            return type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
+            out = type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
+            return out if feats_all is None else self.parcel_step(core, out, feats_all, dt)
         e_pool = self.energy()
         cap = self.max_draw * e_pool
         over = (Lm + Q) > cap
@@ -952,4 +1021,5 @@ class DualItoExchange(ItoEnergyExchange):
         self.pool = self.pool * r[:, None, None].to(self.pool.dtype)
         self._note("path_k", dK)
         self._note("path_quadratic", Q)
-        return type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
+        out = type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
+        return out if feats_all is None else self.parcel_step(core, out, feats_all, dt)

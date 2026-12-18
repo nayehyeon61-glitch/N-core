@@ -159,6 +159,10 @@ def main():
                    "modes: 1/rms per degree and row (every mode alike), the energy metric (√hm²: large scales), half "
                    "each, or z500: the CRPS of the linearised 500 hPa geopotential per mode (hydrostatic integral of T "
                    "and ln pₛ, design.md §60.9)")
+    p.add_argument("--parcel", action="store_true", help="learn the non-advective flux through the air parcels' "
+                   "surfaces (design.md §61: K_s for θ, q across A's edges, ν for B's loops; ParcelFlux of the path "
+                   "features, needs --path)")
+    p.add_argument("--parcel-kmax", type=float, default=2.0e5, help="the parcel diffusivities' upper bound (m²/s)")
     p.add_argument("--accum", type=int, default=1, help="initial states per optimiser step, run one after another and "
                    "their gradients summed (memory of one; the CRPS signal of the measure near its optimum is < 1 %% "
                    "of the loss, one date × 2 members per step is mostly gradient noise: design.md §60.9)")
@@ -213,6 +217,18 @@ def main():
         log(f"path structure: κ {ex.path_kappa:.0f} m²/s, degrees {int(ex.path_deg.min())}–{int(ex.path_deg.max())}, "
             f"state {ex.path_state}, memory τ {[round(t / 3600, 1) for t in ex.path_taus]} h, "
             f"nonlinear amplitude {a.path_amp}")
+    parcel = None
+    if a.parcel:
+        from ncore.stochastic.exchange import ParcelFlux
+        if pnet is None:
+            raise SystemExit("--parcel needs --path (it reads the path's features)")
+        parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax)
+        if a.dw_init:
+            st0 = torch.load(a.dw_init, weights_only=False)
+            if "parcel" in st0:
+                parcel.load_state_dict(st0["parcel"])
+        log(f"parcel flux: K_s, ν = {a.parcel_kmax:.0f} · sigmoid(out − 4) m²/s (start "
+            f"{a.parcel_kmax / (1 + math.exp(4)):.0f} m²/s)")
     dnet, Bm0, law, tab = None, None, None, None
     if a.dt_ckpt:  # dt and dW in one network and one loss (design.md §59.11)
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -251,6 +267,8 @@ def main():
             ex.path_mem_logits = pnet.mem_logits()
             if pnet.amp is not None:
                 ex.set_path_amp(pnet.amp)
+        if parcel is not None:
+            ex.set_parcel_net(parcel)
 
     sums = torch.load(a.sums, weights_only=False)["acc"]
     rms = (sums["DD"] / sums["count"][:, None].clamp_min(1)).clamp_min(1e-300).sqrt()  # [N, P]
@@ -414,6 +432,8 @@ def main():
     groups = [{"params": [q for q in net.parameters() if q.requires_grad], "lr": a.lr}]
     if pnet is not None:
         groups.append({"params": list(pnet.parameters()), "lr": a.lr})
+    if parcel is not None:
+        groups.append({"params": list(parcel.parameters()), "lr": a.lr})
     if dnet is not None:
         groups.append({"params": list(dnet.parameters()), "lr": a.dt_lr})
     opt = torch.optim.Adam(groups)
@@ -427,6 +447,8 @@ def main():
             dnet.load_state_dict(s["dnet"])
         if pnet is not None and "pnet" in s:
             pnet.load_state_dict(s["pnet"])
+        if parcel is not None and "parcel" in s:
+            parcel.load_state_dict(s["parcel"])
         opt.load_state_dict(s["opt"])
         step0, hist = s["step"] + 1, s["hist"]
         log(f"resumed at step {step0}")
@@ -450,6 +472,12 @@ def main():
             log(f"step {step} path spectrum × (n = 1, 5, 10, 15, 20, 25, 30): "
                 f"{[round(float(ls[min(i, ls.shape[0] - 1)]), 3) for i in (1, 5, 10, 15, 20, 25, 30)]}; "
                 f"disp km {[round(float(v), 1) for v in (ex.book.get('path_disp_km', torch.zeros(1)) / (a.days * model.n_substeps))[:2]]}")
+        if parcel is not None:
+            nsub = a.days * model.n_substeps
+            log(f"step {step} parcel flux (area means over the run, m²/s): K_s "
+                f"{[round(float(v), 0) for v in (ex.book.get('parcel_ks', torch.zeros(1)) / nsub)[:2]]}, ν "
+                f"{[round(float(v), 0) for v in (ex.book.get('parcel_nu', torch.zeros(1)) / nsub)[:2]]}; friction to the "
+                f"reservoir {[round(float(v) / nsub, 0) for v in ex.book.get('parcel_k', torch.zeros(1))[:2]]} J per sub-step")
         return sc, bs
 
     def save(step):
@@ -465,7 +493,11 @@ def main():
                    os.path.join(a.out, "noise_gain_dwpinn.pt"))
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist,
                     **({"dnet": dnet.state_dict()} if dnet is not None else {}),
-                    **({"pnet": pnet.state_dict()} if pnet is not None else {})}, ck)
+                    **({"pnet": pnet.state_dict()} if pnet is not None else {}),
+                    **({"parcel": parcel.state_dict()} if parcel is not None else {})}, ck)
+        if parcel is not None:
+            torch.save({"state": parcel.state_dict(), "k_max": parcel.k_max, "from": f"dwpinn {a.out} step {step}"},
+                       os.path.join(a.out, "parcel_dwpinn.pt"))
         if pnet is not None:
             base_ls = None
             if kw["energy_exchange"].get("path_spectrum"):
@@ -534,6 +566,8 @@ def main():
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         if pnet is not None:
             torch.nn.utils.clip_grad_norm_(pnet.parameters(), 1.0)
+        if parcel is not None:
+            torch.nn.utils.clip_grad_norm_(parcel.parameters(), 1.0)
         opt.step()
         log(f"step {step} CRPS {[round(float(v), 5) for v in per_day]} prior {getattr(prior, 'value', 0.0):.2e} "
             f"c {float(net.log_c.exp()):.3f} ({time.time() - t_s:.0f} s)")
