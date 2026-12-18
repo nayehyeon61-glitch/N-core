@@ -165,6 +165,10 @@ def main():
     p.add_argument("--parcel-lr", type=float, default=0.1, help="learning rate of the parcel flux net (its output is a "
                    "log-odds of K: 0.1 per step = ~10 %% of K per step near the start)")
     p.add_argument("--parcel-kmax", type=float, default=2.0e5, help="the parcel diffusivities' upper bound (m²/s)")
+    p.add_argument("--parcel-only", action="store_true", help="learn only the parcel flux: the noise measure (Itô c, Π "
+                   "gain) and the path measure stay as --dw-init has them (design.md §61.5)")
+    p.add_argument("--parcel-delta-lr", type=float, default=None, help="learning rate of the energy-interval widths "
+                   "log_delta (default --parcel-lr); one parameter per layer, so its step is the lr itself")
     p.add_argument("--parcel-moist", action="store_true", help="with --parcel-energy: intervals of the moist energy "
                    "θ_e = θ exp(L q / (c_p T)) in place of θ (design.md §61.4)")
     p.add_argument("--parcel-energy", action="store_true", help="partition the parcels by energy intervals (design.md "
@@ -440,11 +444,15 @@ def main():
     with torch.no_grad():
         Tv = [truth(fc.initial_state([(d + dt.timedelta(days=k + 1)).isoformat() for d in val])[0])
               for k in range(a.days)]
-    groups = [{"params": [q for q in net.parameters() if q.requires_grad], "lr": a.lr}]
-    if pnet is not None:
+    groups = [] if a.parcel_only else [{"params": [q for q in net.parameters() if q.requires_grad], "lr": a.lr}]
+    if pnet is not None and not a.parcel_only:
         groups.append({"params": list(pnet.parameters()), "lr": a.lr})
     if parcel is not None:
-        groups.append({"params": list(parcel.parameters()), "lr": a.parcel_lr})
+        # the net's step: Adam moves every parameter by ~lr, an output sums 17 of them (16 hidden weights + bias), so the
+        # output's log-odds moves up to ~17 lr per step (§61.5); log_delta is one parameter per layer
+        groups.append({"params": list(parcel.net.parameters()), "lr": a.parcel_lr})
+        if getattr(parcel, "energy", False):
+            groups.append({"params": [parcel.log_delta], "lr": a.parcel_delta_lr or a.parcel_lr})
     if dnet is not None:
         groups.append({"params": list(dnet.parameters()), "lr": a.dt_lr})
     opt = torch.optim.Adam(groups)
