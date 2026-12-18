@@ -155,8 +155,12 @@ def main():
     p.add_argument("--path-amp", action="store_true", help="learn the nonlinear amplitude g of the memory variables")
     p.add_argument("--path-feats", type=int, default=8, help="features of g: 8 (memory, Ro, Courant, geometry) or 9 "
                    "(+ log Eady growth rate, design.md §60.6); a --dw-init g with fewer inputs is extended by zero weights")
-    p.add_argument("--metric", default="rms", choices=["rms", "energy", "mix"], help="CRPS weights of the modes: 1/rms "
-                   "per degree and row (every mode alike), the energy metric (√hm²: large scales), or half each")
+    p.add_argument("--metric", default="rms", choices=["rms", "energy", "mix", "z500"], help="CRPS weights of the "
+                   "modes: 1/rms per degree and row (every mode alike), the energy metric (√hm²: large scales), half "
+                   "each, or z500: the CRPS of the linearised 500 hPa geopotential per mode (hydrostatic integral of T "
+                   "and ln pₛ, design.md §60.9)")
+    p.add_argument("--lead-weight", default="flat", choices=["flat", "linear"], help="weights of the days in the loss: "
+                   "flat, or linear in the lead (day k of K: 2k/(K+1), mean 1; the core is judged at day 10, §60.9)")
     p.add_argument("--window", type=int, default=0, help="truncated backpropagation: days per graph window "
                    "(0 = all --days in one graph); the carried states are cut at the window's end")
     a = p.parse_args()
@@ -253,7 +257,40 @@ def main():
         idx = torch.arange(pi.P)[r]
         wm[idx] *= pi.P / (len(pi.rows) * len(idx))
     wm = wm / wm.sum()
-    if a.metric != "rms":
+    zf = None
+    if a.metric == "z500":
+        # the geopotential measure (design.md §60.9, weakness 17): the energy measure puts 70 % of the loss on n ≥ 13 of
+        # ζ and T, where the core's deterministic error is large and CRPS widens the noise to cover it (a proper score
+        # rewards spread for an error the mean cannot represent); in the core that noise grows upscale and z500 gets
+        # over-dispersed (spread/error 1.1–1.3) with a worse mean. The forecast is judged on z500, so the noise is
+        # trained on it: z′ = Σ_r a_r x′_r per mode, z500 − Φₛ = R ∫_{ln σ₅₀₀}^0 T d ln σ with ln σ₅₀₀ = ln 500 hPa − ln pₛ
+        # (a_T = R × the layer's ln-σ width above 500 hPa at pₛ = 1000 hPa, a_lnpₛ = R T₅₀₀, T₅₀₀ = 252 K)
+        Rd = 287.04
+        sig = (core.layer_pressure(torch.full((1, 1), 1e5)) / 1e5).mean(-1).flatten().double()  # [L], top first
+        L = sig.numel()
+        edge = torch.cat([sig.new_zeros(1), 0.5 * (sig[1:] + sig[:-1]), sig.new_ones(1)]).clamp_min(1e-6).log()
+        lo = torch.full_like(sig, math.log(0.5))
+        width = (edge[1:].clamp(max=0.0) - torch.maximum(edge[:-1], lo)).clamp_min(0.0)
+        zf = torch.zeros(pi.P, dtype=torch.float64)
+        tr = torch.arange(pi.P)[pi.rows["temp"]]
+        assert tr.numel() == L, (tr.numel(), L)
+        zf[tr] = Rd * width
+        zf[pi.rows["lnps"]] = Rd * 252.0
+        rz = (sums["DD"] * zf[None] ** 2 / sums["count"][:, None].clamp_min(1)).sum(-1).clamp_min(1e-300).sqrt()
+        # a mode's weight ∝ its z′ residual rms: CRPS is linear in the amplitude, and the grid-point z500 CRPS is ~ the
+        # L2 sum over modes, whose gradient weighs each mode by its own rms (a plain sum of mode CRPS is L1 and hands
+        # the loss to the 2n+1 small-amplitude modes of the small scales)
+        Rz = rz[deg]
+        wz = Rz.clone()
+        wz[deg == 0] = 0.0
+        R = rms[deg].T.contiguous()
+        R[:, deg == 0] = 0.0
+        wz = wz * (wm * R).sum() / (wz * Rz).sum()  # the same expected loss as the other measures (the prior's weight)
+        cz = wz * Rz / (wz * Rz).sum()
+        log(f"loss measure z500: rows a_T (J/kg/K) {[round(float(v), 1) for v in zf[tr]]}, a_lnps {float(zf[-1]):.0f}; "
+            f"expected share of n 1–5 / 6–12 / 13–20 / 21–30 "
+            f"{[round(float(cz[(deg >= lo_) & (deg <= hi_)].sum()), 3) for lo_, hi_ in BANDS.values()]}")
+    if a.metric not in ("rms", "z500"):
         # the energy measure (design.md §60.7): CRPS is linear in the amplitude, so the weight of a mode is the square
         # root of the law's energy metric hm² (kinetic + available potential + surface pressure energy): the large
         # scales carry the energy, as in a point-wise (spatial) CRPS; the per-mode 1/rms weights give every mode the
@@ -280,6 +317,14 @@ def main():
         if a.truth == "balanced":
             st = model.balance(st)
         return pack(st).double() @ fwd  # [n, P, Mmodes]
+
+    def day_loss(f, y):
+        """the weighted fair CRPS of one day: members f [n, M, P, Mmodes] against y [n, P, Mmodes]"""
+        if zf is not None:
+            fz = torch.einsum("nmpk,p->nmk", f, zf.to(f.dtype))
+            yz = torch.einsum("npk,p->nk", y, zf.to(y.dtype))
+            return (wz[None] * fair_crps(fz, yz)).sum(-1).mean()
+        return (wm[None] * fair_crps(f, y)).sum((-2, -1)).mean()
 
     def forecast(x0, t0, seed: int, grad: bool, T=None, extra=None):
         """K days of M members per initial state → list of mode coefficients [n, M, P, Mmodes] per day. With the
@@ -313,9 +358,10 @@ def main():
                 if T is None:
                     out.append(f)
                     continue
-                crps = (wm[None] * fair_crps(f, T[k])).sum((-2, -1)).mean()
+                crps = day_loss(f, T[k])
                 per_day.append(float(crps))
-                acc = crps / a.days if acc is None else acc + crps / a.days
+                lw = 2.0 * (k + 1) / (a.days + 1) if a.lead_weight == "linear" else 1.0
+                acc = crps * lw / a.days if acc is None else acc + crps * lw / a.days
                 if (k + 1) % win == 0 or k + 1 == a.days:
                     if extra is not None:
                         acc = acc + extra()
@@ -337,8 +383,7 @@ def main():
     def score(out, truths):
         per_day = []
         for k, (f, y) in enumerate(zip(out, truths)):
-            cr = fair_crps(f, y)  # [n, P, Mmodes]
-            per_day.append((wm[None] * cr).sum((-2, -1)).mean())
+            per_day.append(day_loss(f, y))
         return per_day
 
     def band_scores(out, truths):
