@@ -136,6 +136,7 @@ def main():
     p.add_argument("--steps", type=int, default=60)
     p.add_argument("--lr", type=float, default=3e-2)
     p.add_argument("--val-every", type=int, default=10)
+    p.add_argument("--skip-val0", action="store_true", help="skip the step-0 validation (known from a run with the same start)")
     p.add_argument("--val-days", type=int, default=4)
     p.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016])
     p.add_argument("--seed", type=int, default=0)
@@ -579,7 +580,7 @@ def main():
                 tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}}
                 torch.save(tab2, os.path.join(a.out, "pi_field_dwpinn.pt"))
 
-    if step0 == 0:
+    if step0 == 0 and not a.skip_val0:
         sc, bs = validate(0)
         hist.append({"step": 0, "val": sc, "bands": bs})
     for step in range(step0, a.steps):
