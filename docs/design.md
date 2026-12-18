@@ -7352,3 +7352,6 @@ AR 상태)를 그래프에서 끊은 뒤 θ를 다시 설치(잘린 BPTT): 메�
 - 참고: 고정 ∇⁴를 흐름 의존 확산으로 바꾸고 에너지·2법칙을 지키는 동적 Smagorinsky(Becker, Schaefer-Rolffs; AMS 18th Fluid
   https://ams.confex.com/ams/18Fluid/webprogram/Paper189293.html, 19th Fluid
   https://ams.confex.com/ams/19Fluid17Middle/webprogram/Paper226367.html).
+- screen32(parcelpinn2 step 5: K_∥ 6.5×10⁴, ν 1.65×10⁴, 경로 측도도 바뀜, 2018) 대 screen30(같은 출발, 덩어리 없음): CRPS d1 +0.2*,
+  d3 +0.9*, d5 +0.8, d7 −0.4, d10 +0.2; 평균 d1 +0.5*, d3 +1.9*; 퍼짐/오차 1.14/1.12/1.04/1.09. 검증(+0.1…+1.0 %)과 같은 방향:
+  약점 19의 진단이 코어에서도 맞다.
