@@ -21,6 +21,7 @@ over trajectories does not (NeuralGCM-ENS: CRPS over rollouts of up to 5 days). 
 from __future__ import annotations
 
 import argparse
+import gc
 import datetime as dt
 import json
 import math
@@ -87,6 +88,11 @@ def main():
     p.add_argument("--truth", default="balanced", choices=["raw", "balanced"])
     p.add_argument("--cold", action="store_true", help="start the random force cold (the 10-day screens start warm)")
     p.add_argument("--no-ito", action="store_true", help="keep the Itô strength fixed (learn the Π gain only)")
+    p.add_argument("--dt-ckpt", default=None, help="an ipinn.py checkpoint: its θ (the deterministic integral structure) "
+                   "learns too, dt and dW in one CRPS (the world's pi_field.tables must be the law ipinn started from)")
+    p.add_argument("--h0", default=None, help="the closed-form transfer ipinn started from (shapes only; θ overrides)")
+    p.add_argument("--dt-lr", type=float, default=3e-4)
+    p.add_argument("--contract-n", type=int, default=13)
     p.add_argument("--prior", type=float, default=1e-2, help="weight of ‖log gain‖² + (log c)² (stay near the start)")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -111,8 +117,34 @@ def main():
     net = NoiseMeasure(int(deg.max()), pi.P)
     if a.no_ito or ex is None:
         net.log_c.requires_grad_(False)
+    dnet, Bm0, law, tab = None, None, None, None
+    if a.dt_ckpt:  # dt and dW in one network and one loss (design.md §59.11)
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from ipinn import IntegralPINN, install as dt_install  # noqa: E402
+        st = torch.load(a.dt_ckpt, weights_only=False)["net"]
+        h0f = torch.load(a.h0, weights_only=False)
+        tab = torch.load(kw["pi_field"]["tables"], weights_only=False)
+        law = tab["flow"]
+        Bm0 = pi.Bm.detach().clone()
+        sums0 = torch.load(a.sums, weights_only=False)["acc"]
+        row_scale = (sums0["DD"][1:].sum(0) / sums0["count"][1:].sum()).clamp_min(1e-300).sqrt()
+        zrow = torch.zeros(pi.P, dtype=torch.float64)
+        if "zeta" in pi.rows:
+            zrow[torch.arange(pi.P)[pi.rows["zeta"]]] = 1.0
+        P = pi.P
+        rank = st["V"].shape[-1]
+        mu_rank = st["mu_u_net.4.weight"].shape[0] // (2 * P) if "mu_u_net.4.weight" in st else 0
+        finv_rank = st["fi_u_net.4.weight"].shape[0] // (2 * P) if "fi_u_net.4.weight" in st else 0
+        dnet = IntegralPINN(h0f["nm"], torch.as_tensor(h0f["h"]).to(torch.complex128), P, Bm0.shape[-1],
+                            int(h0f["nm"][:, 0].max()), law["sd"], law["sx"], rank=rank, mu_rank=mu_rank,
+                            row_scale=row_scale, finv_rank=finv_rank, zrow=zrow, contract_n=a.contract_n)
+        dnet.load_state_dict(st)
+        log(f"dt θ from {a.dt_ckpt} (rank {rank}, μ rank {mu_rank}, balance rank {finv_rank}, "
+            f"contraction from n = {a.contract_n})")
 
     def install():
+        if dnet is not None:
+            dt_install(pi, dnet, Bm0)
         g = net.log_gain().exp()  # [N+1, P]
         pi.Cm = (g[deg][:, :, None] * Cm0).to(Cm0.dtype)
         if ex is not None:
@@ -169,7 +201,8 @@ def main():
         return per_day
 
     def band_scores(out, truths):
-        """spread/error (ensemble-mean error, unbiased spread) per field and band, per day."""
+        """spread/error as a ratio of standard deviations per field and band and day; the members are centred over
+        their initial state, so a calibrated ensemble has E (mean error)² = (M − 1)/M · unbiased variance."""
         res = {}
         for k, (f, y) in enumerate(zip(out, truths)):
             err = (f.mean(1) - y).square()  # [n, P, Mm]
@@ -178,7 +211,7 @@ def main():
                 for b, (lo, hi) in BANDS.items():
                     sel = (deg >= lo) & (deg <= hi)
                     e = float(err[:, r][..., sel].sum())
-                    s = float(var[:, r][..., sel].sum()) * (1 + 1.0 / M)  # E err² = (1 + 1/M) var
+                    s = float(var[:, r][..., sel].sum()) * (M - 1) / M
                     res[f"d{k + 1} {fld} {b}"] = round(math.sqrt(s / max(e, 1e-300)), 3)
         return res
 
@@ -189,13 +222,18 @@ def main():
     with torch.no_grad():
         Tv = [truth(fc.initial_state([(d + dt.timedelta(days=k + 1)).isoformat() for d in val])[0])
               for k in range(a.days)]
-    opt = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.lr)
+    groups = [{"params": [q for q in net.parameters() if q.requires_grad], "lr": a.lr}]
+    if dnet is not None:
+        groups.append({"params": list(dnet.parameters()), "lr": a.dt_lr})
+    opt = torch.optim.Adam(groups)
     hist = []
     ck = os.path.join(a.out, "dwpinn.pt")
     step0 = 0
     if os.path.exists(ck):
         s = torch.load(ck, weights_only=False)
         net.load_state_dict(s["net"])
+        if dnet is not None and "dnet" in s:
+            dnet.load_state_dict(s["dnet"])
         opt.load_state_dict(s["opt"])
         step0, hist = s["step"] + 1, s["hist"]
         log(f"resumed at step {step0}")
@@ -222,7 +260,22 @@ def main():
             g0[:k] = b[:k]
         torch.save({"gain": g0 * g, "from": f"dwpinn {a.out} step {step}", "c_factor": float(net.log_c.exp())},
                    os.path.join(a.out, "noise_gain_dwpinn.pt"))
-        torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist}, ck)
+        torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist,
+                    **({"dnet": dnet.state_dict()} if dnet is not None else {})}, ck)
+        if dnet is not None:  # the deterministic tables, as ipinn.py writes them
+            with torch.no_grad():
+                re, im = dnet.transfer()
+                hout = {"nm": dnet.nm, "h": torch.complex(re + 1, im).T.contiguous(), "from": "dwpinn", "step": step}
+                if dnet.mu_rank > 0:
+                    U, V = dnet.mu_coupling()
+                    hout.update(mu_u=U.detach(), mu_v=V.detach())
+                if dnet.finv_rank > 0:
+                    U, V = dnet.finv_coupling()
+                    hout.update(finv_u=U.detach(), finv_v=V.detach())
+                torch.save(hout, os.path.join(a.out, "h_dwpinn.pt"))
+                dB = dnet.delta_B() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
+                tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}}
+                torch.save(tab2, os.path.join(a.out, "pi_field_dwpinn.pt"))
 
     if step0 == 0:
         sc, bs = validate(0)
@@ -239,6 +292,8 @@ def main():
         per_day = score(out, T)
         loss_s = sum(per_day) / len(per_day)
         loss_p = net.log_gain().square().mean() + net.log_c.square()
+        if dnet is not None:  # the deterministic θ stays near where the one-day integral PINN left it
+            loss_p = loss_p + 0.1 * dnet.h_net(dnet.feats).square().mean()
         loss = loss_s + a.prior * loss_p
         if not torch.isfinite(loss):
             log(f"step {step}: loss not finite, skipped")
@@ -248,6 +303,13 @@ def main():
         opt.step()
         log(f"step {step} CRPS {[round(float(v), 5) for v in per_day]} prior {float(loss_p):.2e} "
             f"c {float(net.log_c.exp()):.3f} ({time.time() - t_s:.0f} s)")
+        # drop every reference to the step's graph (the model and the stochastic states hold its last tensors)
+        del out, per_day, loss, loss_s
+        model._last = None
+        pi.reset()
+        if ex is not None:
+            ex.reset()
+        gc.collect()
         if (step + 1) % a.val_every == 0 or step + 1 == a.steps:
             sc, bs = validate(step + 1)
             hist.append({"step": step + 1, "val": sc, "bands": bs})

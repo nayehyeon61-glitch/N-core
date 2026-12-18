@@ -53,6 +53,10 @@ def main():
     p.add_argument("--truth", default="raw", choices=["raw", "balanced"],
                    help="the next day's truth: encoded ERA5 (raw) or its projection on the core's slow manifold by "
                         "the forecast's own initialisation (balanced; design.md §59.8)")
+    p.add_argument("--independent", action="store_true",
+                   help="treat the members as independent (E = (1 + 1/M) S); by default they are centred over their "
+                        "initial state, as every world centres its random forces (PiField._z, the exchange's kicks): "
+                        "then the mean carries no noise and E = (M − 1)/M · S (design.md §59.11)")
     p.add_argument("--max-gain", type=float, default=2.5)
     p.add_argument("--min-gain", type=float, default=0.4)
     a = p.parse_args()
@@ -118,12 +122,13 @@ def main():
             torch.save({"acc": acc, "count": cnt, "days": [x.isoformat() for x in days[:i + 1]], "members": M,
                         "world": a.world, "noise_gain": a.noise_gain}, os.path.join(a.out, "sums.pt"))
     E, S = acc["E"].sum(0), acc["S"].sum(0)
-    raw = (E / ((1 + 1 / M) * S.clamp_min(1e-300))).sqrt()
+    fM = (1 + 1 / M) if a.independent else (M - 1) / M  # E = fM · S for a calibrated ensemble
+    raw = (E / (fM * S.clamp_min(1e-300))).sqrt()
     # a smooth gain over degree (window ±1) so that single modes do not set it
     sm = raw.clone()
     for n in range(1, N):
         lo, hi = max(1, n - 1), min(N - 1, n + 1)
-        sm[n] = ((E[lo:hi + 1].sum(0)) / ((1 + 1 / M) * S[lo:hi + 1].sum(0).clamp_min(1e-300))).sqrt()
+        sm[n] = ((E[lo:hi + 1].sum(0)) / (fM * S[lo:hi + 1].sum(0).clamp_min(1e-300))).sqrt()
     gain = sm.clamp(a.min_gain, a.max_gain)
     gain[0] = 1.0
     if a.noise_gain:
@@ -137,11 +142,14 @@ def main():
         for b, (lo, hi) in BANDS.items():
             e = E[lo:hi + 1, r].sum()
             s = S[lo:hi + 1, r].sum()
-            halves = [float((acc["S"][hh, lo:hi + 1, r].sum() * (1 + 1 / M) / acc["E"][hh, lo:hi + 1, r].sum()))
+            halves = [float((acc["S"][hh, lo:hi + 1, r].sum() * fM / acc["E"][hh, lo:hi + 1, r].sum()).sqrt())
                       for hh in range(2)]
-            summ[f"{f} {b}"] = {"spread/error": round(float((1 + 1 / M) * s / e), 3),
+            # spread/error as a ratio of standard deviations (before 12-18 this key held the variance ratio with
+            # the independent-member factor 1 + 1/M; design.md §59.11)
+            summ[f"{f} {b}"] = {"std_ratio": round(float((fM * s / e).sqrt()), 3),
+                                "var_ratio": round(float(fM * s / e), 3),
                                 "halves": [round(x, 3) for x in halves],
-                                "gain": round(float((e / ((1 + 1 / M) * s)).sqrt()), 3),
+                                "gain": round(float((e / (fM * s)).sqrt()), 3),
                                 "error/D": round(float(e / acc["D"][:, lo:hi + 1, r].sum()), 3)}
     json.dump(summ, open(os.path.join(a.out, "summary.json"), "w"), indent=1)
     for k, v in summ.items():
