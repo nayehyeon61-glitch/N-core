@@ -545,7 +545,7 @@ class ParcelFlux(nn.Module):
     the circulation of the loops (Bjerknes' friction ∮ f_T·dr: rotational only, the divergence is not touched)."""
 
     def __init__(self, n_feat: int = 9, hidden: int = 16, k_max: float = 2.0e5, energy: bool = False,
-                 n_layers: int = 13, moist: bool = False, replace: bool = False):
+                 n_layers: int = 13, moist: bool = False, replace: bool = False, biharmonic: bool = False):
         """``energy``: the parcels are partitioned by energy intervals (design.md §61.3): three outputs K_∥ (mixing of
         q within an interval of the Lorenz reference energy, i.e. along the isentropes: it leaves the available
         potential energy alone), K_⊥ (the flux across the intervals, the only one that moves θ: diabatic, it destroys
@@ -563,6 +563,8 @@ class ParcelFlux(nn.Module):
             self.register_buffer("dtheta_ref", torch.zeros(n_layers, dtype=torch.float64))
             if moist:
                 self.register_buffer("moist", torch.ones((), dtype=torch.float64))
+        if biharmonic:  # §61.7: K_∥, K_⊥ in m⁴/s, flux −∇(K Δx) (Griffies–Hallberg form): scale-selective like the ∇⁴
+            self.register_buffer("biharmonic", torch.ones((), dtype=torch.float64))
         if replace:  # §61.6: the share s = sigmoid(hyper_logit) of the core's ∇⁴ on T and q that stays; the rest is the parcels'
             self.hyper_logit = nn.Parameter(torch.zeros((), dtype=torch.float64))
 
@@ -641,7 +643,7 @@ class DualItoExchange(ItoEnergyExchange):
             ld = f["state"].get("log_delta")
             pn = ParcelFlux(n_feat=w0.shape[1], hidden=w0.shape[0], k_max=f.get("k_max", 2.0e5), energy=ld is not None,
                             n_layers=13 if ld is None else ld.shape[0], moist="moist" in f["state"],
-                            replace="hyper_logit" in f["state"])
+                            replace="hyper_logit" in f["state"], biharmonic="biharmonic" in f["state"])
             pn.load_state_dict(f["state"])
             self.set_parcel_net(pn)
         self._eady_k = None  # the two layers (~850, ~500 hPa) of the Eady feature
@@ -959,11 +961,22 @@ class DualItoExchange(ItoEnergyExchange):
                                          .median(-1).values.clamp_min(1e-3))
             delta = (net.dtheta_ref * torch.exp(net.log_delta)).to(dtype)[None, :, None]
             wgt = torch.exp(-((dth / delta) ** 2))
-            kpar = core.C2E(k[..., 0].unsqueeze(-2).to(dtype)) * dt
-            kperp = core.C2E(k[..., 1].unsqueeze(-2).to(dtype)) * dt
-            kq = kpar * wgt + kperp * (1 - wgt)
-            dT = (ps_c**KAPPA) * core.DIV(kperp * pe * gth) / ps_c
-            dq = core.DIV(kq * pe * core.GRAD(s.q)) / ps_c
+            if hasattr(net, "biharmonic"):  # §61.7: d(pₛx) = −DIV(pₑ GRAD(K Δx)), K at the cells (between the two Δ)
+                kpar_c = k[..., 0].unsqueeze(-2).to(dtype) * dt  # [B, 1, V] m⁴
+                kperp_c = k[..., 1].unsqueeze(-2).to(dtype) * dt
+                w_c = core.KE(wgt)  # the cell's share of edges inside one interval (rhombus-area mean)
+                kq_c = kpar_c * w_c + kperp_c * (1 - w_c)
+                # T on the core's own diffusion field (balanced T, the pressure-surface reading the ∇⁴ uses): θ along a
+                # σ surface over a mountain is not one energy interval, its ∇⁴ would carry heat up and down the slopes
+                tb = core.diffused_temperature(s)
+                dT = -core.DIV(pe * core.GRAD(kperp_c * core.lap_cells(tb))) / ps_c
+                dq = -core.DIV(pe * core.GRAD(kq_c * core.lap_cells(s.q))) / ps_c
+            else:
+                kpar = core.C2E(k[..., 0].unsqueeze(-2).to(dtype)) * dt
+                kperp = core.C2E(k[..., 1].unsqueeze(-2).to(dtype)) * dt
+                kq = kpar * wgt + kperp * (1 - wgt)
+                dT = (ps_c**KAPPA) * core.DIV(kperp * pe * gth) / ps_c
+                dq = core.DIV(kq * pe * core.GRAD(s.q)) / ps_c
             self._note("parcel_inside", wgt.detach().double().mean((-1, -2)))
             self._note("parcel_kperp", k[..., 1].detach().double().mean(-1))
             knu = k[..., 2]

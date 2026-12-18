@@ -171,6 +171,8 @@ def main():
                    "log_delta (default --parcel-lr); one parameter per layer, so its step is the lr itself")
     p.add_argument("--parcel-replace", action="store_true", help="the parcel flux takes over a learned share of the "
                    "core's fixed ∇⁴ on T and q (design.md §61.6): s = sigmoid(hyper_logit) of it stays")
+    p.add_argument("--parcel-biharmonic", action="store_true", help="the parcel flux in the scale-selective form "
+                   "−∇(K Δx), K in m⁴/s (design.md §61.7; with --parcel-replace it starts as the removed ∇⁴)")
     p.add_argument("--parcel-moist", action="store_true", help="with --parcel-energy: intervals of the moist energy "
                    "θ_e = θ exp(L q / (c_p T)) in place of θ (design.md §61.4)")
     p.add_argument("--parcel-energy", action="store_true", help="partition the parcels by energy intervals (design.md "
@@ -236,7 +238,8 @@ def main():
         if pnet is None:
             raise SystemExit("--parcel needs --path (it reads the path's features)")
         parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax, energy=a.parcel_energy,
-                            moist=a.parcel_energy and a.parcel_moist, replace=a.parcel_replace)
+                            moist=a.parcel_energy and a.parcel_moist, replace=a.parcel_replace,
+                            biharmonic=a.parcel_biharmonic)
         if a.dw_init:
             st0 = torch.load(a.dw_init, weights_only=False)
             if "parcel" in st0 and ("log_delta" in st0["parcel"]) == a.parcel_energy:
