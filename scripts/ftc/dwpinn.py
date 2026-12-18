@@ -159,6 +159,9 @@ def main():
                    "modes: 1/rms per degree and row (every mode alike), the energy metric (√hm²: large scales), half "
                    "each, or z500: the CRPS of the linearised 500 hPa geopotential per mode (hydrostatic integral of T "
                    "and ln pₛ, design.md §60.9)")
+    p.add_argument("--accum", type=int, default=1, help="initial states per optimiser step, run one after another and "
+                   "their gradients summed (memory of one; the CRPS signal of the measure near its optimum is < 1 %% "
+                   "of the loss, one date × 2 members per step is mostly gradient noise: design.md §60.9)")
     p.add_argument("--lead-weight", default="flat", choices=["flat", "linear"], help="weights of the days in the loss: "
                    "flat, or linear in the lead (day k of K: 2k/(K+1), mean 1; the core is judged at day 10, §60.9)")
     p.add_argument("--window", type=int, default=0, help="truncated backpropagation: days per graph window "
@@ -361,7 +364,7 @@ def main():
                 crps = day_loss(f, T[k])
                 per_day.append(float(crps))
                 lw = 2.0 * (k + 1) / (a.days + 1) if a.lead_weight == "linear" else 1.0
-                acc = crps * lw / a.days if acc is None else acc + crps * lw / a.days
+                acc = crps * lw / (a.days * a.accum) if acc is None else acc + crps * lw / (a.days * a.accum)
                 if (k + 1) % win == 0 or k + 1 == a.days:
                     if extra is not None:
                         acc = acc + extra()
@@ -496,11 +499,6 @@ def main():
         hist.append({"step": 0, "val": sc, "bands": bs})
     for step in range(step0, a.steps):
         t_s = time.time()
-        dd = rng.sample(train, a.batch)
-        x0, t0 = fc.initial_state([d.isoformat() for d in dd])
-        with torch.no_grad():
-            T = [truth(fc.initial_state([(d + dt.timedelta(days=k + 1)).isoformat() for d in dd])[0])
-                 for k in range(a.days)]
         opt.zero_grad()
 
         def prior():
@@ -514,7 +512,20 @@ def main():
             prior.value = float(lp)
             return a.prior * lp
 
-        per_day = forecast(x0, t0, a.seed * 100003 + step, True, T=T, extra=prior)
+        per_day = None
+        for j in range(a.accum):  # gradients of a.accum draws summed (each loss already divided by a.accum)
+            dd = rng.sample(train, a.batch)
+            x0, t0 = fc.initial_state([d.isoformat() for d in dd])
+            with torch.no_grad():
+                T = [truth(fc.initial_state([(d + dt.timedelta(days=k + 1)).isoformat() for d in dd])[0])
+                     for k in range(a.days)]
+            pd_j = forecast(x0, t0, a.seed * 100003 + step * 7919 + j if a.accum > 1 else a.seed * 100003 + step,
+                            True, T=T, extra=prior if j == 0 else None)
+            per_day = pd_j if per_day is None else [u + v for u, v in zip(per_day, pd_j)]
+            del T
+            model._last = None
+            gc.collect()
+        per_day = [v / a.accum for v in per_day]
         params = [q for g in groups for q in g["params"]]
         if not all(q.grad is None or torch.isfinite(q.grad).all() for q in params):
             log(f"step {step}: gradient not finite, skipped")
