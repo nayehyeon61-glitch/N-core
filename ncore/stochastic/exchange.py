@@ -65,6 +65,7 @@ import torch
 from torch import nn
 
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA
+from ncore.dynamics.moisture import LATENT_HEAT
 
 __all__ = ["ItoEnergyExchange", "DualItoExchange"]
 
@@ -544,12 +545,14 @@ class ParcelFlux(nn.Module):
     the circulation of the loops (Bjerknes' friction ∮ f_T·dr: rotational only, the divergence is not touched)."""
 
     def __init__(self, n_feat: int = 9, hidden: int = 16, k_max: float = 2.0e5, energy: bool = False,
-                 n_layers: int = 13):
+                 n_layers: int = 13, moist: bool = False):
         """``energy``: the parcels are partitioned by energy intervals (design.md §61.3): three outputs K_∥ (mixing of
         q within an interval of the Lorenz reference energy, i.e. along the isentropes: it leaves the available
         potential energy alone), K_⊥ (the flux across the intervals, the only one that moves θ: diabatic, it destroys
         APE) and ν; the interval width δ_l per layer = ``dtheta_ref`` (the layer's median |Δθ| across A's edges, set at
-        the first call) × exp(``log_delta``) (learned)."""
+        the first call) × exp(``log_delta``) (learned). ``moist``: the intervals of the moist energy, θ_e ≈ θ exp(L q /
+        (c_p T)) (the latent part of the parcel's energy counted, the conserved variable of moist adiabatic motion), in
+        place of θ; θ still moves only across them with K_⊥."""
         super().__init__()
         self.k_max, self.energy = float(k_max), bool(energy)
         self.net = nn.Sequential(nn.Linear(n_feat, hidden), nn.Tanh(), nn.Linear(hidden, 3 if energy else 2)).double()
@@ -558,6 +561,8 @@ class ParcelFlux(nn.Module):
         if self.energy:
             self.log_delta = nn.Parameter(torch.zeros(n_layers, dtype=torch.float64))
             self.register_buffer("dtheta_ref", torch.zeros(n_layers, dtype=torch.float64))
+            if moist:
+                self.register_buffer("moist", torch.ones((), dtype=torch.float64))
 
     def forward(self, f: torch.Tensor) -> torch.Tensor:
         return self.k_max * torch.sigmoid(self.net(f.double()) - 4.0)  # [..., 2 or 3]: K_s (or K_∥, K_⊥), ν (m²/s)
@@ -633,7 +638,7 @@ class DualItoExchange(ItoEnergyExchange):
             w0 = f["state"]["net.0.weight"]
             ld = f["state"].get("log_delta")
             pn = ParcelFlux(n_feat=w0.shape[1], hidden=w0.shape[0], k_max=f.get("k_max", 2.0e5), energy=ld is not None,
-                            n_layers=13 if ld is None else ld.shape[0])
+                            n_layers=13 if ld is None else ld.shape[0], moist="moist" in f["state"])
             pn.load_state_dict(f["state"])
             self.set_parcel_net(pn)
         self._eady_k = None  # the two layers (~850, ~500 hPa) of the Eady feature
@@ -937,7 +942,11 @@ class DualItoExchange(ItoEnergyExchange):
             # monotone in θ) lies inside one parcel, w = exp(−(Δθ/δ)²); q mixes along the parcel with K_∥ w + K_⊥ (1 − w),
             # θ moves only across the intervals (K_⊥): the isentropic/diabatic split of the parcel's surface flux
             gth = core.GRAD(th)  # [B, L, E] K/m
-            dth = (gth * core.dc_edge).abs()  # |Δθ| across the edge (K)
+            if hasattr(net, "moist"):  # moist energy intervals: θ_e = θ exp(L q / (c_p T))
+                the = th * torch.exp(LATENT_HEAT * s.q.clamp_min(0) / (CP_DRY * s.temp))
+                dth = (core.GRAD(the) * core.dc_edge).abs()
+            else:
+                dth = (gth * core.dc_edge).abs()  # |Δθ| across the edge (K)
             if bool((net.dtheta_ref == 0).all()):
                 with torch.no_grad():
                     net.dtheta_ref.copy_(dth.detach().double().flatten(-1).transpose(0, 1).reshape(dth.shape[1], -1)

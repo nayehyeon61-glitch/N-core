@@ -165,6 +165,8 @@ def main():
     p.add_argument("--parcel-lr", type=float, default=0.1, help="learning rate of the parcel flux net (its output is a "
                    "log-odds of K: 0.1 per step = ~10 %% of K per step near the start)")
     p.add_argument("--parcel-kmax", type=float, default=2.0e5, help="the parcel diffusivities' upper bound (m²/s)")
+    p.add_argument("--parcel-moist", action="store_true", help="with --parcel-energy: intervals of the moist energy "
+                   "θ_e = θ exp(L q / (c_p T)) in place of θ (design.md §61.4)")
     p.add_argument("--parcel-energy", action="store_true", help="partition the parcels by energy intervals (design.md "
                    "§61.3, Lorenz's available potential energy): q mixes inside one θ interval with K_∥, θ moves only "
                    "across the intervals with K_⊥; the interval width per layer is learned (log_delta)")
@@ -227,11 +229,14 @@ def main():
         from ncore.stochastic.exchange import ParcelFlux
         if pnet is None:
             raise SystemExit("--parcel needs --path (it reads the path's features)")
-        parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax, energy=a.parcel_energy)
+        parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax, energy=a.parcel_energy,
+                            moist=a.parcel_energy and a.parcel_moist)
         if a.dw_init:
             st0 = torch.load(a.dw_init, weights_only=False)
             if "parcel" in st0 and ("log_delta" in st0["parcel"]) == a.parcel_energy:
-                parcel.load_state_dict(st0["parcel"])
+                parcel.load_state_dict(st0["parcel"], strict=False)  # a dry net may seed a moist one
+                if ("moist" in st0["parcel"]) != hasattr(parcel, "moist"):
+                    parcel.dtheta_ref.zero_()  # the interval variable changed: the widths are measured again
         log(f"parcel flux: {'K_∥, K_⊥' if a.parcel_energy else 'K_s'}, ν = {a.parcel_kmax:.0f} · sigmoid(out − 4) m²/s "
             f"(start {a.parcel_kmax / (1 + math.exp(4)):.0f} m²/s)" + (" with energy intervals δ = median |Δθ| × "
             "exp(log_delta) per layer" if a.parcel_energy else ""))
