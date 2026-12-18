@@ -205,6 +205,9 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.nu = 1.0 / (tau * lam_w**2)
         lam_s = self.lambda_cells if scalar_nu == "cells" else self.lambda_wind
         self.nu_scalar_ratio = (lam_w / lam_s) ** 2  # ν_scalar / ν (ν = 0 turns both off)
+        # the share of the scalars' ∇⁴ on T and q that stays fixed; the rest is handed to the learned flux through the air
+        # parcels' surfaces (design.md §61.6, set by the exchange's ParcelFlux; ln pₛ keeps its ∇⁴)
+        self.scalar_tq_scale = 1.0
         self.scalar_order, self.pv_order = int(scalar_order), int(pv_order)
         self.hodge_flux, self.hodge_pv = [], []
         if hodge_poly:
@@ -474,8 +477,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             lnps_bal = tv if (self.continuous_columns is not None and self.columns_diffusion) else self.diffused_lnps(s, tv)
             hyp = lambda x: self.lap_cells(self.lap_cells(x - self.cell_mean(x)[..., None]))  # noqa: E731
             du = du + f_u
-            dT = dT + self._layer_conserving(f_T, dp)
-            dq = dq - self._layer_conserving(nu_s * mw * hyp(q), dp)
+            dT = dT + self._layer_conserving(self.scalar_tq_scale * f_T, dp)
+            dq = dq - self._layer_conserving(self.scalar_tq_scale * nu_s * mw * hyp(q), dp)
             dlnps = dlnps - nu_s * self._conservative_lnps_diffusion(s, lnps_bal)
         return SigmaDualState(du, dT, dq, dlnps)
 
@@ -641,8 +644,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             lnps_bal = tv if (self.continuous_columns is not None and self.columns_diffusion) else self.diffused_lnps(s, tv)
             hyp = lambda x: self.lap_cells(self.lap_cells(x - self.cell_mean(x)[..., None]))  # noqa: E731
             du = du + f_u
-            dT = dT + f_T
-            dq = dq - nu_s * mw * hyp(q)
+            dT = dT + self.scalar_tq_scale * f_T
+            dq = dq - self.scalar_tq_scale * nu_s * mw * hyp(q)
             dlnps = dlnps - nu_s * self._conservative_lnps_diffusion(s, lnps_bal)
         return SigmaDualState(du, dT, dq, dlnps)
 

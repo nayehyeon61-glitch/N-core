@@ -169,6 +169,8 @@ def main():
                    "gain) and the path measure stay as --dw-init has them (design.md §61.5)")
     p.add_argument("--parcel-delta-lr", type=float, default=None, help="learning rate of the energy-interval widths "
                    "log_delta (default --parcel-lr); one parameter per layer, so its step is the lr itself")
+    p.add_argument("--parcel-replace", action="store_true", help="the parcel flux takes over a learned share of the "
+                   "core's fixed ∇⁴ on T and q (design.md §61.6): s = sigmoid(hyper_logit) of it stays")
     p.add_argument("--parcel-moist", action="store_true", help="with --parcel-energy: intervals of the moist energy "
                    "θ_e = θ exp(L q / (c_p T)) in place of θ (design.md §61.4)")
     p.add_argument("--parcel-energy", action="store_true", help="partition the parcels by energy intervals (design.md "
@@ -234,7 +236,7 @@ def main():
         if pnet is None:
             raise SystemExit("--parcel needs --path (it reads the path's features)")
         parcel = ParcelFlux(n_feat=a.path_feats, k_max=a.parcel_kmax, energy=a.parcel_energy,
-                            moist=a.parcel_energy and a.parcel_moist)
+                            moist=a.parcel_energy and a.parcel_moist, replace=a.parcel_replace)
         if a.dw_init:
             st0 = torch.load(a.dw_init, weights_only=False)
             if "parcel" in st0 and ("log_delta" in st0["parcel"]) == a.parcel_energy:
@@ -453,6 +455,8 @@ def main():
         groups.append({"params": list(parcel.net.parameters()), "lr": a.parcel_lr})
         if getattr(parcel, "energy", False):
             groups.append({"params": [parcel.log_delta], "lr": a.parcel_delta_lr or a.parcel_lr})
+        if hasattr(parcel, "hyper_logit"):
+            groups.append({"params": [parcel.hyper_logit], "lr": a.parcel_delta_lr or a.parcel_lr})
     if dnet is not None:
         groups.append({"params": list(dnet.parameters()), "lr": a.dt_lr})
     opt = torch.optim.Adam(groups)
@@ -501,6 +505,8 @@ def main():
                 log(f"step {step} energy intervals: K_⊥ {[round(float(v), 0) for v in (ex.book.get('parcel_kperp', torch.zeros(1)) / nsub)[:2]]} "
                     f"m²/s, edges inside one interval {[round(float(v), 3) for v in (ex.book.get('parcel_inside', torch.zeros(1)) / nsub)[:2]]}, "
                     f"δ/median {[round(float(v), 2) for v in torch.exp(parcel.log_delta.detach())]}")
+            if hasattr(parcel, "hyper_logit"):
+                log(f"step {step} share of the core's ∇⁴ on T, q kept: {float(torch.sigmoid(parcel.hyper_logit.detach())):.3f}")
         return sc, bs
 
     def save(step):

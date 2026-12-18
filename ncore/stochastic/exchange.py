@@ -545,7 +545,7 @@ class ParcelFlux(nn.Module):
     the circulation of the loops (Bjerknes' friction ∮ f_T·dr: rotational only, the divergence is not touched)."""
 
     def __init__(self, n_feat: int = 9, hidden: int = 16, k_max: float = 2.0e5, energy: bool = False,
-                 n_layers: int = 13, moist: bool = False):
+                 n_layers: int = 13, moist: bool = False, replace: bool = False):
         """``energy``: the parcels are partitioned by energy intervals (design.md §61.3): three outputs K_∥ (mixing of
         q within an interval of the Lorenz reference energy, i.e. along the isentropes: it leaves the available
         potential energy alone), K_⊥ (the flux across the intervals, the only one that moves θ: diabatic, it destroys
@@ -563,6 +563,8 @@ class ParcelFlux(nn.Module):
             self.register_buffer("dtheta_ref", torch.zeros(n_layers, dtype=torch.float64))
             if moist:
                 self.register_buffer("moist", torch.ones((), dtype=torch.float64))
+        if replace:  # §61.6: the share s = sigmoid(hyper_logit) of the core's ∇⁴ on T and q that stays; the rest is the parcels'
+            self.hyper_logit = nn.Parameter(torch.zeros((), dtype=torch.float64))
 
     def forward(self, f: torch.Tensor) -> torch.Tensor:
         return self.k_max * torch.sigmoid(self.net(f.double()) - 4.0)  # [..., 2 or 3]: K_s (or K_∥, K_⊥), ν (m²/s)
@@ -638,7 +640,8 @@ class DualItoExchange(ItoEnergyExchange):
             w0 = f["state"]["net.0.weight"]
             ld = f["state"].get("log_delta")
             pn = ParcelFlux(n_feat=w0.shape[1], hidden=w0.shape[0], k_max=f.get("k_max", 2.0e5), energy=ld is not None,
-                            n_layers=13 if ld is None else ld.shape[0], moist="moist" in f["state"])
+                            n_layers=13 if ld is None else ld.shape[0], moist="moist" in f["state"],
+                            replace="hyper_logit" in f["state"])
             pn.load_state_dict(f["state"])
             self.set_parcel_net(pn)
         self._eady_k = None  # the two layers (~850, ~500 hPa) of the Eady feature
@@ -932,6 +935,9 @@ class DualItoExchange(ItoEnergyExchange):
         if net is None:
             return s
         k = net(feats[..., : net.net[0].in_features])  # [B, V, 2]
+        if hasattr(net, "hyper_logit"):  # the fixed ∇⁴ on T, q handed over in part to the parcel flux (§61.6)
+            core.scalar_tq_scale = torch.sigmoid(net.hyper_logit)
+            self._note("parcel_hyper_share", core.scalar_tq_scale.detach().double().expand(k.shape[0]))
         dtype = s.u.dtype
         ps = torch.exp(s.lnps - core.ln_p0)
         ps_c = ps.unsqueeze(-2)
