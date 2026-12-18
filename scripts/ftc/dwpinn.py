@@ -60,6 +60,60 @@ class NoiseMeasure(nn.Module):
         return self.net(self.feats).clamp(-2.0, 2.0)  # [N+1, P], gain within e^±2
 
 
+class PathMeasure(nn.Module):
+    """The measure of the path structure's ξ (design.md §60): per degree (an MLP of the degree alone: isotropic, SO(3)
+    equivariant) the log spectrum (within e^±3 of the world's κ and slope) and the logits of the K memory components
+    (§60.2, the mix of the time scales path_taus_h); and the nonlinear amplitude g of the memory variables
+    (``PathAmplitude``)."""
+
+    def __init__(self, n_max: int, K: int = 1, hidden: int = 16, amp: bool = False):
+        super().__init__()
+        from ncore.stochastic.exchange import PathAmplitude
+        n = torch.arange(n_max + 1, dtype=torch.float64)
+        self.K = K
+        self.register_buffer("feats", torch.stack([n / n_max, torch.sqrt(n * (n + 1)) / n_max], -1))
+        self.net = nn.Sequential(nn.Linear(2, hidden), nn.Tanh(), nn.Linear(hidden, 1 + K)).double()
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+        self.amp = PathAmplitude() if amp else None
+
+    def log_spec(self):
+        return 3.0 * torch.tanh(self.net(self.feats)[:, 0] / 3.0)
+
+    def mem_logits(self):
+        return None if self.K == 1 else 3.0 * torch.tanh(self.net(self.feats)[:, 1:] / 3.0)
+
+
+def detached(v):
+    """A copy of a carried state with every tensor cut from the graph (dicts, lists, tuples, dataclasses)."""
+    import dataclasses
+    if torch.is_tensor(v):
+        return v.detach()
+    if isinstance(v, dict):
+        return {k: detached(w) for k, w in v.items()}
+    if isinstance(v, tuple) and hasattr(v, "_fields"):
+        return type(v)(*[detached(w) for w in v])
+    if isinstance(v, (list, tuple)):
+        return type(v)(detached(w) for w in v)
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        return type(v)(**{f.name: detached(getattr(v, f.name)) for f in dataclasses.fields(v)})
+    return v
+
+
+def detach_module_state(o):
+    """Cut the graph of every tensor a module carries between calls (its states, not its parameters)."""
+    for k, v in list(vars(o).items()):
+        if k in ("_parameters", "_modules"):
+            continue
+        if k == "_buffers":
+            for kk, b in v.items():
+                if torch.is_tensor(b) and b.requires_grad:
+                    v[kk] = b.detach()
+            continue
+        if isinstance(v, (torch.Tensor, dict, list, tuple)):
+            o.__dict__[k] = detached(v)
+
+
 def fair_crps(f: torch.Tensor, y: torch.Tensor, centred: bool = True) -> torch.Tensor:
     """f [n, M, ...] members, y [n, ...] truth → CRPS per element [n, ...] (fair; ``centred``: pair term × √((M−1)/M))."""
     M = f.shape[1]
@@ -95,6 +149,11 @@ def main():
     p.add_argument("--dt-lr", type=float, default=3e-4)
     p.add_argument("--contract-n", type=int, default=13)
     p.add_argument("--prior", type=float, default=1e-2, help="weight of ‖log gain‖² + (log c)² (stay near the start)")
+    p.add_argument("--path", action="store_true", help="learn the spectrum of the path structure's ξ (the world's "
+                   "energy_exchange needs path_kappa > 0, design.md §60)")
+    p.add_argument("--path-amp", action="store_true", help="learn the nonlinear amplitude g of the memory variables")
+    p.add_argument("--window", type=int, default=0, help="truncated backpropagation: days per graph window "
+                   "(0 = all --days in one graph); the carried states are cut at the window's end")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
     torch.manual_seed(a.seed)
@@ -122,6 +181,19 @@ def main():
             f"{float(net.log_gain().exp()[1:].mean()):.3f}")
     if a.no_ito or ex is None:
         net.log_c.requires_grad_(False)
+    pnet = None
+    if a.path:
+        if ex is None or getattr(ex, "path_kappa", 0.0) <= 0:
+            raise SystemExit("--path needs energy_exchange.path_kappa > 0 in the world")
+        pnet = PathMeasure(int(ex.path_deg.max()), K=len(ex.path_taus), amp=a.path_amp)
+        ls0 = None if ex.path_log_spec is None else ex.path_log_spec.detach().double().clone()
+        if a.dw_init:
+            st0 = torch.load(a.dw_init, weights_only=False)
+            if "pnet" in st0:
+                pnet.load_state_dict(st0["pnet"])
+        log(f"path structure: κ {ex.path_kappa:.0f} m²/s, degrees {int(ex.path_deg.min())}–{int(ex.path_deg.max())}, "
+            f"state {ex.path_state}, memory τ {[round(t / 3600, 1) for t in ex.path_taus]} h, "
+            f"nonlinear amplitude {a.path_amp}")
     dnet, Bm0, law, tab = None, None, None, None
     if a.dt_ckpt:  # dt and dW in one network and one loss (design.md §59.11)
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -155,6 +227,11 @@ def main():
         if ex is not None:
             c = net.log_c.exp()
             ex.c_visc, ex.c_ape = c0v * c, c0a * c
+        if pnet is not None:
+            ex.path_log_spec = pnet.log_spec() if ls0 is None else pnet.log_spec() + ls0[: int(ex.path_deg.max()) + 1]
+            ex.path_mem_logits = pnet.mem_logits()
+            if pnet.amp is not None:
+                ex.set_path_amp(pnet.amp)
 
     sums = torch.load(a.sums, weights_only=False)["acc"]
     rms = (sums["DD"] / sums["count"][:, None].clamp_min(1)).clamp_min(1e-300).sqrt()  # [N, P]
@@ -174,8 +251,12 @@ def main():
             st = model.balance(st)
         return pack(st).double() @ fwd  # [n, P, Mmodes]
 
-    def forecast(x0, t0, seed: int, grad: bool):
-        """K days of M members per initial state → list of mode coefficients [n, M, P, Mmodes] per day."""
+    def forecast(x0, t0, seed: int, grad: bool, T=None, extra=None):
+        """K days of M members per initial state → list of mode coefficients [n, M, P, Mmodes] per day. With the
+        truths ``T`` (training) the CRPS of each day is taken as it comes and back-propagated at the end of every
+        window of ``--window`` days (plus ``extra``, the prior, once); the carried states (the mesh state, the random
+        force's memory, the reservoir) are then cut from the graph and θ is installed again: truncated
+        backpropagation through time, so K days cost the memory of one window. Returns the per-day CRPS (floats)."""
         n = t0.shape[0]
         xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}
         tm = t0.repeat_interleave(M, 0)
@@ -187,16 +268,41 @@ def main():
         if not a.cold:  # the random force starts from yesterday's unexplained residual, as in the 10-day screens
             with torch.no_grad():
                 fc.pi_warm_start(x0, t0, members=M, random_force=True)
+        win = a.window if (a.window > 0 and T is not None) else a.days
+        per_day = []
         with torch.set_grad_enabled(grad):
             install()
             pi.reset()
             model._last = None
             x = xm
+            acc = None
             for k in range(a.days):
                 x = model(x, {"time": tm + 86400.0 * k, "cosz_offsets_h": fc.cosz})
                 c = pack(model._last[1]).double() @ fwd
-                out.append(c.view(n, M, *c.shape[1:]))
-        return out
+                f = c.view(n, M, *c.shape[1:])
+                if T is None:
+                    out.append(f)
+                    continue
+                crps = (wm[None] * fair_crps(f, T[k])).sum((-2, -1)).mean()
+                per_day.append(float(crps))
+                acc = crps / a.days if acc is None else acc + crps / a.days
+                if (k + 1) % win == 0 or k + 1 == a.days:
+                    if extra is not None:
+                        acc = acc + extra()
+                        extra = None
+                    if torch.isfinite(acc):
+                        acc.backward()
+                    else:
+                        log(f"day {k + 1}: window loss not finite, skipped")
+                    acc = None
+                    if k + 1 < a.days:  # cut the carried states, θ installed again for the next window
+                        x = detached(x)
+                        model._last = detached(model._last)
+                        detach_module_state(pi)
+                        if ex is not None:
+                            detach_module_state(ex)
+                        install()
+        return out if T is None else per_day
 
     def score(out, truths):
         per_day = []
@@ -228,6 +334,8 @@ def main():
         Tv = [truth(fc.initial_state([(d + dt.timedelta(days=k + 1)).isoformat() for d in val])[0])
               for k in range(a.days)]
     groups = [{"params": [q for q in net.parameters() if q.requires_grad], "lr": a.lr}]
+    if pnet is not None:
+        groups.append({"params": list(pnet.parameters()), "lr": a.lr})
     if dnet is not None:
         groups.append({"params": list(dnet.parameters()), "lr": a.dt_lr})
     opt = torch.optim.Adam(groups)
@@ -239,6 +347,8 @@ def main():
         net.load_state_dict(s["net"])
         if dnet is not None and "dnet" in s:
             dnet.load_state_dict(s["dnet"])
+        if pnet is not None and "pnet" in s:
+            pnet.load_state_dict(s["pnet"])
         opt.load_state_dict(s["opt"])
         step0, hist = s["step"] + 1, s["hist"]
         log(f"resumed at step {step0}")
@@ -252,6 +362,16 @@ def main():
         log(f"step {step} val CRPS per day {[round(v, 5) for v in sc]} c {float(net.log_c.exp()):.3f} "
             f"gain mean {float(g[1:].mean()):.3f} [{float(g[1:].min()):.3f}, {float(g[1:].max()):.3f}]")
         log(f"step {step} val spread/error {json.dumps(bs)}")
+        if pnet is not None:
+            ml = pnet.mem_logits()
+            if ml is not None:
+                w = torch.softmax(ml.detach(), -1)
+                log(f"step {step} memory weights (τ {[round(t / 3600, 1) for t in ex.path_taus]} h) at n = 1, 10, 20, 30: "
+                    f"{[[round(float(v), 2) for v in w[min(i, w.shape[0] - 1)]] for i in (1, 10, 20, 30)]}")
+            ls = pnet.log_spec().detach().exp()
+            log(f"step {step} path spectrum × (n = 1, 5, 10, 15, 20, 25, 30): "
+                f"{[round(float(ls[min(i, ls.shape[0] - 1)]), 3) for i in (1, 5, 10, 15, 20, 25, 30)]}; "
+                f"disp km {[round(float(v), 1) for v in (ex.book.get('path_disp_km', torch.zeros(1)) / (a.days * model.n_substeps))[:2]]}")
         return sc, bs
 
     def save(step):
@@ -266,7 +386,21 @@ def main():
         torch.save({"gain": g0 * g, "from": f"dwpinn {a.out} step {step}", "c_factor": float(net.log_c.exp())},
                    os.path.join(a.out, "noise_gain_dwpinn.pt"))
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist,
-                    **({"dnet": dnet.state_dict()} if dnet is not None else {})}, ck)
+                    **({"dnet": dnet.state_dict()} if dnet is not None else {}),
+                    **({"pnet": pnet.state_dict()} if pnet is not None else {})}, ck)
+        if pnet is not None:
+            base_ls = None
+            if kw["energy_exchange"].get("path_spectrum"):
+                base_ls = torch.load(kw["energy_exchange"]["path_spectrum"], weights_only=False)["log_spec"].double()
+            ls = pnet.log_spec().detach()
+            if base_ls is not None:
+                ls = ls + base_ls[: ls.shape[0]]
+            ml = pnet.mem_logits()
+            torch.save({"log_spec": ls, "kappa": ex.path_kappa, "from": f"dwpinn {a.out} step {step}",
+                        "mem_logits": None if ml is None else ml.detach(),
+                        "taus_h": [t / 3600 for t in ex.path_taus],
+                        "amp_net": None if pnet.amp is None else pnet.amp.state_dict()},
+                       os.path.join(a.out, "path_spectrum_dwpinn.pt"))
         if dnet is not None:  # the deterministic tables, as ipinn.py writes them
             with torch.no_grad():
                 re, im = dnet.transfer()
@@ -293,23 +427,32 @@ def main():
             T = [truth(fc.initial_state([(d + dt.timedelta(days=k + 1)).isoformat() for d in dd])[0])
                  for k in range(a.days)]
         opt.zero_grad()
-        out = forecast(x0, t0, a.seed * 100003 + step, True)
-        per_day = score(out, T)
-        loss_s = sum(per_day) / len(per_day)
-        loss_p = net.log_gain().square().mean() + net.log_c.square()
-        if dnet is not None:  # the deterministic θ stays near where the one-day integral PINN left it
-            loss_p = loss_p + 0.1 * dnet.h_net(dnet.feats).square().mean()
-        loss = loss_s + a.prior * loss_p
-        if not torch.isfinite(loss):
-            log(f"step {step}: loss not finite, skipped")
+
+        def prior():
+            lp = net.log_gain().square().mean() + net.log_c.square()
+            if dnet is not None:  # the deterministic θ stays near where the one-day integral PINN left it
+                lp = lp + 0.1 * dnet.h_net(dnet.feats).square().mean()
+            if pnet is not None:
+                lp = lp + pnet.log_spec().square().mean()
+                if pnet.K > 1:
+                    lp = lp + 0.1 * pnet.mem_logits().square().mean()
+            prior.value = float(lp)
+            return a.prior * lp
+
+        per_day = forecast(x0, t0, a.seed * 100003 + step, True, T=T, extra=prior)
+        params = [q for g in groups for q in g["params"]]
+        if not all(q.grad is None or torch.isfinite(q.grad).all() for q in params):
+            log(f"step {step}: gradient not finite, skipped")
+            opt.zero_grad()
             continue
-        loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        if pnet is not None:
+            torch.nn.utils.clip_grad_norm_(pnet.parameters(), 1.0)
         opt.step()
-        log(f"step {step} CRPS {[round(float(v), 5) for v in per_day]} prior {float(loss_p):.2e} "
+        log(f"step {step} CRPS {[round(float(v), 5) for v in per_day]} prior {getattr(prior, 'value', 0.0):.2e} "
             f"c {float(net.log_c.exp()):.3f} ({time.time() - t_s:.0f} s)")
         # drop every reference to the step's graph (the model and the stochastic states hold its last tensors)
-        del out, per_day, loss, loss_s
+        del per_day
         model._last = None
         pi.reset()
         if ex is not None:
@@ -318,6 +461,8 @@ def main():
         if (step + 1) % a.val_every == 0 or step + 1 == a.steps:
             sc, bs = validate(step + 1)
             hist.append({"step": step + 1, "val": sc, "bands": bs})
+            save(step + 1)
+        elif (step + 1) % 5 == 0:  # the environment may restart: keep θ every few steps
             save(step + 1)
     log("done")
 

@@ -205,6 +205,9 @@ class ItoEnergyExchange(nn.Module):
         self.rate = None
         self._prefill_left = self.prefill
         self._pending = None
+        self._zp = None
+        self._mfast = None
+        self._eps_col = None
 
     def debit(self, e: torch.Tensor):
         """Book energy (J per batch entry, float64) the Π field's reservoir share of the random force has put into the
@@ -314,6 +317,8 @@ class ItoEnergyExchange(nn.Module):
         eps_a = eps_a * self.terrain
         rate = self.c_visc * eps_k + self.c_ape * eps_a
         mpa = self._mpa(core, s)
+        if self.path_kappa > 0:  # the column's dissipation (W/kg), the input of the path measure's fast memory
+            self._eps_col = ((eps_k + eps_a) * mpa).sum(-2).detach() / mpa.sum(-2).detach()
         if self.pool is None or self.pool.shape != s.zeta.shape:
             self.book = {}
             self.pool = self.tau_b * rate * mpa if self.init == "equilibrium" else torch.zeros_like(rate)
@@ -505,7 +510,8 @@ class ItoEnergyExchange(nn.Module):
         realised quadratic variation (the Itô term; equal to ``expected`` for white increments), and realised −
         quadratic the cross term (a martingale for white increments)."""
         area = float(core.ops.mass.double().sum())
-        counts = {"limited": "limited_steps", "transport_skipped": "transport_skipped_steps"}
+        counts = {"limited": "limited_steps", "transport_skipped": "transport_skipped_steps",
+                  "path_limited": "path_limited_steps"}
         out = {n: (v / area).cpu().numpy() for n, v in self.book.items() if n not in counts}
         for n, name in counts.items():
             if n in self.book and float(self.book[n].sum()) > 0:
@@ -513,6 +519,20 @@ class ItoEnergyExchange(nn.Module):
         if self.pool is not None:
             out["pool"] = (self.energy() / area).cpu().numpy()
         return out
+
+
+class PathAmplitude(nn.Module):
+    """g(features) of the path structure's local amplitude (design.md §60.2): a small MLP of the memory variables of a
+    column (Zwanzig's projection onto nonlinear functions of the resolved history), bounded within ±3."""
+
+    def __init__(self, n_feat: int = 8, hidden: int = 16):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(n_feat, hidden), nn.Tanh(), nn.Linear(hidden, 1)).double()
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, f: torch.Tensor) -> torch.Tensor:
+        return 3.0 * torch.tanh(self.net(f.double())[..., 0] / 3.0)
 
 
 class DualItoExchange(ItoEnergyExchange):
@@ -532,10 +552,84 @@ class DualItoExchange(ItoEnergyExchange):
 
     dual = True
 
-    def __init__(self, core, **kw):
+    def __init__(self, core, path_kappa: float = 0.0, path_band: tuple[int, int] = (1, 30), path_slope: float = 0.0,
+                 path_state: str = "reservoir", path_max_disp_km: float = 50.0, path_memory_h: float = 0.0,
+                 path_spectrum: str | None = None, path_taus_h: tuple = (0.0,), path_fast_h: float = 6.0, **kw):
+        """``path_kappa`` (m²/s, 0 = off): the path structure of dW (design.md §60). After the kick, every sub-step
+        carries the whole primitive-equation state along a random, mass-preserving displacement d = ξ∘dW: the
+        stochastic flow of diffeomorphisms dX = u dt + Σ_k ξ_k∘dW_k (location uncertainty, Mémin 2014; SALT, Holm 2015)
+        whose generator is the Lie derivative of the advected forms (``path_step``). ξ is barotropic (one horizontal
+        field for every σ layer, the condition under which the primitive equations with transport noise are
+        well posed, Agresti et al. arXiv:2512.19541) and isotropic: a streamfunction with variance per degree n set by
+        ``path_band``, ``path_slope`` (displacement energy per degree ∝ n^(−slope)) and the learned log spectrum
+        ``path_log_spec`` [n_max + 1] (None = flat); E[area-mean |d|²] = 4 κ dt with κ = ``path_kappa`` before the
+        spectrum. ``path_state``: "reservoir" = the amplitude of a column ∝ √(k_col / k̄), the column's sub-grid energy
+        against the global mean (the Itô reservoir sets where the path is rough: dW and the Itô exchange in one
+        structure); "none" = the same everywhere. The kinetic energy the transport changes is paid by the reservoir
+        on every path (as the kick's). ``path_max_disp_km`` caps the rms displacement of a sub-step;
+        ``path_memory_h``: decorrelation time of ξ's coefficients (0 = white, the Stratonovich limit; the same as
+        ``path_taus_h`` = (path_memory_h,)).
+        ``path_spectrum``: a file with the learned measure (scripts/ftc/dwpinn.py: "log_spec" [n_max + 1], and
+        optionally "mem_logits" [n_max + 1, K] and "amp_net", the state of a ``PathAmplitude``).
+
+        Memory and nonlinear structure of the measure (design.md §60.2, Mori–Zwanzig: resolved dynamics = Markov term
+        + memory + orthogonal noise, the memory kernel tied to the noise's covariance):
+        ``path_taus_h``: the time scales of ξ's coefficients, a sum of K independent unit-variance AR(1) components
+        (0 = white) mixed per degree by w = softmax(``path_mem_logits``) (None = equal weights). Each component's step
+        is scaled by √((1 − r)/(1 + r)) so that every one has the same long-time eddy diffusivity κ: the memory kernel
+        Σ_k w_k e^(−|t|/τ_k) is positive definite by construction and only the path's roughness changes (the
+        auxiliary-variable form of a rational GLE kernel, Lei, Baker & Li 2016 PNAS).
+        ``path_amp_net``: a ``PathAmplitude`` g; with it the local amplitude² is (k_col/k̄)·exp(2g(f)), normalised to an
+        area mean of 1. f (``path_features``) = the memory variables (log k_col/k̄: the slow memory of the dissipation
+        through the reservoir, log m/m̄: its fast memory over ``path_fast_h``, log K_col/K̄: the column's kinetic
+        energy now) and the manifold's connection and the time structure of its parts (§60.3): |sin φ| = |Γ^x_ty|/2Ω,
+        the rotating frame's Christoffel symbol (the Coriolis term is the connection between t and the horizontal);
+        log Ro = log |ζ|/|f| at B's triangles (vorticity time against inertial time); log C = log |u| Δt/Δx at A's
+        cells (the advective time of the cell against the step); log A_i/Ā (the metric of A's cell); and the nearness
+        of the 12 pentagon cells, where the angle defect (the holonomy of the mesh's discrete connection, the five
+        missing sixths of 2π) is concentrated."""
         super().__init__(core, **kw)
         if self.coherent > 0 or self.tau_t > 0 or self.tau_heat is not None:
             raise ValueError("DualItoExchange: coherent, transport_h and tau_heat_h are not ported")
+        if path_state not in ("reservoir", "none"):
+            raise ValueError(f"path_state must be 'reservoir' or 'none', got {path_state!r}")
+        self.path_kappa, self.path_state = float(path_kappa), path_state
+        self.path_max_disp, self.path_tau = float(path_max_disp_km) * 1e3, float(path_memory_h) * 3600.0
+        self.path_log_spec: torch.Tensor | None = None
+        self.path_mem_logits: torch.Tensor | None = None
+        self.__dict__["path_amp_net"] = None  # not a submodule: it is learned and swapped from outside
+        if path_memory_h > 0 and tuple(path_taus_h) == (0.0,):  # one red component (the older option)
+            path_taus_h = (path_memory_h,)
+        self.path_taus = [float(t) * 3600.0 for t in path_taus_h]
+        self.path_fast = float(path_fast_h) * 3600.0
+        self._zp: list | None = None
+        self._mfast: torch.Tensor | None = None
+        self._eps_col: torch.Tensor | None = None
+        if self.path_kappa > 0:
+            if getattr(core, "hybrid", None) is not None:
+                raise ValueError("path_kappa: the mass-preserving displacement is written for σ layers")
+            mu = core.hm_mu.double()
+            a = float(core.radius) if hasattr(core, "radius") else float(core.ops.mesh.radius)
+            n = torch.round((-1 + torch.sqrt(1 + 4 * mu * a * a)) / 2)
+            sel = (n >= path_band[0]) & (n <= path_band[1])
+            nb, mub = n[sel], mu[sel]
+            # displacement energy per degree ∝ n^(−slope), each of its 2n + 1 modes alike; Σ q μ = 4 κ |S|
+            q = nb ** (-float(path_slope)) / ((2 * nb + 1) * mub)
+            q = q * 4 * self.path_kappa * float(core.area_cell.double().sum()) / (q * mub).sum()
+            dtype = core.hm_inv.dtype
+            self.register_buffer("path_sqrt_q", q.sqrt().to(dtype), persistent=False)
+            self.register_buffer("path_inv", core.hm_inv[sel].clone(), persistent=False)
+            self.register_buffer("path_deg", nb.long(), persistent=False)
+            if path_spectrum:
+                f = torch.load(path_spectrum, weights_only=False)
+                self.path_log_spec = torch.as_tensor(f["log_spec"]).to(dtype)
+                if f.get("mem_logits") is not None:
+                    self.path_mem_logits = torch.as_tensor(f["mem_logits"]).double()
+                if f.get("amp_net") is not None:
+                    w0 = f["amp_net"]["net.0.weight"]
+                    net = PathAmplitude(n_feat=w0.shape[1], hidden=w0.shape[0])
+                    net.load_state_dict(f["amp_net"])
+                    self.set_path_amp(net)
         if getattr(core, "partner_gamma", None) is not None:
             raise ValueError("DualItoExchange: the partner exchange of §40 and the reservoir both take the ∇⁴ loss")
         self._area = core.area_cell.double().clone()
@@ -587,6 +681,8 @@ class DualItoExchange(ItoEnergyExchange):
         eps_a = eps_a * self.terrain
         rate = self.c_visc * eps_k + self.c_ape * eps_a
         mpa = self._mpa(core, s)
+        if self.path_kappa > 0:  # the column's dissipation (W/kg), the input of the path measure's fast memory
+            self._eps_col = ((eps_k + eps_a) * mpa).sum(-2).detach() / mpa.sum(-2).detach()
         if self.pool is None or self.pool.shape != s.temp.shape:
             self.book = {}
             self.pool = self.tau_b * rate * mpa if self.init == "equilibrium" else torch.zeros_like(rate)
@@ -634,7 +730,7 @@ class DualItoExchange(ItoEnergyExchange):
             self._note("expected", self.rate * dt * float(self._area.sum()))
             self._note("realised", paid)
             self._note("quadratic", torch.zeros_like(paid))
-            return s
+            return self.path_step(core, s, dt)
         k_own = k = self.specific(core, s)  # J/kg on A's cells
         dm = self._dm(core, s)
         if self.release_profile == "mass":  # the column's reservoir, given back by the layers' mass
@@ -653,7 +749,7 @@ class DualItoExchange(ItoEnergyExchange):
             self._note("expected", rel)
             self._note("realised", rel)
             self._note("quadratic", torch.zeros_like(rel))
-            return s
+            return self.path_step(core, s, dt)
         me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
         u = s.u
         w = ((torch.sqrt(k.clamp_min(0)) * self.pattern(u.shape[0], u.shape[1], 1.0, step=dt)) @ self.fwd_band) \
@@ -683,4 +779,155 @@ class DualItoExchange(ItoEnergyExchange):
         self._note("expected", (dm * R.double()).sum((-1, -2)))
         self._note("realised", dK)
         self._note("quadratic", Q)
-        return type(s)(u + du, s.temp, s.q, s.lnps)
+        return self.path_step(core, type(s)(u + du, s.temp, s.q, s.lnps), dt)
+
+    # ------------------------------------------------------------------ the path structure of dW (design.md §60)
+    def path_pattern(self, batch: int, dt: float) -> torch.Tensor:
+        """φ [batch, 1, V] (m²): the displacement streamfunction of one sub-step, ξ ΔW with E[area-mean |k×∇φ|²] = 4κ dt
+        before the learned spectrum; centred over the members of an initial state as the kick's increments."""
+        dtype, dev = self.path_inv.dtype, self.path_inv.device
+        m = self.path_sqrt_q.shape[0]
+        M = self.members
+        K = len(self.path_taus)
+        if self._zp is None or len(self._zp) != K:
+            self._zp = [None] * K
+        comps = []
+        for k, tau in enumerate(self.path_taus):
+            z = torch.randn(batch, 1, m, generator=self.generator, dtype=dtype, device=dev)
+            if M > 1 and batch % M == 0:
+                z = z.view(batch // M, M, 1, m)
+                z = ((z - z.mean(1, keepdim=True)) * (M / (M - 1)) ** 0.5).reshape(batch, 1, m)
+            r = float(np.exp(-dt / tau)) if tau > 0 else 0.0
+            prev = self._zp[k]
+            if r > 0 and prev is not None and prev.shape == z.shape:
+                z = r * prev + (1 - r * r) ** 0.5 * z
+            self._zp[k] = z
+            comps.append(z * ((1 - r) / (1 + r)) ** 0.5)  # the same long-time diffusivity for every component
+        if K == 1:
+            z = comps[0]
+        else:
+            if self.path_mem_logits is not None:
+                w = torch.softmax(self.path_mem_logits[self.path_deg], -1).to(dtype)  # [m, K]
+            else:
+                w = torch.full((m, K), 1.0 / K, dtype=dtype, device=dev)
+            z = sum(torch.sqrt(w[:, k]) * comps[k] for k in range(K))
+        amp = self.path_sqrt_q
+        if self.path_log_spec is not None:
+            amp = amp * torch.exp(self.path_log_spec[self.path_deg]).to(dtype)
+        return (z * (amp * dt**0.5)) @ self.path_inv
+
+    def path_geometry(self, core) -> torch.Tensor:
+        """The static part of the features [V, 3]: |sin φ| (the rotating frame's connection), log A_i/Ā (the cell's
+        metric) and the nearness exp(−(r/1000 km)²) of the nearest pentagon cell (the mesh's angle defect)."""
+        g = getattr(self, "_geo", None)
+        if g is not None:
+            return g
+        x = core.unit_cell.double()
+        area = core.area_cell.double()
+        nb = np.diff(core.dual.DIV.tocsr().indptr)  # edges per A cell: 5 at the 12 pentagons
+        pent = x[torch.as_tensor(np.nonzero(nb == 5)[0], dtype=torch.long)]
+        a = float(core.ops.mesh.radius)
+        r = a * torch.arccos((x @ pent.T).clamp(-1.0, 1.0)).min(-1).values
+        g = torch.stack([x[:, 2].abs(), torch.log(area / area.mean()), torch.exp(-((r / 1e6) ** 2))], -1)
+        self.__dict__["_geo"] = g
+        return g
+
+    def path_features(self, core, s, kc, mf, dt: float) -> torch.Tensor:
+        """f [B, V, 8] of the nonlinear measure (see ``__init__``), cut from the graph."""
+        mpa = self._mpa(core, s)
+        amean = lambda x: (x * self._area).sum(-1, keepdim=True) / self._area.sum()  # noqa: E731
+        lg = lambda x: torch.log((x / amean(x).clamp_min(1e-300)).clamp_min(1e-3)).clamp(-5, 5)  # noqa: E731
+        col = lambda x: (x * mpa).sum(-2) / mpa.sum(-2)  # noqa: E731
+        kin = col(core.KE(s.u * s.u)).double()
+        zeta = core.V2C(core.CURL(s.u).abs()).double()  # |ζ| from B's triangles to A's cells
+        f = core.V2C(core.f_v.abs()).double().clamp_min(2 * 7.292e-5 * np.sin(np.radians(5.0)))
+        ro = torch.log(col(zeta) / f).clamp(-5, 5)
+        spd = torch.sqrt(2 * kin.clamp_min(0))
+        cour = torch.log((spd * dt / torch.sqrt(core.area_cell.double())).clamp_min(1e-3)).clamp(-5, 5)
+        geo = self.path_geometry(core).to(kin.dtype).expand(kin.shape[0], -1, -1)
+        dyn = torch.stack([lg(kc.double()), lg(mf.double()), lg(kin), ro, cour], -1)
+        return torch.cat([dyn, geo], -1)
+
+    def set_path_amp(self, net):
+        """Install the nonlinear measure's g (a ``PathAmplitude``, learned outside: not registered as a submodule)."""
+        self.__dict__["path_amp_net"] = net
+
+    @staticmethod
+    def path_lie(core, s, D):
+        """−£_d of the advected forms on the dual mesh for the mass-flux displacement D = p̄ SKEW(C2V φ) on A's edges
+        (DIV D = 0 exactly, so pₛ, σ̇ and ω are not touched): the potential vorticity η/pₛ through the PV flux of the
+        rhombi (the Coriolis/PV term of the core with D in place of pₛu, its rotational part: the curl of the carried
+        circulation, as the vertex core's dζ = −J(p̄φ, η/pₛ); the divergence is left alone), θ = T pₛ^(−κ)
+        and q in flux form with the core's own edge reconstruction (∫pₛq dA and ∫pₛθ dA kept exactly)."""
+        ps = torch.exp(s.lnps - core.ln_p0)
+        ps_c = ps.unsqueeze(-2)
+        du = core.coriolis(s.u, D, ps)
+        # keep the PV flux's curl (the carried circulation) and drop its divergent part: f k×d is a gradient for
+        # constant f, a random pressure-like push that the balanced flow would not feel (it radiates gravity waves);
+        # du − GRAD χ with Δ_A χ = DIV du keeps CURL du exactly (CURL∘GRAD = 0) and leaves the divergence alone
+        du = du - core.wind_increment(ddiv=core.DIV(du))
+        th = s.temp * ps_c ** (-KAPPA)
+        dT = -(ps_c**KAPPA) * core.DIV(D * core.scalar_edge(th)) / ps_c
+        dq = -core.DIV(D * core.scalar_edge(s.q)) / ps_c
+        return du, dT, dq
+
+    def path_step(self, core, s, dt: float):
+        """One Stratonovich (Heun) step of the stochastic flow, x¹ = x⁰ − ½[£_d x⁰ + £_d(x⁰ − £_d x⁰)]: its Itô form
+        holds the correction ½£_d£_d, the eddy diffusion ½∇·(a∇·) of location uncertainty (a = E[d dᵀ]/dt), balanced
+        on every path by the martingale part. The rearranged PV has another kinetic energy: the reservoir pays ΔK (or
+        receives it) on every path; a step the reservoir cannot pay is shortened. θ is carried at fixed pₛ, so the
+        enthalpy of a layer is put back by a uniform shift (no work is done)."""
+        if self.path_kappa <= 0:
+            return s
+        phi = self.path_pattern(s.u.shape[0], dt)
+        if self.path_state == "reservoir" and self.pool is not None:
+            mpa = self._mpa(core, s)
+            amean = lambda x: (x * self._area).sum(-1, keepdim=True) / self._area.sum()  # noqa: E731
+            kc = self.pool.sum(-2) / mpa.sum(-2)  # J/kg, column mean [B, V]
+            base = (kc / amean(kc).clamp_min(1e-300)).clamp(0.0, 9.0)
+            net = self.path_amp_net
+            if net is not None:  # the nonlinear measure: g of the column's memory variables (§60.2)
+                with torch.no_grad():
+                    eps = self._eps_col if self._eps_col is not None else torch.zeros_like(kc)
+                    rf = float(np.exp(-dt / self.path_fast)) if self.path_fast > 0 else 0.0
+                    mf = eps if self._mfast is None or self._mfast.shape != eps.shape else rf * self._mfast + (1 - rf) * eps
+                    self._mfast = mf
+                    feats = self.path_features(core, s, kc, mf, dt)
+                a2 = base.double() * torch.exp(2 * net(feats))
+                base = a2 / amean(a2).clamp_min(1e-300)
+            phi = phi * torch.sqrt(base).unsqueeze(-2).to(phi.dtype)
+        dn = core.SKEW(core.C2V(phi))  # normal displacement on A's edges (m) [B, 1, E]
+        ae = core.area_edge
+        rms = torch.sqrt(2 * (ae * dn.double() ** 2).sum(-1) / ae.double().sum())  # [B, 1]
+        dn = dn * (self.path_max_disp / rms.clamp_min(self.path_max_disp)).unsqueeze(-1).to(dn.dtype)
+        pbar = core.cell_mean(torch.exp(s.lnps - core.ln_p0))  # [B]
+        D = pbar[:, None, None] * dn
+        a = self.path_lie(core, s, D)
+        pred = type(s)(s.u + a[0], s.temp + a[1], s.q + a[2], s.lnps)
+        b = self.path_lie(core, pred, D)
+        du, dT, dq = (0.5 * (x + y) for x, y in zip(a, b))
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
+        dT = dT - (w * dT).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        me = (self._mpa_edge(core, s) * core.area_edge).double()
+        Q = (me * du.double() ** 2).sum((-1, -2))
+        Lm = (2 * me * s.u.double() * du.double()).sum((-1, -2))
+        self._note("path_disp_km", rms.squeeze(-1).detach() / 1e3)
+        if self.pool is None:
+            return type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
+        e_pool = self.energy()
+        cap = self.max_draw * e_pool
+        over = (Lm + Q) > cap
+        if bool(over.any()):  # the reservoir cannot pay: the step is shortened (a d, as the kick's limiter)
+            disc = torch.sqrt(Lm**2 + 4 * Q * cap)
+            a = torch.where(Lm >= 0, 2 * cap / (Lm + disc).clamp_min(1e-300), (disc - Lm) / (2 * Q).clamp_min(1e-300))
+            a = torch.where(over, torch.nan_to_num(a).clamp(0.0, 1.0), torch.ones_like(a))
+            a3 = a[:, None, None]
+            du, dT, dq = du * a3.to(du.dtype), dT * a3.to(dT.dtype), dq * a3.to(dq.dtype)
+            Q, Lm = a**2 * Q, a * Lm
+            self._note("path_limited", over.double())
+        dK = Lm + Q
+        r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+        self.pool = self.pool * r[:, None, None].to(self.pool.dtype)
+        self._note("path_k", dK)
+        self._note("path_quadratic", Q)
+        return type(s)(s.u + du, s.temp + dT, s.q + dq, s.lnps)
