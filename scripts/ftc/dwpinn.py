@@ -88,6 +88,7 @@ def main():
     p.add_argument("--truth", default="balanced", choices=["raw", "balanced"])
     p.add_argument("--cold", action="store_true", help="start the random force cold (the 10-day screens start warm)")
     p.add_argument("--no-ito", action="store_true", help="keep the Itô strength fixed (learn the Π gain only)")
+    p.add_argument("--dw-init", default=None, help="a dwpinn.py checkpoint to start the noise measure from")
     p.add_argument("--dt-ckpt", default=None, help="an ipinn.py checkpoint: its θ (the deterministic integral structure) "
                    "learns too, dt and dW in one CRPS (the world's pi_field.tables must be the law ipinn started from)")
     p.add_argument("--h0", default=None, help="the closed-form transfer ipinn started from (shapes only; θ overrides)")
@@ -115,6 +116,10 @@ def main():
     Cm0 = pi.Cm.detach().clone()
     deg = pi.deg.long()
     net = NoiseMeasure(int(deg.max()), pi.P)
+    if a.dw_init:
+        net.load_state_dict(torch.load(a.dw_init, weights_only=False)["net"])
+        log(f"noise measure from {a.dw_init}: c × {float(net.log_c.exp()):.3f}, gain mean "
+            f"{float(net.log_gain().exp()[1:].mean()):.3f}")
     if a.no_ito or ex is None:
         net.log_c.requires_grad_(False)
     dnet, Bm0, law, tab = None, None, None, None
