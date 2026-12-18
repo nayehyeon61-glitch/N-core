@@ -181,6 +181,11 @@ def main():
     p.add_argument("--accum", type=int, default=1, help="initial states per optimiser step, run one after another and "
                    "their gradients summed (memory of one; the CRPS signal of the measure near its optimum is < 1 %% "
                    "of the loss, one date × 2 members per step is mostly gradient noise: design.md §60.9)")
+    p.add_argument("--amp-weight", type=float, default=0.0,
+                   help="weight of the spectral amplitude term (z500 metric; design.md §61.8, weakness 22): the mean over "
+                   "degrees of ((A_f − A_y)/A_y)², A = √(Σ_m z′²) per degree, per member: a CRPS/MSE loss pays twice for a "
+                   "displaced feature and so rewards smoothing (the double penalty, Subich et al. ICML 2025, arXiv:2501.19374); "
+                   "this term keeps the amplitude spectrum so the learned mixing cannot buy late-lead skill by blurring")
     p.add_argument("--lead-weight", default="flat", choices=["flat", "linear"], help="weights of the days in the loss: "
                    "flat, or linear in the lead (day k of K: 2k/(K+1), mean 1; the core is judged at day 10, §60.9)")
     p.add_argument("--window", type=int, default=0, help="truncated backpropagation: days per graph window "
@@ -359,12 +364,28 @@ def main():
             st = model.balance(st)
         return pack(st).double() @ fwd  # [n, P, Mmodes]
 
+    ndeg = int(deg.max()) + 1
+
+    def amp_spectrum(z):
+        """z [..., Mmodes] → amplitude per degree √(Σ over the degree's modes z²) [..., ndeg]"""
+        e = z.new_zeros(*z.shape[:-1], ndeg).index_add_(-1, deg.to(z.device), z * z)
+        return e.clamp_min(1e-30).sqrt()
+
+    def amp_term(fz, yz):
+        """the spectral amplitude error (AMSE-like, relative per degree, degree 0 left out): fz [n, M, K], yz [n, K]"""
+        Af = amp_spectrum(fz)[..., 1:]
+        Ay = amp_spectrum(yz)[..., 1:].clamp_min(1e-12)
+        return (((Af - Ay[:, None]) / Ay[:, None]) ** 2).mean()
+
     def day_loss(f, y):
         """the weighted fair CRPS of one day: members f [n, M, P, Mmodes] against y [n, P, Mmodes]"""
         if zf is not None:
             fz = torch.einsum("nmpk,p->nmk", f, zf.to(f.dtype))
             yz = torch.einsum("npk,p->nk", y, zf.to(y.dtype))
-            return (wz[None] * fair_crps(fz, yz)).sum(-1).mean()
+            loss = (wz[None] * fair_crps(fz, yz)).sum(-1).mean()
+            if a.amp_weight > 0:
+                loss = loss + a.amp_weight * amp_term(fz, yz) * loss.detach()  # λ = its share of the CRPS per unit error
+            return loss
         return (wm[None] * fair_crps(f, y)).sum((-2, -1)).mean()
 
     def forecast(x0, t0, seed: int, grad: bool, T=None, extra=None):
