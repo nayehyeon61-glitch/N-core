@@ -155,6 +155,7 @@ class EquationIntegral(nn.Module):
         self.q_cap = bool(q_cap)  # the moisture the terms see is at most the saturation value (§62.12)
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
         self.noise = None  # the equation's noise structure (§62.15): see ``set_noise``
+        self.acc = None  # {"n", "om", "rest"}: sums of the two parts of the tendency over the calls (noise data, §62.16)
         self._xi = None  # the random patterns of the members now [B, 2, 1, V]
         K, L = len(self.nodes), term_scale.shape[-1]
         core = getattr(target, "core", None)
@@ -218,7 +219,8 @@ class EquationIntegral(nn.Module):
 
     # ---- the noise structure of the equation (§62.15)
     def set_noise(self, alpha_om: float = 0.0, alpha_rest: float = 0.0, members: int = 1, tau_days: float = 3.0,
-                  n_c: int = 8, clip: float = 2.0, seed: int = 0):
+                  n_c: int = 8, clip: float = 2.0, seed: int = 0, extra: list | None = None,
+                  keep_sign: bool = True):
         """The equation's own noise: its tendency is not only a drift. In an ensemble world
 
             G̃ = (1 + α_Γ ξ_Γ) · δΓ(x) · ω/p + (1 + α₀ ξ₀) · G₀(x)
@@ -229,32 +231,39 @@ class EquationIntegral(nn.Module):
         al. 1999; Leutbecher et al. 2017). ξ: smooth patterns of unit variance (degrees ≲ ``n_c``), the same in all
         layers, an AR(1) chain over the days with the lifetime ``tau_days``, cut at ±``clip`` (so 1 + αξ keeps its
         sign for α ≤ 1/clip) and centred over the ``members`` adjacent members of an initial state, so the members'
-        mean equation is the equation. δΓ is held inside the static-stability bound again after the noise."""
-        if alpha_om == 0.0 and alpha_rest == 0.0:
+        mean equation is the equation. δΓ is held inside the static-stability bound again after the noise.
+
+        ``extra``: [(body, amp), …], further amplitudes g_j(x) in the grammar's text form, the ones the feedback
+        loop of §62.16 selects: each adds amp_j · g_j(x) · ξ_j / day to the tendency with a pattern of its own
+        (amp_j from the variance fit: amp_j·|g_j| is the standard deviation in K it gives the temperature in a day)."""
+        extra = [(G.parse(G.from_text(b)), float(amp)) for b, amp in (extra or [])]
+        if alpha_om == 0.0 and alpha_rest == 0.0 and not extra:
             self.noise, self._xi = None, None
             return
         n = self.nm[:, 0].double()
         w = torch.exp(-n * (n + 1) / (n_c * (n_c + 1.0))).masked_fill(n == 0, 0.0)
         self.noise = {"alpha_om": float(alpha_om), "alpha_rest": float(alpha_rest), "members": int(members),
-                      "tau_days": float(tau_days), "n_c": int(n_c), "clip": float(clip), "w": w, "seed": int(seed)}
+                      "tau_days": float(tau_days), "n_c": int(n_c), "clip": float(clip), "w": w, "seed": int(seed),
+                      "extra": extra, "keep_sign": bool(keep_sign)}
         self.noise_gen = torch.Generator().manual_seed(int(seed))
         self._xi = None
 
     def _pattern(self, batch: int) -> torch.Tensor:
-        """Smooth patterns [batch, 2, 1, V] without an area mean, centred over the members of an initial state and
-        of unit variance on the average of those members (one factor per initial state keeps them centred)."""
+        """Smooth patterns [batch, 2 + J, 1, V] (the equation's two parts and the J further amplitudes) without an
+        area mean, centred over the members of an initial state and of unit variance on the average of those members
+        (one factor per initial state keeps them centred)."""
         pi, nz = self.target.pi, self.noise
-        dt = pi.tr_y_re.dtype
-        zr = torch.randn(batch, 2, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
-        zi = torch.randn(batch, 2, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
-        x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, 2, V]
+        dt, n = pi.tr_y_re.dtype, 2 + len(nz["extra"])
+        zr = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+        zi = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+        x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, V]
         x = x - (x * self.area).sum(-1, keepdim=True)
         M = nz["members"] if nz["members"] > 1 and batch % nz["members"] == 0 else 1
-        x = x.view(batch // M, M, 2, -1)
+        x = x.view(batch // M, M, n, -1)
         if M > 1:
             x = x - x.mean(1, keepdim=True)
         var = (x.square() * self.area).sum(-1, keepdim=True).mean(1, keepdim=True)
-        return (x / var.sqrt().clamp_min(1e-30)).view(batch, 2, 1, -1)
+        return (x / var.sqrt().clamp_min(1e-30)).view(batch, n, 1, -1)
 
     def advance_noise(self, batch: int, days: float = 1.0, restart: bool = False):
         """The patterns one step of ``days`` on (``restart``: a new draw from the stationary chain)."""
@@ -273,7 +282,19 @@ class EquationIntegral(nn.Module):
         if self.noise is None or self._xi is None or self._xi.shape[0] != like.shape[0]:
             return None, None
         xi = self._xi.clamp(-self.noise["clip"], self.noise["clip"]).to(like.dtype)
-        return 1 + self.noise["alpha_om"] * xi[:, 0], 1 + self.noise["alpha_rest"] * xi[:, 1]
+        f_om, f_rest = 1 + self.noise["alpha_om"] * xi[:, 0], 1 + self.noise["alpha_rest"] * xi[:, 1]
+        if self.noise["keep_sign"]:  # as SPPT: the perturbed tendency keeps the sign of the equation's, 0 … 2 times
+            f_om, f_rest = f_om.clamp(0.0, 2.0), f_rest.clamp(0.0, 2.0)
+        return f_om, f_rest
+
+    def extra_noise(self, f: dict, like: torch.Tensor):
+        """Σ_j amp_j g_j(x) ξ_j / day [B, L, V] of the further amplitudes, or None."""
+        if self.noise is None or not self.noise["extra"] or self._xi is None or self._xi.shape[0] != like.shape[0]:
+            return None
+        xi = self._xi.clamp(-self.noise["clip"], self.noise["clip"]).to(like.dtype)
+        none = torch.zeros(0, dtype=torch.float64)
+        return sum((amp / 86400.0) * (G.evaluate(node, f, none) * torch.ones_like(f["T"])).to(like.dtype) * xi[:, 2 + j]
+                   for j, (node, amp) in enumerate(self.noise["extra"]))
 
     def parts(self) -> torch.Tensor:
         """[K, D + 1]: a one (the part every term shares) and the term's descriptor."""
@@ -373,11 +394,20 @@ class EquationIntegral(nn.Module):
                 self.clamped = float((held.detach() != d_gam.detach()).double().mean())
                 d_gam = held
             rest = t[:, ~self.om].sum(1)
+            if self.acc is not None:  # the day's mean of the two parts, for the fit of the noise structure
+                with torch.no_grad():
+                    part = (d_gam * f["omega_p"].to(d_gam.dtype)).detach()
+                    self.acc["om"] = self.acc.get("om", 0.0) + part
+                    self.acc["rest"] = self.acc.get("rest", 0.0) + rest.detach()
+                    self.acc["n"] = self.acc.get("n", 0) + 1
             g = (rest if r_rest is None else r_rest * rest) + d_gam * f["omega_p"].to(d_gam.dtype)
         elif self.gamma_clamp is not None:
             g = t[:, ~self.om].sum(1) + self.bound(t[:, self.om].sum(1), f)
         else:
             g = t.sum(1)
+        ex = self.extra_noise(f, g)
+        if ex is not None:
+            g = g + ex
         if self.zero_mean:
             g = g - (g * self.area.to(g.dtype)).sum(-1, keepdim=True)
         return g

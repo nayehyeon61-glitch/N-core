@@ -1,0 +1,53 @@
+"""design.md §62.16: the fast score of a noise-structure candidate (variance of the one-day residual)."""
+import torch
+
+from ncore.discovery import grammar as G
+from ncore.discovery.noise_score import NoiseFit, prompt, strip_coefficient
+
+F64 = torch.float64
+
+
+def _data(seed=0, N=60, L=3, V=300, share=0.6):
+    g = torch.Generator().manual_seed(seed)
+    lat = torch.asin(torch.rand(V, generator=g, dtype=F64) * 2 - 1)
+    area = torch.full((V,), 1.0 / V, dtype=F64)
+    s2 = (0.5 + torch.cos(lat) ** 2)[None, :] * torch.tensor([1.0, 2.0, 4.0], dtype=F64)[:, None]  # [L, V] K²
+
+    def one(n):
+        d = {k: torch.randn(n, L, V, generator=g, dtype=F64) for k in G.STATE}
+        d["T"], d["p"], d["q"] = 250 + 10 * d["T"], 5e4 + 0 * d["p"], 1e-3 * d["q"].abs()
+        d["omega_p"] = 1e-5 * d["omega_p"]
+        true = (d["q"] * d["omega_p"]).square()
+        r = true / true.mean()
+        d["e"] = (s2 * ((1 - share) + share * r)).sqrt() * torch.randn(n, L, V, generator=g, dtype=F64)
+        d["g_om"], d["g_rest"] = 1e-5 * d["Ta"], 1e-5 * d["Tm"]  # nothing to do with the error here
+        d["doy"] = torch.zeros(n, dtype=torch.long)
+        return d
+
+    return {"fit": one(N), "val": one(N // 2), "area": area, "lat": lat}
+
+
+def test_variance_fit_finds_the_state_dependent_noise():
+    nf = NoiseFit(_data(), n_bands=8)
+    assert nf.add("Mul(q, omega_p)") and nf.add("Mul(c, Pa)") and "Pa" not in nf.reg  # stored under the text given
+    good, bad = nf.fit(["Mul(q, omega_p)"]), nf.fit(["Mul(c, Pa)"])
+    assert good["gain_val"] > 20 and abs(good["share"] - 0.6) < 0.1  # milli-nats; the share that was put in
+    assert abs(bad["gain_val"]) < 2 and bad["share"] < 0.05
+    both = nf.fit(["Mul(q, omega_p)", "EQ_OM", "EQ_REST"])
+    assert both["beta"][1] < 0.03 and both["beta"][2] < 0.03 and both["gain_val"] > good["gain_val"] - 2
+    # the amplitude: g² · amp² is the variance the candidate holds, in K²
+    v = (nf.sets["fit"]["q"] * nf.sets["fit"]["omega_p"]).square() * good["amp"][0] ** 2
+    assert abs(float((v / nf.S2).mean()) / good["beta"][0] - 1) < 1e-6
+
+
+def test_feedback_points_at_what_is_missing():
+    nf = NoiseFit(_data(seed=1), n_bands=8)
+    un = nf.unexplained(None)
+    top = max(un["corr"].items(), key=lambda kv: abs(kv[1]))[0]
+    assert top in ("q", "|omega_p|")  # the error is large where the true amplitude's factors are large
+    nf.add("Mul(q, omega_p)")
+    after = nf.unexplained(nf.fit(["Mul(q, omega_p)"]))
+    assert abs(after["corr"]["q"]) < 0.5 * abs(un["corr"]["q"])
+    text = prompt(nf, nf.fit(["Mul(q, omega_p)"]), [{"expr": "Mul(c, Mul(q, omega_p))", "val": 30.0, "size": 5}])
+    assert "Noise structure so far" in text and text.endswith("Answer: ")
+    assert G.to_text(strip_coefficient(G.parse(G.from_text("Mul(cz, Mul(c, Ta))")))) == "Ta"

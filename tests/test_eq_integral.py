@@ -249,7 +249,8 @@ def test_noise_structure_of_the_equation():
     one = _ctx(B=N)
     ctx = {k: (v.repeat_interleave(M, 0) if torch.is_tensor(v) else v) for k, v in one.items()}
     g0 = eq.tendency(ctx, None)
-    eq.set_noise(alpha_om=0.4, alpha_rest=0.3, members=M, tau_days=3.0, n_c=3, seed=1, clip=100.0)  # no cut here
+    eq.set_noise(alpha_om=0.4, alpha_rest=0.3, members=M, tau_days=3.0, n_c=3, seed=1, clip=100.0,
+                 keep_sign=False)  # no cut in this check: the cuts are what breaks the exact centring
     assert torch.equal(eq.tendency(ctx, None), g0)  # no pattern drawn yet: the deterministic equation
     eq.advance_noise(N * M, restart=True)
     xi = eq._xi[:, :, 0]
@@ -271,3 +272,12 @@ def test_noise_structure_of_the_equation():
     eq2.set_noise(alpha_om=0.4, members=M, n_c=3)
     eq2.advance_noise(N * M, restart=True)
     assert float(eq2.tendency(zero, None).abs().max()) == 0.0  # no ascent, no heating, no noise
+    # a further amplitude from the feedback loop (§62.16): amp · g(x) · ξ / day on top of the equation
+    eq3 = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    eq3.set_coef(c)
+    eq3.set_noise(members=M, n_c=3, clip=100.0, extra=[("Mul(Ta, omega_p)", 2.0)])
+    eq3.advance_noise(N * M, restart=True)
+    add = eq3.tendency(ctx, None) - g0
+    want = (2.0 / 86400.0) * ctx["Ta"] * ctx["omega_p"] * eq3._xi[:, 2]
+    assert float(want.abs().max()) > 1e-6 and torch.allclose(add, want, rtol=0, atol=1e-10)  # g0 is of order 1e4
+    assert float(want.view(N, M, *want.shape[1:]).mean(1).abs().max()) < 1e-15  # centred over the members
