@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from ncore.discovery import grammar as G
+from ncore.discovery import piprompt as PP
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-file", default="runs/discovery/pi_data.pt")
@@ -80,50 +81,16 @@ def explained(node, coef, ctx, y, w):
     return 1 - sse / ss
 
 
-# ---------------------------------------------------------------- residual summary for the prompt (train only)
-yy = torch.cat([t.flatten() for t in Y])
-summ = {"rms": float(yy.pow(2).mean().sqrt())}
-for k in VARS:
-    v = torch.cat([c[k].expand_as(t).flatten() for c, t in zip(CTX, Y)])
-    summ[f"corr_{k}"] = float(torch.corrcoef(torch.stack([yy, v]))[0, 1])
-# the same correlations after the zonal rotation: a term the target needs only as Dl(x) is invisible above
-# (Dl(Pa), the single best library term, has corr(Pa) −0.08)
-for k in ("T", "Ta", "Tm", "Pa", "Z", "D", "Tz"):
-    v = torch.cat([c["core"].dlam(c[k].expand_as(t)).flatten() for c, t in zip(CTX, Y)])
-    summ[f"corr_Dl_{k}"] = float(torch.corrcoef(torch.stack([yy, v]))[0, 1])
+# ---------------------------------------------------------------- target summary for the prompt (train only)
+summ = PP.correlations(Y, CTX)
 rms_lev = torch.stack([t.pow(2).mean((0, 2)) for t in Y]).mean(0).sqrt()
 log(f"target {a.target}: {json.dumps({k: float(f'{v:.4g}') for k, v in summ.items()})}, rms by layer "
     f"{[f'{v:.1e}' for v in rms_lev.tolist()]}")
 
 
 def prompt(elites):
-    lines = [
-        "Task: propose the missing term of an atmospheric primitive-equation model.",
-        "Target: temperature tendency dT/dt, units K/s, a correction the dynamical core lacks (it already has "
-        "advection and adiabatic heating). The term lives on the A-cell scalars of the mesh.",
-        "Variables: T (K), Ta = T minus its seasonal mean (K), q (kg/kg), omega_p = omega/p (1/s), D = horizontal "
-        "divergence (1/s), Z = relative vorticity (1/s), Tz = dT/dln p (K, static stability), Tm = column mean of Ta "
-        "(K), Pa = surface-pressure anomaly ln ps minus its seasonal mean, p (Pa), T0 = 273.15 K, p0 = 1e5 Pa, one = 1, c = free coefficient (any units), cz = free "
-        "coefficient per model layer (a vertical profile).",
-        "Operators: Add Sub Mul Div Neg Exp Log Tanh Sqrt Sq Lap (Laplacian on cells), Dl (d/dlongitude).",
-        f"Residual the term must explain: rms {summ['rms']:.3g}; corr with T {summ['corr_T']:+.2f}, "
-        f"Ta {summ['corr_Ta']:+.2f}, q {summ['corr_q']:+.2f}, omega_p {summ['corr_omega_p']:+.2f}, "
-        f"D {summ['corr_D']:+.2f}, Z {summ['corr_Z']:+.2f}, Tz {summ['corr_Tz']:+.2f}, Tm {summ['corr_Tm']:+.2f}, "
-        f"Pa {summ['corr_Pa']:+.2f}, p {summ['corr_p']:+.2f}; corr with Dl(x): "
-        + ", ".join(f"Dl({k}) {summ[f'corr_Dl_{k}']:+.2f}" for k in ("T", "Ta", "Tm", "Pa", "Z", "D", "Tz")) + ".",
-    ]
-    if a.residual_prompt and RESID:
-        lines.append(f"What the best terms so far ({', '.join(RESID['terms'])}) leave unexplained "
-                     f"({100 * (1 - RESID['train']):.1f}% of the target) correlates with: "
-                     + ", ".join(f"{k} {v:+.2f}" for k, v in RESID["corr"].items()) + ".")
-    if a.base:
-        lines.append("Already in the model (do not repeat): " + ", ".join(a.base) + f" (together {100 * BASE[1]:.1f}% "
-                     "explained). Propose an ADDITIONAL term for what they leave unexplained.")
-    if elites:
-        lines.append("Best so far (explained fraction on held-out days, size): " + "; ".join(
-            f"{e['expr']} ({100 * e['val']:.1f}%, {e['size']})" for e in elites) + ". Propose a better or simpler term.")
-    lines.append("Answer with the expression in nested call form only, e.g. Mul(cz, Ta).\nAnswer: ")
-    return "\n".join(lines)
+    return PP.prompt(summ, resid=RESID if a.residual_prompt else None, base=a.base, base_val=BASE[1],
+                     elites=elites)
 
 
 def pareto(cands):
@@ -218,24 +185,13 @@ def layer_fit(names, which=0):
 
 
 RESID = {}
-CORR_KEYS = [("T", False), ("Ta", False), ("Tm", False), ("Pa", False), ("Z", False), ("D", False), ("Tz", False),
-             ("omega_p", False), ("q", False), ("Ta", True), ("Tm", True), ("Pa", True), ("Z", True), ("T", True)]
 
 
 def residual_summary(names):
-    """Correlations of the train residual left by the per-layer fit on ``names`` with the variables and their Dl."""
+    """Correlations of the train residual left by the per-layer fit on ``names`` (with the variables and their Dl)."""
     _, _, c = layer_fit(names)
-    rr = []
-    for i, y in enumerate(Y):
-        pred = (torch.stack([TERMS[n][0][i] for n in names], -1) * c[None, :, None, :]).sum(-1)
-        rr.append((y - pred).flatten())
-    rr = torch.cat(rr)
-    corr = {}
-    for k, rot in CORR_KEYS:
-        v = torch.cat([(c_["core"].dlam(c_[k].expand_as(t)) if rot else c_[k].expand_as(t)).flatten()
-                       for c_, t in zip(CTX, Y)])
-        corr[f"Dl({k})" if rot else k] = float(torch.corrcoef(torch.stack([rr, v]))[0, 1])
-    return corr
+    rr = [y - (torch.stack([TERMS[n][0][i] for n in names], -1) * c[None, :, None, :]).sum(-1) for i, y in enumerate(Y)]
+    return {k: v for k, v in PP.correlations(rr, CTX).items() if k != "rms"}
 
 
 def pool_select(kmax=4):

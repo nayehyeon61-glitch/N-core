@@ -445,7 +445,7 @@ def typed_expr(rng: np.random.Generator, u: tuple, depth: int = 0, max_depth: in
         if leaves:
             return [str(rng.choice(leaves))]
         return _leaf_product(rng, u)
-    opts = ["mul", "mul", "add", "neg", "div", "c"]
+    opts = ["mul", "mul", "add", "neg", "div", "c", "dl"]  # dl: the zonal rotation keeps the units
     if u == z:
         opts += ["fn", "fn", "ratio"]
     if all(a % 2 == 0 for a in u) and u != z:
@@ -464,6 +464,8 @@ def typed_expr(rng: np.random.Generator, u: tuple, depth: int = 0, max_depth: in
         return [str(rng.choice(["Add", "Sub"]))] + sub(u) + sub(u)
     if k == "neg":
         return ["Neg"] + sub(u)
+    if k == "dl":
+        return ["Dl"] + sub(u)
     if k == "sq":
         return ["Sq"] + sub(tuple(x // 2 for x in u))
     if k == "fn":
