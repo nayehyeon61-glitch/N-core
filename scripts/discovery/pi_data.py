@@ -3,7 +3,6 @@ the search runs without the core (2016 = fit, 2017 = selection; 2018/2020 stay u
 import argparse, os, time
 import numpy as np, torch
 from ncore.discovery.pi_target import PiTarget
-from ncore.dynamics.primitive import KAPPA
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default="data/era5_5p625_daily")
@@ -25,28 +24,10 @@ def collect(dd):
     out = []
     for i in range(0, len(dd), 4):
         s, doy, _, _ = P.states(dd[i:i + 4])
-        cap = {}
-        core.adiabatic_mode, core.adiabatic_fn = "candidate", lambda c: (cap.update(c), KAPPA * c["T"] * c["omega_p"])[1]
-        with torch.no_grad():
-            core.tendency(s)
-        core.adiabatic_mode, core.adiabatic_fn = "original", None
-        dp = core.layer_dp(torch.exp(s.lnps)) if core.hybrid is not None else \
-            torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None]
-        dp = core.layer_dp(torch.exp(s.lnps)) if core.hybrid is not None else \
-            torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None]
-        vv = core.vertex_view(s)
-        xbar = P.pi.seasonal(P.pi.xbar, doy)
-        lnp = torch.log(cap["p"].expand_as(s.temp))
-        Ta = P.anomaly_T(s, doy)
-        # column structure: ∂T/∂ln p (centred, one-sided at the ends) and the layer-mass mean of the anomaly
-        Tz = torch.gradient(s.temp, dim=-2)[0] / torch.gradient(lnp, dim=-2)[0]
-        Tm = ((Ta * dp).sum(-2, keepdim=True) / dp.sum(-2, keepdim=True)).expand_as(Ta)
-        out.append({"T": cap["T"], "q": s.q, "omega_p": cap["omega_p"], "p": cap["p"].expand_as(s.temp),
-                    "Tz": Tz, "Tm": Tm, "Z": vv.zeta,
-                    "Pa": (s.lnps - xbar[:, P.pi.rows["lnps"]][:, 0])[:, None, :].expand_as(Ta),
-                    "Ta": P.anomaly_T(s, doy), "D": core.DIV(s.u),
+        f = P.context(s, doy)
+        out.append({**{k: f[k] for k in ("T", "q", "omega_p", "p", "Ta", "Tz", "Tm", "Z", "Pa", "D")},
                     "y_all": P.forcing_T(s, doy), "y_law": P.forcing_T(s, doy) - P.source_T(doy),
-                    "w": core.area_cell * dp, "dates": dd[i:i + 4]})
+                    "w": core.area_cell * f["dp"], "dates": dd[i:i + 4]})
         out[-1] = {k: (v.double() if torch.is_tensor(v) else v) for k, v in out[-1].items()}
     return out
 

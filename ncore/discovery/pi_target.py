@@ -59,6 +59,38 @@ class PiTarget:
         f = PiForcing(self.pi, self.core, v, doy, self.model.step_seconds, self.model.n_substeps)
         return f.f["temp"]
 
+    def features(self, ctx: dict, doy) -> dict:
+        """The candidate's inputs from the core's hook context (T, q, ω/p, p, ln pₛ, u at the current stage) and the
+        day of year: Ta = T − T̄(doy), Tz = ∂T/∂ln p, Tm = layer-mass mean of Ta, Z = relative vorticity and D =
+        divergence on A's cells, Pa = ln pₛ − its seasonal mean. The one definition used by the data and the core."""
+        core, pi = self.core, self.pi
+        T, lnps = ctx["T"], ctx["lnps"]
+        xbar = pi.seasonal(pi.xbar, doy).to(T.dtype)
+        Ta = T - xbar[:, pi.rows["temp"]]
+        p = ctx["p"].expand_as(T)
+        lnp = torch.log(p)
+        Tz = torch.gradient(T, dim=-2)[0] / torch.gradient(lnp, dim=-2)[0]
+        dp = core.layer_dp(torch.exp(lnps)) if core.hybrid is not None else \
+            torch.exp(lnps).unsqueeze(-2) * core.dsigma[:, None]
+        Tm = ((Ta * dp).sum(-2, keepdim=True) / dp.sum(-2, keepdim=True)).expand_as(Ta)
+        Pa = (lnps - xbar[:, pi.rows["lnps"]][:, 0])[:, None, :].expand_as(Ta)
+        return {"T": T, "q": ctx["q"], "omega_p": ctx["omega_p"], "p": p, "Ta": Ta, "Tz": Tz, "Tm": Tm,
+                "Z": core.V2C(core.CURL(ctx["u"])), "D": core.DIV(ctx["u"]), "Pa": Pa, "core": core, "dp": dp}
+
+    @torch.no_grad()
+    def context(self, s, doy) -> dict:
+        """``features`` at a state (through the core's own hook, so the inputs are exactly what a candidate sees)."""
+        core = self.core
+        cap = {}
+        mode, fn = core.adiabatic_mode, core.adiabatic_fn
+        core.adiabatic_mode = "candidate"
+        core.adiabatic_fn = lambda c: (cap.update(c), torch.zeros_like(c["T"]))[1]  # noqa: E731
+        try:
+            core.tendency(s)
+        finally:
+            core.adiabatic_mode, core.adiabatic_fn = mode, fn
+        return self.features(cap, doy)
+
     @torch.no_grad()
     def anomaly_T(self, s, doy) -> torch.Tensor:
         """T − T̄(doy): the temperature anomaly from the Π field's seasonal mean state (what its law reads)."""

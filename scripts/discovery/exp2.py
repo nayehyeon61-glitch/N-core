@@ -139,6 +139,84 @@ def select(front):
     return min((c for c in front if c["val"] >= 0.9 * vmax), key=lambda c: c["size"])
 
 
+# ---------------------------------------------------------------- term pool + sparse selection (LLM4PD / LLM-SINDy)
+def split_terms(node):
+    """Top-level additive terms of an expression, each without its leading free coefficient (Sub/Neg signs dropped:
+    every pool term gets its own per-layer coefficient). Terms with a coefficient inside are skipped."""
+    if node.tok in ("Add", "Sub"):
+        return split_terms(node.kids[0]) + split_terms(node.kids[1])
+    if node.tok == "Neg":
+        return split_terms(node.kids[0])
+    if node.tok == "Mul" and node.kids[0].tok in G.FREE:
+        node = node.kids[1]
+    elif node.tok == "Mul" and node.kids[1].tok in G.FREE:
+        node = node.kids[0]
+    toks = G.tokens_of(node)
+    return [] if any(t in G.FREE for t in toks) or all(t in G.CONST for t in toks) else [G.to_text(node)]
+
+
+TERMS = {}  # text → (train basis list, val basis list), each [B, L, V] (band-limited like the target)
+
+
+def add_terms(node):
+    for t in split_terms(node):
+        if t in TERMS:
+            continue
+        n = G.parse(G.from_text(t))
+        with torch.no_grad():
+            tr = [band(G.evaluate(n, x, torch.zeros(0, dtype=torch.float64))) for x in CTX]
+            va = [band(G.evaluate(n, x, torch.zeros(0, dtype=torch.float64))) for x in CTXV]
+        if all(torch.isfinite(b).all() for b in tr + va) and float(sum(b.abs().sum() for b in tr)) > 0:
+            TERMS[t] = (tr, va)
+
+
+def layer_fit(names, which=0):
+    """Per-layer weighted LS of the target on the pool terms ``names``; returns explained (train, val) and coef."""
+    k = len(names)
+    Xs = [torch.stack([TERMS[n][0][i] for n in names], -1) for i in range(len(Y))]  # [B, L, V, k]
+    A = sum(torch.einsum("blvi,blvj,blv->lij", X, X, w) for X, w in zip(Xs, W))
+    b = sum(torch.einsum("blvi,blv->li", X, y * w) for X, y, w in zip(Xs, Y, W))
+    sc = A.diagonal(dim1=-2, dim2=-1).clamp_min(1e-300)
+    c = torch.linalg.solve(A / torch.sqrt(sc[:, :, None] * sc[:, None, :]) + 1e-9 * torch.eye(k, dtype=A.dtype),
+                           (b / sc.sqrt())[..., None])[..., 0] / sc.sqrt()  # [L, k]
+
+    def expl(split, yy, ww):
+        sse = ss = 0.0
+        for i, (y, w) in enumerate(zip(yy, ww)):
+            pred = (torch.stack([TERMS[n][split][i] for n in names], -1) * c[None, :, None, :]).sum(-1)
+            sse += float((w * (pred - y) ** 2).sum())
+            ss += float((w * y**2).sum())
+        return 1 - sse / ss
+    return expl(0, Y, W), expl(1, YV, WV), c
+
+
+def pool_select(kmax=4):
+    """Forward stepwise selection on the pool by TRAIN explained; the validation number is only reported."""
+    chosen, best = [], None
+    for _ in range(min(kmax, len(TERMS))):
+        trial = []
+        for t in TERMS:
+            if t not in chosen:
+                try:
+                    trial.append((layer_fit(chosen + [t])[0], t))
+                except Exception:  # noqa: BLE001
+                    pass
+        if not trial:
+            break
+        gain, t = max(trial)
+        if best is not None and gain - best[0] < 0.005:  # stop when a term adds < 0.5 % explained
+            break
+        chosen.append(t)
+        best = layer_fit(chosen)
+    if not chosen:
+        return None
+    expr = "Mul(cz, " + chosen[-1] + ")"
+    for t in reversed(chosen[:-1]):
+        expr = f"Add(Mul(cz, {t}), {expr})"
+    return {"expr": expr, "terms": chosen, "train": best[0], "val": best[1], "size": len(G.from_text(expr)),
+            "n_coef": L * len(chosen)}
+
+
 CACHE = {}
 cand_f = open(os.path.join(a.out, "candidates.jsonl"), "a")
 
@@ -194,6 +272,7 @@ for seed in a.seeds:
         t_m = time.time()
         rng = np.random.default_rng(seed)
         seen, front, n_valid = [], [], 0
+        TERMS.clear()
         for rnd in range(a.rounds):
             if m == "LLM":
                 texts = LM.generate(TOK, MODEL, prompt(elites_of(front)), a.per_round, seed=seed * 100 + rnd)
@@ -204,10 +283,18 @@ for seed in a.seeds:
             for k, tk in enumerate(props):
                 e = score(tk, m, seed, rnd, k)
                 if e is not None:
+                    add_terms(G.parse(G.from_text(e["expr"])))
                     n_valid += 1
                     if e not in seen:
                         seen.append(e)
             front = pareto(seen)
+            pool = pool_select()
+            if pool is not None:
+                pe = {**pool, "pool": True}
+                if all(f["expr"] != pe["expr"] for f in seen):
+                    seen.append(pe)
+                front = pareto(seen)
+            log(f"seed {seed} {m} round {rnd}: pool {len(TERMS)} terms → {pool and (pool['terms'], round(pool['val'], 3))}")
             log(f"seed {seed} {m} round {rnd}: valid so far {n_valid}, unique {len(seen)}, front "
                 f"{[(f['expr'], round(f['val'], 3), f['size']) for f in front][:5]}")
         sel = select(front)
