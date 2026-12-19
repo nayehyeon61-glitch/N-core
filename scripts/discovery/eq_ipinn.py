@@ -12,7 +12,8 @@ equation comes first and the integral structure is learned with it inside:
   --train eq       c and the terms' transfer; the Π tables stay as they are
   --train pi       the Π law and transfer only (the control: the same steps without an equation, or with a fixed one)
   --train eq pi    both
-  --cond struct | shared | none   the terms' transfer reads the term's structure / is one for all / is absent (h = 1)
+  --cond struct | comp | shared | none   the terms' transfer reads the term's structure through an MLP / is composed
+                   from one spectral response per operator and field of the term / is one for all / is absent (h = 1)
   --pi-norm μ      μ ‖Π_T‖² in the loss: the equation takes all it can express and the Π field only the rest, which
                    makes the split unique (APHYNITY, Yin et al. ICLR 2021, arXiv:2010.04456). The trajectory constraint
                    cannot be met exactly on a one-day weather residual, so μ is fixed instead of a growing multiplier.
@@ -97,7 +98,7 @@ def main():
     p.add_argument("--train", nargs="+", default=["eq", "pi"], choices=["eq", "coef", "pi"],
                    help="eq: coefficients and the terms' transfer; coef: coefficients only (the transfer network stays "
                         "as it starts, e.g. the one of --hnet-init); pi: the Π law and transfer")
-    p.add_argument("--cond", default="struct", choices=["struct", "shared", "none"])
+    p.add_argument("--cond", default="struct", choices=["struct", "comp", "shared", "none"])
     p.add_argument("--embed", default=None, help=".pt with {body text: vector}: replaces the tree descriptor")
     p.add_argument("--net-heating", action="store_true",
                    help="let the equation change a layer's area-mean temperature (off: its layer mean is removed)")

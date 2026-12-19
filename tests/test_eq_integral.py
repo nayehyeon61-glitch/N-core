@@ -143,3 +143,29 @@ def test_sign_projection():
     assert float(a[1].max()) <= 0 and float(a[5].min()) >= 0
     assert torch.allclose(a[[0, 2, 3, 4, 6, 7]], free[[0, 2, 3, 4, 6, 7]])
     assert EquationIntegral.load(_target(), eq.export()).sign.tolist() == [float(s) for s in sign]
+
+
+def test_composed_transfer():
+    torch.manual_seed(1)
+    eq = _eq("comp", cap_n=0, center=False)
+    assert float(torch.cat(eq.transfer()).abs().max()) == 0  # h = 1 at the start
+    torch.nn.init.normal_(eq.h_net[-1].weight, std=0.3)
+    re, im = eq.transfer()
+    assert not torch.allclose(re[0], re[3])  # terms of different structure get different transfers
+    # log h of a term is the sum of its parts' responses: U_0 + Σ_j e_kj U_j
+    U = eq.responses()  # [Kh, D + 1, 2L]
+    k = eq.bodies.index("Dl(Lap(Ta))")
+    log_h = torch.log(torch.complex(re[k] + 1, im[k]))[:, eq.nm[:, 0] > 0]  # [L, Kh′]
+    want = torch.einsum("d,hdl->lh", eq.parts()[k], U)[:, eq.nm[:, 0] > 0]
+    assert torch.allclose(log_h.real, want[:eq.L]) and torch.allclose(torch.exp(1j * log_h.imag), torch.exp(1j * want[eq.L:]))
+    # a term never trained on gets a transfer from its parts
+    eq2 = EquationIntegral(_target(), ["Lap(Dl(Ta))", "Ta"], torch.ones(2, 3, dtype=F64), torch.ones(3, dtype=F64),
+                           cond="comp", cap_n=0, center=False, zero_mean=False)
+    eq2.h_net.load_state_dict(eq.h_net.state_dict())
+    re2, im2 = eq2.transfer()
+    assert torch.allclose(re2[0], re[k]) and torch.allclose(im2[0], im[k])  # same parts (Dl, Lap, Ta): same transfer
+    ctx = _ctx()
+    eq.set_coef(torch.ones(8, 3, dtype=F64))
+    eq.tendency(ctx, None).square().mean().backward()
+    assert float(eq.h_net[-1].weight.grad.abs().max()) > 0
+    assert torch.allclose(EquationIntegral.load(_target(), eq.export()).tendency(ctx, None), eq.tendency(ctx, None))

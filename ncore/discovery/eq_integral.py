@@ -17,6 +17,13 @@ Three things follow, and this module holds them:
                  of the equation's structure (the equation as a condition of the operator: PDEformer's computational
                  graph, arXiv:2402.12652; Unisolver's embedded equation symbols, arXiv:2405.17527). ``embed`` replaces
                  the hand-made descriptor by any vector per term (an LLM's embedding of the term's text).
+                 ``cond="comp"``: the transfer is COMPOSED as the term is, log h⁽ᵏ⁾ = U_0 + Σ_j e_kj U_j, one
+                 spectral response U_j(n, m) per operator and field of the grammar (the transfer of ∂λ, of Δ, of ω/p,
+                 of q …), so a term's integral structure is the product of its building blocks' and a term never seen
+                 gets its transfer from its parts. (The MLP form "struct" was found to give every term nearly the
+                 same transfer, §62.9: the descriptor entered only through one hidden layer. Spectral weights
+                 generated from an encoding of the PDE's terms: Zhu, Raccuglia & Brenner 2025, arXiv:2511.09729; a
+                 hypernetwork over the terms of a residual: arXiv:2609.19915.)
 
 A term that the LLM writes is not safe to integrate just because it has the right units (§62.7). Three guards are part
 of the structure, none of them a penalty: the coefficient of a term has ONE scale for the whole column (a per-layer
@@ -102,8 +109,9 @@ class EquationIntegral(nn.Module):
     ``target``: the PiTarget of the world (its feature definitions and the Y_nm matrices of its Π field's transfer).
     ``term_scale`` [K, L]: rms of g_k per layer; ``t_scale`` [L]: the size of a temperature forcing (K/s), so that the
     trainable ``a`` = c · term_scale / t_scale is of order one. ``cond``: "struct" (the transfer network reads the
-    term's descriptor), "shared" (one transfer for every term: the network does not see the equation) or "none"
-    (h = 1: the term enters as a plain tendency, the 12-19 structure).
+    term's descriptor), "comp" (the transfer is the sum over the descriptor's entries of one spectral response each),
+    "shared" (one transfer for every term: the network does not see the equation) or "none" (h = 1: the term enters
+    as a plain tendency, the 12-19 structure).
 
     ``vbasis`` J > 0: c_k(σ) = Σ_j θ_kj B_j(layer) with J piecewise-linear B-splines over the layers instead of one free
     value per layer (a smooth vertical profile; coefficients that vary in space as a basis expansion, He et al.'s
@@ -154,8 +162,10 @@ class EquationIntegral(nn.Module):
                                                    torch.sqrt(n * (n + 1)) / n_max], -1))
         self.L = L
         if cond != "none":
-            self.h_net = nn.Sequential(nn.Linear(self.feats.shape[1] + desc.shape[1], hidden), nn.Tanh(),
-                                       nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, 2 * L)).double()
+            n_in = self.feats.shape[1] + (0 if cond == "comp" else desc.shape[1])
+            n_out = 2 * L * (desc.shape[1] + 1 if cond == "comp" else 1)
+            self.h_net = nn.Sequential(nn.Linear(n_in, hidden), nn.Tanh(),
+                                       nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, n_out)).double()
             nn.init.zeros_(self.h_net[-1].weight)
             nn.init.zeros_(self.h_net[-1].bias)
 
@@ -176,12 +186,24 @@ class EquationIntegral(nn.Module):
     def set_coef(self, c: torch.Tensor):
         self.set_a(c.double().view(self.theta.shape[0], -1) * self.term_scale / self.t_scale[None])
 
+    def parts(self) -> torch.Tensor:
+        """[K, D + 1]: a one (the part every term shares) and the term's descriptor."""
+        return torch.cat([torch.ones_like(self.desc[:, :1]), self.desc], 1)
+
+    def responses(self) -> torch.Tensor:
+        """cond = "comp": U [Kh, D + 1, 2L], the spectral response (log modulus and phase per layer) of the shared
+        part and of every entry of the descriptor."""
+        return self.h_net(self.feats).view(self.feats.shape[0], self.desc.shape[1] + 1, 2 * self.L)
+
     def transfer(self):
         """(h⁽ᵏ⁾ − 1) as real and imaginary parts [K, L, Kh]; ℓ = 0 untouched; |h| ≤ 1 from degree ``cap_n`` up (the
         learned integral structure may damp but never amplify a small-scale forcing, §59.10)."""
         K, Kh = self.desc.shape[0], self.feats.shape[0]
-        x = torch.cat([self.feats[None].expand(K, Kh, -1), self.desc[:, None].expand(K, Kh, -1)], -1)
-        out = self.h_net(x).permute(0, 2, 1)  # [K, 2L, Kh]
+        if self.cond == "comp":
+            out = torch.einsum("kd,hdl->klh", self.parts(), self.responses())
+        else:
+            x = torch.cat([self.feats[None].expand(K, Kh, -1), self.desc[:, None].expand(K, Kh, -1)], -1)
+            out = self.h_net(x).permute(0, 2, 1)  # [K, 2L, Kh]
         loga, phi = out[:, :self.L], out[:, self.L:]
         if self.center:
             loga = loga - loga[..., self.nm[:, 0] > 0].mean(-1, keepdim=True)
