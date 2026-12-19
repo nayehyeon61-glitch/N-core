@@ -66,6 +66,15 @@ if [ "$SKIP_EXP1" = "0" ]; then
   [ -e $W/data ] || ln -s "$ROOT/data" $W/data
   [ -e $W/runs/discovery ] || ln -s "$ROOT/$R" $W/runs/discovery
   MODEL_ABS=$(cd "$MODEL" && pwd)
-  (cd $W && PYTHONPATH=$(pwd) bash scripts/discovery/run_qwen4b_gpu.sh "$MODEL_ABS")
+  # no `python -I` here: PYTHONPATH must put the worktree's (frozen) ncore ahead of the installed one
+  (cd $W && export PYTHONPATH=$(pwd) &&
+   { [ -f runs/discovery/truth/hidden_struct.pt ] || python scripts/discovery/make_truth.py; } &&
+   for task in original hidden_coef hidden_struct; do
+     for s in 7 17 37; do  # one process per seed: a single long CPU run grew to 14 GB
+       [ -f runs/discovery/exp1q4b_$task/s$s/summary.json ] && continue
+       python scripts/discovery/exp1.py --task $task --seeds $s --llm "$MODEL_ABS" --micro 8 \
+         --stage1 runs/discovery/stage1_qwen4b --out runs/discovery/exp1q4b_$task/s$s
+     done
+   done)
 fi
-echo "done: $R/exp2_q4b/summary.json, $R/exp2_core_q4b.json, $R/report_qwen4b.md"
+echo "done: $R/exp2_q4b/summary.json, $R/exp2_core_q4b.json, $R/exp1q4b_*/s*/summary.json"
