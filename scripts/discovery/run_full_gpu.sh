@@ -44,18 +44,26 @@ B=(--base "Dl(Pa)" "Ta" "Dl(Ta)" "Dl(Lap(Ta))")
 [ -f $R/exp2_q4b/summary.json ] || python -I scripts/discovery/exp2.py --llm "$MODEL" --lora $R/stage1_pi_q4b/lora.pt \
   --library rot --residual-prompt "${B[@]}" --out $R/exp2_q4b
 
-# 4. in the core: R0 (full Π), Rm (Π without its T law), R2 = Rm + each formula; 2018, 12 ICs × 3 days
+# 4. in the core: R0 (full Π), Rm (Π without its T law), R2 = Rm + each formula, 12 ICs × 3 days.
+#    The offline score does not decide alone (on the CPU run the best offline formula was worse in the core, and one
+#    random formula broke it): every seed's selected and best formula is run on 2017 (choose) and 2018 (report).
 readarray -t F < <(python -I -c '
 import json
 s = json.load(open("runs/discovery/exp2_q4b/summary.json"))
 for seed, v in s["seeds"].items():
     for m in ("LLM", "RANDOM"):
-        e = v.get(m, {}).get("selected")
-        if e: print(f"{m}{seed}=" + e["expr"])
+        r = v.get(m)
+        if not r: continue
+        print(f"{m}{seed}sel=" + r["selected"]["expr"])
+        best = max(r["front"], key=lambda f: f["val"])
+        if best["expr"] != r["selected"]["expr"]:
+            print(f"{m}{seed}best=" + best["expr"])
 ')
 F+=("BASE4=Add(Mul(cz, Dl(Pa)), Add(Mul(cz, Ta), Add(Mul(cz, Dl(Ta)), Mul(cz, Dl(Lap(Ta))))))")
-[ -f $R/exp2_core_q4b.json ] || python -I scripts/discovery/exp2_core.py --formula "${F[@]}" \
-  --out $R/exp2_core_q4b.json | tee $R/exp2_core_q4b.out
+for Y in 2017 2018; do
+  [ -f $R/exp2_core_q4b_$Y.json ] || python -I scripts/discovery/exp2_core.py --year $Y --formula "${F[@]}" \
+    --out $R/exp2_core_q4b_$Y.json | tee $R/exp2_core_q4b_$Y.out
+done
 
 # 5. experiment I (masked κTω/p, hidden coefficient, hidden structure) with the exp-I code as it ran on the CPU
 if [ "$SKIP_EXP1" = "0" ]; then
@@ -77,4 +85,4 @@ if [ "$SKIP_EXP1" = "0" ]; then
      done
    done)
 fi
-echo "done: $R/exp2_q4b/summary.json, $R/exp2_core_q4b.json, $R/exp1q4b_*/s*/summary.json"
+echo "done: $R/exp2_q4b/summary.json, $R/exp2_core_q4b_2017.json (choose), $R/exp2_core_q4b_2018.json (report), $R/exp1q4b_*/s*/summary.json"
