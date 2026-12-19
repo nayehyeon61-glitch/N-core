@@ -34,11 +34,11 @@ def collect(dd):
 
 V = core.area_cell.shape[-1]
 with torch.no_grad():
-    lap = core.lap_cells(torch.eye(V, dtype=core.dsigma.dtype)).double().T.contiguous()  # x @ lap = Δx
+    lap = core.lap_cells(torch.eye(V, dtype=core.dsigma.dtype)).double().contiguous()  # row i = Δe_i, so x @ lap = Δx
 from ncore.stochastic.pifield import mode_degrees  # noqa: E402
 
 with torch.no_grad():  # ∂/∂λ on A's cells (the generator of rotations about the axis, the Π law's "dx" regressor)
-    dlam = P.pi.rotate(core, torch.eye(V, dtype=core.dsigma.dtype)).double().T.contiguous()
+    dlam = P.pi.rotate(core, torch.eye(V, dtype=core.dsigma.dtype)).double().contiguous()
 pack = {"dlam": dlam, "train": collect(dates(2016, a.n_train)), "val": collect(dates(2017, a.n_val)), "lap": lap.to_sparse(),
         "fwd": core.hm_fwd.double(), "inv": core.hm_inv.double(), "deg": mode_degrees(core, P.pi.degree_map)}
 torch.save(pack, a.out)

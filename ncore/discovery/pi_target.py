@@ -7,6 +7,7 @@ should explain. Writing it as a formula moves that part of the closure from the 
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import torch
 
@@ -33,6 +34,8 @@ class PiTarget:
         self.model = self.fc.models["r0"]
         self.core = self.model.core
         self.pi = self.core.pi
+        core, pi = self.core, self.pi
+        self.ops = SimpleNamespace(lap_cells=core.lap_cells, dlam=lambda x: pi.rotate(core, x))  # what ctx["core"] needs
 
     @torch.no_grad()
     def states(self, dates):
@@ -75,7 +78,7 @@ class PiTarget:
         Tm = ((Ta * dp).sum(-2, keepdim=True) / dp.sum(-2, keepdim=True)).expand_as(Ta)
         Pa = (lnps - xbar[:, pi.rows["lnps"]][:, 0])[:, None, :].expand_as(Ta)
         return {"T": T, "q": ctx["q"], "omega_p": ctx["omega_p"], "p": p, "Ta": Ta, "Tz": Tz, "Tm": Tm,
-                "Z": core.V2C(core.CURL(ctx["u"])), "D": core.DIV(ctx["u"]), "Pa": Pa, "core": core, "dp": dp}
+                "Z": core.V2C(core.CURL(ctx["u"])), "D": core.DIV(ctx["u"]), "Pa": Pa, "core": self.ops, "dp": dp}
 
     @torch.no_grad()
     def context(self, s, doy) -> dict:
