@@ -7,6 +7,7 @@ should explain. Writing it as a formula moves that part of the closure from the 
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import torch
@@ -15,7 +16,7 @@ from ncore.forecast import Forecaster
 from ncore.model.riemann_gcm import day_of_year
 from ncore.stochastic.pifield import PiForcing
 
-IPINN = "/mnt/project-files/ncore-ipinn"
+IPINN = os.environ.get("NCORE_IPINN", "/mnt/project-files/ncore-ipinn")  # integral-PINN tables (ipinn8 s200)
 
 
 def r0_world(pi_tables: str = f"{IPINN}/v6do_ipinn8_pi_s200.pt",
