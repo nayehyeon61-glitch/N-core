@@ -354,12 +354,40 @@ def fit_coefficients(n: Node, ctxs: list[dict], target: list[torch.Tensor], weig
     return c.detach(), (v if np.isfinite(v) else float("inf"))
 
 
+def linear_basis(n: Node, ctxs: list[dict]):
+    """[N, k] columns ∂f/∂c_i (each normalised) if f is linear in its coefficients, else None."""
+    L = ctxs[0]["T"].shape[-2]
+    k = n_coef(n, L)
+    with torch.no_grad():
+        if any(float(evaluate(n, x, torch.zeros(k, dtype=torch.float64)).abs().max()) != 0 for x in ctxs):
+            return None
+        eye = torch.eye(k, dtype=torch.float64)
+        B = torch.stack([torch.cat([evaluate(n, x, eye[i]).flatten() for x in ctxs]) for i in range(k)], -1)
+        r = torch.linspace(0.3, 1.7, k, dtype=torch.float64)
+        f = torch.cat([evaluate(n, x, r).flatten() for x in ctxs])
+        if not torch.allclose(f, B @ r, rtol=1e-6, atol=1e-12 * float(f.abs().max() + 1e-300)):
+            return None
+    nrm = B.norm(dim=0)
+    return B[:, nrm > 0] / nrm[nrm > 0]
+
+
 def equivalent(a: Node, b: Node, ctxs: list[dict], tol: float = 1e-6) -> bool:
-    """a ≡ b up to coefficients: each fits the other (with free coefficients) to relative residual < tol on states."""
+    """a ≡ b up to coefficients. Linear in their coefficients: the same span of basis functions (scale-free rank test,
+    so a tiny extra term such as q·ω next to T·ω still counts as different). Otherwise each fits the other with free
+    coefficients to relative residual < tol."""
+    Ba, Bb = linear_basis(a, ctxs), linear_basis(b, ctxs)
+    if Ba is not None and Bb is not None:
+        def rank(M):
+            sv = torch.linalg.svdvals(M)
+            return int((sv > 1e-8 * sv[0]).sum()) if len(sv) else 0
+        ra, rb = rank(Ba), rank(Bb)
+        return ra == rb == rank(torch.cat([Ba, Bb], 1))
     with torch.no_grad():
         L = ctxs[0]["T"].shape[-2]
-        ta = [evaluate(a, x, torch.ones(n_coef(a, L), dtype=torch.float64) * 0.37) for x in ctxs]
-        tb = [evaluate(b, x, torch.ones(n_coef(b, L), dtype=torch.float64) * 0.37) for x in ctxs]
+        # distinct generic coefficients (equal ones can cancel, e.g. c₁ω − c₂ω at c₁ = c₂)
+        gen = lambda k: torch.linspace(0.37, 1.91, max(k, 1), dtype=torch.float64)[:k]  # noqa: E731
+        ta = [evaluate(a, x, gen(n_coef(a, L))) for x in ctxs]
+        tb = [evaluate(b, x, gen(n_coef(b, L))) for x in ctxs]
     _, r1 = fit_coefficients(b, ctxs, ta)
     if not (r1 < tol):
         return False

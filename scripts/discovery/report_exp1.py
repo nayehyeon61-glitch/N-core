@@ -4,6 +4,25 @@ import json
 import os
 
 import numpy as np
+import torch
+
+from ncore.discovery import grammar as G
+
+# the equivalence judge is algebraic: synthetic states with the real magnitudes are enough (grammar.equivalent, fixed
+# 12-19 for coefficient pairs that cancel at equal values, e.g. 2T(c₁ω − c₂ω))
+_g = torch.Generator().manual_seed(0)
+_L, _V = 13, 64
+CTX = [{"T": 230 + 50 * torch.rand(2, _L, _V, generator=_g, dtype=torch.float64),
+        "q": 1e-2 * torch.rand(2, _L, _V, generator=_g, dtype=torch.float64),
+        "omega_p": 1e-5 * torch.randn(2, _L, _V, generator=_g, dtype=torch.float64),
+        "p": 1e4 + 9e4 * torch.rand(2, _L, _V, generator=_g, dtype=torch.float64)}]
+
+
+def judge(expr, answer):
+    try:
+        return bool(G.equivalent(G.parse(G.from_text(expr)), G.parse(G.from_text(answer)), CTX))
+    except Exception:  # noqa: BLE001
+        return False
 
 ap = argparse.ArgumentParser()
 ap.add_argument("dirs", nargs="+")
@@ -15,6 +34,10 @@ for d in a.dirs:
     if not os.path.exists(p):
         continue
     S = json.load(open(p))
+    for sd in S["seeds"].values():  # re-judge rank 1 with the fixed judge
+        for r in sd.values():
+            if "selected" in r:
+                r["rank1_equiv"] = judge(r["selected"], S["answer"])
     seeds = list(S["seeds"])
     methods = list(next(iter(S["seeds"].values())).keys()) if seeds else []
     lines.append(f"## task {S['task']}  (answer {S['answer']}, true coefficients {S['true_coef']})\n")
