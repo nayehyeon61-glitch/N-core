@@ -24,6 +24,7 @@ ap.add_argument("--data-file", default="runs/discovery/pi_data.pt")
 ap.add_argument("--out", default="runs/discovery/exp2_T")
 ap.add_argument("--llm", default="/home/user/hf/Qwen3-0.6B")
 ap.add_argument("--lora", default="runs/discovery/stage1/lora.pt")
+ap.add_argument("--pool-max", type=int, default=60, help="most terms kept in the pool (memory)")
 ap.add_argument("--residual-prompt", action="store_true",
                 help="each round, tell the LLM how the residual LEFT by the current best pool correlates with x and Dl(x)")
 ap.add_argument("--base", nargs="*", default=[], help="terms already in the model (e.g. a larger LLM's library pick); "
@@ -162,6 +163,16 @@ def add_texts(terms):
             va = [band(G.evaluate(n, x, torch.zeros(0, dtype=torch.float64))) for x in CTXV]
         if all(torch.isfinite(b).all() for b in tr + va) and float(sum(b.abs().sum() for b in tr)) > 0:
             TERMS[t] = (tr, va)
+            # each term holds its bases on every train and val state; an uncapped pool reached 14 GB (OOM): evict the oldest
+            # terms that are neither in the base nor in the current best pool
+            while len(TERMS) > a.pool_max:
+                old = next((k for k in TERMS if k not in a.base and k not in KEEP), None)
+                if old is None:
+                    break
+                del TERMS[old]
+
+
+KEEP = set()  # terms of the current best pool (never evicted)
 
 
 def layer_fit(names, which=0):
@@ -304,6 +315,8 @@ for seed in a.seeds:
                         seen.append(e)
             front = pareto(seen)
             pool = pool_select()
+            KEEP.clear()
+            KEEP.update(pool["terms"] if pool else [])
             if pool is not None:
                 pe = {**pool, "pool": True}
                 if all(f["expr"] != pe["expr"] for f in seen):
