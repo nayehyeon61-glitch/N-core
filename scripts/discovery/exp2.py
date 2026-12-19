@@ -23,6 +23,8 @@ ap.add_argument("--data-file", default="runs/discovery/pi_data.pt")
 ap.add_argument("--out", default="runs/discovery/exp2_T")
 ap.add_argument("--llm", default="/home/user/hf/Qwen3-0.6B")
 ap.add_argument("--lora", default="runs/discovery/stage1/lora.pt")
+ap.add_argument("--residual-prompt", action="store_true",
+                help="each round, tell the LLM how the residual LEFT by the current best pool correlates with x and Dl(x)")
 ap.add_argument("--base", nargs="*", default=[], help="terms already in the model (e.g. a larger LLM's library pick); "
                 "the search only adds terms on top of them")
 ap.add_argument("--target", default="y_law", choices=["y_law", "y_all"])
@@ -110,6 +112,10 @@ def prompt(elites):
         f"Pa {summ['corr_Pa']:+.2f}, p {summ['corr_p']:+.2f}; corr with Dl(x): "
         + ", ".join(f"Dl({k}) {summ[f'corr_Dl_{k}']:+.2f}" for k in ("T", "Ta", "Tm", "Pa", "Z", "D", "Tz")) + ".",
     ]
+    if a.residual_prompt and RESID:
+        lines.append(f"What the best terms so far ({', '.join(RESID['terms'])}) leave unexplained "
+                     f"({100 * (1 - RESID['train']):.1f}% of the target) correlates with: "
+                     + ", ".join(f"{k} {v:+.2f}" for k, v in RESID["corr"].items()) + ".")
     if a.base:
         lines.append("Already in the model (do not repeat): " + ", ".join(a.base) + f" (together {100 * BASE[1]:.1f}% "
                      "explained). Propose an ADDITIONAL term for what they leave unexplained.")
@@ -211,6 +217,27 @@ def layer_fit(names, which=0):
     return expl(0, Y, W), expl(1, YV, WV), c
 
 
+RESID = {}
+CORR_KEYS = [("T", False), ("Ta", False), ("Tm", False), ("Pa", False), ("Z", False), ("D", False), ("Tz", False),
+             ("omega_p", False), ("q", False), ("Ta", True), ("Tm", True), ("Pa", True), ("Z", True), ("T", True)]
+
+
+def residual_summary(names):
+    """Correlations of the train residual left by the per-layer fit on ``names`` with the variables and their Dl."""
+    _, _, c = layer_fit(names)
+    rr = []
+    for i, y in enumerate(Y):
+        pred = (torch.stack([TERMS[n][0][i] for n in names], -1) * c[None, :, None, :]).sum(-1)
+        rr.append((y - pred).flatten())
+    rr = torch.cat(rr)
+    corr = {}
+    for k, rot in CORR_KEYS:
+        v = torch.cat([(c_["core"].dlam(c_[k].expand_as(t)) if rot else c_[k].expand_as(t)).flatten()
+                       for c_, t in zip(CTX, Y)])
+        corr[f"Dl({k})" if rot else k] = float(torch.corrcoef(torch.stack([rr, v]))[0, 1])
+    return corr
+
+
 def pool_select(kmax=4):
     """Forward stepwise selection on the pool by TRAIN explained; the validation number is only reported."""
     chosen = [t for t in a.base if t in TERMS]
@@ -301,7 +328,10 @@ for seed in a.seeds:
         rng = np.random.default_rng(seed)
         seen, front, n_valid = [], [], 0
         TERMS.clear()
+        RESID.clear()
         add_texts(a.base)
+        if a.residual_prompt and a.base:
+            RESID.update(terms=a.base, train=BASE[0], corr=residual_summary(a.base))
         for rnd in range(a.rounds):
             if m == "LLM":
                 texts = LM.generate(TOK, MODEL, prompt(elites_of(front)), a.per_round, seed=seed * 100 + rnd)
@@ -323,6 +353,10 @@ for seed in a.seeds:
                 if all(f["expr"] != pe["expr"] for f in seen):
                     seen.append(pe)
                 front = pareto(seen)
+            if a.residual_prompt and pool is not None:
+                RESID.clear()
+                RESID.update(terms=pool["terms"], train=pool["train"], corr=residual_summary(pool["terms"]))
+                log(f"seed {seed} {m} round {rnd}: residual corr " + json.dumps({k: round(v, 3) for k, v in RESID["corr"].items()}))
             log(f"seed {seed} {m} round {rnd}: pool {len(TERMS)} terms → {pool and (pool['terms'], round(pool['val'], 3))}")
             log(f"seed {seed} {m} round {rnd}: valid so far {n_valid}, unique {len(seen)}, front "
                 f"{[(f['expr'], round(f['val'], 3), f['size']) for f in front][:5]}")
