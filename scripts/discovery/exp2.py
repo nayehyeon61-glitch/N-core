@@ -27,6 +27,8 @@ ap.add_argument("--target", default="y_law", choices=["y_law", "y_all"])
 ap.add_argument("--seeds", type=int, nargs="+", default=[7, 17, 37])
 ap.add_argument("--rounds", type=int, default=6)
 ap.add_argument("--per-round", type=int, default=32)
+ap.add_argument("--nmax", type=int, default=0, help="score in the band n ≤ nmax only (0 = all scales)")
+ap.add_argument("--library", default="local", choices=["local", "ext", "rot"])
 ap.add_argument("--methods", nargs="+", default=["LLM", "RANDOM"])
 a = ap.parse_args()
 torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
@@ -42,13 +44,24 @@ def log(msg):
 
 
 D = torch.load(a.data_file, weights_only=False)
-lap = G.LapOp(D["lap"])
-VARS = ("T", "q", "omega_p", "p", "Ta", "D")
+lap = G.LapOp(D["lap"], D.get("dlam"))
+VARS = G.STATE
+
+
+LOWPASS = None
+if a.nmax:  # the subdomain-weighted residual of LLM-PDESR, on the sphere: compare in the band n ≤ nmax
+    sel = D["deg"] <= a.nmax
+    LOWPASS = D["fwd"][:, sel] @ D["inv"][sel]  # [V, V], x @ LOWPASS = band-limited x
+
+
+def band(x):
+    return x if LOWPASS is None else x @ LOWPASS
 
 
 def split(name):
     ctx = [{**{k: b[k] for k in VARS}, "core": lap} for b in D[name]]
-    return ctx, [b[a.target] for b in D[name]], [b["w"] for b in D[name]]
+    # weights: the layer mass only once band-limited (the area weight is inside the harmonic projection)
+    return ctx, [band(b[a.target]) for b in D[name]], [b["w"] for b in D[name]]
 
 
 CTX, Y, W = split("train")
@@ -58,7 +71,7 @@ L = CTX[0]["T"].shape[-2]
 
 def explained(node, coef, ctx, y, w):
     with torch.no_grad():
-        sse = sum(float((wi * (G.evaluate(node, x, coef) - t) ** 2).sum()) for x, t, wi in zip(ctx, y, w))
+        sse = sum(float((wi * (band(G.evaluate(node, x, coef)) - t) ** 2).sum()) for x, t, wi in zip(ctx, y, w))
     ss = sum(float((wi * t**2).sum()) for t, wi in zip(y, w))
     return 1 - sse / ss
 
@@ -66,7 +79,7 @@ def explained(node, coef, ctx, y, w):
 # ---------------------------------------------------------------- residual summary for the prompt (train only)
 yy = torch.cat([t.flatten() for t in Y])
 summ = {"rms": float(yy.pow(2).mean().sqrt())}
-for k in ("T", "Ta", "q", "omega_p", "p", "D"):
+for k in VARS:
     v = torch.cat([c[k].expand_as(t).flatten() for c, t in zip(CTX, Y)])
     summ[f"corr_{k}"] = float(torch.corrcoef(torch.stack([yy, v]))[0, 1])
 rms_lev = torch.stack([t.pow(2).mean((0, 2)) for t in Y]).mean(0).sqrt()
@@ -80,12 +93,14 @@ def prompt(elites):
         "Target: temperature tendency dT/dt, units K/s, a correction the dynamical core lacks (it already has "
         "advection and adiabatic heating). The term lives on the A-cell scalars of the mesh.",
         "Variables: T (K), Ta = T minus its seasonal mean (K), q (kg/kg), omega_p = omega/p (1/s), D = horizontal "
-        "divergence (1/s), p (Pa), T0 = 273.15 K, p0 = 1e5 Pa, one = 1, c = free coefficient (any units), cz = free "
+        "divergence (1/s), Z = relative vorticity (1/s), Tz = dT/dln p (K, static stability), Tm = column mean of Ta "
+        "(K), Pa = surface-pressure anomaly ln ps minus its seasonal mean, p (Pa), T0 = 273.15 K, p0 = 1e5 Pa, one = 1, c = free coefficient (any units), cz = free "
         "coefficient per model layer (a vertical profile).",
-        "Operators: Add Sub Mul Div Neg Exp Log Tanh Sqrt Sq Lap (Laplacian on cells).",
+        "Operators: Add Sub Mul Div Neg Exp Log Tanh Sqrt Sq Lap (Laplacian on cells), Dl (d/dlongitude).",
         f"Residual the term must explain: rms {summ['rms']:.3g}; corr with T {summ['corr_T']:+.2f}, "
         f"Ta {summ['corr_Ta']:+.2f}, q {summ['corr_q']:+.2f}, omega_p {summ['corr_omega_p']:+.2f}, "
-        f"D {summ['corr_D']:+.2f}, p {summ['corr_p']:+.2f}.",
+        f"D {summ['corr_D']:+.2f}, Z {summ['corr_Z']:+.2f}, Tz {summ['corr_Tz']:+.2f}, Tm {summ['corr_Tm']:+.2f}, "
+        f"Pa {summ['corr_Pa']:+.2f}, p {summ['corr_p']:+.2f}.",
     ]
     if elites:
         lines.append("Best so far (explained fraction on held-out days, size): " + "; ".join(
@@ -141,7 +156,7 @@ def score(tokens, method, seed, rnd, k):
     except Exception:  # noqa: BLE001
         pass
     if key not in CACHE:
-        c, loss = G.fit_coefficients(node, CTX, Y, W)
+        c, loss = G.fit_coefficients(node, CTX, Y, W, post=band)
         v = explained(node, c, CTXV, YV, WV) if np.isfinite(loss) else -np.inf
         CACHE[key] = {"expr": G.to_text(node), "coef": c.tolist(), "train": 1 - loss, "val": float(v),
                       "size": len(tokens), "n_coef": G.n_coef(node, L)}
@@ -161,11 +176,15 @@ if "LLM" in a.methods:
 summary = {"target": a.target, "rms": summ["rms"], "seeds": {}}
 # LIBRARY reference (per-layer coefficients on 10 local terms)
 lib = ["Ta", "Lap(Ta)", "Lap(Lap(Ta))", "Mul(T, omega_p)", "Mul(Ta, omega_p)", "omega_p", "D", "Mul(T, D)", "q", "Lap(q)"]
-lib_expr = "Add(Mul(cz, Ta), Add(Mul(cz, Lap(Ta)), Add(Mul(cz, Lap(Lap(Ta))), Add(Mul(cz, Mul(T, omega_p)), Add(Mul(cz, " \
+ext = ["Tm", "Z", "Pa", "Mul(Tz, omega_p)", "Lap(Tm)", "Lap(Pa)"]
+lib_rot = "Add(Mul(cz, Dl(Ta)), Add(Mul(cz, Dl(Tm)), Add(Mul(cz, Dl(Lap(Ta))), Add(Mul(cz, Dl(Pa)), Add(Mul(cz, Ta), " \
+          "Add(Mul(cz, Tm), Add(Mul(cz, Pa), Add(Mul(cz, Z), Mul(cz, Mul(Tz, omega_p))))))))))"
+lib_expr = lib_rot if a.library == "rot" else "Add(Mul(cz, Tm), Add(Mul(cz, Z), Add(Mul(cz, Pa), Add(Mul(cz, Mul(Tz, omega_p)), Add(Mul(cz, Lap(Tm)), " \
+           "Add(Mul(cz, Lap(Pa)), Mul(cz, Ta)))))))" if a.library == "ext" else "Add(Mul(cz, Ta), Add(Mul(cz, Lap(Ta)), Add(Mul(cz, Lap(Lap(Ta))), Add(Mul(cz, Mul(T, omega_p)), Add(Mul(cz, " \
            "Mul(Ta, omega_p)), Add(Mul(cz, omega_p), Add(Mul(cz, D), Add(Mul(cz, Mul(T, D)), Add(Mul(cz, q), " \
            "Mul(cz, Lap(q)))))))))))"
 nl = G.parse(G.from_text(lib_expr))
-cl, ll = G.fit_coefficients(nl, CTX, Y, W)
+cl, ll = G.fit_coefficients(nl, CTX, Y, W, post=band)
 summary["library"] = {"terms": lib, "train": 1 - ll, "val": explained(nl, cl, CTXV, YV, WV)}
 log(f"LIBRARY (10 terms × per-layer): explained train {summary['library']['train']:.3f}, val {summary['library']['val']:.3f}")
 

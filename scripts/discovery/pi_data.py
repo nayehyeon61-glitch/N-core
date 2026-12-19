@@ -32,7 +32,18 @@ def collect(dd):
         core.adiabatic_mode, core.adiabatic_fn = "original", None
         dp = core.layer_dp(torch.exp(s.lnps)) if core.hybrid is not None else \
             torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None]
+        dp = core.layer_dp(torch.exp(s.lnps)) if core.hybrid is not None else \
+            torch.exp(s.lnps).unsqueeze(-2) * core.dsigma[:, None]
+        vv = core.vertex_view(s)
+        xbar = P.pi.seasonal(P.pi.xbar, doy)
+        lnp = torch.log(cap["p"].expand_as(s.temp))
+        Ta = P.anomaly_T(s, doy)
+        # column structure: ∂T/∂ln p (centred, one-sided at the ends) and the layer-mass mean of the anomaly
+        Tz = torch.gradient(s.temp, dim=-2)[0] / torch.gradient(lnp, dim=-2)[0]
+        Tm = ((Ta * dp).sum(-2, keepdim=True) / dp.sum(-2, keepdim=True)).expand_as(Ta)
         out.append({"T": cap["T"], "q": s.q, "omega_p": cap["omega_p"], "p": cap["p"].expand_as(s.temp),
+                    "Tz": Tz, "Tm": Tm, "Z": vv.zeta,
+                    "Pa": (s.lnps - xbar[:, P.pi.rows["lnps"]][:, 0])[:, None, :].expand_as(Ta),
                     "Ta": P.anomaly_T(s, doy), "D": core.DIV(s.u),
                     "y_all": P.forcing_T(s, doy), "y_law": P.forcing_T(s, doy) - P.source_T(doy),
                     "w": core.area_cell * dp, "dates": dd[i:i + 4]})
@@ -43,6 +54,11 @@ def collect(dd):
 V = core.area_cell.shape[-1]
 with torch.no_grad():
     lap = core.lap_cells(torch.eye(V, dtype=core.dsigma.dtype)).double().T.contiguous()  # x @ lap = Δx
-pack = {"train": collect(dates(2016, a.n_train)), "val": collect(dates(2017, a.n_val)), "lap": lap.to_sparse()}
+from ncore.stochastic.pifield import mode_degrees  # noqa: E402
+
+with torch.no_grad():  # ∂/∂λ on A's cells (the generator of rotations about the axis, the Π law's "dx" regressor)
+    dlam = P.pi.rotate(core, torch.eye(V, dtype=core.dsigma.dtype)).double().T.contiguous()
+pack = {"dlam": dlam, "train": collect(dates(2016, a.n_train)), "val": collect(dates(2017, a.n_val)), "lap": lap.to_sparse(),
+        "fwd": core.hm_fwd.double(), "inv": core.hm_inv.double(), "deg": mode_degrees(core, P.pi.degree_map)}
 torch.save(pack, a.out)
 print(f"saved {a.out} ({time.time() - t0:.0f} s)")
