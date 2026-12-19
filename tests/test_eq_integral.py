@@ -137,6 +137,16 @@ def test_static_stability_bound():
     eq.set_coef(torch.tensor([[30.0] * 3, [-40.0] * 3], dtype=F64))
     d_gamma = eq.tendency(ctx, None) / ctx["omega_p"]
     assert float((d_gamma - gam).max()) < 1e-9 and float((d_gamma + 0.75 * gam).min()) > -1e-9
+    # … and the term stays a change of the stability: where the air does not move vertically it does nothing, whatever
+    # the transfer is (the transfer acts on the factor f, not on the product f·ω/p)
+    still = {**ctx, "omega_p": ctx["omega_p"].clone()}
+    still["omega_p"][..., :10] = 0.0
+    assert float(eq.tendency(still, None)[..., :10].abs().max()) == 0
+    eq.om_mode, clamp = "product", eq.gamma_clamp  # the structure before §62.11: the transferred product f·ω/p
+    eq.gamma_clamp = None  # … heats where ω = 0 (its bound ±Γ·ω/p also vanishes there, so look without the bound)
+    assert float(eq.tendency(still, None)[..., :10].abs().max()) > 0
+    eq.gamma_clamp = clamp
+    assert EquationIntegral.load(_target(), eq.export()).om_mode == "product"
 
 
 def test_sign_projection():

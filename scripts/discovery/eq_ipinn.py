@@ -116,6 +116,9 @@ def main():
     p.add_argument("--pi-tables", default=f"{IPINN}/v6do_ipinn8_pi_s200.pt")
     p.add_argument("--transfer", default=f"{IPINN}/v6do_ipinn8cap_h_s200.pt")
     p.add_argument("--eq-init", default=None, help="eq.pt of another run (same bodies): start c and the transfer there")
+    p.add_argument("--coef-from", default=None,
+                   help="eq.pt of another run (same terms and vertical basis): take its coefficient profiles only; "
+                        "the transfer starts at one (e.g. the equation fitted in the bare core, then the Π field in)")
     p.add_argument("--hnet-init", default=None,
                    help="eq.pt of a run on ANOTHER equation: take only its transfer network, which then gives this "
                         "equation's terms their transfer from their structure alone (the recognition test)")
@@ -193,6 +196,13 @@ def main():
             eq.set_coef(torch.tensor(json.load(open(path))["formulas"][key]["coef"]))
         if a.eq_init:
             eq.load_state_dict(torch.load(a.eq_init, weights_only=False)["state"])
+        if a.coef_from:
+            src = torch.load(a.coef_from, weights_only=False)
+            if src["bodies"] != bodies:
+                raise SystemExit("--coef-from: another equation")
+            with torch.no_grad():  # through the physical coefficients, so the scales of the two runs may differ
+                th, vb = src["state"]["theta"].double(), src["state"]["vb"].double()
+                eq.set_coef((th @ vb.T) * src["t_scale"].double()[None] / src["term_scale"].double())
         if a.hnet_init:
             src = torch.load(a.hnet_init, weights_only=False)["state"]
             eq.h_net.load_state_dict({k[len("h_net."):]: v for k, v in src.items() if k.startswith("h_net.")})

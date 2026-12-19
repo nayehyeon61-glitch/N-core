@@ -25,6 +25,14 @@ Three things follow, and this module holds them:
                  generated from an encoding of the PDE's terms: Zhu, Raccuglia & Brenner 2025, arXiv:2511.09729; a
                  hypernetwork over the terms of a residual: arXiv:2609.19915.)
 
+The transfer has to respect what kind of term it acts on (§62.11). A term f(x)·ω/p is a reactive coupling: it changes
+the static stability, hence the speed of the gravity waves, and feeds no energy into them as long as the heating stays
+proportional to the local ω. A spectral transfer of the PRODUCT f·ω/p breaks that: it moves and phase-shifts the
+heating against the vertical motion, which is how heating makes gravity waves grow (wave-CISK; the unstable coupled
+modes of Brenowitz et al. 2020), and two of twenty forecasts blew up on their third day. So for these terms the
+transfer acts on the FACTOR, S[c_k f_k]·ω/p (``om_mode = "factor"``): the integral structure reshapes the field of the
+stability change and the term stays a stability change.
+
 A term that the LLM writes is not safe to integrate just because it has the right units (§62.7). Three guards are part
 of the structure, none of them a penalty: the coefficient of a term has ONE scale for the whole column (a per-layer
 scale turns "order one" into a 4.6-fold vertical advection where the term happens to be small); the terms of the form
@@ -129,13 +137,15 @@ class EquationIntegral(nn.Module):
     def __init__(self, target, bodies: list[str], term_scale: torch.Tensor, t_scale: torch.Tensor,
                  cond: str = "struct", hidden: int = 32, cap_n: int = 13, embed: torch.Tensor | None = None,
                  vbasis: int = 0, center: bool = True, zero_mean: bool = True,
-                 gamma_clamp: tuple[float, float] | None = (0.75, 1.0), sign: list[int] | None = None):
+                 gamma_clamp: tuple[float, float] | None = (0.75, 1.0), sign: list[int] | None = None,
+                 om_mode: str = "factor"):
         super().__init__()
         object.__setattr__(self, "target", target)  # not a submodule: the world is not saved with the equation
         self.bodies = list(bodies)
         self.nodes = [G.parse(G.from_text(b)) for b in self.bodies]
         self.cond, self.cap_n, self.center, self.zero_mean = cond, cap_n, center, zero_mean
         self.gamma_clamp = None if gamma_clamp is None else (float(gamma_clamp[0]), float(gamma_clamp[1]))
+        self.om_mode = om_mode  # "factor": S[c f]·ω/p for the terms f·ω/p; "product": S[c f ω/p] (runs before §62.11)
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
         K, L = len(self.nodes), term_scale.shape[-1]
         core = getattr(target, "core", None)
@@ -234,11 +244,14 @@ class EquationIntegral(nn.Module):
         self.clamped = float((out.detach() != g_om.detach()).double().mean())
         return out
 
-    def terms(self, ctx: dict, doy, f: dict | None = None) -> torch.Tensor:
-        """c_k g_k(x) [B, K, L, V] before the transfer and the bound."""
+    def terms(self, ctx: dict, doy, f: dict | None = None, factor: bool = False) -> torch.Tensor:
+        """c_k g_k(x) [B, K, L, V] before the transfer and the bound. ``factor``: for the terms f·ω/p only c_k f_k
+        (K, the change of the static stability), ω/p left out."""
         f = self.target.features(ctx, doy) if f is None else f
         none = torch.zeros(0, dtype=torch.float64)
-        g = torch.stack([G.evaluate(n, f, none) for n in self.nodes], 1)
+        f1 = {**f, "omega_p": torch.ones_like(f["omega_p"])} if factor else f
+        g = torch.stack([G.evaluate(n, f1 if bool(self.om[k]) else f, none) * torch.ones_like(f["T"])
+                         for k, n in enumerate(self.nodes)], 1)
         return self.coef().to(g.dtype)[None, :, :, None] * g
 
     def integrate_terms(self, t: torch.Tensor) -> torch.Tensor:
@@ -254,8 +267,20 @@ class EquationIntegral(nn.Module):
 
     def tendency(self, ctx: dict, doy) -> torch.Tensor:
         f = self.target.features(ctx, doy)
-        t = self.integrate_terms(self.terms(ctx, doy, f))
-        if self.gamma_clamp is not None and bool(self.om.any()):
+        has_om = bool(self.om.any())
+        factor = has_om and self.om_mode == "factor"
+        t = self.integrate_terms(self.terms(ctx, doy, f, factor))
+        if not has_om:
+            g = t.sum(1)
+        elif factor:  # the transferred change of the static stability, bounded, times the local ω/p
+            d_gam = t[:, self.om].sum(1)
+            if self.gamma_clamp is not None:
+                gam = (KAPPA * f["T"] - f["Tz"]).clamp_min(0.0).to(d_gam.dtype)
+                held = torch.maximum(torch.minimum(d_gam, self.gamma_clamp[1] * gam), -self.gamma_clamp[0] * gam)
+                self.clamped = float((held.detach() != d_gam.detach()).double().mean())
+                d_gam = held
+            g = t[:, ~self.om].sum(1) + d_gam * f["omega_p"].to(d_gam.dtype)
+        elif self.gamma_clamp is not None:
             g = t[:, ~self.om].sum(1) + self.bound(t[:, self.om].sum(1), f)
         else:
             g = t.sum(1)
@@ -266,14 +291,14 @@ class EquationIntegral(nn.Module):
     def export(self) -> dict:
         return {"bodies": self.bodies, "cond": self.cond, "cap_n": self.cap_n, "term_scale": self.term_scale,
                 "t_scale": self.t_scale, "desc": self.desc, "state": self.state_dict(), "center": self.center,
-                "zero_mean": self.zero_mean, "gamma_clamp": self.gamma_clamp, "sign": self.sign.tolist(),
+                "zero_mean": self.zero_mean, "gamma_clamp": self.gamma_clamp, "sign": self.sign.tolist(), "om_mode": self.om_mode,
                 "vbasis": self.vb.shape[1], "hidden": self.h_net[0].out_features if self.cond != "none" else 0}
 
     @classmethod
     def load(cls, target, d: dict) -> "EquationIntegral":
         eq = cls(target, d["bodies"], d["term_scale"], d["t_scale"], cond=d["cond"], hidden=d["hidden"] or 32,
                  cap_n=d["cap_n"], embed=d["desc"], vbasis=d.get("vbasis", 0), center=d.get("center", False),
-                 zero_mean=d.get("zero_mean", False), gamma_clamp=d.get("gamma_clamp"), sign=d.get("sign"))
+                 zero_mean=d.get("zero_mean", False), gamma_clamp=d.get("gamma_clamp"), sign=d.get("sign"), om_mode=d.get("om_mode", "product"))
         st = {k: v for k, v in d["state"].items() if k not in ("area", "om", "sign")}
         if "a" in st:  # runs saved before the vertical basis: one value per layer
             st["theta"] = st.pop("a")
