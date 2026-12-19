@@ -111,6 +111,8 @@ def main():
     p.add_argument("--gamma-clamp", type=float, nargs=2, default=[0.75, 1.0], metavar=("LOW", "HIGH"),
                    help="the ω-proportional terms may change the static stability Γ by −LOW·Γ … +HIGH·Γ at most")
     p.add_argument("--no-gamma-clamp", action="store_true")
+    p.add_argument("--no-q-cap", action="store_true",
+                   help="let the terms see water vapour above saturation (the runs before §62.12)")
     p.add_argument("--split-max", type=int, default=6,
                    help="a step that needs more CFL sub-steps than this is a blow-up: the batch is dropped")
     p.add_argument("--pi-tables", default=f"{IPINN}/v6do_ipinn8_pi_s200.pt")
@@ -190,7 +192,7 @@ def main():
             embed = torch.stack([torch.as_tensor(E[b]) for b in bodies])
         eq = EquationIntegral(P, bodies, ts, tT, cond=a.cond, cap_n=a.cap_n, embed=embed, vbasis=a.vbasis,
                               zero_mean=not a.net_heating, sign=sign,
-                              gamma_clamp=None if a.no_gamma_clamp else tuple(a.gamma_clamp))
+                              gamma_clamp=None if a.no_gamma_clamp else tuple(a.gamma_clamp), q_cap=not a.no_q_cap)
         if a.coef_init == "json":
             path, _, key = a.formula_json.partition(":")
             eq.set_coef(torch.tensor(json.load(open(path))["formulas"][key]["coef"]))

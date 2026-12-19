@@ -186,3 +186,28 @@ def test_composed_transfer():
     eq.tendency(ctx, None).square().mean().backward()
     assert float(eq.h_net[-1].weight.grad.abs().max()) > 0
     assert torch.allclose(EquationIntegral.load(_target(), eq.export()).tendency(ctx, None), eq.tendency(ctx, None))
+
+
+def test_moisture_cap():
+    """The terms see at most the saturation value of the water vapour: vapour above it cannot condense, and a term
+    that heats with it would have fuel that is never used up (§62.12)."""
+    from ncore.discovery.eq_integral import q_saturation
+    T, p = torch.tensor([273.15, 300.0, 220.0], dtype=F64), torch.tensor([1e5, 1e5, 2.5e4], dtype=F64)
+    qs = q_saturation(T, p)
+    assert abs(float(qs[0]) - 3.8e-3) < 2e-4 and abs(float(qs[1]) - 22.3e-3) < 1e-3 and float(qs[2]) < 1.5e-4
+    ctx = _ctx()
+    ctx["p"] = torch.full_like(ctx["T"], 5e4)
+    ctx["q"] = torch.full_like(ctx["T"], 0.014)  # 2–3 times the saturation value at 250 K and 500 hPa
+    ctx["q"][..., :20] = 1e-5  # dry air is not touched
+    eq = EquationIntegral(_target(), ["Mul(q, omega_p)", "q"], torch.ones(2, 3, dtype=F64), torch.ones(3, dtype=F64),
+                          cond="none", zero_mean=False, gamma_clamp=None)
+    eq.set_coef(torch.tensor([[2.0] * 3, [3.0] * 3], dtype=F64))
+    qc = torch.minimum(ctx["q"], q_saturation(ctx["T"], ctx["p"]))
+    assert float((qc < ctx["q"]).double().mean()) == 0.5
+    assert torch.allclose(eq.tendency(ctx, None), 2.0 * qc * ctx["omega_p"] + 3.0 * qc)
+    old = eq.export()
+    assert EquationIntegral.load(_target(), old).q_cap
+    old.pop("q_cap")  # a run saved before the guard is evaluated as it was trained
+    eq0 = EquationIntegral.load(_target(), old)
+    assert not eq0.q_cap
+    assert torch.allclose(eq0.tendency(ctx, None), 2.0 * ctx["q"] * ctx["omega_p"] + 3.0 * ctx["q"])

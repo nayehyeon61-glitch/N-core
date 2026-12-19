@@ -111,6 +111,12 @@ def wellposed_sign(body: G.Node) -> int:
     return 1 if (n_lap + n_dl // 2) % 2 else -1
 
 
+def q_saturation(T: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Saturation specific humidity (kg/kg) over water from Bolton's (1980) formula; T in K, p in Pa."""
+    es = 611.2 * torch.exp(17.67 * (T - 273.15) / (T - 29.65))
+    return 0.622 * es / (p - 0.378 * es).clamp_min(1.0)
+
+
 class EquationIntegral(nn.Module):
     """G(x) = Σ_k S_θ(e_k)[c_k(σ) g_k(x)] in K/s on A's cells, with c and θ trainable through the core.
 
@@ -138,7 +144,7 @@ class EquationIntegral(nn.Module):
                  cond: str = "struct", hidden: int = 32, cap_n: int = 13, embed: torch.Tensor | None = None,
                  vbasis: int = 0, center: bool = True, zero_mean: bool = True,
                  gamma_clamp: tuple[float, float] | None = (0.75, 1.0), sign: list[int] | None = None,
-                 om_mode: str = "factor"):
+                 om_mode: str = "factor", q_cap: bool = True):
         super().__init__()
         object.__setattr__(self, "target", target)  # not a submodule: the world is not saved with the equation
         self.bodies = list(bodies)
@@ -146,6 +152,7 @@ class EquationIntegral(nn.Module):
         self.cond, self.cap_n, self.center, self.zero_mean = cond, cap_n, center, zero_mean
         self.gamma_clamp = None if gamma_clamp is None else (float(gamma_clamp[0]), float(gamma_clamp[1]))
         self.om_mode = om_mode  # "factor": S[c f]·ω/p for the terms f·ω/p; "product": S[c f ω/p] (runs before §62.11)
+        self.q_cap = bool(q_cap)  # the moisture the terms see is at most the saturation value (§62.12)
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
         K, L = len(self.nodes), term_scale.shape[-1]
         core = getattr(target, "core", None)
@@ -244,10 +251,21 @@ class EquationIntegral(nn.Module):
         self.clamped = float((out.detach() != g_om.detach()).double().mean())
         return out
 
+    def features(self, ctx: dict, doy) -> dict:
+        """The world's features as the terms see them. ``q_cap``: q ≤ q_sat(T, p). A term that heats with the water
+        vapour (q·ω/p lowers the static stability of moist rising air) stands for condensation, and only vapour up to
+        saturation can condense; the equation has no moisture sink, so vapour above saturation is fuel that is never
+        used up. Over the Tibetan plateau in July the core's state carries 2–2.5 times the saturation value, the
+        stability of that column sat at its lower bound and its ascent ran away on the third day (§62.12)."""
+        f = self.target.features(ctx, doy)
+        if self.q_cap and "q" in f:
+            f = {**f, "q": torch.minimum(f["q"], q_saturation(f["T"], f["p"]).to(f["q"].dtype))}
+        return f
+
     def terms(self, ctx: dict, doy, f: dict | None = None, factor: bool = False) -> torch.Tensor:
         """c_k g_k(x) [B, K, L, V] before the transfer and the bound. ``factor``: for the terms f·ω/p only c_k f_k
         (K, the change of the static stability), ω/p left out."""
-        f = self.target.features(ctx, doy) if f is None else f
+        f = self.features(ctx, doy) if f is None else f
         none = torch.zeros(0, dtype=torch.float64)
         f1 = {**f, "omega_p": torch.ones_like(f["omega_p"])} if factor else f
         g = torch.stack([G.evaluate(n, f1 if bool(self.om[k]) else f, none) * torch.ones_like(f["T"])
@@ -266,7 +284,7 @@ class EquationIntegral(nn.Module):
         return t + (ar @ pi.tr_y_re - ai @ pi.tr_y_im).to(t.dtype)
 
     def tendency(self, ctx: dict, doy) -> torch.Tensor:
-        f = self.target.features(ctx, doy)
+        f = self.features(ctx, doy)
         has_om = bool(self.om.any())
         factor = has_om and self.om_mode == "factor"
         t = self.integrate_terms(self.terms(ctx, doy, f, factor))
@@ -292,13 +310,15 @@ class EquationIntegral(nn.Module):
         return {"bodies": self.bodies, "cond": self.cond, "cap_n": self.cap_n, "term_scale": self.term_scale,
                 "t_scale": self.t_scale, "desc": self.desc, "state": self.state_dict(), "center": self.center,
                 "zero_mean": self.zero_mean, "gamma_clamp": self.gamma_clamp, "sign": self.sign.tolist(), "om_mode": self.om_mode,
+                "q_cap": self.q_cap,
                 "vbasis": self.vb.shape[1], "hidden": self.h_net[0].out_features if self.cond != "none" else 0}
 
     @classmethod
     def load(cls, target, d: dict) -> "EquationIntegral":
         eq = cls(target, d["bodies"], d["term_scale"], d["t_scale"], cond=d["cond"], hidden=d["hidden"] or 32,
                  cap_n=d["cap_n"], embed=d["desc"], vbasis=d.get("vbasis", 0), center=d.get("center", False),
-                 zero_mean=d.get("zero_mean", False), gamma_clamp=d.get("gamma_clamp"), sign=d.get("sign"), om_mode=d.get("om_mode", "product"))
+                 zero_mean=d.get("zero_mean", False), gamma_clamp=d.get("gamma_clamp"), sign=d.get("sign"), om_mode=d.get("om_mode", "product"),
+                 q_cap=d.get("q_cap", False))
         st = {k: v for k, v in d["state"].items() if k not in ("area", "om", "sign")}
         if "a" in st:  # runs saved before the vertical basis: one value per layer
             st["theta"] = st.pop("a")

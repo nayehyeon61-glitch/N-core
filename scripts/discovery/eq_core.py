@@ -4,6 +4,7 @@
   NAME=DIR      a run of scripts/discovery/eq_ipinn.py: DIR/pi_field.pt, DIR/h.pt and, if there, DIR/eq.pt (the
                 equation inside the core, its coefficients and its structure-conditioned transfer)
   NAME=DIR@nopi the same run's equation in the bare core (no Π field): the equation before the integral PINN
+  NAME=DIR@qcap a run saved before §62.12 with the moisture its terms see capped at saturation (flags combine: @nopi@qcap)
   --bare        the bare core (no Π, no equation) as BARE
   --legacy KEY  the 12-19 structure for comparison: Π without its temperature law + Π's seasonal source + the formula
                 KEY of --formula-json with its offline coefficients as a plain tendency (exp2_core.py's R2)
@@ -132,7 +133,7 @@ for key in a.legacy:
     f = json.load(open(a.formula_json))["formulas"][key]
     bodies = [G.to_text(b) for b in split_terms(G.parse(G.from_text(f["expr"])))]
     ts, tT = term_scales(P, bodies, ["2016-01-15", "2016-07-15"])
-    eq = EquationIntegral(P, bodies, ts, tT, cond="none", zero_mean=False, gamma_clamp=None)  # as it ran on 12-19
+    eq = EquationIntegral(P, bodies, ts, tT, cond="none", zero_mean=False, gamma_clamp=None, q_cap=False)  # as it ran on 12-19
     eq.set_coef(torch.tensor(f["coef"]))
     P.pi.write = tuple(x for x in P.pi.fields if x != "temp")
     att = Attached(P, eq, in_balance=True, extra=lambda ctx, doy: P.source_T(doy))
@@ -150,14 +151,16 @@ if a.bare and "BARE" not in res:
 del P
 for spec in a.world:
     name, _, d = spec.partition("=")
-    d, _, flag = d.partition("@")
+    d, *flags = d.split("@")
     t = time.time()
     P = PiTarget(a.data, r0_world(os.path.join(d, "pi_field.pt"), os.path.join(d, "h.pt")))
-    if flag == "nopi":
+    if "nopi" in flags:
         P.core.pi = None
     att = None
     if os.path.exists(os.path.join(d, "eq.pt")):
         eq = EquationIntegral.load(P, torch.load(os.path.join(d, "eq.pt"), weights_only=False))
+        if "qcap" in flags:  # a run saved before §62.12 with the guard switched on (q ≤ q_sat for the terms)
+            eq.q_cap = True
         att = Attached(P, eq)
     res[name] = score(P, att)
     report(name)
