@@ -96,9 +96,11 @@ def main():
     p.add_argument("--formula-json", default=None, help="PATH:KEY of an exp2_core result (its formulas[KEY].expr)")
     p.add_argument("--coef-init", default="zero", choices=["zero", "json"],
                    help="zero: the world starts as R0; json: the offline coefficients stored with --formula-json")
-    p.add_argument("--train", nargs="+", default=["eq", "pi"], choices=["eq", "coef", "pi"],
+    p.add_argument("--train", nargs="+", default=["eq", "pi"], choices=["eq", "coef", "transfer", "pi"],
                    help="eq: coefficients and the terms' transfer; coef: coefficients only (the transfer network stays "
-                        "as it starts, e.g. the one of --hnet-init); pi: the Π law and transfer")
+                        "as it starts, e.g. the one of --hnet-init); transfer: the terms' transfer only (step 1.5, "
+                        "§62.14: the equation and its coefficients stay as they start, the integral PINN learns the "
+                        "integral structure of that equation); pi: the Π law and transfer")
     p.add_argument("--cond", default="struct", choices=["struct", "comp", "shared", "none"])
     p.add_argument("--embed", default=None, help=".pt with {body text: vector}: replaces the tree descriptor")
     p.add_argument("--net-heating", action="store_true",
@@ -219,10 +221,8 @@ def main():
     params = []
     if "pi" in a.train:
         params.append({"params": list(net.parameters()), "lr": a.lr})
-    if eq is not None and ("eq" in a.train or "coef" in a.train):
-        params.append({"params": [eq.theta], "lr": a.lr_coef})
-        if a.cond != "none" and "eq" in a.train:
-            params.append({"params": list(eq.h_net.parameters()), "lr": a.lr})
+    if eq is not None:
+        params += eq.param_groups(a.train, a.lr, a.lr_coef)
     if not params:
         raise SystemExit("nothing to train")
     opt = torch.optim.Adam(params)

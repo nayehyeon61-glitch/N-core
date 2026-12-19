@@ -38,6 +38,16 @@ class PiTarget:
         core, pi = self.core, self.pi
         self.ops = SimpleNamespace(lap_cells=core.lap_cells, dlam=lambda x: pi.rotate(core, x))  # what ctx["core"] needs
 
+    @classmethod
+    def around(cls, fc: Forecaster, model) -> "PiTarget":
+        """The target around a world that already stands (e.g. an ensemble world of ``scripts/ito_exchange.py`` with
+        its Itô exchange and Π noise): what an ``EquationIntegral`` needs to be attached to that world's core."""
+        self = cls.__new__(cls)
+        self.fc, self.model, self.core, self.pi = fc, model, model.core, model.core.pi
+        core, pi = self.core, self.pi
+        self.ops = SimpleNamespace(lap_cells=core.lap_cells, dlam=lambda x: pi.rotate(core, x))
+        return self
+
     @torch.no_grad()
     def states(self, dates):
         """Balanced mesh states of ERA5 daily means, their day of year and boundary conditions."""

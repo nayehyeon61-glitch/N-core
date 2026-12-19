@@ -5,6 +5,9 @@ Every variant is the structure-preserving E2 core (``core+sp``) with other ``ene
 (coherent < 1) runs ``--members`` members per initial state, all from the same state with their own Wiener paths.
 A variant whose JSON has the key ``pi_field`` (and optionally ``energy_exchange``) is read as model kwargs: the Π
 field of design.md §22, e.g. pi='{"pi_field": {"tables": "docs/results/pifield/pi_field.pt"}}'.
+Such a variant may also carry ``"equation": {"eq": "RUN/eq.pt", "q_cap": true}``: the LLM equation of design.md §62
+(its coefficients and its own integral transfer, a run of scripts/discovery/eq_ipinn.py) inside that world's core, so
+that the equation is scored in the ensemble world with the Itô exchange and the Π noise on (§62.14).
 
     python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ito --n-ics 48 --members 4 \
         --variants base=none bs='{"coherent": 1.0}' ito='{}' mix='{"coherent": 0.5}'
@@ -86,7 +89,7 @@ def main():
             pk = ex.get("pi_field")
             if pk is not None and float(pk.get("noise", 1.0)) > 0:
                 pk.setdefault("members", a.members)  # the members of an initial state get centred random forces
-            kw.update({k: v for k, v in ex.items() if k != "warm_start"})
+            kw.update({k: v for k, v in ex.items() if k not in ("warm_start", "equation")})
         elif ex is not None:
             kw["energy_exchange"] = ex
         variants[name] = ex
@@ -151,6 +154,20 @@ def main():
         fc_one = Forecaster.__new__(Forecaster)
         fc_one.__dict__.update(fc.__dict__)
         fc_one.models, fc_one.specs = {name: model}, {name: specs[name]}
+        att = None
+        if ex and ex.get("equation"):  # the LLM equation inside this world's core (design.md §62.14)
+            from ncore.discovery.eq_integral import Attached, EquationIntegral
+            from ncore.discovery.pi_target import PiTarget
+            from ncore.model.riemann_gcm import day_of_year
+            q = ex["equation"] if isinstance(ex["equation"], dict) else {"eq": ex["equation"]}
+            P = PiTarget.around(fc_one, model)
+            eq = EquationIntegral.load(P, torch.load(q["eq"], weights_only=False))
+            if "q_cap" in q:  # runs saved before §62.12 have no cap of their own
+                eq.q_cap = bool(q["q_cap"])
+            if q.get("noise"):  # the equation's own noise structure (§62.15): {"alpha_om": …, "alpha_rest": …, …}
+                eq.set_noise(members=M, seed=a.seed, **q["noise"])
+            att = Attached(P, eq)
+            log(f"{name}: equation {q['eq']} ({len(eq.bodies)} terms, q_cap {eq.q_cap}, noise {q.get('noise')})")
         se_mem = {c: np.zeros((len(dates), D)) for c in ch}  # per IC: mean over members of the weighted MSE
         se_mean = {c: np.zeros((len(dates), D)) for c in ch}
         var = {c: np.zeros((len(dates), D)) for c in ch}
@@ -204,10 +221,27 @@ def main():
                 # deterministic part of the law left unexplained of yesterday's one-day forecast ("warm_start"), the
                 # conjugate momentum of a phase-space law (design.md §28) from the analyses of the days before. A
                 # date whose days before are not in the data directory starts cold.
+                if att is not None:  # yesterday's deterministic forecast runs on the dates that have a day before
+                    past = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y") for t in t0.tolist()]
+                    sel = [k for k, y in enumerate(past) if os.path.exists(os.path.join(a.data, y, "t.npy"))]
+                    att.doy = day_of_year(t0[sel] - 86400.0)
+                    att.eq._xi = None  # that forecast is the deterministic equation
                 fc_one.pi_warm_start(x0, t0, members=M, random_force=bool(ex.get("warm_start")))
             t_b = time.time()
-            out = fc_one.run(xm, tm, D, log=lambda m: log(f"{name}: ICs {i0}+ {m} ({time.time() - t_b:.0f} s)")
-                             if a.verbose else None)[name]  # [n·M, D, C, H, W]
+
+            def day_log(m, i0=i0, tm=tm, t_b=t_b):
+                if att is not None:  # the day of year of the equation's features moves with the lead
+                    att.doy = day_of_year(tm + 86400.0 * int(m.split()[1].split("/")[0]))
+                    att.eq.advance_noise(len(tm))  # and its noise patterns go one day on
+                if a.verbose:
+                    log(f"{name}: ICs {i0}+ {m} ({time.time() - t_b:.0f} s)")
+
+            if att is not None:
+                att.doy = day_of_year(tm)
+                if att.eq.noise is not None:
+                    att.eq.noise_gen = torch.Generator().manual_seed(a.seed * 100003 + i0 + 13)
+                    att.eq.advance_noise(len(tm), restart=True)
+            out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
                 pi_books.append({k: v.numpy() for k, v in model.pi.book.items() if k != "seconds"})
@@ -298,7 +332,7 @@ def main():
         for key in ("z500_mse_member_ic", "z500_mse_mean_ic", "z500_crps_ic"):
             x, y = np.asarray(res[n][key]), np.asarray(res[base][key.replace("mean", "member") if res[base]["members"] == 1
                                                                  else key])
-            for d in sorted({0, 2, 4, D - 1}):
+            for d in sorted(d for d in {0, 2, 4, D - 1} if d < D):
                 f = np.sqrt if "mse" in key else (lambda v: v)
                 idx = rng.integers(0, len(x), (2000, len(x)))
                 diff = f(x[idx, d].mean(1)) - f(y[idx, d].mean(1))

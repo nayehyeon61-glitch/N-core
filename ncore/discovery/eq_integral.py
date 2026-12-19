@@ -154,6 +154,8 @@ class EquationIntegral(nn.Module):
         self.om_mode = om_mode  # "factor": S[c f]·ω/p for the terms f·ω/p; "product": S[c f ω/p] (runs before §62.11)
         self.q_cap = bool(q_cap)  # the moisture the terms see is at most the saturation value (§62.12)
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
+        self.noise = None  # the equation's noise structure (§62.15): see ``set_noise``
+        self._xi = None  # the random patterns of the members now [B, 2, 1, V]
         K, L = len(self.nodes), term_scale.shape[-1]
         core = getattr(target, "core", None)
         mass = (torch.as_tensor(core.ops.mass) if core is not None else torch.ones(target.pi.tr_w_re.shape[0])).double()
@@ -202,6 +204,76 @@ class EquationIntegral(nn.Module):
 
     def set_coef(self, c: torch.Tensor):
         self.set_a(c.double().view(self.theta.shape[0], -1) * self.term_scale / self.t_scale[None])
+
+    def param_groups(self, train, lr: float, lr_coef: float) -> list[dict]:
+        """What a run trains of the equation: ``coef`` its coefficients, ``transfer`` its own integral structure only
+        (the terms' transfer network: the equation stays exactly as the stage before left it, step 1.5 of §62.14),
+        ``eq`` both. An equation with ``cond="none"`` has no transfer to train."""
+        groups = []
+        if "eq" in train or "coef" in train:
+            groups.append({"params": [self.theta], "lr": lr_coef})
+        if self.cond != "none" and ("eq" in train or "transfer" in train):
+            groups.append({"params": list(self.h_net.parameters()), "lr": lr})
+        return groups
+
+    # ---- the noise structure of the equation (§62.15)
+    def set_noise(self, alpha_om: float = 0.0, alpha_rest: float = 0.0, members: int = 1, tau_days: float = 3.0,
+                  n_c: int = 8, clip: float = 2.0, seed: int = 0):
+        """The equation's own noise: its tendency is not only a drift. In an ensemble world
+
+            G̃ = (1 + α_Γ ξ_Γ) · δΓ(x) · ω/p + (1 + α₀ ξ₀) · G₀(x)
+
+        with δΓ the bounded change of the static stability the ω-proportional terms make and G₀ the other terms: the
+        noise amplitude is a formula of the state, g(x) = α_Γ δΓ(x) ω/p (large where moist air rises, nothing where
+        the equation says nothing), the form of the stochastically perturbed parametrisation tendencies (Buizza et
+        al. 1999; Leutbecher et al. 2017). ξ: smooth patterns of unit variance (degrees ≲ ``n_c``), the same in all
+        layers, an AR(1) chain over the days with the lifetime ``tau_days``, cut at ±``clip`` (so 1 + αξ keeps its
+        sign for α ≤ 1/clip) and centred over the ``members`` adjacent members of an initial state, so the members'
+        mean equation is the equation. δΓ is held inside the static-stability bound again after the noise."""
+        if alpha_om == 0.0 and alpha_rest == 0.0:
+            self.noise, self._xi = None, None
+            return
+        n = self.nm[:, 0].double()
+        w = torch.exp(-n * (n + 1) / (n_c * (n_c + 1.0))).masked_fill(n == 0, 0.0)
+        self.noise = {"alpha_om": float(alpha_om), "alpha_rest": float(alpha_rest), "members": int(members),
+                      "tau_days": float(tau_days), "n_c": int(n_c), "clip": float(clip), "w": w, "seed": int(seed)}
+        self.noise_gen = torch.Generator().manual_seed(int(seed))
+        self._xi = None
+
+    def _pattern(self, batch: int) -> torch.Tensor:
+        """Smooth patterns [batch, 2, 1, V] without an area mean, centred over the members of an initial state and
+        of unit variance on the average of those members (one factor per initial state keeps them centred)."""
+        pi, nz = self.target.pi, self.noise
+        dt = pi.tr_y_re.dtype
+        zr = torch.randn(batch, 2, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+        zi = torch.randn(batch, 2, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+        x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, 2, V]
+        x = x - (x * self.area).sum(-1, keepdim=True)
+        M = nz["members"] if nz["members"] > 1 and batch % nz["members"] == 0 else 1
+        x = x.view(batch // M, M, 2, -1)
+        if M > 1:
+            x = x - x.mean(1, keepdim=True)
+        var = (x.square() * self.area).sum(-1, keepdim=True).mean(1, keepdim=True)
+        return (x / var.sqrt().clamp_min(1e-30)).view(batch, 2, 1, -1)
+
+    def advance_noise(self, batch: int, days: float = 1.0, restart: bool = False):
+        """The patterns one step of ``days`` on (``restart``: a new draw from the stationary chain)."""
+        if self.noise is None:
+            return
+        new = self._pattern(batch)
+        if restart or self._xi is None or self._xi.shape[0] != batch:
+            self._xi = new
+        else:
+            rho = float(torch.exp(torch.tensor(-days / self.noise["tau_days"])))
+            self._xi = rho * self._xi + (1 - rho * rho) ** 0.5 * new
+
+    def _factors(self, like: torch.Tensor):
+        """(1 + α_Γ ξ_Γ, 1 + α₀ ξ₀) for the batch of ``like``, or (None, None) without noise or outside a run of
+        members (e.g. the one deterministic forecast of a warm start)."""
+        if self.noise is None or self._xi is None or self._xi.shape[0] != like.shape[0]:
+            return None, None
+        xi = self._xi.clamp(-self.noise["clip"], self.noise["clip"]).to(like.dtype)
+        return 1 + self.noise["alpha_om"] * xi[:, 0], 1 + self.noise["alpha_rest"] * xi[:, 1]
 
     def parts(self) -> torch.Tensor:
         """[K, D + 1]: a one (the part every term shares) and the term's descriptor."""
@@ -288,16 +360,20 @@ class EquationIntegral(nn.Module):
         has_om = bool(self.om.any())
         factor = has_om and self.om_mode == "factor"
         t = self.integrate_terms(self.terms(ctx, doy, f, factor))
+        r_om, r_rest = self._factors(t)  # the equation's noise structure (§62.15): None in a deterministic world
         if not has_om:
-            g = t.sum(1)
+            g = t.sum(1) if r_rest is None else r_rest * t.sum(1)
         elif factor:  # the transferred change of the static stability, bounded, times the local ω/p
             d_gam = t[:, self.om].sum(1)
+            if r_om is not None:
+                d_gam = r_om * d_gam
             if self.gamma_clamp is not None:
                 gam = (KAPPA * f["T"] - f["Tz"]).clamp_min(0.0).to(d_gam.dtype)
                 held = torch.maximum(torch.minimum(d_gam, self.gamma_clamp[1] * gam), -self.gamma_clamp[0] * gam)
                 self.clamped = float((held.detach() != d_gam.detach()).double().mean())
                 d_gam = held
-            g = t[:, ~self.om].sum(1) + d_gam * f["omega_p"].to(d_gam.dtype)
+            rest = t[:, ~self.om].sum(1)
+            g = (rest if r_rest is None else r_rest * rest) + d_gam * f["omega_p"].to(d_gam.dtype)
         elif self.gamma_clamp is not None:
             g = t[:, ~self.om].sum(1) + self.bound(t[:, self.om].sum(1), f)
         else:

@@ -211,3 +211,63 @@ def test_moisture_cap():
     eq0 = EquationIntegral.load(_target(), old)
     assert not eq0.q_cap
     assert torch.allclose(eq0.tendency(ctx, None), 2.0 * ctx["q"] * ctx["omega_p"] + 3.0 * ctx["q"])
+
+
+def test_step_one_and_a_half_trains_the_transfer_only():
+    """§62.14: with ``transfer`` the optimiser sees the terms' integral structure and nothing of the equation itself:
+    the coefficients stay bit for bit, the tendency changes, and no term changes its overall size (centred)."""
+    eq, ctx = _eq(cond="comp", cap_n=0), _ctx()
+    c = torch.randn(8, 3, generator=torch.Generator().manual_seed(4), dtype=F64)
+    eq.set_coef(c)
+    groups = eq.param_groups(["transfer"], 1e-2, 1e-2)
+    ids = {id(q) for g in groups for q in g["params"]}
+    assert id(eq.theta) not in ids and ids == {id(q) for q in eq.h_net.parameters()}
+    assert {id(q) for g in eq.param_groups(["coef"], 1e-2, 1e-2) for q in g["params"]} == {id(eq.theta)}
+    assert len(eq.param_groups(["eq"], 1e-2, 1e-2)) == 2 and not _eq(cond="none").param_groups(["transfer"], 1, 1)
+    c0, g0 = eq.coef().detach().clone(), eq.tendency(ctx, None).detach().clone()
+    target = torch.randn(g0.shape, generator=torch.Generator().manual_seed(5), dtype=F64)
+    opt = torch.optim.Adam(groups)
+    for _ in range(5):
+        opt.zero_grad()
+        (eq.tendency(ctx, None) - target).square().mean().backward()
+        opt.step()
+    assert torch.equal(eq.coef(), c0)
+    assert not torch.allclose(eq.tendency(ctx, None), g0)
+    re, im = eq.transfer()
+    loga = torch.log(torch.hypot(re + 1, im))[..., eq.nm[:, 0] > 0]
+    assert float(loga.abs().max()) > 1e-4 and float(loga.mean(-1).abs().max()) < 1e-10
+
+
+def test_noise_structure_of_the_equation():
+    """§62.15: the equation's noise is multiplicative along its own tendency: unit-variance smooth patterns, centred
+    over the members of an initial state (their mean equation is the equation where no bound acts), nothing where
+    the equation's tendency is nothing, and none at all in a batch that is not a run of members."""
+    M, N = 4, 2
+    eq = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    c = torch.randn(8, 3, generator=torch.Generator().manual_seed(6), dtype=F64)
+    eq.set_coef(c)
+    one = _ctx(B=N)
+    ctx = {k: (v.repeat_interleave(M, 0) if torch.is_tensor(v) else v) for k, v in one.items()}
+    g0 = eq.tendency(ctx, None)
+    eq.set_noise(alpha_om=0.4, alpha_rest=0.3, members=M, tau_days=3.0, n_c=3, seed=1, clip=100.0)  # no cut here
+    assert torch.equal(eq.tendency(ctx, None), g0)  # no pattern drawn yet: the deterministic equation
+    eq.advance_noise(N * M, restart=True)
+    xi = eq._xi[:, :, 0]
+    var = (xi.square() * eq.area).sum(-1).view(N, M, 2)
+    assert torch.allclose(var.mean(1), torch.ones(N, 2, dtype=F64), atol=1e-10) and float(var.min()) > 0.2
+    assert float(xi.view(N, M, 2, -1).mean(1).abs().max()) < 1e-10
+    g1 = eq.tendency(ctx, None)
+    assert not torch.allclose(g1, g0)
+    assert torch.allclose(g1.view(N, M, *g1.shape[1:]).mean(1), g0.view(N, M, *g0.shape[1:])[:, 0], atol=1e-10)
+    assert torch.equal(eq.tendency(one, None), g0[::M])  # another batch size (a warm start's one forecast): no noise
+    x0 = eq._xi.clone()
+    eq.advance_noise(N * M)
+    rho = float(torch.exp(torch.tensor(-1 / 3.0)))
+    fresh = (((eq._xi - rho * x0)[:, :, 0]).square() * eq.area).sum(-1).view(N, M, 2).mean(1)
+    assert torch.allclose(fresh, torch.full((N, 2), 1 - rho * rho, dtype=F64), atol=1e-10)  # ξ ← ρξ + √(1 − ρ²)·new
+    zero = {**ctx, "omega_p": torch.zeros_like(ctx["omega_p"])}
+    eq2 = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    eq2.set_coef(c * torch.tensor(eq2.om, dtype=F64)[:, None])  # only the ω-proportional terms
+    eq2.set_noise(alpha_om=0.4, members=M, n_c=3)
+    eq2.advance_noise(N * M, restart=True)
+    assert float(eq2.tendency(zero, None).abs().max()) == 0.0  # no ascent, no heating, no noise
