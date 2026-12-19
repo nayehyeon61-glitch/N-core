@@ -463,7 +463,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         else:
             phi = self.orography + R_DRY * self._hydrostatic(alpha, tv)
             du = cor - self.GRAD(K + phi) - R_DRY * self.C2E(tv) * glnp
-        dT = (T * D - self.DIV(F * self.scalar_edge(T))) / dp + KAPPA * T * omega_p
+        dT = (T * D - self.DIV(F * self.scalar_edge(T))) / dp + self.adiabatic_heating(s, T, omega_p, torch.exp(lnp))
         dq = (q * D - self.DIV(F * self.scalar_edge(q))) / dp
         if self.include_vertical_advection:
             vadv = lambda wv, x: -self._to_centres(wv * (x[..., 1:, :] - x[..., :-1, :]))  # noqa: E731
@@ -629,7 +629,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             t_dev, h_s = self.reference_departures(s, tv)
             phi_dev = h_s.unsqueeze(-2) + R_DRY * self._vmat(self.Hm, t_dev)
             du = cor - self.GRAD(K + phi_dev) - R_DRY * self.C2E(t_dev) * self.GRAD(s.lnps).unsqueeze(-2)
-        dT = (T * divF - self.DIV(F * self.scalar_edge(T))) / ps_c + KAPPA * T * omega_p
+        dT = (T * divF - self.DIV(F * self.scalar_edge(T))) / ps_c + self.adiabatic_heating(
+            s, T, omega_p, 1e5 * ps_c * self.sigma[:, None])
         dq = (q * divF - self.DIV(F * self.scalar_edge(q))) / ps_c
         if self.include_vertical_advection:
             du = du + self.vertical_advection(self.C2E(sdot), u)
@@ -648,6 +649,24 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             dq = dq - self.scalar_tq_scale * nu_s * mw * hyp(q)
             dlnps = dlnps - nu_s * self._conservative_lnps_diffusion(s, lnps_bal)
         return SigmaDualState(du, dT, dq, dlnps)
+
+    # adiabatic term of the temperature equation, replaceable for the equation-discovery experiment
+    adiabatic_mode: str = "original"  # "original" | "masked" | "candidate"
+    adiabatic_fn = None  # candidate G_e(X, c): callable(ctx) -> K/s on A's cells, ctx = dict of the current state
+
+    def adiabatic_heating(self, s: SigmaDualState, T: torch.Tensor, omega_p: torch.Tensor, p: torch.Tensor):
+        """κ T ω/p (``original``), 0 (``masked``) or ``adiabatic_fn`` of the current state (``candidate``).
+        ``omega_p`` is already ω/p (s⁻¹): a candidate must not divide by p again. Only this term changes (KAPPA in the
+        semi-implicit operator stays, so explicit + implicit = the chosen tendency)."""
+        mode = self.adiabatic_mode
+        if mode == "original":
+            return KAPPA * T * omega_p
+        if mode == "masked":
+            return torch.zeros_like(T)
+        if mode == "candidate":
+            ctx = {"T": T, "q": s.q, "omega_p": omega_p, "p": p.expand_as(T), "lnps": s.lnps, "u": s.u, "core": self}
+            return self.adiabatic_fn(ctx)
+        raise ValueError(f"adiabatic_mode {mode!r}")
 
     def coriolis(self, u: torch.Tensor, F: torch.Tensor, ps: torch.Tensor, dp_v: torch.Tensor | None = None) -> torch.Tensor:
         """Q⊥(F) = ½[q_e W F + W(q_e F)] with q = (CURL u + f)/pₛ at B's vertices (anticipated with ``apvm_tau``):

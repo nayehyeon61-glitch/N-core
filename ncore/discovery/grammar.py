@@ -1,0 +1,389 @@
+"""Expression grammar of the equation-discovery experiment: prefix (pre-order AST) token sequences, unit and domain
+checks, canonical forms, equivalence up to coefficients, and the PyTorch evaluator on N-core's A cells.
+
+Tokens
+  binary   Add Sub Mul Div                  (Div is division; there is no flux divergence on scalars here)
+  unary    Neg Exp Log Tanh Sqrt Sq Lap     (Lap = Laplace–Beltrami on A's cells, ``core.lap_cells``)
+  leaves   T q omega_p p T0 p0 one c        (c = a free dimensionless coefficient, numbered c1, c2, … in order)
+
+All leaves live on A's cells (scalars), so no grid transfer is needed. Units are exponent vectors over (K, s, Pa, m);
+the target G_e(X, c) of the temperature equation has K s⁻¹. ``omega_p`` = ω/p is s⁻¹ (already divided by p).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import sympy as sp
+import torch
+
+BINARY = ("Add", "Sub", "Mul", "Div")
+UNARY = ("Neg", "Exp", "Log", "Tanh", "Sqrt", "Sq", "Lap")
+LEAVES = ("T", "q", "omega_p", "p", "T0", "p0", "one", "c")
+VOCAB = BINARY + UNARY + LEAVES
+ARITY = {**{t: 2 for t in BINARY}, **{t: 1 for t in UNARY}, **{t: 0 for t in LEAVES}}
+# units over (K, s, Pa, m)
+UNIT = {"T": (1, 0, 0, 0), "q": (0, 0, 0, 0), "omega_p": (0, -1, 0, 0), "p": (0, 0, 1, 0), "T0": (1, 0, 0, 0),
+        "p0": (0, 0, 1, 0), "one": (0, 0, 0, 0), "c": (0, 0, 0, 0)}
+TARGET_UNIT = (1, -1, 0, 0)
+CONST = {"T0": 273.15, "p0": 1.0e5, "one": 1.0}
+MAX_LEN = 25
+
+
+@dataclass
+class Node:
+    tok: str
+    kids: tuple = ()
+
+
+class ParseError(ValueError):
+    pass
+
+
+def parse(tokens: list[str]) -> Node:
+    """Pre-order token list → AST (raises ParseError on unknown tokens, missing or extra tokens)."""
+    pos = 0
+
+    def rec():
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ParseError("missing operand")
+        t = tokens[pos]
+        pos += 1
+        if t not in ARITY:
+            raise ParseError(f"unknown token {t!r}")
+        return Node(t, tuple(rec() for _ in range(ARITY[t])))
+
+    if not tokens:
+        raise ParseError("empty")
+    n = rec()
+    if pos != len(tokens):
+        raise ParseError("trailing tokens")
+    return n
+
+
+def tokens_of(n: Node) -> list[str]:
+    return [n.tok] + [t for k in n.kids for t in tokens_of(k)]
+
+
+def to_text(n: Node) -> str:
+    """Nested call form, e.g. Mul(c, Mul(T, omega_p))."""
+    return n.tok if not n.kids else f"{n.tok}({', '.join(to_text(k) for k in n.kids)})"
+
+
+def from_text(s: str) -> list[str]:
+    """Nested call form → pre-order tokens."""
+    out, cur = [], ""
+    for ch in s:
+        if ch in "(),":
+            if cur.strip():
+                out.append(cur.strip())
+            cur = ""
+        elif not ch.isspace():
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+class UnitError(ValueError):
+    pass
+
+
+def unit(n: Node) -> tuple:
+    if not n.kids:
+        return UNIT[n.tok]
+    u = [unit(k) for k in n.kids]
+    z = (0, 0, 0, 0)
+    t = n.tok
+    if t in ("Add", "Sub"):
+        if u[0] != u[1]:
+            raise UnitError(f"{t} of {u[0]} and {u[1]}")
+        return u[0]
+    if t == "Mul":
+        return tuple(a + b for a, b in zip(*u))
+    if t == "Div":
+        return tuple(a - b for a, b in zip(*u))
+    if t in ("Exp", "Log", "Tanh"):
+        if u[0] != z:
+            raise UnitError(f"{t} of dimensional {u[0]}")
+        return z
+    if t == "Sqrt":
+        if any(a % 2 for a in u[0]):
+            raise UnitError(f"Sqrt of {u[0]}")
+        return tuple(a // 2 for a in u[0])
+    if t == "Sq":
+        return tuple(2 * a for a in u[0])
+    if t == "Lap":
+        return u[0][:3] + (u[0][3] - 2,)
+    if t == "Neg":
+        return u[0]
+    raise UnitError(t)
+
+
+def n_coef(n: Node) -> int:
+    return sum(1 for t in tokens_of(n) if t == "c")
+
+
+def n_ops(n: Node) -> int:
+    return sum(1 for t in tokens_of(n) if ARITY[t] > 0)
+
+
+# ------------------------------------------------------------------ sympy forms
+_SYM = {"T": sp.Symbol("T", positive=True), "q": sp.Symbol("q", nonnegative=True), "omega_p": sp.Symbol("w", real=True),
+        "p": sp.Symbol("p", positive=True), "T0": sp.Float(273.15), "p0": sp.Float(1e5), "one": sp.Integer(1)}
+
+
+def to_sympy(n: Node, coefs=None):
+    coefs = coefs if coefs is not None else iter(sp.symbols("c1:20", real=True))
+    t = n.tok
+    if t == "c":
+        return next(coefs)
+    if t in _SYM:
+        return _SYM[t]
+    a = [to_sympy(k, coefs) for k in n.kids]
+    f = {"Add": lambda x, y: x + y, "Sub": lambda x, y: x - y, "Mul": lambda x, y: x * y, "Div": lambda x, y: x / y,
+         "Neg": lambda x: -x, "Exp": sp.exp, "Log": sp.log, "Tanh": sp.tanh, "Sqrt": sp.sqrt, "Sq": lambda x: x**2,
+         "Lap": lambda x: sp.Function("Lap")(x)}[t]
+    return f(*a)
+
+
+def canonical(n: Node) -> str:
+    """Canonical string up to the names of the coefficients and their constant multiples: the sympy form with each
+    coefficient product absorbed (c1·c2 → c, 2c → c) as far as ``sp.simplify`` sees it."""
+    e = sp.simplify(sp.expand(to_sympy(n)))
+    cs = sorted(e.free_symbols - set(_SYM.values()), key=str)
+    # absorb numeric factors and products of coefficients into fresh coefficients, term by term
+    terms = sp.Add.make_args(sp.expand(e))
+    out = []
+    for term in terms:
+        coeff, rest = term.as_independent(*[s for s in _SYM.values() if isinstance(s, sp.Symbol)], as_Add=False)
+        has_c = bool(coeff.free_symbols & set(cs))
+        out.append(("C*" if has_c else f"{float(coeff):.6g}*") + sp.srepr(rest))
+    return " + ".join(sorted(out))
+
+
+# ------------------------------------------------------------------ torch evaluation
+def evaluate(n: Node, ctx: dict, coef: torch.Tensor):
+    """Value of the expression on the state ``ctx`` (keys T, q, omega_p, p, core) with coefficients ``coef``."""
+    it = iter(range(len(coef)))
+
+    def rec(m):
+        t = m.tok
+        if t == "c":
+            return coef[next(it)]
+        if t in CONST:
+            return torch.as_tensor(CONST[t], dtype=ctx["T"].dtype)
+        if t in ("T", "q", "omega_p", "p"):
+            return ctx[t]
+        a = [rec(k) for k in m.kids]
+        if t == "Add":
+            return a[0] + a[1]
+        if t == "Sub":
+            return a[0] - a[1]
+        if t == "Mul":
+            return a[0] * a[1]
+        if t == "Div":
+            return a[0] / a[1]
+        if t == "Neg":
+            return -a[0]
+        if t == "Exp":
+            return torch.exp(a[0].clamp(max=50.0))
+        if t == "Log":
+            return torch.log(a[0])
+        if t == "Tanh":
+            return torch.tanh(a[0])
+        if t == "Sqrt":
+            return torch.sqrt(a[0])
+        if t == "Sq":
+            return a[0] * a[0]
+        if t == "Lap":
+            x = a[0] * torch.ones_like(ctx["T"])
+            return ctx["core"].lap_cells(x)
+        raise ValueError(t)
+
+    out = rec(n)
+    return out * torch.ones_like(ctx["T"]) if out.dim() == 0 else out
+
+
+def domain_check(n: Node, ctxs: list[dict], coef=None) -> str | None:
+    """None if the expression is finite on the sample states with unit coefficients (or ``coef``); else the reason:
+    log of a non-positive value, a near-zero denominator, sqrt of a negative value or a non-finite value."""
+    k = n_coef(n)
+    coef = torch.ones(k, dtype=torch.float64) if coef is None else coef
+
+    def walk(m, ctx):
+        if m.tok == "Div":
+            d = evaluate(m.kids[1], ctx, coef[_offset(n, m.kids[1]):])
+            med = d.abs().median()
+            if not torch.isfinite(med) or float(d.abs().min()) <= 1e-6 * max(float(med), 1e-300):
+                return "near-zero denominator"
+        if m.tok == "Log":
+            if float(evaluate(m.kids[0], ctx, coef[_offset(n, m.kids[0]):]).min()) <= 0:
+                return "log of non-positive"
+        if m.tok == "Sqrt":
+            if float(evaluate(m.kids[0], ctx, coef[_offset(n, m.kids[0]):]).min()) < 0:
+                return "sqrt of negative"
+        for c in m.kids:
+            r = walk(c, ctx)
+            if r:
+                return r
+        return None
+
+    for ctx in ctxs:
+        r = walk(n, ctx)
+        if r:
+            return r
+        if not torch.isfinite(evaluate(n, ctx, coef)).all():
+            return "non-finite"
+    return None
+
+
+def _offset(root: Node, sub: Node) -> int:
+    """Index of the first coefficient of ``sub`` in the pre-order numbering of ``root``."""
+    cnt = 0
+
+    def rec(m):
+        nonlocal cnt
+        if m is sub:
+            return True
+        if m.tok == "c":
+            cnt += 1
+        return any(rec(k) for k in m.kids)
+
+    rec(root)
+    return cnt
+
+
+def check(tokens: list[str], ctxs: list[dict] | None = None) -> tuple[Node | None, str | None]:
+    """(AST, None) for a valid candidate, else (AST or None, reason)."""
+    if len(tokens) > MAX_LEN:
+        return None, "too long"
+    try:
+        n = parse(tokens)
+    except ParseError as e:
+        return None, f"syntax: {e}"
+    try:
+        u = unit(n)
+    except UnitError as e:
+        return n, f"units: {e}"
+    if u != TARGET_UNIT:
+        return n, f"units: result {u} not K/s"
+    if n_coef(n) == 0:
+        return n, "no coefficient"
+    if n_coef(n) > 4:
+        return n, "too many coefficients"
+    if ctxs:
+        r = domain_check(n, ctxs)
+        if r:
+            return n, f"domain: {r}"
+    return n, None
+
+
+def fit_coefficients(n: Node, ctxs: list[dict], target: list[torch.Tensor], iters: int = 200):
+    """Least-squares coefficients of ``n`` to ``target`` on states (instantaneous regression; LBFGS)."""
+    k = n_coef(n)
+    c = torch.ones(k, dtype=torch.float64, requires_grad=True)
+    scale = sum(float((t**2).mean()) for t in target) / len(target)
+    opt = torch.optim.LBFGS([c], max_iter=iters, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        loss = sum(((evaluate(n, x, c) - t) ** 2).mean() for x, t in zip(ctxs, target)) / (len(target) * scale)
+        if not torch.isfinite(loss):
+            loss = torch.tensor(1e6, dtype=torch.float64, requires_grad=True)
+        loss.backward()
+        return loss
+
+    try:
+        opt.step(closure)
+    except Exception:  # noqa: BLE001
+        pass
+    with torch.no_grad():
+        loss = sum(((evaluate(n, x, c) - t) ** 2).mean() for x, t in zip(ctxs, target)) / (len(target) * scale)
+    return c.detach(), float(loss)
+
+
+def equivalent(a: Node, b: Node, ctxs: list[dict], tol: float = 1e-6) -> bool:
+    """a ≡ b up to coefficients: each fits the other (with free coefficients) to relative residual < tol on states."""
+    with torch.no_grad():
+        ta = [evaluate(a, x, torch.ones(n_coef(a), dtype=torch.float64) * 0.37) for x in ctxs]
+        tb = [evaluate(b, x, torch.ones(n_coef(b), dtype=torch.float64) * 0.37) for x in ctxs]
+    _, r1 = fit_coefficients(b, ctxs, ta)
+    if not (r1 < tol):
+        return False
+    _, r2 = fit_coefficients(a, ctxs, tb)
+    return r2 < tol and math.isfinite(r2)
+
+
+def random_expr(rng: np.random.Generator, max_depth: int = 4, p_leaf: float = 0.35) -> list[str]:
+    """A random pre-order token sequence (not necessarily valid in units)."""
+    def rec(d):
+        if d >= max_depth or (d > 0 and rng.random() < p_leaf):
+            return [str(rng.choice(LEAVES))]
+        if rng.random() < 0.6:
+            return [str(rng.choice(BINARY))] + rec(d + 1) + rec(d + 1)
+        return [str(rng.choice(UNARY))] + rec(d + 1)
+    return rec(0)
+
+
+_BASE = {"T": (1, 0, 0, 0), "omega_p": (0, -1, 0, 0), "p": (0, 0, 1, 0)}
+_LEAF_OF = {}
+for _t, _u in UNIT.items():
+    if _t != "c":
+        _LEAF_OF.setdefault(_u, []).append(_t)
+
+
+def _leaf_product(rng, u: tuple) -> list[str]:
+    """A product / quotient of leaves with units u (K, s, Pa only)."""
+    num, den = [], []
+    for name, b in (("T", 0), ("omega_p", 1), ("p", 2)):
+        e = u[b] if name != "omega_p" else -u[1]
+        pick = {"T": ["T", "T0"], "omega_p": ["omega_p"], "p": ["p", "p0"]}[name]
+        (num if e > 0 else den).extend(str(rng.choice(pick)) for _ in range(abs(e)))
+    if not num:
+        num = ["one"]
+
+    def prod(xs):
+        return xs if len(xs) == 1 else ["Mul", xs[0]] + prod(xs[1:])
+    return prod(num) if not den else ["Div"] + prod(num) + prod(den)
+
+
+def typed_expr(rng: np.random.Generator, u: tuple, depth: int = 0, max_depth: int = 4) -> list[str]:
+    """A random pre-order token sequence with units ``u`` (type-directed; always unit-consistent)."""
+    z = (0, 0, 0, 0)
+    leaves = _LEAF_OF.get(u, []) + (["c", "c", "one", "q"] if u == z else [])
+    if depth >= max_depth or (depth > 0 and leaves and rng.random() < 0.3 + 0.15 * depth):
+        if leaves:
+            return [str(rng.choice(leaves))]
+        return _leaf_product(rng, u)
+    opts = ["mul", "mul", "add", "neg", "div", "c"]
+    if u == z:
+        opts += ["fn", "fn", "ratio"]
+    if all(a % 2 == 0 for a in u) and u != z:
+        opts.append("sq")
+    k = str(rng.choice(opts))
+    sub = lambda v: typed_expr(rng, v, depth + 1, max_depth)  # noqa: E731
+    if k == "c":
+        return ["Mul", "c"] + sub(u)
+    if k == "mul":
+        b = list(_BASE.values())[int(rng.integers(3))] if rng.random() < 0.8 else z
+        return ["Mul"] + sub(b) + sub(tuple(x - y for x, y in zip(u, b)))
+    if k == "div":
+        b = list(_BASE.values())[int(rng.integers(3))]
+        return ["Div"] + sub(tuple(x + y for x, y in zip(u, b))) + sub(b)
+    if k == "add":
+        return [str(rng.choice(["Add", "Sub"]))] + sub(u) + sub(u)
+    if k == "neg":
+        return ["Neg"] + sub(u)
+    if k == "sq":
+        return ["Sq"] + sub(tuple(x // 2 for x in u))
+    if k == "fn":
+        return [str(rng.choice(["Exp", "Log", "Tanh"]))] + sub(z)
+    b = list(_BASE.values())[int(rng.integers(3))]  # ratio of two quantities of one unit
+    return ["Div"] + sub(b) + sub(b)
+
+
+def numpy_ctx(ctx: dict) -> dict:
+    return {k: (v.detach().double() if torch.is_tensor(v) else v) for k, v in ctx.items()}
