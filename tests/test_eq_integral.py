@@ -1,0 +1,145 @@
+"""design.md §62: the LLM's equation inside the core with a structure-conditioned integral transfer."""
+from types import SimpleNamespace
+
+import torch
+
+from ncore.discovery import grammar as G
+from ncore.discovery.eq_integral import EquationIntegral, descriptor, split_terms
+
+F64 = torch.float64
+T4_17 = ("Add(Mul(cz, Dl(Pa)), Add(Mul(cz, Ta), Add(Mul(cz, Dl(Ta)), Add(Mul(cz, Dl(Lap(Ta))), Add(Mul(cz, Dl(Tz)), "
+         "Add(Mul(cz, Neg(Mul(Tz, omega_p))), Add(Mul(cz, Dl(Mul(Tz, Dl(T)))), Mul(cz, Tz))))))))")
+
+
+def _target(V=40, n_max=4, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    nm = torch.tensor([(n, m) for n in range(n_max + 1) for m in range(n + 1)])
+    K = len(nm)
+    r = lambda *s: torch.randn(*s, generator=g, dtype=F64)  # noqa: E731
+    pi = SimpleNamespace(transfer={"nm": nm}, tr_w_re=r(V, K), tr_w_im=r(V, K), tr_y_re=r(K, V), tr_y_im=r(K, V))
+    return SimpleNamespace(pi=pi, features=lambda ctx, doy: ctx)
+
+
+def _ctx(B=2, L=3, V=40, seed=1):
+    g = torch.Generator().manual_seed(seed)
+    r = lambda: torch.randn(B, L, V, generator=g, dtype=F64)  # noqa: E731
+    M = torch.randn(V, V, generator=g, dtype=F64)
+    ops = SimpleNamespace(lap_cells=lambda x: x @ M, dlam=lambda x: x @ M.T)
+    return {"T": 250 + r(), "Ta": r(), "Tz": r(), "Pa": r(), "omega_p": r(), "core": ops}
+
+
+def _eq(cond="struct", cap_n=3, **kw):
+    bodies = [G.to_text(b) for b in split_terms(G.parse(G.from_text(T4_17)))]
+    K = len(bodies)
+    kw.setdefault("zero_mean", False)
+    return EquationIntegral(_target(), bodies, torch.linspace(1, 2, K * 3, dtype=F64).view(K, 3),
+                            torch.tensor([1e-5, 2e-5, 3e-5], dtype=F64), cond=cond, cap_n=cap_n, **kw)
+
+
+def test_split_terms_and_descriptor():
+    bodies = [G.to_text(b) for b in split_terms(G.parse(G.from_text(T4_17)))]
+    assert bodies == ["Dl(Pa)", "Ta", "Dl(Ta)", "Dl(Lap(Ta))", "Dl(Tz)", "Neg(Mul(Tz, omega_p))",
+                      "Dl(Mul(Tz, Dl(T)))", "Tz"]
+    d = torch.stack([descriptor(G.parse(G.from_text(b))) for b in bodies])
+    assert len({tuple(x.tolist()) for x in d}) == len(bodies)  # every term has its own structure vector
+    order, degree = d[:, -3] * 3, d[:, -2] * 3
+    assert order.tolist() == [1, 0, 1, 3, 1, 0, 2, 0]
+    assert degree.tolist() == [1, 1, 1, 1, 1, 2, 2, 1]
+
+
+def test_starts_as_plain_tendency_and_coefficients_round_trip():
+    eq, ctx = _eq(), _ctx()
+    c = torch.randn(8, 3, generator=torch.Generator().manual_seed(2), dtype=F64)
+    eq.set_coef(c)
+    assert torch.allclose(eq.coef(), c, rtol=1e-12)
+    none = torch.zeros(0, dtype=F64)
+    plain = sum(c[k][None, :, None] * G.evaluate(n, ctx, none) for k, n in enumerate(eq.nodes))
+    assert torch.allclose(eq.tendency(ctx, None), plain, rtol=1e-12, atol=1e-14)  # h = 1 at the start
+
+
+def test_transfer_reads_the_structure_and_is_capped():
+    torch.manual_seed(0)
+    for cond in ("struct", "shared"):
+        eq = _eq(cond)
+        torch.nn.init.normal_(eq.h_net[-1].weight, std=0.5)
+        re, im = eq.transfer()  # [K, L, Kh]
+        same = torch.allclose(re[0], re[3]) and torch.allclose(im[0], im[3])
+        assert same == (cond == "shared")  # one transfer for all terms unless the network sees the term
+        n = eq.nm[:, 0]
+        assert float(re[..., n == 0].abs().max()) == 0 and float(im[..., n == 0].abs().max()) == 0
+        mod = torch.complex(re + 1, im).abs()
+        assert float(mod[..., n >= eq.cap_n].max()) <= 1 + 1e-12  # never amplifies the small scales
+        assert float(mod[..., n < eq.cap_n].max()) > 1
+
+
+def test_vertical_basis_and_gauge():
+    eq = _eq(vbasis=2)  # 3 layers on 2 linear B-splines: the middle layer is the mean of the outer two
+    assert eq.theta.shape == (8, 2)
+    with torch.no_grad():
+        eq.theta.copy_(torch.randn(8, 2, generator=torch.Generator().manual_seed(3), dtype=F64))
+    a = eq.a
+    assert torch.allclose(a[:, 1], 0.5 * (a[:, 0] + a[:, 2]))
+    eq.set_a(a.detach().clone())
+    assert torch.allclose(eq.a, a)
+    # the size of a term belongs to its coefficient: a constant added to log|h| changes nothing
+    eq = _eq(cap_n=0)
+    torch.nn.init.normal_(eq.h_net[-1].weight, std=0.3)
+    re0, im0 = eq.transfer()
+    with torch.no_grad():
+        eq.h_net[-1].bias[:eq.L] += 0.7
+    re1, im1 = eq.transfer()
+    assert torch.allclose(re0, re1) and torch.allclose(im0, im1)
+
+
+def test_gradient_reaches_coefficients_and_transfer():
+    eq, ctx = _eq(), _ctx()
+    eq.set_coef(torch.ones(8, 3, dtype=F64))
+    eq.tendency(ctx, None).square().mean().backward()
+    assert float(eq.theta.grad.abs().min()) > 0
+    assert float(eq.h_net[-1].weight.grad.abs().max()) > 0
+    d = eq.export()
+    eq2 = EquationIntegral.load(_target(), d)
+    assert torch.allclose(eq2.tendency(ctx, None), eq.tendency(ctx, None))
+
+
+def test_no_net_heating():
+    eq, ctx = _eq(zero_mean=True), _ctx()
+    eq.set_coef(torch.ones(8, 3, dtype=F64))
+    g = eq.tendency(ctx, None)
+    assert float((g * eq.area).sum(-1).abs().max()) < 1e-12 * float(g.abs().max())  # no layer gains or loses heat
+
+
+def test_static_stability_bound():
+    from ncore.discovery.eq_integral import omega_factor
+    from ncore.dynamics.primitive import KAPPA
+    flags = [omega_factor(G.parse(G.from_text(b))) for b in
+             ("omega_p", "Neg(Mul(Tz, omega_p))", "Mul(Mul(q, Tz), omega_p)", "Dl(Mul(T, omega_p))", "Sq(omega_p)", "Ta")]
+    assert flags == [True, True, True, False, False, False]  # only f(x)·ω/p changes the static stability
+    eq, ctx = _eq(cond="none"), _ctx()
+    k = eq.bodies.index("Neg(Mul(Tz, omega_p))")
+    c = torch.zeros(8, 3, dtype=F64)
+    c[k], c[1] = 500.0, 2.0  # δΓ = −500 Tz: far outside the bound; the Ta term must pass untouched
+    eq.set_coef(c)
+    t = eq.terms(ctx, None)
+    gam = (KAPPA * ctx["T"] - ctx["Tz"]).clamp_min(0)
+    d_gamma = t[:, k] / ctx["omega_p"]
+    assert float((d_gamma - gam).max()) < 1e-9 and float((d_gamma + 0.75 * gam).min()) > -1e-9
+    assert eq.clamped > 0.8
+    assert torch.allclose(t[:, 1], 2.0 * ctx["Ta"])
+    eq.set_coef(c * 1e-4)  # a small change of the stability is not touched
+    assert torch.allclose(eq.terms(ctx, None)[:, k], -0.05 * ctx["Tz"] * ctx["omega_p"]) and eq.clamped == 0
+    eq2 = EquationIntegral.load(_target(), eq.export())
+    assert eq2.gamma_clamp == (0.75, 1.0) and bool((eq2.om == eq.om).all())
+
+
+def test_sign_projection():
+    sign = [0, -1, 0, 0, 0, +1, 0, 0]
+    eq = _eq(sign=sign, vbasis=2)
+    with torch.no_grad():
+        eq.theta.copy_(torch.randn(8, 2, generator=torch.Generator().manual_seed(5), dtype=F64))
+    free = eq.a.detach().clone()
+    eq.project()
+    a = eq.a
+    assert float(a[1].max()) <= 0 and float(a[5].min()) >= 0
+    assert torch.allclose(a[[0, 2, 3, 4, 6, 7]], free[[0, 2, 3, 4, 6, 7]])
+    assert EquationIntegral.load(_target(), eq.export()).sign.tolist() == [float(s) for s in sign]

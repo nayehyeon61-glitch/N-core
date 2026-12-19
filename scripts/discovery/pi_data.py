@@ -1,5 +1,13 @@
-"""Experiment II data: states, the integral PINN's temperature forcing and the inputs of a candidate term, saved once so
-the search runs without the core (2016 = fit, 2017 = selection; 2018/2020 stay untouched for the forecast test)."""
+"""Experiment II data: states, the targets of a candidate term and its inputs, saved once so the search runs without the
+core (2016 = fit, 2017 = selection; 2018/2020 stay untouched for the forecast test).
+
+Targets (K/s on A's cells):
+  y_res     what the EQUATIONS lack: the one-day temperature residual of the core alone (no Π), as a tendency,
+            (balanced ERA5 of the next day − the core's day) / 86400. The target of the equation-first order of §62:
+            the LLM forms the equation before any integral PINN is trained on it.
+  y_res_pi  the same residual of the core with its trained integral PINN (R0): what is left for new terms.
+  y_law, y_all   the trained integral PINN's temperature forcing (law part / all): the 12-19 target, where the LLM
+            summarised the integral PINN instead of preceding it."""
 import argparse, os, time
 import numpy as np, torch
 from ncore.discovery.pi_target import PiTarget
@@ -20,13 +28,34 @@ def dates(year, n):
     return [str(np.datetime64(f"{year}-01-03") + np.timedelta64(int(d), "D")) for d in np.linspace(0, 355, n).astype(int)]
 
 
+def residual_T(x0, t0, dd):
+    """(next day's balanced truth − the core's day) / 86400 in the temperature rows, without and with the Π field."""
+    m, pi, fc = P.model, P.pi, P.fc
+    nxt = [str(np.datetime64(d) + np.timedelta64(1, "D")) for d in dd]
+    x1, _ = fc.initial_state(nxt)
+    r = pi.rows["temp"]
+    pack = lambda st: pi.pack_state(st)[:, r].double()  # noqa: E731
+    with torch.no_grad():
+        truth = pack(m.balance(m.encode({k: v.to(core.dsigma.dtype) for k, v in x1.items()})))
+        out = []
+        for with_pi in (False, True):
+            core.pi = pi if with_pi else None
+            pi.reset()
+            m(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
+            out.append((truth - pack(m._last[1])) / m.step_seconds)
+        core.pi = pi
+    return out
+
+
 def collect(dd):
     out = []
     for i in range(0, len(dd), 4):
-        s, doy, _, _ = P.states(dd[i:i + 4])
+        s, doy, x0, t0 = P.states(dd[i:i + 4])
         f = P.context(s, doy)
+        y_res, y_res_pi = residual_T(x0, t0, dd[i:i + 4])
         out.append({**{k: f[k] for k in ("T", "q", "omega_p", "p", "Ta", "Tz", "Tm", "Z", "Pa", "D")},
                     "y_all": P.forcing_T(s, doy), "y_law": P.forcing_T(s, doy) - P.source_T(doy),
+                    "y_res": y_res, "y_res_pi": y_res_pi,
                     "w": core.area_cell * f["dp"], "dates": dd[i:i + 4]})
         out[-1] = {k: (v.double() if torch.is_tensor(v) else v) for k, v in out[-1].items()}
     return out

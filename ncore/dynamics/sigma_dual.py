@@ -79,6 +79,13 @@ class Stencil(nn.Module):
         return (g * self.w).sum(-1)
 
 
+
+class BlowUp(RuntimeError):
+    """The state left the range the scheme can integrate: the CFL split of ``step_imex_mass`` asked for more sub-steps
+    than ``cfl_split_max``. Without the limit a run that has gone unstable keeps splitting its steps (k grows with the
+    wind) until the memory is gone; with it the caller can drop the sample (design.md §62.7)."""
+
+
 class SigmaDualCore(SigmaPrimitiveEquations):
     def __init__(self, ops, orography: torch.Tensor, apvm_tau: float = 0.0, zeta_scale: float = 1.0,
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
@@ -241,6 +248,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.cfl_max = None if cfl_max is None else float(cfl_max)
         self.dc_min = float(d.dc.min())
         self.cfl_splits = 0  # extra steps taken by the CFL split (diagnostic)
+        self.cfl_split_max = None  # a step that would need more sub-steps than this raises BlowUp (None: no limit)
         # the second plane of a rotation of R⁴ (design.md §45): its 2-form 2Ω₄ dw∧dz on the faces spanned by a rhombus'
         # A diagonal and the link of the same vertex one shell further is h_i2 − h_i1, h = 2Ω₄ a sin φ
         self.fourth_omega = float(fourth_rotation) * OMEGA if fourth_rotation else None
@@ -759,6 +767,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         if self.cfl_max is not None:
             umax = float(torch.nan_to_num(s.u, nan=0.0).abs().amax())
             k = int(np.ceil(umax * dt / (self.cfl_max * self.dc_min)))
+            if self.cfl_split_max is not None and k > self.cfl_split_max:
+                raise BlowUp(f"largest wind {umax:.0f} m/s needs {k} sub-steps (limit {self.cfl_split_max})")
             if k > 1:
                 self.cfl_splits += k - 1
                 for _ in range(k):

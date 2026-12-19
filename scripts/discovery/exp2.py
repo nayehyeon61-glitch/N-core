@@ -29,7 +29,10 @@ ap.add_argument("--residual-prompt", action="store_true",
                 help="each round, tell the LLM how the residual LEFT by the current best pool correlates with x and Dl(x)")
 ap.add_argument("--base", nargs="*", default=[], help="terms already in the model (e.g. a larger LLM's library pick); "
                 "the search only adds terms on top of them")
-ap.add_argument("--target", default="y_law", choices=["y_law", "y_all"])
+ap.add_argument("--target", default="y_law", choices=["y_law", "y_all", "y_res", "y_res_pi"],
+                help="y_res: the core's own one-day temperature residual (the equation-first order of design.md §62); "
+                     "y_res_pi: what the core with its integral PINN still leaves; y_law / y_all: the trained "
+                     "integral PINN's forcing (the 12-19 order)")
 ap.add_argument("--seeds", type=int, nargs="+", default=[7, 17, 37])
 ap.add_argument("--rounds", type=int, default=6)
 ap.add_argument("--per-round", type=int, default=32)
@@ -331,7 +334,8 @@ for seed in a.seeds:
                 f"{[(f['expr'], round(f['val'], 3), f['size']) for f in front][:5]}")
         sel = select(front)
         summary["seeds"][seed][m] = {"valid": n_valid, "unique": len(seen), "budget": a.rounds * a.per_round,
-                                     "front": front, "selected": sel, "seconds": time.time() - t_m}
+                                     "front": front, "selected": sel, "seconds": time.time() - t_m,
+                                     "pool": list(TERMS)}  # every term proposed and kept: the in-core screening's input
         cand_f.flush()
         json.dump(summary, open(os.path.join(a.out, "summary.json"), "w"), indent=1)
         log(f"seed {seed} {m}: selected {sel and (sel['expr'], round(sel['val'], 3))} ({time.time() - t_m:.0f} s)")

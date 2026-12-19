@@ -1,0 +1,319 @@
+"""The LLM's equation inside the core, integrated by an integral structure that knows the equation (design.md §62).
+
+Order of the structure (감자, 12-20): the LLM forms new physics as an equation G(x; c) = Σ_k c_k(σ) g_k(x); the
+equation is discretised on the two icosahedral manifolds (every g_k lives on A's cells and is evaluated at every stage of
+the core's sub-steps, like κTω/p); the integral PINN then learns the integral structure of the core THAT CONTAINS G.
+Three things follow, and this module holds them:
+
+  coefficients   c_k(σ) are parameters of the differentiable core: they are fitted by the one-day integral residual
+                 through the core (the inner, continuous level of a bilevel search whose outer, discrete level is the
+                 LLM: Ma et al. ICML 2024, arXiv:2405.09783), not by a least-squares fit to a tendency outside it.
+  transfer       each term passes its own one-day integral operator before it enters the tendency,
+                 t_k ← t_k + Re Σ_nm (h⁽ᵏ⁾_nm − 1) ⟨t_k, Y_nm⟩ Y_nm, the SO(2) × Z₂ transfer of §58 that the Π forcing
+                 has: the phase moves the term so that what the flow carries over the day lands where the term meant
+                 it, the modulus makes up for what the core damps.
+  recognition    h⁽ᵏ⁾ is one network of (n, m, parity) AND of a descriptor e_k of the term's expression tree (which
+                 fields, which operators, differential order, polynomial degree): the integral structure is a function
+                 of the equation's structure (the equation as a condition of the operator: PDEformer's computational
+                 graph, arXiv:2402.12652; Unisolver's embedded equation symbols, arXiv:2405.17527). ``embed`` replaces
+                 the hand-made descriptor by any vector per term (an LLM's embedding of the term's text).
+
+A term that the LLM writes is not safe to integrate just because it has the right units (§62.7). Three guards are part
+of the structure, none of them a penalty: the coefficient of a term has ONE scale for the whole column (a per-layer
+scale turns "order one" into a 4.6-fold vertical advection where the term happens to be small); the terms of the form
+f(x)·ω/p together are a change δΓ of the static stability Γ = κT − ∂T/∂ln p of the temperature equation and are
+bounded pointwise to −β₋Γ ≤ δΓ ≤ β₊Γ (latent heating lowers the stability eddies feel but never to zero, O'Gorman 2011
+JAS; the explicit residual of a semi-implicit scheme is stable only while the real stability stays below about twice
+the reference's, Simmons–Hoskins–Burridge 1978 MWR); and a coefficient whose sign makes the term ill-posed
+(anti-diffusion) is kept on the admissible side by projection (``sign``).
+"""
+from __future__ import annotations
+
+import torch
+from torch import nn
+
+from ncore.discovery import grammar as G
+from ncore.dynamics.primitive import KAPPA
+
+DESC_TOKENS = tuple(t for t in G.VOCAB if t not in G.FREE)
+
+
+def split_terms(node: G.Node) -> list[G.Node]:
+    """Σ_k coef_k · body_k → [body_k]. The formula must be a sum of products of one free coefficient and a body
+    without coefficients (linear in its coefficients, as every formula of experiment II is)."""
+    if node.tok in ("Add", "Sub"):
+        return split_terms(node.kids[0]) + split_terms(node.kids[1])
+    if node.tok == "Neg":
+        return split_terms(node.kids[0])
+    if node.tok == "Mul":
+        for i in (0, 1):
+            body = node.kids[1 - i]
+            if node.kids[i].tok in G.FREE and not any(t in G.FREE for t in G.tokens_of(body)):
+                return [body]
+    raise ValueError(f"not a sum of coefficient × body terms: {G.to_text(node)}")
+
+
+def _depth(n: G.Node) -> int:
+    return 1 + max((_depth(k) for k in n.kids), default=0)
+
+
+def descriptor(body: G.Node) -> torch.Tensor:
+    """The structure of a term as a vector: how often each operator and field occurs in its expression tree, its
+    differential order (Dl counts 1, Lap 2), its polynomial degree in the state and the depth of the tree."""
+    toks = G.tokens_of(body)
+    order = toks.count("Dl") + 2 * toks.count("Lap")
+    degree = sum(t in G.STATE for t in toks)
+    v = [toks.count(t) for t in DESC_TOKENS] + [order, degree, _depth(body)]
+    return torch.tensor(v, dtype=torch.float64) / 3.0
+
+
+def omega_factor(body: G.Node) -> bool:
+    """Whether the term is f(x)·ω/p with f free of ω: its only ω leaf is reached through products and signs alone.
+    Such terms add f to the static stability Γ of the temperature equation, (κT − ∂T/∂ln p + Σ c f)·ω/p."""
+    if body.tok == "omega_p":
+        return True
+    if body.tok == "Neg":
+        return omega_factor(body.kids[0])
+    if body.tok == "Mul":
+        has = ["omega_p" in G.tokens_of(k) for k in body.kids]
+        if has[0] != has[1]:
+            return omega_factor(body.kids[has.index(True)])
+    return False
+
+
+def wellposed_sign(body: G.Node) -> int:
+    """+1 / −1 when only a non-negative / non-positive coefficient leaves the term well-posed, 0 when there is no such
+    rule. An even number of horizontal derivatives of the temperature itself is a (hyper)diffusion: its symbol
+    (−n(n+1)/a²)ʲ (Lap) or −m² (two Dl) must damp the smallest scales the mesh carries, not grow them at a rate that
+    rises with the resolution (anti-diffusion: no solution continuous in its data)."""
+    n_lap = n_dl = 0
+    n = body
+    while n.tok in ("Lap", "Dl"):
+        n_lap, n_dl = n_lap + (n.tok == "Lap"), n_dl + (n.tok == "Dl")
+        n = n.kids[0]
+    if n.tok not in ("T", "Ta") or n_lap + n_dl == 0 or n_dl % 2:
+        return 0
+    return 1 if (n_lap + n_dl // 2) % 2 else -1
+
+
+class EquationIntegral(nn.Module):
+    """G(x) = Σ_k S_θ(e_k)[c_k(σ) g_k(x)] in K/s on A's cells, with c and θ trainable through the core.
+
+    ``target``: the PiTarget of the world (its feature definitions and the Y_nm matrices of its Π field's transfer).
+    ``term_scale`` [K, L]: rms of g_k per layer; ``t_scale`` [L]: the size of a temperature forcing (K/s), so that the
+    trainable ``a`` = c · term_scale / t_scale is of order one. ``cond``: "struct" (the transfer network reads the
+    term's descriptor), "shared" (one transfer for every term: the network does not see the equation) or "none"
+    (h = 1: the term enters as a plain tendency, the 12-19 structure).
+
+    ``vbasis`` J > 0: c_k(σ) = Σ_j θ_kj B_j(layer) with J piecewise-linear B-splines over the layers instead of one free
+    value per layer (a smooth vertical profile; coefficients that vary in space as a basis expansion, He et al.'s
+    GP-IDENT, with a term's whole profile as one group, Rudy et al. 2019). ``center``: the mean of log|h⁽ᵏ⁾| over the
+    harmonics is removed, because the size of a term belongs to its coefficient (h and c are otherwise only fixed up to
+    a common factor). ``zero_mean``: the area mean of G over each layer is removed, so the equation moves heat inside
+    a layer but makes none: the one-day loss does not see the global mean (ℓ = 0 is left out, as for the Π field, which
+    cannot change it), and without this constraint the fitted terms cooled the 500 hPa mean by 1 K in three days
+    (§62.6; a conservation law built into the architecture rather than asked of the loss, Beucler et al. 2021 PRL).
+
+    ``gamma_clamp`` (β₋, β₊): the ω-proportional terms' summed change of the static stability is held inside
+    [−β₋Γ⁺, β₊Γ⁺] at every cell and stage (None: no bound). ``sign`` [K]: +1 / −1 keeps a term's coefficient profile
+    non-negative / non-positive (``project`` after every optimiser step), 0 leaves it free."""
+
+    def __init__(self, target, bodies: list[str], term_scale: torch.Tensor, t_scale: torch.Tensor,
+                 cond: str = "struct", hidden: int = 32, cap_n: int = 13, embed: torch.Tensor | None = None,
+                 vbasis: int = 0, center: bool = True, zero_mean: bool = True,
+                 gamma_clamp: tuple[float, float] | None = (0.75, 1.0), sign: list[int] | None = None):
+        super().__init__()
+        object.__setattr__(self, "target", target)  # not a submodule: the world is not saved with the equation
+        self.bodies = list(bodies)
+        self.nodes = [G.parse(G.from_text(b)) for b in self.bodies]
+        self.cond, self.cap_n, self.center, self.zero_mean = cond, cap_n, center, zero_mean
+        self.gamma_clamp = None if gamma_clamp is None else (float(gamma_clamp[0]), float(gamma_clamp[1]))
+        self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
+        K, L = len(self.nodes), term_scale.shape[-1]
+        core = getattr(target, "core", None)
+        mass = (torch.as_tensor(core.ops.mass) if core is not None else torch.ones(target.pi.tr_w_re.shape[0])).double()
+        self.register_buffer("area", mass / mass.sum())  # [V] cell areas of A, summing to one
+        self.register_buffer("om", torch.tensor([omega_factor(n) for n in self.nodes]))
+        self.register_buffer("sign", torch.tensor([0] * K if sign is None else list(sign), dtype=torch.float64))
+        J = vbasis if 0 < vbasis < L else L
+        x = torch.arange(L, dtype=torch.float64)[:, None] * (J - 1) / max(L - 1, 1)  # layer → knot coordinate
+        self.register_buffer("vb", (1 - (x - torch.arange(J, dtype=torch.float64)[None]).abs()).clamp_min(0.0))  # [L, J]
+        self.theta = nn.Parameter(torch.zeros(K, J, dtype=torch.float64))
+        self.register_buffer("term_scale", term_scale.double())
+        self.register_buffer("t_scale", t_scale.double())
+        desc = torch.stack([descriptor(n) for n in self.nodes]) if embed is None else embed.double()
+        if cond == "shared":
+            desc = torch.zeros_like(desc)
+        self.register_buffer("desc", desc)
+        nm = torch.as_tensor(target.pi.transfer["nm"]).long()
+        n, m = nm[:, 0].double(), nm[:, 1].double()
+        n_max = float(n.max())
+        self.register_buffer("nm", nm)
+        self.register_buffer("feats", torch.stack([n / n_max, m / n_max, m / n.clamp_min(1),
+                                                   ((nm[:, 0] - nm[:, 1]) % 2).double(),
+                                                   torch.sqrt(n * (n + 1)) / n_max], -1))
+        self.L = L
+        if cond != "none":
+            self.h_net = nn.Sequential(nn.Linear(self.feats.shape[1] + desc.shape[1], hidden), nn.Tanh(),
+                                       nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, 2 * L)).double()
+            nn.init.zeros_(self.h_net[-1].weight)
+            nn.init.zeros_(self.h_net[-1].bias)
+
+    @property
+    def a(self) -> torch.Tensor:
+        """The normalised coefficients per layer [K, L] (order one): θ on the vertical basis."""
+        return self.theta @ self.vb.T
+
+    def coef(self) -> torch.Tensor:
+        """c_k(σ) [K, L] in the units each term needs."""
+        return self.a * self.t_scale[None] / self.term_scale
+
+    def set_a(self, a: torch.Tensor):
+        """Normalised per-layer coefficients [K, L] → θ (least squares on the vertical basis; exact when J = L)."""
+        with torch.no_grad():
+            self.theta.copy_(torch.linalg.lstsq(self.vb, a.double().T).solution.T)
+
+    def set_coef(self, c: torch.Tensor):
+        self.set_a(c.double().view(self.theta.shape[0], -1) * self.term_scale / self.t_scale[None])
+
+    def transfer(self):
+        """(h⁽ᵏ⁾ − 1) as real and imaginary parts [K, L, Kh]; ℓ = 0 untouched; |h| ≤ 1 from degree ``cap_n`` up (the
+        learned integral structure may damp but never amplify a small-scale forcing, §59.10)."""
+        K, Kh = self.desc.shape[0], self.feats.shape[0]
+        x = torch.cat([self.feats[None].expand(K, Kh, -1), self.desc[:, None].expand(K, Kh, -1)], -1)
+        out = self.h_net(x).permute(0, 2, 1)  # [K, 2L, Kh]
+        loga, phi = out[:, :self.L], out[:, self.L:]
+        if self.center:
+            loga = loga - loga[..., self.nm[:, 0] > 0].mean(-1, keepdim=True)
+        if self.cap_n > 0:
+            loga = torch.where((self.nm[:, 0] >= self.cap_n)[None, None, :], loga.clamp(max=0.0), loga)
+        mod = loga.exp()
+        n0 = (self.nm[:, 0] == 0)[None, None, :]
+        return (mod * torch.cos(phi) - 1).masked_fill(n0, 0.0), (mod * torch.sin(phi)).masked_fill(n0, 0.0)
+
+    @torch.no_grad()
+    def project(self):
+        """θ back onto the admissible side of every sign-constrained term (the basis functions are non-negative, so
+        the sign of θ is the sign of the profile)."""
+        s = self.sign[:, None]
+        th = self.theta
+        th.copy_(torch.where(s > 0, th.clamp_min(0.0), torch.where(s < 0, th.clamp_max(0.0), th)))
+
+    def stability_ratio(self, f: dict) -> torch.Tensor | None:
+        """r ∈ [0, 1] [B, L, V]: the factor that brings δΓ = Σ_{k∈Ω} c_k f_k (K; Ω = the terms f·ω/p) back inside
+        [−β₋Γ⁺, β₊Γ⁺], Γ⁺ = max(κT − ∂T/∂ln p, 0). None when there is no such term or no bound."""
+        idx = self.om.nonzero().flatten().tolist()
+        if self.gamma_clamp is None or not idx:
+            return None
+        none = torch.zeros(0, dtype=torch.float64)
+        f1 = {**f, "omega_p": torch.ones_like(f["omega_p"])}
+        c = self.coef()
+        dG = sum(c[k].to(f["T"].dtype)[:, None] * G.evaluate(self.nodes[k], f1, none) for k in idx)
+        gam = (KAPPA * f["T"] - f["Tz"]).clamp_min(0.0)
+        dGc = torch.maximum(torch.minimum(dG, self.gamma_clamp[1] * gam), -self.gamma_clamp[0] * gam)
+        big = dG.abs() > 1e-9
+        r = torch.where(big, dGc / torch.where(big, dG, torch.ones_like(dG)), torch.ones_like(dG))
+        self.clamped = float((r.detach() < 1.0 - 1e-6).double().mean())
+        return r
+
+    def terms(self, ctx: dict, doy) -> torch.Tensor:
+        """c_k g_k(x) [B, K, L, V] before the transfer (the ω-proportional terms inside the static-stability bound)."""
+        f = self.target.features(ctx, doy)
+        none = torch.zeros(0, dtype=torch.float64)
+        g = torch.stack([G.evaluate(n, f, none) for n in self.nodes], 1)
+        t = self.coef().to(g.dtype)[None, :, :, None] * g
+        r = self.stability_ratio(f)
+        if r is not None:
+            t = torch.where(self.om[None, :, None, None], t * r[:, None].to(t.dtype), t)
+        return t
+
+    def integrate_terms(self, t: torch.Tensor) -> torch.Tensor:
+        """Each term through its own transfer: [B, K, L, V] → [B, K, L, V]."""
+        if self.cond == "none":
+            return t
+        pi = self.target.pi
+        td = t.to(pi.tr_w_re.dtype)
+        cr, ci = td @ pi.tr_w_re, td @ pi.tr_w_im  # [B, K, L, Kh]
+        re, im = self.transfer()
+        ar, ai = re * cr - im * ci, re * ci + im * cr
+        return t + (ar @ pi.tr_y_re - ai @ pi.tr_y_im).to(t.dtype)
+
+    def tendency(self, ctx: dict, doy) -> torch.Tensor:
+        g = self.integrate_terms(self.terms(ctx, doy)).sum(1)
+        if self.zero_mean:
+            g = g - (g * self.area.to(g.dtype)).sum(-1, keepdim=True)
+        return g
+
+    def export(self) -> dict:
+        return {"bodies": self.bodies, "cond": self.cond, "cap_n": self.cap_n, "term_scale": self.term_scale,
+                "t_scale": self.t_scale, "desc": self.desc, "state": self.state_dict(), "center": self.center,
+                "zero_mean": self.zero_mean, "gamma_clamp": self.gamma_clamp, "sign": self.sign.tolist(),
+                "vbasis": self.vb.shape[1], "hidden": self.h_net[0].out_features if self.cond != "none" else 0}
+
+    @classmethod
+    def load(cls, target, d: dict) -> "EquationIntegral":
+        eq = cls(target, d["bodies"], d["term_scale"], d["t_scale"], cond=d["cond"], hidden=d["hidden"] or 32,
+                 cap_n=d["cap_n"], embed=d["desc"], vbasis=d.get("vbasis", 0), center=d.get("center", False),
+                 zero_mean=d.get("zero_mean", False), gamma_clamp=d.get("gamma_clamp"), sign=d.get("sign"))
+        st = {k: v for k, v in d["state"].items() if k not in ("area", "om", "sign")}
+        if "a" in st:  # runs saved before the vertical basis: one value per layer
+            st["theta"] = st.pop("a")
+        eq.load_state_dict(st, strict=False)
+        return eq
+
+
+class Attached:
+    """The equation in the core's temperature equation: κTω/p + G(x). ``in_balance``: whether G also acts while the
+    initial state is put on the slow manifold (NNMI); off by default, so that every world starts from the same state
+    and the truth's balance does not depend on the parameters being trained."""
+
+    def __init__(self, target, eq: EquationIntegral | None, in_balance: bool = False, extra=None):
+        self.target, self.eq, self.in_balance, self.extra = target, eq, in_balance, extra
+        self.doy = None
+        self.balancing = False
+        self.core, self.model = target.core, target.model
+        self._saved = (self.core.adiabatic_mode, self.core.adiabatic_fn, self.model.balance)
+        balance = self.model.balance
+
+        def balanced(*a, **k):
+            self.balancing = True
+            try:
+                return balance(*a, **k)
+            finally:
+                self.balancing = False
+
+        object.__setattr__(self.model, "balance", balanced)
+        self.core.adiabatic_mode, self.core.adiabatic_fn = "candidate", self.fn
+
+    def fn(self, ctx: dict) -> torch.Tensor:
+        out = KAPPA * ctx["T"] * ctx["omega_p"]
+        if self.balancing and not self.in_balance:
+            return out
+        if self.extra is not None:
+            out = out + self.extra(ctx, self.doy).to(out.dtype)
+        if self.eq is not None:
+            out = out + self.eq.tendency(ctx, self.doy).to(out.dtype)
+        return out
+
+    def detach(self):
+        self.core.adiabatic_mode, self.core.adiabatic_fn = self._saved[:2]
+        object.__setattr__(self.model, "balance", self._saved[2])
+
+
+@torch.no_grad()
+def term_scales(target, bodies: list[str], dates: list[str], pooled: bool = True):
+    """rms of every body [K, L] and of the Π field's temperature forcing [L] (K/s) on the balanced states of
+    ``dates``. ``pooled``: one value for the whole column (repeated over the layers), so that a coefficient of order
+    one means the same physical size in every layer; per layer (False, the first version) the coefficient that "order
+    one" stands for grows without bound where a term is small (−Tz·ω/p at the two top layers: 4.6 and 2.9 times the
+    vertical advection itself), which is what blew the first joint runs up (§62.7)."""
+    s, doy, _, _ = target.states(dates)
+    f = target.context(s, doy)
+    none = torch.zeros(0, dtype=torch.float64)
+    g = torch.stack([G.evaluate(G.parse(G.from_text(b)), f, none) for b in bodies], 1).double()  # [B, K, L, V]
+    fT = target.forcing_T(s, doy).double()
+    if pooled:
+        L = g.shape[2]
+        ts = g.square().mean((0, 2, 3)).sqrt().clamp_min(1e-300)[:, None].expand(-1, L).clone()
+        return ts, fT.square().mean().sqrt().expand(L).clone()
+    return g.square().mean((0, 3)).sqrt().clamp_min(1e-300), fT.square().mean((0, 2)).sqrt()

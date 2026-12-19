@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
-# Full N-core equation discovery with Qwen3-4B on a CUDA machine:
-#   LLM (Qwen3-4B + LoRA, GPU, bf16)  →  T-equation terms on top of the existing equations
-#   →  in the dual-icosahedral primitive-equation core + integral PINN (Π, ipinn8 s200), 2018 forecasts (CPU)
-#   →  experiment I (masked κTω/p, hidden coefficient, hidden structure) with the frozen exp-I code (b86b26b).
+# Full N-core equation discovery with Qwen3-4B on a CUDA machine, in the order of design.md §62:
+#   1  LLM (Qwen3-4B + LoRA, GPU, bf16) forms new terms of the temperature equation; its search target is what the
+#      EQUATIONS lack (the one-day residual of the core alone), not the output of a trained integral PINN
+#   2  the terms go INTO the dual-icosahedral core: stability screen and choice by their one-day integral response
+#      through the core (eq_select.py), coefficients and per-term integral transfer fitted through the core
+#   3  the integral PINN (Π law + transfer) is then trained on the core THAT CONTAINS the equation, together with the
+#      equation's coefficients and its structure-conditioned transfer (eq_ipinn.py); the control is the same training
+#      without an equation
+#   4  2017 forecasts choose, 2018 forecasts report (eq_core.py)
+#   5  experiment I (masked κTω/p, hidden coefficient, hidden structure) with the frozen exp-I code (b86b26b)
+# Until 12-19 the order was the reverse (PINN trained without the equation, the LLM fitted the PINN's output, the
+# formula replaced the PINN's temperature law); OLD_ORDER=1 still runs that chain for comparison.
 # The core and Π run on the CPU (the core has no CUDA path); only the LLM uses the GPU.
 #
-# Needs (from the repository root, branch claude/project-thread-b9shgt):
+# Needs (from the repository root, branch claude/project-thread-nzorxw):
 #   pip install -e ".[test,forecast]" scipy sympy transformers peft accelerate
 #   ERA5 daily means 2015–2018 in data/era5_5p625_daily (docs/USAGE.md §1) and data/orography
 #   the integral-PINN tables: a copy of the project folder ncore-ipinn (v6do_ipinn8_pi_s200.pt,
-#   v6do_ipinn8cap_h_s200.pt, v6do_world_ipinn8cap.json) at $NCORE_IPINN
-#   about 16 GB of GPU memory (4B LoRA SFT at micro-batch 8), 16 GB RAM, ~6 h (exp II ~2 h, exp I ~4 h)
+#   v6do_ipinn8cap_h_s200.pt, v6do_world_ipinn8cap.json) at $NCORE_IPINN. Step 3 starts the Π field from these tables
+#   (trained without an equation) and retrains it with the equation inside; a Π field trained from nothing on the
+#   core with the equation needs scripts/ftc/ipinn.py's closed-form start files and is not part of this script.
+#   about 16 GB of GPU memory (4B LoRA SFT at micro-batch 8), 16 GB RAM, ~8 h (LLM ~2 h, core ~2 h, exp I ~4 h)
 #
 # usage: NCORE_IPINN=/path/to/ncore-ipinn bash scripts/discovery/run_full_gpu.sh [model_dir] [skip_exp1]
 set -euo pipefail
@@ -32,21 +42,62 @@ if [ ! -f "$MODEL/config.json" ]; then
   done
 fi
 
-# 1. the target: Π's temperature law on 2016 (fit) and 2017 (select) states of the R0 world (σ core + ipinn8 s200)
+E=runs/eqipinn
+mkdir -p $E
+
+# 1. the LLM's target: the one-day temperature residual of the core alone (y_res) on 2016 (fit) and 2017 (select)
 [ -f $R/pi_data.pt ] || python -I scripts/discovery/pi_data.py --out $R/pi_data.pt
 
 # 2. stage-1 LoRA on the experiment-II variables and prompt
 [ -f $R/stage1_pi_q4b/holdout.json ] || python -I scripts/discovery/stage1_pi.py --llm "$MODEL" --micro 8 \
   --out $R/stage1_pi_q4b
 
-# 3. search: the larger-LLM terms are the existing equation, Qwen3-4B adds terms on top (3 seeds × 6 rounds × 32)
+# 3. search (3 seeds × 6 rounds × 32): the LLM proposes terms; the offline fit only keeps the pool of what it proposed
+[ -f $R/exp2_q4b_res/summary.json ] || python -I scripts/discovery/exp2.py --llm "$MODEL" \
+  --lora $R/stage1_pi_q4b/lora.pt --library rot --residual-prompt --target y_res --out $R/exp2_q4b_res
+
+# 4. the pool of every term the LLM proposed → the core. Stability first (a term with the right units can still blow
+#    the integration up), then forward selection by the terms' one-day integral responses in the bare core
+python -I - <<'PY'
+import json
+s = json.load(open("runs/discovery/exp2_q4b_res/summary.json"))
+pool = []
+for v in s["seeds"].values():
+    for m in ("LLM",):
+        for t in (v.get(m) or {}).get("pool", []):
+            if t not in pool:
+                pool.append(t)
+expr = f"Mul(cz, {pool[-1]})"
+for t in reversed(pool[:-1]):
+    expr = f"Add(Mul(cz, {t}), {expr})"
+json.dump({"formulas": {"POOL": {"expr": expr}}, "terms": pool}, open("runs/eqipinn/pool_q4b.json", "w"), indent=1)
+print(len(pool), "terms in the pool")
+PY
+[ -f $E/select_q4b/select.json ] || python -I scripts/discovery/eq_select.py --formula-json $E/pool_q4b.json:POOL \
+  --no-pi --fit-days 16 --val-days 8 --out $E/select_q4b
+N=${N_TERMS:-6}
+
+# 5. A: the equation in the bare core (coefficient profiles and the terms' transfer through the core, no Π)
+[ -f $E/A_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
+  --coef-init json --no-pi --train eq --cond struct --vbasis 5 --steps 160 --out $E/A_q4b
+# 6. B: the integral PINN on the core that contains the equation (Π law and transfer, the equation's coefficients and
+#    its structure-conditioned transfer, together); C: the same training without an equation (control)
+[ -f $E/B_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
+  --eq-init $E/A_q4b/eq.pt --train eq pi --cond struct --vbasis 5 --steps 160 --out $E/B_q4b
+[ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps 160 --out $E/C_q4b
+
+# 7. forecasts: 2017 chooses (number of terms, conditioning), 2018 reports. BARE = core alone, R0 = core + the
+#    integral PINN trained without an equation, A@nopi = core + equation, B = core + equation + PINN trained with it
+for Y in 2017 2018; do
+  python -I scripts/discovery/eq_core.py --year $Y --bare --world A=$E/A_q4b@nopi B=$E/B_q4b C=$E/C_q4b \
+    --out $E/core_q4b_$Y.json | tee $E/core_q4b_$Y.out
+done
+
+if [ "${OLD_ORDER:-0}" = "1" ]; then
+# the 12-19 chain: the LLM fits the trained PINN's temperature law (y_law) and the formula replaces that law
 B=(--base "Dl(Pa)" "Ta" "Dl(Ta)" "Dl(Lap(Ta))")
 [ -f $R/exp2_q4b/summary.json ] || python -I scripts/discovery/exp2.py --llm "$MODEL" --lora $R/stage1_pi_q4b/lora.pt \
   --library rot --residual-prompt "${B[@]}" --out $R/exp2_q4b
-
-# 4. in the core: R0 (full Π), Rm (Π without its T law), R2 = Rm + each formula, 12 ICs × 3 days.
-#    The offline score does not decide alone (on the CPU run the best offline formula was worse in the core, and one
-#    random formula broke it): every seed's selected and best formula is run on 2017 (choose) and 2018 (report).
 readarray -t F < <(python -I -c '
 import json
 s = json.load(open("runs/discovery/exp2_q4b/summary.json"))
@@ -64,6 +115,7 @@ for Y in 2017 2018; do
   [ -f $R/exp2_core_q4b_$Y.json ] || python -I scripts/discovery/exp2_core.py --year $Y --formula "${F[@]}" \
     --out $R/exp2_core_q4b_$Y.json | tee $R/exp2_core_q4b_$Y.out
 done
+fi
 
 # 5. experiment I (masked κTω/p, hidden coefficient, hidden structure) with the exp-I code as it ran on the CPU
 if [ "$SKIP_EXP1" = "0" ]; then
@@ -85,4 +137,4 @@ if [ "$SKIP_EXP1" = "0" ]; then
      done
    done)
 fi
-echo "done: $R/exp2_q4b/summary.json, $R/exp2_core_q4b_2017.json (choose), $R/exp2_core_q4b_2018.json (report), $R/exp1q4b_*/s*/summary.json"
+echo "done: $E/select_q4b/select.json (terms), $E/core_q4b_2017.json (choose), $E/core_q4b_2018.json (report), $R/exp1q4b_*/s*/summary.json"
