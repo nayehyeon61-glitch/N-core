@@ -1,5 +1,9 @@
 #!/bin/sh
 # exp I, one process per (task, seed, method group): one long process grew to 14 GB and was OOM-killed twice
+# exp II first (the main line): prompt with Dl correlations, with and without the stage-1 LoRA
+cd /home/user/N-core
+[ -f runs/discovery/exp2_T3/summary.json ] || NCORE_THREADS=4 python -I scripts/discovery/exp2.py --out runs/discovery/exp2_T3 --library rot > runs/discovery/exp2_T3.out 2>&1
+[ -f runs/discovery/exp2_T3_base/summary.json ] || NCORE_THREADS=4 python -I scripts/discovery/exp2.py --out runs/discovery/exp2_T3_base --library rot --lora "" > runs/discovery/exp2_T3_base.out 2>&1
 cd /home/user/ncore_exp1
 run() { # task seed methods...
   t=$1; s=$2; shift 2; tag=$(echo "$@" | tr ' ' '_')

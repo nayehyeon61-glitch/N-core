@@ -82,6 +82,11 @@ summ = {"rms": float(yy.pow(2).mean().sqrt())}
 for k in VARS:
     v = torch.cat([c[k].expand_as(t).flatten() for c, t in zip(CTX, Y)])
     summ[f"corr_{k}"] = float(torch.corrcoef(torch.stack([yy, v]))[0, 1])
+# the same correlations after the zonal rotation: a term the target needs only as Dl(x) is invisible above
+# (Dl(Pa), the single best library term, has corr(Pa) −0.08)
+for k in ("T", "Ta", "Tm", "Pa", "Z", "D", "Tz"):
+    v = torch.cat([c["core"].dlam(c[k].expand_as(t)).flatten() for c, t in zip(CTX, Y)])
+    summ[f"corr_Dl_{k}"] = float(torch.corrcoef(torch.stack([yy, v]))[0, 1])
 rms_lev = torch.stack([t.pow(2).mean((0, 2)) for t in Y]).mean(0).sqrt()
 log(f"target {a.target}: {json.dumps({k: float(f'{v:.4g}') for k, v in summ.items()})}, rms by layer "
     f"{[f'{v:.1e}' for v in rms_lev.tolist()]}")
@@ -100,7 +105,8 @@ def prompt(elites):
         f"Residual the term must explain: rms {summ['rms']:.3g}; corr with T {summ['corr_T']:+.2f}, "
         f"Ta {summ['corr_Ta']:+.2f}, q {summ['corr_q']:+.2f}, omega_p {summ['corr_omega_p']:+.2f}, "
         f"D {summ['corr_D']:+.2f}, Z {summ['corr_Z']:+.2f}, Tz {summ['corr_Tz']:+.2f}, Tm {summ['corr_Tm']:+.2f}, "
-        f"Pa {summ['corr_Pa']:+.2f}, p {summ['corr_p']:+.2f}.",
+        f"Pa {summ['corr_Pa']:+.2f}, p {summ['corr_p']:+.2f}; corr with Dl(x): "
+        + ", ".join(f"Dl({k}) {summ[f'corr_Dl_{k}']:+.2f}" for k in ("T", "Ta", "Tm", "Pa", "Z", "D", "Tz")) + ".",
     ]
     if elites:
         lines.append("Best so far (explained fraction on held-out days, size): " + "; ".join(
