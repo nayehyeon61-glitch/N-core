@@ -77,19 +77,23 @@ PY
   --no-pi --fit-days 16 --val-days 8 --out $E/select_q4b
 N=${N_TERMS:-6}
 
-# 5. A: the equation in the bare core (coefficient profiles and the terms' transfer through the core, no Π)
+# 5. A: the equation in the bare core (coefficient profiles and the terms' transfer through the core, no Π).
+#    §62.10–62.11: each term's transfer is composed from the responses of its parts (--cond comp), a part of the steps
+#    puts the loss at the end of the world's own 2…3-day integration, and the state kept (OUT/best) is the one with
+#    the smallest own 3-day error on the validation days, not the last one.
+ROLL="--pushforward 0.3 --push-days 3 --val-roll 3 --val-every 20"
 [ -f $E/A_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --coef-init json --no-pi --train eq --cond struct --vbasis 5 --steps 160 --out $E/A_q4b
+  --coef-init json --no-pi --train eq --cond comp --vbasis 5 --steps 160 $ROLL --out $E/A_q4b
 # 6. B: the integral PINN on the core that contains the equation (Π law and transfer, the equation's coefficients and
 #    its structure-conditioned transfer, together); C: the same training without an equation (control)
 [ -f $E/B_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --eq-init $E/A_q4b/eq.pt --train eq pi --cond struct --vbasis 5 --steps 160 --out $E/B_q4b
-[ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps 160 --out $E/C_q4b
+  --eq-init $E/A_q4b/best/eq.pt --train eq pi --cond comp --vbasis 5 --steps 160 $ROLL --out $E/B_q4b
+[ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps 160 $ROLL --out $E/C_q4b
 
 # 7. forecasts: 2017 chooses (number of terms, conditioning), 2018 reports. BARE = core alone, R0 = core + the
 #    integral PINN trained without an equation, A@nopi = core + equation, B = core + equation + PINN trained with it
 for Y in 2017 2018; do
-  python -I scripts/discovery/eq_core.py --year $Y --bare --world A=$E/A_q4b@nopi B=$E/B_q4b C=$E/C_q4b \
+  python -I scripts/discovery/eq_core.py --year $Y --bare --world A=$E/A_q4b/best@nopi B=$E/B_q4b/best C=$E/C_q4b/best \
     --out $E/core_q4b_$Y.json | tee $E/core_q4b_$Y.out
 done
 
