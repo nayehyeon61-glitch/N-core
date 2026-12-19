@@ -120,16 +120,23 @@ def test_static_stability_bound():
     c = torch.zeros(8, 3, dtype=F64)
     c[k], c[1] = 500.0, 2.0  # δΓ = −500 Tz: far outside the bound; the Ta term must pass untouched
     eq.set_coef(c)
-    t = eq.terms(ctx, None)
     gam = (KAPPA * ctx["T"] - ctx["Tz"]).clamp_min(0)
-    d_gamma = t[:, k] / ctx["omega_p"]
+    d_gamma = (eq.tendency(ctx, None) - 2.0 * ctx["Ta"]) / ctx["omega_p"]
     assert float((d_gamma - gam).max()) < 1e-9 and float((d_gamma + 0.75 * gam).min()) > -1e-9
     assert eq.clamped > 0.8
-    assert torch.allclose(t[:, 1], 2.0 * ctx["Ta"])
     eq.set_coef(c * 1e-4)  # a small change of the stability is not touched
-    assert torch.allclose(eq.terms(ctx, None)[:, k], -0.05 * ctx["Tz"] * ctx["omega_p"]) and eq.clamped == 0
+    assert torch.allclose(eq.tendency(ctx, None), -0.05 * ctx["Tz"] * ctx["omega_p"] + 2e-4 * ctx["Ta"])
+    assert eq.clamped == 0
     eq2 = EquationIntegral.load(_target(), eq.export())
     assert eq2.gamma_clamp == (0.75, 1.0) and bool((eq2.om == eq.om).all())
+    # the bound holds for what enters the tendency: also after a transfer that amplifies and moves the term
+    torch.manual_seed(3)
+    eq = EquationIntegral(_target(), ["Neg(Mul(Tz, omega_p))", "omega_p"], torch.ones(2, 3, dtype=F64),
+                          torch.ones(3, dtype=F64), cond="struct", cap_n=0, zero_mean=False)
+    torch.nn.init.normal_(eq.h_net[-1].weight, std=1.0)
+    eq.set_coef(torch.tensor([[30.0] * 3, [-40.0] * 3], dtype=F64))
+    d_gamma = eq.tendency(ctx, None) / ctx["omega_p"]
+    assert float((d_gamma - gam).max()) < 1e-9 and float((d_gamma + 0.75 * gam).min()) > -1e-9
 
 
 def test_sign_projection():

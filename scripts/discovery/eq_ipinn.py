@@ -29,6 +29,7 @@ import gc
 import json
 import os
 import random
+import shutil
 import sys
 import time
 
@@ -132,7 +133,15 @@ def main():
                         "field back in)")
     p.add_argument("--prior", type=float, default=1e-3)
     p.add_argument("--pushforward", type=float, default=0.0,
-                   help="share of steps whose loss is on day 2 from the core's own (detached) day 1")
+                   help="share of steps whose loss is on a later day of the world's own (detached) rollout: the "
+                        "gradient passes the last day only")
+    p.add_argument("--push-days", type=int, default=3,
+                   help="longest lead of a pushforward step; leads of 2 days in the first half of the steps, up to "
+                        "this in the second (the rollout grows with the training, as NeuralGCM's 6 h → 5 d)")
+    p.add_argument("--val-roll", type=int, default=3,
+                   help="also validate the world's own rollout of this many days (0: off). The state at every "
+                        "validation is kept in OUT/s<step>, and OUT/best is the one with the smallest rollout error: "
+                        "the one-day loss alone kept falling while the three-day forecasts got worse (§62.10)")
     p.add_argument("--val-every", type=int, default=20)
     p.add_argument("--val-days", type=int, default=8)
     p.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016])
@@ -263,6 +272,31 @@ def main():
                     out[f"{f} {b}"] = round(float(1 - (cD[:, r][..., sel] - cR[:, r][..., sel]).square().sum() / DD), 4)
         return out
 
+    xvK = None
+    if a.val_roll > 1:
+        xvK, _ = fc.initial_state([(d + dt.timedelta(days=a.val_roll)).isoformat() for d in val])
+        with torch.no_grad():
+            TvK = truth(xvK)
+
+    def validate_rollout():
+        """The error energy after ``--val-roll`` days of the world's own rollout from the validation days (in units
+        of the core's one-day residual energy); inf when a day blows up."""
+        with torch.no_grad():
+            install(pi, net, Bm0)
+            pi.reset()
+            x = xv
+            try:
+                for k in range(a.val_roll):
+                    att.doy = day_of_year(tv + 86400.0 * k)
+                    y = model(x, {"time": tv + 86400.0 * k, "cosz_offsets_h": fc.cosz})
+                    y.setdefault("sp", xv["sp"])
+                    x = y
+            except BlowUp:
+                return float("inf")
+            e = (TvK - pack(model._last[1]).double()) @ fwd
+            v = float((W[None] * e.square()).sum() / (len(val) * N0))
+            return v if v == v else float("inf")
+
     def save(step):
         torch.save({"net": net.state_dict(), "eq": None if eq is None else eq.state_dict(), "opt": opt.state_dict(),
                     "step": step, "hist": hist}, ck + ".tmp")
@@ -276,6 +310,20 @@ def main():
                        os.path.join(a.out, "pi_field.pt"))
             if eq is not None:
                 torch.save(eq.export(), os.path.join(a.out, "eq.pt"))
+        snap = os.path.join(a.out, f"s{step}")
+        os.makedirs(snap, exist_ok=True)
+        for f in ("h.pt", "pi_field.pt", "eq.pt"):
+            if os.path.exists(os.path.join(a.out, f)):
+                shutil.copy(os.path.join(a.out, f), os.path.join(snap, f))
+        rolls = [(h["val"][f"roll{a.val_roll}"], h["step"]) for h in hist if "val" in h and f"roll{a.val_roll}" in h["val"]]
+        if rolls:  # the state with the smallest rollout error so far
+            best = min(rolls)[1]
+            dst = os.path.join(a.out, "best")
+            os.makedirs(dst, exist_ok=True)
+            if os.path.isdir(os.path.join(a.out, f"s{best}")):
+                for f in os.listdir(os.path.join(a.out, f"s{best}")):
+                    shutil.copy(os.path.join(a.out, f"s{best}", f), os.path.join(dst, f))
+                json.dump({"step": best, "rolls": rolls}, open(os.path.join(dst, "best.json"), "w"))
 
     if a.screen:
         rng = random.Random(a.seed)
@@ -323,34 +371,56 @@ def main():
         opt.load_state_dict(st["opt"])
         step0, hist = st["step"], st["hist"]
         log(f"resumed at step {step0}")
-    if step0 == 0:
+    def full_validation():
         v = validate()
+        if a.val_roll > 1:
+            v[f"roll{a.val_roll}"] = round(validate_rollout(), 5)
+        return v
+
+    if step0 == 0:
+        v = full_validation()
         hist.append({"step": 0, "val": v})
         log(f"step 0 val {json.dumps(v)}")
+        save(0)
     rng = random.Random(a.seed)
     blown = 0
     train = [dt.date(y, 1, 1) + dt.timedelta(days=i) for y in a.train_years for i in range(363)]
-    for _ in range(step0):  # a resumed run sees the days an uninterrupted one would
-        rng.sample(train, a.batch)
-        _ = a.pushforward > 0 and rng.random()
+    def draw(step):
+        """The days of a step and the lead (days) its loss is on: the same sequence for every run of a seed."""
+        dd = rng.sample(train, a.batch)
+        lead = 1
+        if a.pushforward > 0:
+            u, v = rng.random(), rng.random()
+            if u < a.pushforward:
+                top = 2 if step <= a.steps // 2 else max(2, a.push_days)
+                lead = 2 + int(v * (top - 1))
+        return dd, lead
+
+    for i in range(step0):  # a resumed run sees the days an uninterrupted one would
+        draw(i + 1)
     t_start = time.time()
     for step in range(step0 + 1, a.steps + 1):
-        dd = rng.sample(train, a.batch)
-        two = a.pushforward > 0 and rng.random() < a.pushforward
+        dd, lead = draw(step)
+        two = lead > 1
         x0, t0 = fc.initial_state([d.isoformat() for d in dd])
-        x1, _ = fc.initial_state([(d + dt.timedelta(days=2 if two else 1)).isoformat() for d in dd])
+        x1, _ = fc.initial_state([(d + dt.timedelta(days=lead)).isoformat() for d in dd])
         with torch.no_grad():
             T1 = truth(x1)
         opt.zero_grad()
         try:
-            if two:  # the pushforward trick (Brandstetter et al. 2022): day 1 without gradient, the loss on day 2
+            if two:  # the pushforward trick (Brandstetter et al. 2022): the first days without gradient, the
+                # loss on the last one, whose gradient alone is kept
                 run(x0, t0, False)
+                with torch.no_grad():
+                    for k in range(1, lead - 1):
+                        att.doy = day_of_year(t0 + 86400.0 * k)
+                        model(model._last[0], {"time": t0 + 86400.0 * k, "cosz_offsets_h": fc.cosz})
                 last = model._last
                 with torch.enable_grad():
                     install(pi, net, Bm0)
-                    att.doy = day_of_year(t0 + 86400.0)
+                    att.doy = day_of_year(t0 + 86400.0 * (lead - 1))
                     model._last = last
-                    model(last[0], {"time": t0 + 86400.0, "cosz_offsets_h": fc.cosz})
+                    model(last[0], {"time": t0 + 86400.0 * (lead - 1), "cosz_offsets_h": fc.cosz})
                     F = pack(model._last[1]).double()
             else:
                 F = run(x0, t0, True).double()
@@ -378,13 +448,13 @@ def main():
         gn = float(torch.nn.utils.clip_grad_norm_([q for g in params for q in g["params"]], 1.0))
         opt.step()
         rec = {"step": step, "loss": float(loss), "loss_int": float(loss_int), "pi_T": float(pn), "grad_norm": gn,
-               "day2": two, "days": [d.isoformat() for d in dd]}
+               "lead": lead, "days": [d.isoformat() for d in dd]}
         if eq is not None:
             eq.project()
             rec["a_rms"] = [round(float(x), 4) for x in eq.a.detach().square().mean(1).sqrt()]
             rec["clamped"] = round(eq.clamped, 4)
         hist.append(rec)
-        log(f"step {step} loss {float(loss_int):.4f} Π_T {float(pn):.4f} |g| {gn:.3g}"
+        log(f"step {step}{f' (day {lead})' if two else ''} loss {float(loss_int):.4f} Π_T {float(pn):.4f} |g| {gn:.3g}"
             + (f" |a| {rec['a_rms']} Γ-bound {100 * eq.clamped:.1f} %" if eq is not None else "")
             + f" ({time.time() - t_start:.0f} s, {rss_gb():.1f} GB)")
         # the day's graph hangs in reference cycles (the model's per-call closures) until the cyclic collector runs:
@@ -395,7 +465,7 @@ def main():
         gc.collect()
         if step % a.val_every == 0 or step == a.steps:
             try:
-                v = validate()
+                v = full_validation()
             except BlowUp as err:
                 log(f"step {step}: the validation days blew up ({err}): stopped, the last validated state is on disk")
                 break

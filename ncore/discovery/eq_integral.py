@@ -29,7 +29,7 @@ A term that the LLM writes is not safe to integrate just because it has the righ
 of the structure, none of them a penalty: the coefficient of a term has ONE scale for the whole column (a per-layer
 scale turns "order one" into a 4.6-fold vertical advection where the term happens to be small); the terms of the form
 f(x)·ω/p together are a change δΓ of the static stability Γ = κT − ∂T/∂ln p of the temperature equation and are
-bounded pointwise to −β₋Γ ≤ δΓ ≤ β₊Γ (latent heating lowers the stability eddies feel but never to zero, O'Gorman 2011
+bounded pointwise, after their transfer, to −β₋Γ ≤ δΓ ≤ β₊Γ (latent heating lowers the stability eddies feel but never to zero, O'Gorman 2011
 JAS; the explicit residual of a semi-implicit scheme is stable only while the real stability stays below about twice
 the reference's, Simmons–Hoskins–Burridge 1978 MWR); and a coefficient whose sign makes the term ill-posed
 (anti-diffusion) is kept on the admissible side by projection (``sign``).
@@ -123,7 +123,7 @@ class EquationIntegral(nn.Module):
     (§62.6; a conservation law built into the architecture rather than asked of the loss, Beucler et al. 2021 PRL).
 
     ``gamma_clamp`` (β₋, β₊): the ω-proportional terms' summed change of the static stability is held inside
-    [−β₋Γ⁺, β₊Γ⁺] at every cell and stage (None: no bound). ``sign`` [K]: +1 / −1 keeps a term's coefficient profile
+    [−β₋Γ⁺, β₊Γ⁺] at every cell and stage, after the transfer (None: no bound). ``sign`` [K]: +1 / −1 keeps a term's coefficient profile
     non-negative / non-positive (``project`` after every optimiser step), 0 leaves it free."""
 
     def __init__(self, target, bodies: list[str], term_scale: torch.Tensor, t_scale: torch.Tensor,
@@ -221,33 +221,25 @@ class EquationIntegral(nn.Module):
         th = self.theta
         th.copy_(torch.where(s > 0, th.clamp_min(0.0), torch.where(s < 0, th.clamp_max(0.0), th)))
 
-    def stability_ratio(self, f: dict) -> torch.Tensor | None:
-        """r ∈ [0, 1] [B, L, V]: the factor that brings δΓ = Σ_{k∈Ω} c_k f_k (K; Ω = the terms f·ω/p) back inside
-        [−β₋Γ⁺, β₊Γ⁺], Γ⁺ = max(κT − ∂T/∂ln p, 0). None when there is no such term or no bound."""
-        idx = self.om.nonzero().flatten().tolist()
-        if self.gamma_clamp is None or not idx:
-            return None
-        none = torch.zeros(0, dtype=torch.float64)
-        f1 = {**f, "omega_p": torch.ones_like(f["omega_p"])}
-        c = self.coef()
-        dG = sum(c[k].to(f["T"].dtype)[:, None] * G.evaluate(self.nodes[k], f1, none) for k in idx)
-        gam = (KAPPA * f["T"] - f["Tz"]).clamp_min(0.0)
-        dGc = torch.maximum(torch.minimum(dG, self.gamma_clamp[1] * gam), -self.gamma_clamp[0] * gam)
-        big = dG.abs() > 1e-9
-        r = torch.where(big, dGc / torch.where(big, dG, torch.ones_like(dG)), torch.ones_like(dG))
-        self.clamped = float((r.detach() < 1.0 - 1e-6).double().mean())
-        return r
+    def bound(self, g_om: torch.Tensor, f: dict) -> torch.Tensor:
+        """The ω-proportional terms' summed tendency [B, L, V] held between −β₋Γ⁺·ω/p and +β₊Γ⁺·ω/p,
+        Γ⁺ = max(κT − ∂T/∂ln p, 0): whatever the coefficients and the transfer do, the static stability the flow
+        feels stays inside [(1 − β₋)Γ, (1 + β₊)Γ]. The bound acts on what enters the tendency, after the transfer: a
+        bound before it was not enough (the transfer raised the large scales by 1.2 and one of twelve three-day
+        forecasts blew up on its third day, §62.10)."""
+        w = f["omega_p"].to(g_om.dtype)
+        gam = (KAPPA * f["T"] - f["Tz"]).clamp_min(0.0).to(g_om.dtype)
+        a, b = -self.gamma_clamp[0] * gam * w, self.gamma_clamp[1] * gam * w
+        out = torch.maximum(torch.minimum(g_om, torch.maximum(a, b)), torch.minimum(a, b))
+        self.clamped = float((out.detach() != g_om.detach()).double().mean())
+        return out
 
-    def terms(self, ctx: dict, doy) -> torch.Tensor:
-        """c_k g_k(x) [B, K, L, V] before the transfer (the ω-proportional terms inside the static-stability bound)."""
-        f = self.target.features(ctx, doy)
+    def terms(self, ctx: dict, doy, f: dict | None = None) -> torch.Tensor:
+        """c_k g_k(x) [B, K, L, V] before the transfer and the bound."""
+        f = self.target.features(ctx, doy) if f is None else f
         none = torch.zeros(0, dtype=torch.float64)
         g = torch.stack([G.evaluate(n, f, none) for n in self.nodes], 1)
-        t = self.coef().to(g.dtype)[None, :, :, None] * g
-        r = self.stability_ratio(f)
-        if r is not None:
-            t = torch.where(self.om[None, :, None, None], t * r[:, None].to(t.dtype), t)
-        return t
+        return self.coef().to(g.dtype)[None, :, :, None] * g
 
     def integrate_terms(self, t: torch.Tensor) -> torch.Tensor:
         """Each term through its own transfer: [B, K, L, V] → [B, K, L, V]."""
@@ -261,7 +253,12 @@ class EquationIntegral(nn.Module):
         return t + (ar @ pi.tr_y_re - ai @ pi.tr_y_im).to(t.dtype)
 
     def tendency(self, ctx: dict, doy) -> torch.Tensor:
-        g = self.integrate_terms(self.terms(ctx, doy)).sum(1)
+        f = self.target.features(ctx, doy)
+        t = self.integrate_terms(self.terms(ctx, doy, f))
+        if self.gamma_clamp is not None and bool(self.om.any()):
+            g = t[:, ~self.om].sum(1) + self.bound(t[:, self.om].sum(1), f)
+        else:
+            g = t.sum(1)
         if self.zero_mean:
             g = g - (g * self.area.to(g.dtype)).sum(-1, keepdim=True)
         return g
