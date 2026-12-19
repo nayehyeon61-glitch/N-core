@@ -23,6 +23,8 @@ ap.add_argument("--data-file", default="runs/discovery/pi_data.pt")
 ap.add_argument("--out", default="runs/discovery/exp2_T")
 ap.add_argument("--llm", default="/home/user/hf/Qwen3-0.6B")
 ap.add_argument("--lora", default="runs/discovery/stage1/lora.pt")
+ap.add_argument("--base", nargs="*", default=[], help="terms already in the model (e.g. a larger LLM's library pick); "
+                "the search only adds terms on top of them")
 ap.add_argument("--target", default="y_law", choices=["y_law", "y_all"])
 ap.add_argument("--seeds", type=int, nargs="+", default=[7, 17, 37])
 ap.add_argument("--rounds", type=int, default=6)
@@ -108,6 +110,9 @@ def prompt(elites):
         f"Pa {summ['corr_Pa']:+.2f}, p {summ['corr_p']:+.2f}; corr with Dl(x): "
         + ", ".join(f"Dl({k}) {summ[f'corr_Dl_{k}']:+.2f}" for k in ("T", "Ta", "Tm", "Pa", "Z", "D", "Tz")) + ".",
     ]
+    if a.base:
+        lines.append("Already in the model (do not repeat): " + ", ".join(a.base) + f" (together {100 * BASE[1]:.1f}% "
+                     "explained). Propose an ADDITIONAL term for what they leave unexplained.")
     if elites:
         lines.append("Best so far (explained fraction on held-out days, size): " + "; ".join(
             f"{e['expr']} ({100 * e['val']:.1f}%, {e['size']})" for e in elites) + ". Propose a better or simpler term.")
@@ -169,6 +174,10 @@ def add_terms(node):
     regressors (∂λ of the anomalies), so every local term the LLM writes also enters in its rotated form."""
     terms = split_terms(node)
     terms += [f"Dl({t})" for t in terms if not t.startswith("Dl(")]
+    add_texts(terms)
+
+
+def add_texts(terms):
     for t in terms:
         if t in TERMS:
             continue
@@ -204,8 +213,9 @@ def layer_fit(names, which=0):
 
 def pool_select(kmax=4):
     """Forward stepwise selection on the pool by TRAIN explained; the validation number is only reported."""
-    chosen, best = [], None
-    for _ in range(min(kmax, len(TERMS))):
+    chosen = [t for t in a.base if t in TERMS]
+    best = layer_fit(chosen) if chosen else None
+    for _ in range(min(kmax, len(TERMS) - len(chosen))):
         trial = []
         for t in TERMS:
             if t not in chosen:
@@ -220,7 +230,7 @@ def pool_select(kmax=4):
             break
         chosen.append(t)
         best = layer_fit(chosen)
-    if not chosen:
+    if len(chosen) == len([t for t in a.base if t in TERMS]):
         return None
     expr = "Mul(cz, " + chosen[-1] + ")"
     for t in reversed(chosen[:-1]):
@@ -276,6 +286,12 @@ lib_expr = lib_rot if a.library == "rot" else "Add(Mul(cz, Tm), Add(Mul(cz, Z), 
 nl = G.parse(G.from_text(lib_expr))
 cl, ll = G.fit_coefficients(nl, CTX, Y, W, post=band)
 summary["library"] = {"terms": lib, "train": 1 - ll, "val": explained(nl, cl, CTXV, YV, WV)}
+TERMS.clear()
+add_texts(a.base)
+BASE = layer_fit(a.base)[:2] if a.base else (0.0, 0.0)
+summary["base"] = {"terms": a.base, "train": BASE[0], "val": BASE[1]}
+if a.base:
+    log(f"BASE {a.base}: explained train {BASE[0]:.3f}, val {BASE[1]:.3f}")
 log(f"LIBRARY (10 terms × per-layer): explained train {summary['library']['train']:.3f}, val {summary['library']['val']:.3f}")
 
 for seed in a.seeds:
@@ -285,6 +301,7 @@ for seed in a.seeds:
         rng = np.random.default_rng(seed)
         seen, front, n_valid = [], [], 0
         TERMS.clear()
+        add_texts(a.base)
         for rnd in range(a.rounds):
             if m == "LLM":
                 texts = LM.generate(TOK, MODEL, prompt(elites_of(front)), a.per_round, seed=seed * 100 + rnd)
