@@ -159,10 +159,16 @@ TERMS = {}  # text → (train basis list, val basis list), each [B, L, V] (band-
 
 
 def add_terms(node):
-    for t in split_terms(node):
+    """Adds each proposed term and its zonal rotation Dl(term) to the pool: the Π law is built on SO(2)-rotation
+    regressors (∂λ of the anomalies), so every local term the LLM writes also enters in its rotated form."""
+    terms = split_terms(node)
+    terms += [f"Dl({t})" for t in terms if not t.startswith("Dl(")]
+    for t in terms:
         if t in TERMS:
             continue
         n = G.parse(G.from_text(t))
+        if G.zero_operator(n):
+            continue
         with torch.no_grad():
             tr = [band(G.evaluate(n, x, torch.zeros(0, dtype=torch.float64))) for x in CTX]
             va = [band(G.evaluate(n, x, torch.zeros(0, dtype=torch.float64))) for x in CTXV]

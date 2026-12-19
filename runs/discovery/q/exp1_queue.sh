@@ -1,0 +1,14 @@
+#!/bin/sh
+# exp I, one process per (task, seed, method group): one long process grew to 14 GB and was OOM-killed twice
+cd /home/user/ncore_exp1
+run() { # task seed methods...
+  t=$1; s=$2; shift 2; tag=$(echo "$@" | tr ' ' '_')
+  out=runs/discovery/exp1_$t/s${s}_$tag; mkdir -p $out
+  [ -f $out/summary.json ] && grep -q '"failed"\|"selected"' $out/summary.json && return
+  PYTHONPATH=/home/user/ncore_exp1 python scripts/discovery/exp1.py --task $t --seeds $s --methods "$@" \
+    --out $out --stage1 runs/discovery/stage1 > $out.out 2>&1
+}
+run hidden_struct 7 C E; run hidden_struct 7 D E_noft
+run original 7 C E; run original 7 D E_noft
+run hidden_coef 7 E_noft
+for s in 17 37; do for t in hidden_struct original hidden_coef; do run $t $s C E; run $t $s D E_noft; done; done

@@ -279,6 +279,13 @@ def _offset(root: Node, sub: Node, ctx: dict) -> int:
     return cnt
 
 
+def zero_operator(n: Node) -> bool:
+    """True when Dl or Lap acts on a subtree without state variables (identically zero; only rounding noise left)."""
+    if n.tok in ("Dl", "Lap") and not any(t in STATE for t in tokens_of(n.kids[0])):
+        return True
+    return any(zero_operator(k) for k in n.kids)
+
+
 def check(tokens: list[str], ctxs: list[dict] | None = None) -> tuple[Node | None, str | None]:
     """(AST, None) for a valid candidate, else (AST or None, reason)."""
     if len(tokens) > MAX_LEN:
@@ -293,6 +300,8 @@ def check(tokens: list[str], ctxs: list[dict] | None = None) -> tuple[Node | Non
         return n, f"units: {e}"
     if u is not None and u != TARGET_UNIT:
         return n, f"units: result {u} not K/s"
+    if zero_operator(n):
+        return n, "zero: a derivative of a constant"
     if n_coef(n) == 0:
         return n, "no coefficient"
     if n_coef(n) > 4:
