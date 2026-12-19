@@ -11,18 +11,21 @@ import time
 import torch
 
 
-def load(path: str, lora: str | None = None, rank: int = 16, alpha: int = 32, dtype=torch.float32):
+def load(path: str, lora: str | None = None, rank: int = 16, alpha: int = 32, dtype=None, device: str | None = None):
+    """Base model + LoRA. On a GPU (``device`` "cuda", the default when one is present) the base runs in bf16."""
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = dtype or (torch.bfloat16 if device == "cuda" else torch.float32)
     tok = AutoTokenizer.from_pretrained(path)
-    model = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype)
+    model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype).to(device)
     cfg = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=0.05, task_type="CAUSAL_LM",
                      target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"])
     model = get_peft_model(model, cfg)
     if lora:
         from peft import set_peft_model_state_dict
-        set_peft_model_state_dict(model, torch.load(lora))
+        set_peft_model_state_dict(model, torch.load(lora, map_location=device))
     return tok, model
 
 
@@ -73,7 +76,8 @@ def sft(tok, model, examples: list[tuple[str, str]], epochs: float = 1.0, lr: fl
             for b, i in enumerate(sub):
                 x, y = data[i]
                 ids[b, : len(x)], lab[b, : len(y)], att[b, : len(x)] = x, y, 1
-            part = answer_loss(model, ids, att, lab) * len(sub) / len(idx)
+            dev = next(model.parameters()).device
+            part = answer_loss(model, ids.to(dev), att.to(dev), lab.to(dev)) * len(sub) / len(idx)
             part.backward()
             loss = loss + part.detach()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -105,7 +109,7 @@ def answer_loss(model, ids, att, lab):
 def generate(tok, model, prompt: str, n: int, temperature: float = 0.8, top_p: float = 0.95, max_new: int = 80,
              seed: int = 0) -> list[str]:
     torch.manual_seed(seed)
-    x = encode(tok, prompt, None)[None]
+    x = encode(tok, prompt, None)[None].to(next(model.parameters()).device)
     out = model.generate(input_ids=x.repeat(n, 1), attention_mask=torch.ones_like(x).repeat(n, 1), do_sample=True,
                          temperature=temperature, top_p=top_p, max_new_tokens=max_new, pad_token_id=tok.eos_token_id)
     return [tok.decode(o[x.shape[1]:], skip_special_tokens=True).strip().split("\n")[0] for o in out]

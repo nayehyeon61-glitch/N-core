@@ -40,6 +40,7 @@ ap.add_argument("--ef-steps", type=int, default=3000)
 ap.add_argument("--adam", type=int, default=30)
 ap.add_argument("--n-fit", type=int, default=6, help="training ICs for the integral coefficient fit")
 ap.add_argument("--top", type=int, default=4)
+ap.add_argument("--micro", type=int, default=2, help="LoRA micro-batch (gradient accumulation to 8)")
 ap.add_argument("--methods", nargs="+", default=["C", "D", "E", "E_noft"])
 a = ap.parse_args()
 torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
@@ -263,7 +264,7 @@ def stage1():
     else:
         tok, model = LM.load(a.llm)
         ex = [(TK.prompt(p["unit"], p["summary"]), p["text"]) for p in train_pool]
-        LM.sft(tok, model, ex, epochs=a.sft_epochs, lr=1e-4, batch=8, log=log)
+        LM.sft(tok, model, ex, epochs=a.sft_epochs, lr=1e-4, batch=8, log=log, micro=a.micro)
         LM.save_lora(model, lora_path)
     # held-out family metrics (syntax, units, structure recovery) for both generators
     hold_eval = os.path.join(a.stage1, "holdout.json")
@@ -294,6 +295,9 @@ def stage1():
 
 
 pool, train_pool, NET, TOK, MODEL, LM = stage1()
+from peft import get_peft_model_state_dict  # noqa: E402
+
+STAGE1 = {k: v.detach().clone() for k, v in get_peft_model_state_dict(MODEL).items()}
 CFG = {"task": a.task, "commit": os.popen("git rev-parse HEAD").read().strip(), "llm": a.llm, "lora_rank": 16,
        "lora_alpha": 32, "lr": 1e-4, "sft_epochs": a.sft_epochs, "edit_steps": a.ef_steps, "seeds": a.seeds,
        "budget": a.budget, "adam": a.adam, "world": "c3 (Π, Itô off)", "substeps_per_day": 16, "mesh": "dual icosahedral",
@@ -346,6 +350,7 @@ def propose(method: str, seed: int, model) -> list[list[str]]:
 def second_ft(seed: int):
     """One LoRA update on candidates scored inside the training ICs (stable, short integral error small, simple),
     mixed with grammar examples; returns the updated model (the first-round adapter is restored for E_noft)."""
+    set_lora(STAGE1)
     first = []
     for m in ("C", "E"):
         for k, tk in enumerate(propose(m, seed + 1000, MODEL)):
@@ -361,10 +366,17 @@ def second_ft(seed: int):
     ex = [(PROMPT, G.to_text(CACHE[k]["node"])) for _, _, k in first for _ in range(4)]
     ex += [(TK.prompt(p["unit"], p["summary"]), p["text"]) for p in
            [train_pool[int(i)] for i in rng.integers(0, len(train_pool), 32)]]
-    import copy
-    model2 = copy.deepcopy(MODEL)
-    LM.sft(TOK, model2, ex, epochs=1.0, lr=1e-4, batch=8, log=log, seed=seed)
-    return model2
+    # the LoRA weights are swapped in place (no second copy of the base model): STAGE1 = the first-round adapter
+    from peft import get_peft_model_state_dict
+    set_lora(STAGE1)
+    LM.sft(TOK, MODEL, ex, epochs=1.0, lr=1e-4, batch=8, log=log, seed=seed, micro=a.micro)
+    return {k: v.detach().clone() for k, v in get_peft_model_state_dict(MODEL).items()}
+
+
+def set_lora(sd):
+    from peft import set_peft_model_state_dict
+    set_peft_model_state_dict(MODEL, sd)
+    MODEL.eval()
 
 
 rows = []
@@ -394,8 +406,8 @@ for seed in a.seeds:
     summary["seeds"][seed] = {}
     for m in a.methods:
         t_m = time.time()
-        model = MODEL if m == "E_noft" or model2 is None else model2
-        props = propose("E" if m == "E_noft" else m, seed, model)
+        set_lora(STAGE1 if (m == "E_noft" or model2 is None) else model2)
+        props = propose("E" if m == "E_noft" else m, seed, MODEL)
         gen_s = time.time() - t_m
         recs, keys = [], []
         for k, tk in enumerate(props):
