@@ -20,12 +20,16 @@ import torch
 
 BINARY = ("Add", "Sub", "Mul", "Div")
 UNARY = ("Neg", "Exp", "Log", "Tanh", "Sqrt", "Sq", "Lap")
-LEAVES = ("T", "q", "omega_p", "p", "T0", "p0", "one", "c")
+LEAVES = ("T", "q", "omega_p", "p", "T0", "p0", "one", "c", "Ta", "D", "cz")
 VOCAB = BINARY + UNARY + LEAVES
 ARITY = {**{t: 2 for t in BINARY}, **{t: 1 for t in UNARY}, **{t: 0 for t in LEAVES}}
 # units over (K, s, Pa, m)
 UNIT = {"T": (1, 0, 0, 0), "q": (0, 0, 0, 0), "omega_p": (0, -1, 0, 0), "p": (0, 0, 1, 0), "T0": (1, 0, 0, 0),
-        "p0": (0, 0, 1, 0), "one": (0, 0, 0, 0), "c": (0, 0, 0, 0)}
+        "p0": (0, 0, 1, 0), "one": (0, 0, 0, 0), "c": None, "Ta": (1, 0, 0, 0), "D": (0, -1, 0, 0), "cz": None}
+# c = one free coefficient, cz = one free coefficient per layer (a vertical profile); both carry whatever units the
+# term needs (unit None = free), as a rate 1/τ or a diffusivity K would. Inside Exp/Log/Tanh a free coefficient is taken
+# to make the argument dimensionless.
+FREE = ("c", "cz")
 TARGET_UNIT = (1, -1, 0, 0)
 CONST = {"T0": 273.15, "p0": 1.0e5, "one": 1.0}
 MAX_LEN = 25
@@ -91,24 +95,30 @@ class UnitError(ValueError):
     pass
 
 
-def unit(n: Node) -> tuple:
+def unit(n: Node):
+    """Units of the expression, None if a free coefficient sets them; raises UnitError on a clash."""
     if not n.kids:
         return UNIT[n.tok]
     u = [unit(k) for k in n.kids]
     z = (0, 0, 0, 0)
     t = n.tok
     if t in ("Add", "Sub"):
+        if u[0] is None or u[1] is None:
+            return u[1] if u[0] is None else u[0]
         if u[0] != u[1]:
             raise UnitError(f"{t} of {u[0]} and {u[1]}")
         return u[0]
-    if t == "Mul":
-        return tuple(a + b for a, b in zip(*u))
-    if t == "Div":
-        return tuple(a - b for a, b in zip(*u))
+    if t in ("Mul", "Div"):
+        if u[0] is None or u[1] is None:
+            return None
+        sgn = 1 if t == "Mul" else -1
+        return tuple(a + sgn * b for a, b in zip(*u))
     if t in ("Exp", "Log", "Tanh"):
-        if u[0] != z:
+        if u[0] is not None and u[0] != z:
             raise UnitError(f"{t} of dimensional {u[0]}")
         return z
+    if u[0] is None:
+        return None
     if t == "Sqrt":
         if any(a % 2 for a in u[0]):
             raise UnitError(f"Sqrt of {u[0]}")
@@ -122,8 +132,9 @@ def unit(n: Node) -> tuple:
     raise UnitError(t)
 
 
-def n_coef(n: Node) -> int:
-    return sum(1 for t in tokens_of(n) if t == "c")
+def n_coef(n: Node, L: int = 1) -> int:
+    """Number of coefficient values: 1 per c, L per cz (one per layer)."""
+    return sum(1 if t == "c" else L if t == "cz" else 0 for t in tokens_of(n))
 
 
 def n_ops(n: Node) -> int:
@@ -131,14 +142,14 @@ def n_ops(n: Node) -> int:
 
 
 # ------------------------------------------------------------------ sympy forms
-_SYM = {"T": sp.Symbol("T", positive=True), "q": sp.Symbol("q", nonnegative=True), "omega_p": sp.Symbol("w", real=True),
+_SYM = {"Ta": sp.Symbol("Ta", real=True), "D": sp.Symbol("D", real=True), "T": sp.Symbol("T", positive=True), "q": sp.Symbol("q", nonnegative=True), "omega_p": sp.Symbol("w", real=True),
         "p": sp.Symbol("p", positive=True), "T0": sp.Float(273.15), "p0": sp.Float(1e5), "one": sp.Integer(1)}
 
 
 def to_sympy(n: Node, coefs=None):
     coefs = coefs if coefs is not None else iter(sp.symbols("c1:20", real=True))
     t = n.tok
-    if t == "c":
+    if t in FREE:
         return next(coefs)
     if t in _SYM:
         return _SYM[t]
@@ -167,15 +178,21 @@ def canonical(n: Node) -> str:
 # ------------------------------------------------------------------ torch evaluation
 def evaluate(n: Node, ctx: dict, coef: torch.Tensor):
     """Value of the expression on the state ``ctx`` (keys T, q, omega_p, p, core) with coefficients ``coef``."""
-    it = iter(range(len(coef)))
+    L = ctx["T"].shape[-2]
+    pos = 0
 
     def rec(m):
+        nonlocal pos
         t = m.tok
         if t == "c":
-            return coef[next(it)]
+            pos += 1
+            return coef[pos - 1]
+        if t == "cz":
+            pos += L
+            return coef[pos - L:pos][:, None]
         if t in CONST:
             return torch.as_tensor(CONST[t], dtype=ctx["T"].dtype)
-        if t in ("T", "q", "omega_p", "p"):
+        if t in ("T", "q", "omega_p", "p", "Ta", "D"):
             return ctx[t]
         a = [rec(k) for k in m.kids]
         if t == "Add":
@@ -210,20 +227,20 @@ def evaluate(n: Node, ctx: dict, coef: torch.Tensor):
 def domain_check(n: Node, ctxs: list[dict], coef=None) -> str | None:
     """None if the expression is finite on the sample states with unit coefficients (or ``coef``); else the reason:
     log of a non-positive value, a near-zero denominator, sqrt of a negative value or a non-finite value."""
-    k = n_coef(n)
+    k = n_coef(n, ctxs[0]["T"].shape[-2])
     coef = torch.ones(k, dtype=torch.float64) if coef is None else coef
 
     def walk(m, ctx):
         if m.tok == "Div":
-            d = evaluate(m.kids[1], ctx, coef[_offset(n, m.kids[1]):])
+            d = evaluate(m.kids[1], ctx, coef[_offset(n, m.kids[1], ctx):])
             med = d.abs().median()
             if not torch.isfinite(med) or float(d.abs().min()) <= 1e-6 * max(float(med), 1e-300):
                 return "near-zero denominator"
         if m.tok == "Log":
-            if float(evaluate(m.kids[0], ctx, coef[_offset(n, m.kids[0]):]).min()) <= 0:
+            if float(evaluate(m.kids[0], ctx, coef[_offset(n, m.kids[0], ctx):]).min()) <= 0:
                 return "log of non-positive"
         if m.tok == "Sqrt":
-            if float(evaluate(m.kids[0], ctx, coef[_offset(n, m.kids[0]):]).min()) < 0:
+            if float(evaluate(m.kids[0], ctx, coef[_offset(n, m.kids[0], ctx):]).min()) < 0:
                 return "sqrt of negative"
         for c in m.kids:
             r = walk(c, ctx)
@@ -240,16 +257,17 @@ def domain_check(n: Node, ctxs: list[dict], coef=None) -> str | None:
     return None
 
 
-def _offset(root: Node, sub: Node) -> int:
+def _offset(root: Node, sub: Node, ctx: dict) -> int:
     """Index of the first coefficient of ``sub`` in the pre-order numbering of ``root``."""
     cnt = 0
+    L = ctx["T"].shape[-2]
 
     def rec(m):
         nonlocal cnt
         if m is sub:
             return True
-        if m.tok == "c":
-            cnt += 1
+        if m.tok in FREE:
+            cnt += 1 if m.tok == "c" else L
         return any(rec(k) for k in m.kids)
 
     rec(root)
@@ -268,7 +286,7 @@ def check(tokens: list[str], ctxs: list[dict] | None = None) -> tuple[Node | Non
         u = unit(n)
     except UnitError as e:
         return n, f"units: {e}"
-    if u != TARGET_UNIT:
+    if u is not None and u != TARGET_UNIT:
         return n, f"units: result {u} not K/s"
     if n_coef(n) == 0:
         return n, "no coefficient"
@@ -281,16 +299,40 @@ def check(tokens: list[str], ctxs: list[dict] | None = None) -> tuple[Node | Non
     return n, None
 
 
-def fit_coefficients(n: Node, ctxs: list[dict], target: list[torch.Tensor], iters: int = 200):
-    """Least-squares coefficients of ``n`` to ``target`` on states (instantaneous regression; LBFGS)."""
-    k = n_coef(n)
+def fit_coefficients(n: Node, ctxs: list[dict], target: list[torch.Tensor], weights: list[torch.Tensor] | None = None,
+                     iters: int = 200):
+    """Weighted least-squares coefficients of ``n`` to ``target`` on states. Exact (linear solve) when the expression
+    is linear in its coefficients (checked numerically), else LBFGS. Returns (coef, SSE / SS of the target)."""
+    L = ctxs[0]["T"].shape[-2]
+    k = n_coef(n, L)
+    w = weights or [torch.ones_like(t) for t in target]
+    ss = sum(float((wi * t**2).sum()) for wi, t in zip(w, target))
+
+    def loss_of(c):
+        return sum(((wi * (evaluate(n, x, c) - t) ** 2).sum()) for x, t, wi in zip(ctxs, target, w)) / ss
+
+    with torch.no_grad():
+        f0 = [evaluate(n, x, torch.zeros(k, dtype=torch.float64)) for x in ctxs]
+        lin = all(float(f.abs().max()) == 0 for f in f0)
+        if lin:
+            eye = torch.eye(k, dtype=torch.float64)
+            basis = [torch.stack([evaluate(n, x, eye[i]) for i in range(k)], -1) for x in ctxs]  # [..., k]
+            r = torch.randn(k, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+            for x, bx in zip(ctxs[:1], basis[:1]):
+                fr = evaluate(n, x, r)
+                lin = bool(torch.allclose(fr, bx @ r, rtol=1e-6, atol=1e-12 * float(fr.abs().max() + 1e-300)))
+        if lin and all(torch.isfinite(bx).all() for bx in basis):
+            A = sum((bx * wi[..., None]).reshape(-1, k).T @ bx.reshape(-1, k) for bx, wi in zip(basis, w))
+            y = sum((bx * (wi * t)[..., None]).reshape(-1, k).sum(0) for bx, t, wi in zip(basis, target, w))
+            c = torch.linalg.lstsq(A + 1e-12 * torch.eye(k, dtype=A.dtype) * A.diagonal().abs().max(), y[:, None]).solution[:, 0]
+            v = float(loss_of(c))
+            return c, (v if np.isfinite(v) else float("inf"))
     c = torch.ones(k, dtype=torch.float64, requires_grad=True)
-    scale = sum(float((t**2).mean()) for t in target) / len(target)
     opt = torch.optim.LBFGS([c], max_iter=iters, line_search_fn="strong_wolfe")
 
     def closure():
         opt.zero_grad()
-        loss = sum(((evaluate(n, x, c) - t) ** 2).mean() for x, t in zip(ctxs, target)) / (len(target) * scale)
+        loss = loss_of(c)
         if not torch.isfinite(loss):
             loss = torch.tensor(1e6, dtype=torch.float64, requires_grad=True)
         loss.backward()
@@ -301,15 +343,16 @@ def fit_coefficients(n: Node, ctxs: list[dict], target: list[torch.Tensor], iter
     except Exception:  # noqa: BLE001
         pass
     with torch.no_grad():
-        loss = sum(((evaluate(n, x, c) - t) ** 2).mean() for x, t in zip(ctxs, target)) / (len(target) * scale)
-    return c.detach(), float(loss)
+        v = float(loss_of(c))
+    return c.detach(), (v if np.isfinite(v) else float("inf"))
 
 
 def equivalent(a: Node, b: Node, ctxs: list[dict], tol: float = 1e-6) -> bool:
     """a ≡ b up to coefficients: each fits the other (with free coefficients) to relative residual < tol on states."""
     with torch.no_grad():
-        ta = [evaluate(a, x, torch.ones(n_coef(a), dtype=torch.float64) * 0.37) for x in ctxs]
-        tb = [evaluate(b, x, torch.ones(n_coef(b), dtype=torch.float64) * 0.37) for x in ctxs]
+        L = ctxs[0]["T"].shape[-2]
+        ta = [evaluate(a, x, torch.ones(n_coef(a, L), dtype=torch.float64) * 0.37) for x in ctxs]
+        tb = [evaluate(b, x, torch.ones(n_coef(b, L), dtype=torch.float64) * 0.37) for x in ctxs]
     _, r1 = fit_coefficients(b, ctxs, ta)
     if not (r1 < tol):
         return False
@@ -383,6 +426,17 @@ def typed_expr(rng: np.random.Generator, u: tuple, depth: int = 0, max_depth: in
         return [str(rng.choice(["Exp", "Log", "Tanh"]))] + sub(z)
     b = list(_BASE.values())[int(rng.integers(3))]  # ratio of two quantities of one unit
     return ["Div"] + sub(b) + sub(b)
+
+
+class LapOp:
+    """The A-cell Laplacian as a saved matrix (x @ M = Δx), standing in for the core in ``ctx["core"]``."""
+
+    def __init__(self, M: torch.Tensor):
+        self.M = M
+
+    def lap_cells(self, x: torch.Tensor) -> torch.Tensor:
+        sh = x.shape
+        return torch.sparse.mm(self.M.t(), x.reshape(-1, sh[-1]).T).T.reshape(sh) if self.M.is_sparse else x @ self.M
 
 
 def numpy_ctx(ctx: dict) -> dict:
