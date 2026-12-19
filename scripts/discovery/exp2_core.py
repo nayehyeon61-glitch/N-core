@@ -30,6 +30,10 @@ ap.add_argument("--n-ics", type=int, default=12)
 ap.add_argument("--days", type=int, default=3)
 ap.add_argument("--batch", type=int, default=4)
 ap.add_argument("--out", default="runs/discovery/exp2_core.json")
+ap.add_argument("--scales", type=float, nargs="*", default=[],
+                help="a posteriori step: also pick one overall scale α of each formula from these values by the 3-day "
+                     "z500 RMSE on --tune-year ICs (2018 is only scored)")
+ap.add_argument("--tune-year", type=int, default=2017)
 a = ap.parse_args()
 torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
 t_start = time.time()
@@ -55,8 +59,6 @@ L, lev = fc.L, list(fc.levels)
 ch = {"z500": 3 * L + lev.index(500), "t850": 2 * L + lev.index(850), "t500": 2 * L + lev.index(500)}
 w_lat = np.cos(np.deg2rad(fc.lat))[:, None]
 w_lat = w_lat / w_lat.mean()
-ics = np.linspace(0, 364 - a.days, a.n_ics).astype(int)
-dates = [str(np.datetime64(f"{a.year}-01-01") + np.timedelta64(int(i), "D")) for i in ics]
 STATE = {"doy": None}
 
 
@@ -73,24 +75,50 @@ def hook(extra):
     return fn
 
 
-groups = {"R0": None, "Rm": "none", **{f"R2:{k}": v for k, v in formulas.items()}}
-res = {"dates": dates, "formulas": {k: {"expr": G.to_text(n), "coef": c.tolist()} for k, (n, c) in formulas.items()}}
-for g, extra in groups.items():
-    t_g = time.time()
-    if g == "R0":
+def ic_dates(year):
+    ics = np.linspace(0, 364 - a.days, a.n_ics).astype(int)
+    return [str(np.datetime64(f"{year}-01-01") + np.timedelta64(int(i), "D")) for i in ics]
+
+
+def score(extra, dd_all):
+    """Squared errors [n, days] per channel of the world: None = R0, "none" = Rm, (node, c) = Rm + formula."""
+    if extra is None:
         pi.write, core.adiabatic_mode, core.adiabatic_fn = tuple(pi.fields), "original", None
     else:
         pi.write = tuple(f for f in pi.fields if f != "temp")
-        core.adiabatic_mode, core.adiabatic_fn = "candidate", hook(None if extra == "none" else extra)
-    se = {k: np.zeros((len(dates), a.days)) for k in ch}
-    for i in range(0, len(dates), a.batch):
-        dd = dates[i:i + a.batch]
+        core.adiabatic_mode, core.adiabatic_fn = "candidate", hook(None if isinstance(extra, str) else extra)
+    se = {k: np.zeros((len(dd_all), a.days)) for k in ch}
+    for i in range(0, len(dd_all), a.batch):
+        dd = dd_all[i:i + a.batch]
         x0, t0 = fc.initial_state(dd)
         STATE["doy"] = day_of_year(t0)
         out = fc.run(x0, t0, a.days)["r0"]  # [n, D, C, H, W]
         tr = fc.truth(t0, a.days)
         for k, c in ch.items():
             se[k][i:i + len(dd)] = (((out[:, :, c] - tr[:, :, c]) ** 2) * w_lat).mean((-2, -1))
+    return se
+
+
+dates = ic_dates(a.year)
+
+# a posteriori scale: one α per formula, chosen on another year (the offline fit only sees Π's tendency)
+if a.scales:
+    tune = ic_dates(a.tune_year)
+    for k in list(formulas):
+        node, c = formulas[k]
+        best = None
+        for al in a.scales:
+            t_g = time.time()
+            z = float(np.sqrt(score((node, c * al), tune)["z500"].mean(0))[-1])
+            print(f"tune {k} α={al}: z500 day {a.days} {z:.2f} ({time.time() - t_g:.0f} s)", flush=True)
+            best = min(best or (z, al), (z, al))
+        formulas[f"{k}@{best[1]}"] = (node, c * best[1])
+
+groups = {"R0": None, "Rm": "none", **{f"R2:{k}": v for k, v in formulas.items()}}
+res = {"dates": dates, "formulas": {k: {"expr": G.to_text(n), "coef": c.tolist()} for k, (n, c) in formulas.items()}}
+for g, extra in groups.items():
+    t_g = time.time()
+    se = score(extra, dates)
     res[g] = {k: {"rmse": np.sqrt(v.mean(0)).tolist(), "se": v.tolist()} for k, v in se.items()}
     print(f"{g}: " + ", ".join(f"{k} {np.round(np.sqrt(v.mean(0)), 3).tolist()}" for k, v in se.items())
           + f" ({time.time() - t_g:.0f} s)", flush=True)
