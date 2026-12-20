@@ -66,6 +66,7 @@ from torch import nn
 
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA
 from ncore.dynamics.moisture import LATENT_HEAT
+from ncore.stochastic import rng
 
 __all__ = ["ItoEnergyExchange", "DualItoExchange"]
 
@@ -386,8 +387,8 @@ class ItoEnergyExchange(nn.Module):
         state by that time and return it (unit variance at every step) instead of a fresh draw."""
         dtype, dev = self.inv_band.dtype, self.inv_band.device
         m = self.sqrt_q.shape[0]
-        zc = torch.randn(batch, 1, m, generator=self.generator, dtype=dtype, device=dev)
-        zl = torch.randn(batch, layers, m, generator=self.generator, dtype=dtype, device=dev)
+        zc = rng.randn(batch, 1, m, generator=self.generator, dtype=dtype, device=dev)
+        zl = rng.randn(batch, layers, m, generator=self.generator, dtype=dtype, device=dev)
         z = self.rho**0.5 * zc + (1 - self.rho) ** 0.5 * zl
         M = self.members
         if M > 1 and batch % M == 0:
@@ -871,7 +872,7 @@ class DualItoExchange(ItoEnergyExchange):
             self._zp = [None] * K
         comps = []
         for k, tau in enumerate(self.path_taus):
-            z = torch.randn(batch, 1, m, generator=self.generator, dtype=dtype, device=dev)
+            z = rng.randn(batch, 1, m, generator=self.generator, dtype=dtype, device=dev)
             if M > 1 and batch % M == 0:
                 z = z.view(batch // M, M, 1, m)
                 z = ((z - z.mean(1, keepdim=True)) * (M / (M - 1)) ** 0.5).reshape(batch, 1, m)

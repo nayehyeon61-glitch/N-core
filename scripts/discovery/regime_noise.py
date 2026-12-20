@@ -33,6 +33,7 @@ from ncore.discovery import grammar as G  # noqa: E402
 from ncore.discovery.noise_score import TEXTBOOK, NoiseFit  # noqa: E402
 from ncore.discovery.regimes import (BANDS, HCLASS, band_of_layers, degree_spectrum, gates_from_static,  # noqa: E402
                                      horizontal_classes, mesh_lonlat)
+from ncore.device import save_host  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-file", default="runs/noise/data.pt")
@@ -286,7 +287,7 @@ if a.world_out:
         print("\npatterns of the world (%s, ρ_v %s): amplitudes of the state n_c %.1f, ρ_v %.2f; fields "
               % (a.patterns, a.rho_v, patterns["n_c"], patterns["rho_v"])
               + ", ".join(f"{n} n_c {c:.1f} ρ_v {r:.2f}" for n, c, r in zip(fnames, save["n_c"], save["rho_v"])))
-    torch.save(save, a.world_out + "_fields.pt")
+    save_host(save, a.world_out + "_fields.pt")
     fs = NF.fit(list(a.base))
     json.dump({"runs": {"REGIME": {"structure": fw}, "STATE": {"structure": fs}}, "patterns": patterns},
               open(a.world_out + "_summary.json", "w"), indent=1)

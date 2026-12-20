@@ -45,6 +45,7 @@ from ncore.dynamics.sigma_dual import BlowUp  # noqa: E402
 from ncore.discovery.pi_target import IPINN, PiTarget, r0_world  # noqa: E402
 from ncore.model.riemann_gcm import day_of_year  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
@@ -189,7 +190,7 @@ log(f"{len(live)} of {K} terms are integrable; left out: {[bodies[k] for k in ra
 cols = [(k, g) for k in live for g in range(a.groups)]
 Ef, Rf = collect(fit)
 Ev, Rv = collect(val)
-torch.save({"bodies": bodies, "cols": cols, "Ef": Ef, "Rf": Rf, "Ev": Ev, "Rv": Rv}, os.path.join(a.out, "responses.pt"))
+save_host({"bodies": bodies, "cols": cols, "Ef": Ef, "Rf": Rf, "Ev": Ev, "Rv": Rv}, os.path.join(a.out, "responses.pt"))
 A = torch.einsum("ndc,nde->ce", Rf, Rf)
 b = torch.einsum("ndc,nd->c", Rf, Ef)
 e2f, e2v = float(Ef.square().sum()), float(Ev.square().sum())

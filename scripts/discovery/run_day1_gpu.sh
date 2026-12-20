@@ -26,6 +26,8 @@ export RUNS=${RUNS:-runs/day1}
 export NCORE_DATA=${NCORE_DATA:-data/era5_5p625_daily}
 export NCORE_IPINN=${NCORE_IPINN:-assets/ncore-ipinn}
 export NCORE_THREADS=${NCORE_THREADS:-$(nproc)}
+export NCORE_DEVICE=${NCORE_DEVICE:-cuda}      # the N-core worlds, Π and the integral PINN on the GPU (design.md §64)
+[ -f "${RUNS}/ncore_device" ] && NCORE_DEVICE=$(cat "${RUNS}/ncore_device")   # what stage N0 found
 export NCORE_LORA_RANK=${NCORE_LORA_RANK:-64}
 export XLA_PYTHON_CLIENT_PREALLOCATE=${XLA_PYTHON_CLIENT_PREALLOCATE:-false}   # JAX must leave the GPU to torch too
 export NGCM_CHECKPOINT=${NGCM_CHECKPOINT:-models/neuralgcm/stochastic_evap_2_8_deg.pkl}
@@ -43,6 +45,25 @@ fi
 # ---------------------------------------------------------------------------------------------------------------- N
 if has N; then
   [ -f "$NCORE_DATA/2016/t.npy" ] || { echo "stage N needs the daily ERA5 files (stage D)"; exit 1; }
+  # N0. the N-core world on the GPU against the same world on the CPU (design.md §64; never run on a GPU before):
+  #     one day of the deterministic world and of the 780-level ensemble world. If the verdict is not OK the later
+  #     stages keep the N-core worlds on the CPU (the LLM, Edit Flow and JAX stay on the GPU) and the log says why.
+  mkdir -p "$RUNS"
+  if [ "$NCORE_DEVICE" != "cpu" ]; then
+    ok=1
+    for W in r0 ensemble; do
+      python -I scripts/gpu_check.py --world $W --days 1 --out "$RUNS/gpu_check_$W.json" 2>&1 | tee "$RUNS/gpu_check_$W.log"
+      grep -q "verdict: OK" "$RUNS/gpu_check_$W.log" || ok=0
+    done
+    if [ $ok = 0 ]; then
+      echo "WARNING: the N-core world differs on the GPU or did not run there; N-core stays on the CPU" \
+           "(send runs/day1/gpu_check_*.log)" | tee -a "$RUNS/gpu_check_r0.log"
+      echo cpu > "$RUNS/ncore_device"
+      export NCORE_DEVICE=cpu
+    else
+      echo "$NCORE_DEVICE" > "$RUNS/ncore_device"
+    fi
+  fi
   python -c "import neuralgcm, gcsfs, zarr" 2>/dev/null || pip install -q neuralgcm gcsfs zarr
   python -c "import jax; assert jax.devices()[0].platform == 'gpu'" 2>/dev/null || \
     echo "WARNING: JAX does not see the GPU (pip install -U 'jax[cuda12]'); NeuralGCM will run on the CPU"

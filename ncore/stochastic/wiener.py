@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+from ncore.stochastic import rng
 
 
 class ManifoldWiener(nn.Module):
@@ -35,6 +36,6 @@ class ManifoldWiener(nn.Module):
 
     def increment(self, shape: tuple[int, ...], dt: float, generator: torch.Generator | None = None) -> torch.Tensor:
         """ΔW ~ N(0, Q·dt), shape [*shape, V]."""
-        z = torch.randn(*shape, self.sqrt_q.shape[0], generator=generator, dtype=self.eig_inv.dtype,
-                        device=self.eig_inv.device)
+        z = rng.randn(*shape, self.sqrt_q.shape[0], generator=generator, dtype=self.eig_inv.dtype,
+                      device=self.eig_inv.device)
         return (z * (self.sqrt_q * dt**0.5)) @ self.eig_inv

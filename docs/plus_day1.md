@@ -14,7 +14,13 @@
 - **첫날은 지금 메시(단계 4, 5.625°)에서 돈다.** 1.5° · 단계 5 코어는 닫힘(Π, 전달, 적분 PINN)을 처음부터 다시 맞춰야
   하고(`run_plus_gpu.sh`의 단계 P), 그 사슬은 실행한 적이 없으며 CPU로 며칠이 걸린다. GPU가 필요한 부분(4B LLM, 큰
   Edit Flow, NeuralGCM)은 메시와 무관하므로 첫날에 결과가 나온다. 1.5° 쪽은 6번 명령으로 CPU에서 나란히 돌린다.
-- 코어에는 GPU 경로가 없다. GPU는 LLM, Edit Flow, NeuralGCM이 쓴다.
+- **N-core 코어, Π, Itô 교환, LLM 식, 적분 PINN도 이제 GPU에서 돈다**(12-21 01:00 KST, design.md §64,
+  `NCORE_DEVICE=cuda`가 두 스크립트의 기본값). 이 컨테이너에는 GPU가 없어서 실제 GPU로는 돌려 보지 못했다. 대신
+  (가) CPU 결과가 수정 전 코드와 비트 단위로 같고(기준 세계와 780대 앙상블 세계의 구성원 4개까지), (나) 장치 섞임
+  검사기(`ncore/devcheck.py`)로 예보, 앙상블, 식을 아는 적분 PINN 학습, Π 다시 맞추기 사슬을 작게 돌려 고쳤다. 그래서
+  2번 명령의 첫 단계가 같은 세계를 CPU와 GPU로 하루씩 돌려 비교한다(`scripts/gpu_check.py`). 판정이 OK가 아니면 그
+  뒤 단계의 N-core는 CPU로 돌아가고(LLM, Edit Flow, JAX는 GPU 그대로), `runs/day1/gpu_check_*.log`를 보내 주면 된다.
+  Π 회귀(`pi_field_fit.py fit`)만은 일부러 CPU에 둔다.
 
 ## 1. 준비
 
@@ -64,7 +70,7 @@ STAGES="E" bash scripts/discovery/run_day1_gpu.sh
 ```
 
 탐색이 낸 항들을 이중 20면체 코어에 넣어 고르고, 식의 적분 구조(1.5단계), 식이 든 코어에서의 적분 PINN, 2017 · 2018년
-예보, 잡음 구조, 780대 조건 앙상블까지 간다(`run_full_gpu.sh`의 4–10단계). 이 부분은 CPU다.
+예보, 잡음 구조, 780대 조건 앙상블까지 간다(`run_full_gpu.sh`의 4–10단계). 2번의 GPU 확인이 OK이면 이 부분도 GPU다.
 
 ## 5. 한 번에
 
@@ -72,7 +78,7 @@ STAGES="E" bash scripts/discovery/run_day1_gpu.sh
 bash scripts/discovery/run_day1_gpu.sh                # N D L E 순서 그대로. 2번의 확인을 눈으로 본 뒤를 권한다
 ```
 
-## 6. 나란히: 1.5° · 단계 5 코어의 자료와 닫힘 (CPU, 며칠)
+## 6. 나란히: 1.5° · 단계 5 코어의 자료와 닫힘 (GPU, 처음 돌리는 사슬)
 
 ```bash
 STAGES="D P" bash scripts/discovery/run_plus_gpu.sh
@@ -82,6 +88,9 @@ NGCM_CHECKPOINT=models/neuralgcm/stochastic_evap_2_8_deg.pkl STAGES="L E" bash s
 
 단계 5는 하루 64걸음이 기본이다(32는 하루 안에 발산). 격자 → 메시 차수 63은 만들어 본 적이 없고 주 메모리를 많이 쓴다.
 모자라면 `NCORE_REMAP_NMAX=30`을 앞에 붙인다.
+단계 5 세계는 CPU에서 지어진 뒤(numpy · scipy 연산자; 주 메모리 약 11 GB) GPU로 옮겨진다. 6번은 2번의 GPU 확인이
+OK인 뒤에 시작하고, 아니면 `NCORE_DEVICE=cpu`를 앞에 붙인다. 첫날 스크립트와 같은 GPU를 나눠 쓰지만 단계 5 코어는
+몇 GB라 96 GB 안에 들어간다(4B LLM의 LoRA 학습이 가장 크다).
 
 ## 식이 NeuralGCM에 들어가는 방식
 

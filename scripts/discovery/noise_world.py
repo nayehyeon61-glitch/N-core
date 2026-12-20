@@ -18,6 +18,7 @@ import json
 import os
 
 import torch
+from ncore.device import save_host
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--summary", required=True)
@@ -50,7 +51,7 @@ beta0 = 1.0 if a.stationary_only else fit["beta0"] / (fit["beta0"] + sum(fit["be
 gain = torch.ones(n_max + 1, P, dtype=torch.float64)
 gain[:, rows] = (beta0 * ratio).sqrt()[None]
 os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-torch.save({"gain": gain, "from": "noise_world", "structure": fit, "ratio": ratio.tolist(), "beta0": beta0},
+save_host({"gain": gain, "from": "noise_world", "structure": fit, "ratio": ratio.tolist(), "beta0": beta0},
            a.out + "_gain.pt")
 v["pi_field"]["noise_gain"] = a.out + "_gain.pt"
 noise = {"tau_days": a.tau_days, "n_c": a.n_c, "extra": []}

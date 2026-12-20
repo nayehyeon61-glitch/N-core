@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ncore.forecast import CORE_E2, VARS, Forecaster, from_arr, to_arr  # noqa: E402
 from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-24": (13, 24), "n25-40": (25, 40)}
 HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
@@ -122,12 +123,12 @@ def main():
 
     def band_energy(arr):
         """[n, C, H, W] → KE and ½T'² per band at the spectra levels, [n, level, band] each (area means)."""
-        x = from_arr(torch.as_tensor(arr), L)
+        x = from_arr(torch.as_tensor(arr).to(ref.device()), L)  # where the world is (NCORE_DEVICE)
         u_xyz = ref.remap.vector_to_mesh(x["u"][:, li], x["v"][:, li])
         r = ref.ops.unit_xyz
         zeta, div = ref.ops.vort_div(u_xyz - (u_xyz * r).sum(-1, keepdim=True) * r)
-        k = spec.kinetic(zeta, div).numpy()  # [n, level, n_max+1]
-        t = spec.variance(ref.remap.scalar_to_mesh(x["t"][:, li])).numpy()
+        k = spec.kinetic(zeta, div).cpu().numpy()  # [n, level, n_max+1]
+        t = spec.variance(ref.remap.scalar_to_mesh(x["t"][:, li])).cpu().numpy()
         cnt = np.zeros(spec.n_max + 1)
         # ModalSpectrum bins by degree: sum the bins of each band
         nn = np.arange(spec.n_max + 1)
@@ -254,7 +255,7 @@ def main():
             out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
-                pi_books.append({k: v.numpy() for k, v in model.pi.book.items() if k != "seconds"})
+                pi_books.append({k: v.cpu().numpy() for k, v in model.pi.book.items() if k != "seconds"})
             if model.pi is not None and getattr(model.pi, "drive", None) is not None and model.pi.drive_log:
                 dl = np.array(model.pi.drive_log)  # per sub-step: A/Ā, R/R̄, the mean variance factor (§54)
                 log(f"{name}: noise drive A/Abar {dl[:, 0].mean():.3f} R/Rbar {dl[:, 1].mean():.3f} "
@@ -289,7 +290,7 @@ def main():
                         cpair[c][i0:i0 + n, k] = (pair * w).mean((-2, -1))
             log(f"{name}: ICs {i0 + n}/{len(dates)} ({time.time() - t_start:.0f} s) z500 d{D} member "
                 f"{np.sqrt(se_mem['z500'][:i0 + n, -1].mean()):.0f} mean {np.sqrt(se_mean['z500'][:i0 + n, -1].mean()):.0f}")
-            torch.save({"tag": tag, "se_mem": se_mem, "se_mean": se_mean, "var": var, "crps": crps,
+            save_host({"tag": tag, "se_mem": se_mem, "se_mean": se_mean, "var": var, "crps": crps,
                         "crps_pair": cpair, "ke": ke, "tv": tv,
                         "ke_t": ke_t, "tv_t": tv_t, "books": books, "pi_books": pi_books, "failed": failed,
                         "next": i0 + n, "seconds": time.time() - t_start}, part_path + ".tmp")

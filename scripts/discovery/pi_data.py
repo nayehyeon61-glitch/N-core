@@ -68,10 +68,11 @@ V = core.area_cell.shape[-1]
 with torch.no_grad():
     lap = core.lap_cells(torch.eye(V, dtype=core.dsigma.dtype)).double().contiguous()  # row i = Δe_i, so x @ lap = Δx
 from ncore.stochastic.pifield import mode_degrees  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 with torch.no_grad():  # ∂/∂λ on A's cells (the generator of rotations about the axis, the Π law's "dx" regressor)
     dlam = P.pi.rotate(core, torch.eye(V, dtype=core.dsigma.dtype)).double().contiguous()
 pack = {"dlam": dlam, "train": collect(dates(periods.fit_years() if periods.is_set() else 2016, a.n_train)), "val": collect(dates(periods.val_year(), a.n_val)), "lap": lap.to_sparse(),
         "fwd": core.hm_fwd.double(), "inv": core.hm_inv.double(), "deg": mode_degrees(core, P.pi.degree_map)}
-torch.save(pack, a.out)
+save_host(pack, a.out)
 print(f"saved {a.out} ({time.time() - t0:.0f} s)")

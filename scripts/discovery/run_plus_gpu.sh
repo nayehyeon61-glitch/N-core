@@ -45,6 +45,7 @@ export NCORE_SUBSTEPS=${NCORE_SUBSTEPS:-64}  # 32 blows up within a day on level
 export NCORE_LORA_RANK=${NCORE_LORA_RANK:-64}
 export NCORE_IPINN_HIDDEN=${NCORE_IPINN_HIDDEN:-128}
 export NCORE_THREADS=${NCORE_THREADS:-$(nproc)}
+export NCORE_DEVICE=${NCORE_DEVICE:-cuda}      # the N-core worlds, Π and the integral PINN on the GPU (design.md §64)
 export RUNS=${RUNS:-runs/plus}
 PI_NMAX=${PI_NMAX:-30}          # degrees of the Π law. 63 is accepted by the fit; the PINN's reports end at 30
 P=$RUNS/closure                 # stage P's work; its tables go to $NCORE_IPINN under the names the chain reads

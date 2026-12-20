@@ -24,6 +24,7 @@ from ncore.discovery import grammar as G  # noqa: E402
 from ncore.discovery import periods  # noqa: E402
 from ncore.discovery.eq_integral import Attached, EquationIntegral, q_saturation  # noqa: E402
 from ncore.discovery.pi_target import PiTarget, r0_world  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
@@ -63,7 +64,7 @@ def mesh_operators() -> dict:
 if a.add_ops:
     res = torch.load(a.out, weights_only=False)
     res.update(mesh_operators())
-    torch.save(res, a.out)
+    save_host(res, a.out)
     print(f"added lap, dlam to {a.out} ({time.time() - t_start:.0f} s)")
     sys.exit(0)
 R0 = PiTarget(a.data) if a.ref else None
@@ -112,5 +113,5 @@ res = {"fit": collect(dates(periods.fit_years() if periods.is_set() else 2016, a
        "rows_temp": list(range(*rows.indices(pi.P))) if isinstance(rows, slice) else [int(r) for r in rows],
        "P": int(pi.P), "n_max": int(pi.n_max), **mesh_operators()}
 os.makedirs(os.path.dirname(a.out), exist_ok=True)
-torch.save(res, a.out)
+save_host(res, a.out)
 print(f"saved {a.out} ({time.time() - t_start:.0f} s)")

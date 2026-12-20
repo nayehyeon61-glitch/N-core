@@ -340,7 +340,7 @@ def day_of_year(t: float) -> int:
 class Forecaster:
     """Builds the worlds once and runs them free from daily-mean initial states (one step = one day)."""
 
-    def __init__(self, data: str, worlds: dict[str, str], clim_years=None, substeps: int = 16):
+    def __init__(self, data: str, worlds: dict[str, str], clim_years=None, substeps: int = 16, device=None):
         if clim_years is None:  # 2015–2017 unless NCORE_CLIM_YEARS names a longer record (the + version)
             clim_years = [int(y) for y in os.environ.get("NCORE_CLIM_YEARS", "2015 2016 2017").replace(",", " ").split()]
         self.data, self.clim_years = data, list(clim_years)
@@ -356,6 +356,13 @@ class Forecaster:
         self._clim = None
         self.specs = dict(worlds)
         self.models = {n: self._build_world(s) for n, s in worlds.items() if s != "clim"}
+        # design.md §64: the worlds are built on the CPU (their operators come from numpy and scipy) and then moved;
+        # NCORE_DEVICE=cuda puts every world of every script on the GPU. Outputs come back to the CPU in ``run``.
+        self.device = torch.device(device or os.environ.get("NCORE_DEVICE", "cpu"))
+        self.host_only = device == "cpu"  # asked for the host by name (a fit): not a device world
+        if self.device.type != "cpu":  # built there already
+            for m in self.models.values():
+                m.to(self.device)
 
     # ------------------------------------------------------------------ worlds
     def _build(self, physics=None, meta=None, **kw):
@@ -688,18 +695,19 @@ class Forecaster:
                 r = M[n]
                 f = {"time": times[:, k - 1].repeat_interleave(r, 0), "cosz_offsets_h": self.cosz}
                 y = m(st[n], f)
-                y.setdefault("sp", x0["sp"].repeat_interleave(r, 0))
+                y.setdefault("sp", x0["sp"].repeat_interleave(r, 0).to(y["t"].device))
                 arr = to_arr(y)
                 bad = ~torch.isfinite(arr).flatten(1).all(1)
                 if bad.any():
                     self.failed[n] += int(bad.sum())
-                    arr[bad] = cl.repeat_interleave(r, 0)[bad]
-                    y = {**from_arr(arr, self.L), "t2m": x0["t2m"].repeat_interleave(r, 0)}
+                    arr[bad] = cl.repeat_interleave(r, 0).to(arr)[bad]
+                    y = {**from_arr(arr, self.L), "t2m": x0["t2m"].repeat_interleave(r, 0).to(arr.device)}
+                a_host = arr.cpu()
                 if r > 1:
-                    mem[n][:, k - 1] = arr.numpy()
-                    out[n][:, k - 1] = arr.reshape(N, r, *arr.shape[1:]).mean(1).numpy()
+                    mem[n][:, k - 1] = a_host.numpy()
+                    out[n][:, k - 1] = a_host.reshape(N, r, *a_host.shape[1:]).mean(1).numpy()
                 else:
-                    out[n][:, k - 1] = arr.numpy()
+                    out[n][:, k - 1] = a_host.numpy()
                 st[n] = y
             for n, s in self.specs.items():
                 if s == "clim":

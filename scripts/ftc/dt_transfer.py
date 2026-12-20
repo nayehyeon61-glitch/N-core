@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from ncore.forecast import Forecaster  # noqa: E402
 from ncore.model.riemann_gcm import day_of_year  # noqa: E402
 from ncore.stochastic.pifield import PiField, season_basis  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30)}
 
@@ -78,6 +79,7 @@ def main():
     cont = bool(getattr(model, "continuous_mesh", False))
     deg = pi.deg.long()
     N = int(deg.max()) + 1
+    dev = model.device()  # the sums are kept where the world runs and saved on the host (design.md §64)
     days = []
     for y in a.years:
         n = (dt.date(y + 1, 1, 1) - dt.date(y, 1, 1)).days
@@ -95,9 +97,10 @@ def main():
         nm = [(n, m) for n in range(a.ynm + 1) for m in range(n + 1)]
         import numpy as np
         Y = torch.as_tensor(np.stack([sph_harm_y(n, m, theta, phi) for n, m in nm], -1))  # [V, K] complex
-        w = torch.as_tensor(np.asarray(core.ops.mass), dtype=torch.float64)
+        w = torch.as_tensor(core.ops.mass, dtype=torch.float64).cpu()
         Yw = (Y.conj() * w[:, None] / w.sum() * 4 * np.pi)  # c = Σ_v w_v f_v conj(Y) (∫ f Y* dΩ)
         nm_t = torch.tensor(nm)
+        Yw = Yw.to(dev)
 
     def forecast(x0, t0):
         y = model(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
@@ -149,32 +152,32 @@ def main():
         cD, cR, cP, cR2, cPs, cPe = (v[ok].double() @ pi.fwd.double() for v in (D, R, Pint, R2, Ps, Pe))  # [B, P, M]
         if acc is None:
             P = cD.shape[1]
-            z1 = lambda: torch.zeros(N, P, dtype=torch.float64)  # noqa: E731
-            z2 = lambda: torch.zeros(N, P, P, dtype=torch.float64)  # noqa: E731
+            z1 = lambda: torch.zeros(N, P, dtype=torch.float64, device=dev)  # noqa: E731
+            z2 = lambda: torch.zeros(N, P, P, dtype=torch.float64, device=dev)  # noqa: E731
             acc = {k: z1() for k in ("DD", "RR", "PP", "RP", "DR", "DP", "R2R2", "DR2", "RPs", "PsPs", "RPe", "PePe")}
             acc.update({k: z2() for k in ("SRP", "SPP", "SDP", "SDD")})
-            acc["count"] = torch.zeros(N, dtype=torch.float64)
+            acc["count"] = torch.zeros(N, dtype=torch.float64, device=dev)
         for k, (u, v) in {"DD": (cD, cD), "RR": (cR, cR), "PP": (cP, cP), "RP": (cR, cP), "DR": (cD, cR),
                           "DP": (cD, cP), "R2R2": (cR2, cR2), "DR2": (cD, cR2),
                           "RPs": (cR, cPs), "PsPs": (cPs, cPs), "RPe": (cR, cPe), "PePe": (cPe, cPe)}.items():
             acc[k].index_add_(0, deg, (u * v).sum(0).T)
         for k, (u, v) in {"SRP": (cR, cP), "SPP": (cP, cP), "SDP": (cD, cP), "SDD": (cD, cD)}.items():
             acc[k].index_add_(0, deg, torch.einsum("bpm,bqm->mpq", u, v))
-        acc["count"].index_add_(0, deg, torch.full((deg.numel(),), float(ok.sum()), dtype=torch.float64))
+        acc["count"].index_add_(0, deg, torch.full((deg.numel(),), float(ok.sum()), dtype=torch.float64, device=dev))
         if a.day2:
             ok2 = ok & torch.isfinite(D2).flatten(1).all(1) & torch.isfinite(R2d).flatten(1).all(1)
             cD2, cRd = (v[ok2].double() @ pi.fwd.double() for v in (D2, R2d))
             for k, (u, v) in {"D2D2": (cD2, cD2), "RdRd": (cRd, cRd), "D2Rd": (cD2, cRd)}.items():
-                acc.setdefault(k, torch.zeros(N, P, dtype=torch.float64)).index_add_(0, deg, (u * v).sum(0).T)
+                acc.setdefault(k, torch.zeros(N, P, dtype=torch.float64, device=dev)).index_add_(0, deg, (u * v).sum(0).T)
         if Y is not None:
             yD, yR, yP, yR2 = (v[ok].double().to(Yw.dtype) @ Yw for v in (D, R, Pint, R2))  # [B, P, K]
             if "yDD" not in acc:
                 K = Yw.shape[1]
                 for k in ("yDD", "yRR", "yPP", "yR2R2"):  # [2, K, P]: even and odd batches (a split for checks)
-                    acc[k] = torch.zeros(2, K, P, dtype=torch.float64)
+                    acc[k] = torch.zeros(2, K, P, dtype=torch.float64, device=dev)
                 for k in ("yRP", "yDP", "yDR", "yDR2", "yR2P"):
-                    acc[k] = torch.zeros(2, K, P, dtype=torch.complex128)
-                acc["nm"] = nm_t
+                    acc[k] = torch.zeros(2, K, P, dtype=torch.complex128, device=dev)
+                acc["nm"] = nm_t.to(dev)
             acc["yDD"][(i0 // a.batch) % 2] += yD.abs().square().sum(0).T
             acc["yRR"][(i0 // a.batch) % 2] += yR.abs().square().sum(0).T
             acc["yPP"][(i0 // a.batch) % 2] += yP.abs().square().sum(0).T
@@ -189,21 +192,21 @@ def main():
             sb = season_basis(doy[ok]).double()  # [B, 3]
             if "Srr" not in acc:
                 Rn, M = r.shape[1], r.shape[2]
-                acc["Srr"] = torch.zeros(N, Rn, Rn, dtype=torch.float64)
-                acc["SLr"] = torch.zeros(N, P, Rn, dtype=torch.float64)
-                acc["SsL"] = torch.zeros(M, 3, P, dtype=torch.float64)
-                acc["Ssr"] = torch.zeros(M, 3, Rn, dtype=torch.float64)
-                acc["Sss"] = torch.zeros(3, 3, dtype=torch.float64)
+                acc["Srr"] = torch.zeros(N, Rn, Rn, dtype=torch.float64, device=dev)
+                acc["SLr"] = torch.zeros(N, P, Rn, dtype=torch.float64, device=dev)
+                acc["SsL"] = torch.zeros(M, 3, P, dtype=torch.float64, device=dev)
+                acc["Ssr"] = torch.zeros(M, 3, Rn, dtype=torch.float64, device=dev)
+                acc["Sss"] = torch.zeros(3, 3, dtype=torch.float64, device=dev)
             acc["Srr"].index_add_(0, deg, torch.einsum("brm,bqm->mrq", r, r))
             acc["SLr"].index_add_(0, deg, torch.einsum("bpm,brm->mpr", L, r))
             acc["SsL"] += torch.einsum("bs,bpm->msp", sb, L)
             acc["Ssr"] += torch.einsum("bs,brm->msr", sb, r)
             acc["Sss"] += sb.T @ sb
         log(f"{i0 + len(dd)}/{len(days)} ({time.time() - t_start:.0f} s), failed {int((~ok).sum())}")
-        torch.save({"acc": acc, "rows": {f: list(range(P))[r] if isinstance(r, slice) else list(r)
+        save_host({"acc": {k: v.cpu() for k, v in acc.items()}, "rows": {f: list(range(P))[r] if isinstance(r, slice) else list(r)
                                          for f, r in pi.rows.items()}, "days": [d.isoformat() for d in days[:i0 + len(dd)]]},
                    os.path.join(a.out, "sums.pt"))
-    summary = summarise(acc, pi.rows)
+    summary = summarise({k: v.cpu() for k, v in acc.items()}, pi.rows)
     json.dump(summary, open(os.path.join(a.out, "summary.json"), "w"), indent=1)
     for line in table(summary):
         print(line)

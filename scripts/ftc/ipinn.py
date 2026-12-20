@@ -35,6 +35,7 @@ from torch import nn
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from ncore.forecast import Forecaster  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30)}
 
@@ -219,6 +220,7 @@ def main():
     law = tab["flow"]
     Bm0 = pi.Bm.detach().clone()
     sums = torch.load(a.sums, weights_only=False)["acc"]
+    sums = {k: v.to(model.device()) if torch.is_tensor(v) else v for k, v in sums.items()}  # §64
     row_scale = (sums["DD"][1:].sum(0) / sums["count"][1:].sum()).clamp_min(1e-300).sqrt()  # rms residual per row [P]
     h0 = torch.as_tensor(h0f["h"]).to(torch.complex128)
     zrow = torch.zeros(pi.P, dtype=torch.float64)
@@ -236,6 +238,7 @@ def main():
     net = IntegralPINN(h0f["nm"], h0, pi.P, Bm0.shape[-1], int(h0f["nm"][:, 0].max()), law["sd"], law["sx"],
                        rank=a.rank, mu_rank=a.mu_rank, row_scale=row_scale, freeze_n=a.freeze_n,
                        finv_rank=a.finv_rank, zrow=zrow, contract_n=a.contract_n)
+    net.to(model.device())  # the world's device (NCORE_DEVICE; design.md §64)
     for prm in core.parameters():
         prm.requires_grad_(False)
     view = getattr(core, "vertex_view", None)
@@ -449,7 +452,7 @@ def main():
             hist.append({"step": step, "val": v, "val_other_truth": dict(other_val)})
             log(f"step {step} val {json.dumps(v)}")
             log(f"step {step} val ({'raw' if a.truth == 'balanced' else 'balanced'} truth) {json.dumps(other_val)}")
-            torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist}, ck + ".tmp")
+            save_host({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "hist": hist}, ck + ".tmp")
             os.replace(ck + ".tmp", ck)
             with torch.no_grad():
                 re, im = net.transfer()
@@ -461,10 +464,10 @@ def main():
                 if net.finv_rank > 0:
                     U, V = net.finv_coupling()
                     hout.update(finv_u=U.detach(), finv_v=V.detach())
-                torch.save(hout, os.path.join(a.out, "h_ipinn.pt"))
-                dB = net.delta_B() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
-                tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}}
-                torch.save(tab2, os.path.join(a.out, "pi_field_ipinn.pt"))
+                save_host(hout, os.path.join(a.out, "h_ipinn.pt"))
+                dB = net.delta_B().detach().cpu() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
+                tab2 = {**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]].detach().cpu()).to(law["B"].dtype)}}
+                save_host(tab2, os.path.join(a.out, "pi_field_ipinn.pt"))
     log("done")
 
 

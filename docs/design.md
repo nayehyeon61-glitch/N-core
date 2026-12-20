@@ -9075,3 +9075,61 @@ NeuralGCM 강화 · 코어와 PINN까지 가고, 1.5° · 단계 5의 닫힘(단
 시험이지 새 물리의 증거가 아니다. (23) 진실은 일평균, 모형 출력은 12 UTC 순간값. (24) 구성원의 차이가 난수에서 오므로
 성장률 지킴이의 뜻이 Dinosaur 환경과 다르다.
 
+
+## 64. 코어·Π·적분 PINN을 GPU에서 (12-20 23:54 KST 요청 "그것도 gpu에서 돌수있도록 수정")
+
+§63까지 GPU를 쓰는 것은 LLM, Edit Flow, JAX 환경(Dinosaur, NeuralGCM)뿐이었고 N-core 코어와 그 위의 Π, Itô 교환,
+LLM 식(EquationIntegral), 적분 PINN은 CPU에서만 돌았다. 이 절은 그것들을 장치 하나로 옮긴 방식이다.
+
+### 64.1 방식
+
+- **장치 하나, 환경 변수 하나.** `NCORE_DEVICE` (기본 `cpu`; GPU 스크립트는 `cuda`). `Forecaster(…, device=None)`가 읽고,
+  세계를 CPU에서 지은 뒤(연산자는 numpy와 scipy에서 나온다) `Module.to(device)`로 옮긴다. 장치가 CPU이면 아무것도
+  옮기지 않는다(그래서 CPU 결과는 전과 같다).
+- **입력은 모형의 입구에서.** `RiemannianGCM.on_device(d)`가 `encode`와 `forward`의 입구에서 입력 사전을 옮긴다. 옮길
+  것이 없으면 같은 사전을 돌려준다(연속 메시의 `x is self._last[0]` 확인이 그대로 선다).
+- **출력은 `Forecaster.run`에서 CPU로.** 그 뒤의 numpy 평가 코드는 바꾸지 않았다.
+- **난수는 CPU와 같은 값.** 시드가 있는 난수는 생성기가 있는 곳(CPU)에서 뽑아 옮긴다(`ncore/stochastic/rng.py`). 그래서
+  Itô 교환, Π 잡음, 게이트별 잡음 무늬의 구성원은 CPU에서 돌린 것과 같은 수열을 쓴다. 대가는 하루 몇 번의 복사뿐이다.
+- **세계를 지은 뒤 만드는 것은 세계를 따른다.** PiField, EquationIntegral, 잡음 사전, 학습 신경망(PiDelta,
+  IntegralPINN)은 만든 끝에 `self.to(코어의 장치)`; 계수와 잡음 표는 넣을 때 옮긴다.
+- **회귀는 CPU에.** `pi_field_fit.py fit`은 저장된 표본의 능선 회귀라 `Forecaster(…, device="cpu")`로 둔다. 수집
+  (`collect`), 전달(`dt_transfer.py`; 합계는 장치에 두고 CPU로 저장), 적분 PINN(`ipinn.py`, `eq_ipinn.py`)은 장치에서.
+- `t_clim_mesh`(기후값 기온)는 속성에서 버퍼로 바꿨다(속성은 `.to`가 옮기지 않는다).
+
+### 64.2 GPU 없이 GPU 경로를 확인한 방법: `ncore/devcheck.py`
+
+이 컨테이너에는 GPU가 없다. CPU에서는 장치가 섞여도 아무 일도 없으므로, `DeviceCheck`(torch의 `TorchFunctionMode`)가
+텐서를 따라간다: 모형의 매개변수·버퍼와 입력은 "장치에 있음"으로 표시하고, 표시된 인수를 받은 연산의 결과도 표시하며,
+장치를 명시한 생성과 `.to(device)`도 표시한다. 표시된 텐서와 표시 안 된 텐서(0차원 제외: CUDA도 CPU 스칼라는 받는다)가
+만나는 연산, 표시된 텐서의 `.numpy()`, 장치를 명시한 시드 난수를 그 줄과 함께 기록한다. 파일에서 읽은 텐서는 CPU 자료로
+본다. `scripts`를 통째로 검사할 때는 `watch_forecasters()`가 만들어지는 세계를 모두 등록한다.
+
+점검한 경로(5.625°, 메시 4, 작은 크기):
+- r0 세계 하루, 식+조건별 잡음 앙상블(`ito_exchange.py`, 2날짜 × 2구성원 × 1일): 섞임 없음(고친 뒤).
+- 식을 아는 적분 PINN(`eq_ipinn.py --train eq pi`, 3걸음, pushforward 포함, 역전파와 Adam): 학습 신경망을 장치로
+  옮긴 뒤 다시 확인.
+- Π 다시 맞추기 사슬(collect → fit → dt_transfer → dt_so2 → ipinn): collect 섞임 없음, fit은 CPU에 둠.
+
+**한계.** 이것은 흉내다. 실제 GPU에서만 드러나는 것은 확인하지 못했다: CUDA에서 안 되는 연산(예: `lstsq`의 드라이버,
+복소 고유분해), 메모리, 속도, float64 처리량(소비자 GPU는 float64가 느리다; 코어는 float64다), 비결정적 합산으로 인한
+작은 수치 차이. 그래서 첫날 스크립트는 처음에 코어 하루를 GPU와 CPU로 한 번씩 돌려 차이를 기록한다(`run_day1_gpu.sh`
+단계 N의 끝).
+
+### 64.3 결과 (12-21 01:40 KST)
+
+- **CPU 결과는 그대로.** 수정 전 커밋과 수정 후 코드로 같은 세계를 CPU에서 돌려 출력이 비트 단위로 같다: 기준 세계(r0)
+  하루 2날짜, 780대 앙상블 세계(Itô 교환 + Π 잡음, 구성원 4개) 하루 2날짜의 평균과 구성원 모두.
+- **시험.** 관련 시험 82개 통과, 새 `tests/test_device.py` 4개 통과. `tests/test_exchange.py`의 5개 실패
+  (`ItoEnergyExchange`에 `path_kappa`가 없다)는 수정 전 커밋에서도 같은 5개가 실패한다(이 절과 무관; 고치지 않았다).
+- **결과 파일은 모두 CPU 텐서로 저장**(`ncore/device.save_host`): 표, 전달, 체크포인트, 표본. GPU에서 쓴 파일이 어느
+  기계에서든 읽히고, 읽은 세계가 자기 장치로 옮긴다(옵티마이저 상태는 불러올 때 매개변수를 따라간다).
+- **검사기가 놓친 것 하나와 그 교훈.** `IntegralPINN`은 `law["sx"]`를 `torch.as_tensor(…).double()`로 버퍼에 넣는데,
+  float64 텐서에서는 같은 객체가 돌아온다. CPU에서는 버퍼와 `law["sx"]`가 한 텐서라 검사기는 "장치에 있음"으로 봤지만,
+  GPU에서는 `.to(cuda)`가 버퍼만 바꾸므로 저장 단계의 `net.delta_B() * law["sx"]`가 실패했을 것이다. 코드 읽기로 찾아
+  고쳤다(`delta_B().cpu()`). 같은 종류(버퍼와 별칭인 사전 값)가 더 있을 수 있다: 그래서 첫날의 GPU 대 CPU 비교가 필요하다.
+- **검사기의 거짓 경보.** 장치를 명시한 생성(`torch.zeros(…, device=x.device)`)은 CPU에서 x가 CPU 자료여도 "장치에
+  있음"으로 표시된다. Kähler 분해와 Π 회귀의 남은 경보가 이 종류다(읽어서 확인).
+- **확인 단계.** `run_day1_gpu.sh` 단계 N의 처음(N0)이 `scripts/gpu_check.py`로 기준 세계와 앙상블 세계를 CPU와 GPU에서
+  하루씩 돌려, 채널마다 최대 차이를 그 채널의 퍼짐으로 나눈 값이 1e-3 미만이고 한쪽만 NaN인 곳이 없으면 OK. 아니면 그 뒤
+  단계의 N-core는 CPU로 돌아간다(`runs/day1/ncore_device`).

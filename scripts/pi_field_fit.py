@@ -38,6 +38,7 @@ from ncore.stochastic.kahler import P_REF, T_REF  # noqa: E402,F401
 from ncore.stochastic.kahler import energy_weights as _energy_weights  # noqa: E402
 from ncore.stochastic.pifield import (FIELDS, PiField, day_mean_momentum, degrees, fit_operator, mode_degrees, fit_seasonal,  # noqa: E402
                                       layout, past_momentum, season_basis)
+from ncore.device import save_host  # noqa: E402
 
 KST = dt.timezone(dt.timedelta(hours=9))
 
@@ -148,7 +149,7 @@ def collect(a):
         log(f"{i0 + len(dd)}/{len(todo)} ({time.time() - t_start:.0f} s), failed {int((~ok).sum())}, "
             f"rms d: ζ500 {float(D[ok][:, 6].square().mean().sqrt()):.2e} lnps {float(D[ok][:, -1].square().mean().sqrt()):.2e}")
         if (i0 // a.batch) % 4 == 3 or i0 + a.batch >= len(todo):
-            torch.save(done, path + ".tmp")
+            save_host(done, path + ".tmp")
             os.replace(path + ".tmp", path)
     log("collected")
 
@@ -377,7 +378,7 @@ def past_states(a, dates, fields, n_back: int = 3) -> dict:
             return {j: lg["lags"][j] for j in range(1, n_back + 1)}
     wpath = os.path.join(a.out, "world_collect.txt")
     world = a.world or (open(wpath).read().strip() if os.path.exists(wpath) else core_spec())
-    fc = Forecaster(a.data, {"base": world})
+    fc = Forecaster(a.data, {"base": world}, device="cpu")  # part of the fit (a regression on the host; §64)
     model = fc.models["base"]
     lags = {}
     for j in range(1, n_back + 1):
@@ -390,7 +391,7 @@ def past_states(a, dates, fields, n_back: int = 3) -> dict:
             out.append(PiField.pack(st, fields).float())
         lags[j] = torch.cat(out)
         log(f"analyses of day d − {j}: {tuple(lags[j].shape)}")
-    torch.save({"dates": list(dates), "lags": lags}, path)
+    save_host({"dates": list(dates), "lags": lags}, path)
     return lags
 
 
@@ -406,7 +407,8 @@ def fit(a):
     log(f"{len(X)} samples, years {sorted(set(year.tolist()))}")
     wpath = os.path.join(a.out, "world_collect.txt")  # the samples' world: its layers set the components (17 → 35)
     world = a.world or (open(wpath).read().strip() if os.path.exists(wpath) else core_spec())
-    fc = Forecaster(a.data, {"base": world})
+    # the fit is a regression on stored samples: it stays on the host whatever NCORE_DEVICE is (design.md §64)
+    fc = Forecaster(a.data, {"base": world}, device="cpu")
     core = fc.models["base"].core
     fields = tuple(smp.get("fields", FIELDS))
     law = Law(core, a.n_max, fields, a.degree_map)
@@ -545,7 +547,7 @@ def fit(a):
         keep[form] = (B, Q, sx, sd, xh)
         del dh, y
     os.makedirs(os.path.dirname(os.path.abspath(a.tables)), exist_ok=True)
-    torch.save(tables, a.tables)
+    save_host(tables, a.tables)
     log(f"tables → {a.tables} ({os.path.getsize(a.tables) / 1e6:.1f} MB)")
 
     # ---- the one-day deficit of the core and what each part of the law supplies (the day form), per degree band:

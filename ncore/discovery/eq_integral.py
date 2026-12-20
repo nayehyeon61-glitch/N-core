@@ -49,6 +49,7 @@ from torch import nn
 
 from ncore.discovery import grammar as G
 from ncore.dynamics.primitive import KAPPA
+from ncore.stochastic import rng
 
 DESC_TOKENS = tuple(t for t in G.VOCAB if t not in G.FREE)
 
@@ -198,6 +199,8 @@ class EquationIntegral(nn.Module):
                                        nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, n_out)).double()
             nn.init.zeros_(self.h_net[-1].weight)
             nn.init.zeros_(self.h_net[-1].bias)
+        # the device of the world it is attached to (design.md §64)
+        self.to(core.dsigma.device if core is not None else target.pi.tr_w_re.device)
 
     @property
     def a(self) -> torch.Tensor:
@@ -214,7 +217,8 @@ class EquationIntegral(nn.Module):
             self.theta.copy_(torch.linalg.lstsq(self.vb, a.double().T).solution.T)
 
     def set_coef(self, c: torch.Tensor):
-        self.set_a(c.double().view(self.theta.shape[0], -1) * self.term_scale / self.t_scale[None])
+        self.set_a(c.double().to(self.theta.device).view(self.theta.shape[0], -1) * self.term_scale
+                   / self.t_scale[None])
 
     def param_groups(self, train, lr: float, lr_coef: float) -> list[dict]:
         """What a run trains of the equation: ``coef`` its coefficients, ``transfer`` its own integral structure only
@@ -327,7 +331,9 @@ class EquationIntegral(nn.Module):
                       "extra": extra, "keep_sign": bool(keep_sign), "backscatter": float(backscatter),
                       "cap_k_day": float(cap_k_day), "fields": fields, "rho_v": min(max(float(rho_v), 0.0), 1.0),
                       "w_fields": w_f, "rho_v_fields": rv_f, "spectrum": spectrum is not None}
-        self.noise_gen = torch.Generator().manual_seed(int(seed))
+        dev = self.area.device  # the patterns' weights and fields where the world is (design.md §64)
+        self.noise = {k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in self.noise.items()}
+        self.noise_gen = torch.Generator().manual_seed(int(seed))  # CPU: the draws are moved (ncore.stochastic.rng)
         self._xi = None
 
     def _pattern(self, batch: int) -> torch.Tensor:
@@ -343,8 +349,9 @@ class EquationIntegral(nn.Module):
         M = nz["members"] if nz["members"] > 1 and batch % nz["members"] == 0 else 1
         rv, w_f, rv_f = nz.get("rho_v", 1.0), nz.get("w_fields"), nz.get("rho_v_fields")
         if rv >= 1.0 and w_f is None and rv_f is None:  # one pattern for all layers (the draw as it was before)
-            zr = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
-            zi = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+            dev = pi.tr_y_re.device  # drawn where the generator is, then moved (ncore.stochastic.rng)
+            zr = rng.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64, device=dev) * nz["w"].to(dev)
+            zi = rng.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64, device=dev) * nz["w"].to(dev)
             x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, V]
             x = x - (x * self.area).sum(-1, keepdim=True)
             x = x.view(batch // M, M, n, -1)
@@ -360,8 +367,10 @@ class EquationIntegral(nn.Module):
         if J and rv_f is not None:
             rho[n - J:] = rv_f
         shape = (batch, n, L, self.nm.shape[0])
-        zr = torch.randn(shape, generator=self.noise_gen, dtype=torch.float64) * W[None, :, None, :]
-        zi = torch.randn(shape, generator=self.noise_gen, dtype=torch.float64) * W[None, :, None, :]
+        dev = pi.tr_y_re.device
+        W, rho = W.to(dev), rho.to(dev)
+        zr = rng.randn(shape, generator=self.noise_gen, dtype=torch.float64, device=dev) * W[None, :, None, :]
+        zi = rng.randn(shape, generator=self.noise_gen, dtype=torch.float64, device=dev) * W[None, :, None, :]
         e = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, L, V], independent by layer
         e = e - (e * self.area).sum(-1, keepdim=True)
         r, q = rho[None, :, None], (1 - rho * rho).sqrt()[None, :, None]

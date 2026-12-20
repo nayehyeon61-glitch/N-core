@@ -49,6 +49,7 @@ from ncore.dynamics.sigma_dual import BlowUp  # noqa: E402
 from ncore.discovery.pi_target import IPINN, PiTarget, r0_world  # noqa: E402
 from ncore.model.riemann_gcm import day_of_year  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
+from ncore.device import save_host  # noqa: E402
 
 
 def log(msg):
@@ -237,6 +238,7 @@ def main():
     net = PiDelta(torch.as_tensor(trf["nm"]), h0, pi.P, Bm0.shape[-1], int(torch.as_tensor(trf["nm"])[:, 0].max()),
                   law["sd"], law["sx"], rank=a.rank)
     net.hard_cap_n = a.cap_n
+    net.to(model.device())  # the world's device (NCORE_DEVICE; design.md §64)
     params = []
     if "pi" in a.train:
         params.append({"params": list(net.parameters()), "lr": a.lr})
@@ -364,18 +366,18 @@ def main():
             return v if v == v else float("inf")
 
     def save(step):
-        torch.save({"net": net.state_dict(), "eq": None if eq is None else eq.state_dict(), "opt": opt.state_dict(),
+        save_host({"net": net.state_dict(), "eq": None if eq is None else eq.state_dict(), "opt": opt.state_dict(),
                     "step": step, "hist": hist}, ck + ".tmp")
         os.replace(ck + ".tmp", ck)
         with torch.no_grad():
             re, im = net.transfer()
-            torch.save({**trf, "h": torch.complex(re + 1, im).T.contiguous(), "from": "eq_ipinn", "step": step},
+            save_host({**trf, "h": torch.complex(re + 1, im).T.contiguous(), "from": "eq_ipinn", "step": step},
                        os.path.join(a.out, "h.pt"))
-            dB = net.delta_B() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
-            torch.save({**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]]).to(law["B"].dtype)}},
+            dB = net.delta_B().detach().cpu() * law["sx"].double()[None, None, :] / law["sd"].double()[None, :, None]
+            save_host({**tab, "flow": {**law, "B": (law["B"].double() + dB[:law["B"].shape[0]].detach().cpu()).to(law["B"].dtype)}},
                        os.path.join(a.out, "pi_field.pt"))
             if eq is not None:
-                torch.save(eq.export(), os.path.join(a.out, "eq.pt"))
+                save_host(eq.export(), os.path.join(a.out, "eq.pt"))
         snap = os.path.join(a.out, f"s{step}")
         os.makedirs(snap, exist_ok=True)
         for f in ("h.pt", "pi_field.pt", "eq.pt"):

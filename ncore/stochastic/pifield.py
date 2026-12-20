@@ -54,6 +54,7 @@ from torch import nn
 
 from ncore.dynamics.sigma import CP_DRY, GRAVITY
 from ncore.stochastic.exchange import layer_dp
+from ncore.stochastic import rng
 
 __all__ = ["PiField", "PiForcing", "season_basis", "fit_seasonal", "fit_operator", "degrees", "FIELDS", "ALL_FIELDS",
            "past_momentum", "day_mean_momentum", "LEDGER_BANDS"]
@@ -214,6 +215,11 @@ def rotate_vertex_tables(tables: dict, xyz: np.ndarray) -> dict:
     out["mesh_rotation"] = "interpolated"
     return out
 
+def _host(x) -> np.ndarray:
+    """A numpy copy of a tensor wherever it lives (a Π field may be built beside a world already on a GPU)."""
+    return x.detach().cpu().numpy() if isinstance(x, torch.Tensor) else np.asarray(x)
+
+
 class PiField(nn.Module):
     def __init__(self, core, tables: dict | str, gain: float = 1.0, noise: float = 1.0, source: float = 1.0,
                  members: int = 1, evolution: str = "day", tau_h: float | None = None, ledger_every: int = 4,
@@ -274,7 +280,7 @@ class PiField(nn.Module):
             # tables fitted on the default orientation, used on a turned mesh (design.md §51): the per-vertex
             # fields (seasonal mean, source, drift) are read at the turned vertices by linear interpolation on the
             # default mesh; the per-degree law B_n, Q_n does not depend on the orientation
-            tables = rotate_vertex_tables(tables, np.asarray(core.ops.mesh.xyz))
+            tables = rotate_vertex_tables(tables, _host(core.ops.mesh.xyz))
         law = tables.get(evolution, tables)
         if "B" not in law:
             raise ValueError(f"the tables hold no law for evolution={evolution!r}")
@@ -341,7 +347,7 @@ class PiField(nn.Module):
             raise ValueError("these tables hold no Q_residual")
         self.noise_q = noise_q
         Qs = torch.as_tensor(law["Q_residual" if noise_q == "residual" else "Q"]).double()
-        eye = torch.eye(self.P, dtype=torch.float64)
+        eye = torch.diag(Qs.new_ones(self.P))  # where the tables are
         chol = torch.stack([torch.linalg.cholesky(q + 1e-10 * (q.diagonal().mean() + 1e-30) * eye) for q in Qs])
         chol[0] = 0
         reg("Bm", Bp[self.deg])  # [M, P, R]
@@ -436,12 +442,12 @@ class PiField(nn.Module):
             tr = torch.load(transfer, weights_only=False) if isinstance(transfer, str) else transfer
             from scipy.special import sph_harm_y
 
-            xyz = np.asarray(core.ops.mesh.xyz, dtype=np.float64)
+            xyz = _host(core.ops.mesh.xyz)
             xyz = xyz / np.linalg.norm(xyz, axis=-1, keepdims=True)
             theta, phi = np.arccos(np.clip(xyz[:, 2], -1, 1)), np.arctan2(xyz[:, 1], xyz[:, 0])
-            nm = np.asarray(tr["nm"])
+            nm = _host(tr["nm"])
             Y = np.stack([sph_harm_y(int(n), int(m), theta, phi) for n, m in nm], -1)  # [V, K]
-            w = np.asarray(core.ops.mass, dtype=np.float64)
+            w = _host(core.ops.mass).astype(np.float64)
             Yw = np.conj(Y) * (w / w.sum() * 4 * np.pi)[:, None]
             Yr = Y * np.where(nm[:, 1] > 0, 2.0, 1.0)[None, :]  # a real field: m > 0 stands for ±m
             h = torch.as_tensor(tr["h"]).to(torch.complex128)  # [K, P]
@@ -523,6 +529,7 @@ class PiField(nn.Module):
         self._c_last: torch.Tensor | None = None  # the state (modes) at the last sub-step and what the Π field itself
         self._d_last: torch.Tensor | None = None  # was doing to it then (the core's own change is the difference)
         self._ar_par: dict = {}
+        self.to(core.ops.mass.device)  # built beside a world already on a GPU (design.md §64): follow its device
 
     # ------------------------------------------------------------------ the state as the fit sees it
     @staticmethod
@@ -699,7 +706,7 @@ class PiField(nn.Module):
     def _z(self, batch: int) -> torch.Tensor:
         """Standard normal mode coefficients [batch, P, M], centred over the members of an initial state."""
         M, P = self.deg.shape[0], self.P
-        z = torch.randn(batch, P, M, generator=self.generator, dtype=self.inv.dtype, device=self.inv.device)
+        z = rng.randn(batch, P, M, generator=self.generator, dtype=self.inv.dtype, device=self.inv.device)
         K = self.members
         if K > 1 and batch % K == 0:
             z = z.view(batch // K, K, P, M)
@@ -759,7 +766,7 @@ class PiField(nn.Module):
     def day_mean_statistics(rho: torch.Tensor, K: int):
         """For an AR(1) sequence of coefficient ρ and unit variance: the variance g of the mean of K consecutive
         values and the correlation c of the means of two consecutive blocks of K."""
-        j = torch.arange(1, K, dtype=torch.float64)
+        j = torch.arange(1, K, dtype=torch.float64, device=rho.device)
         var = (K + 2 * ((K - j) * rho.double()[..., None] ** j).sum(-1)) / K**2
         r = rho.double().clamp_max(1 - 1e-12)
         cov = r * (1 - r**K) ** 2 / (1 - r) ** 2 / K**2

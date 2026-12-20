@@ -79,7 +79,7 @@ class PiTarget:
         if getattr(self, "_gates", None) is None:
             from ncore.discovery.regimes import gate_fields
 
-            xyz = torch.as_tensor(self.core.ops.unit_xyz, dtype=torch.float64)
+            xyz = torch.as_tensor(self.core.ops.unit_xyz, dtype=torch.float64).cpu()
             lon, lat = torch.atan2(xyz[:, 1], xyz[:, 0]), torch.asin(xyz[:, 2].clamp(-1, 1))
             self._gates = gate_fields(lon.numpy(), lat.numpy(), self.fc.lsm, self.fc.lat, self.fc.lon)
         return self._gates
@@ -102,7 +102,7 @@ class PiTarget:
         Pa = (lnps - xbar[:, pi.rows["lnps"]][:, 0])[:, None, :].expand_as(Ta)
         return {"T": T, "q": ctx["q"], "omega_p": ctx["omega_p"], "p": p, "Ta": Ta, "Tz": Tz, "Tm": Tm,
                 "Z": core.V2C(core.CURL(ctx["u"])), "D": core.DIV(ctx["u"]), "Pa": Pa, "core": self.ops, "dp": dp,
-                **{k: g.to(T.dtype) for k, g in self.gates().items()}}
+                **{k: g.to(T) for k, g in self.gates().items()}}
 
     @torch.no_grad()
     def context(self, s, doy) -> dict:

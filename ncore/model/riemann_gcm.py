@@ -334,7 +334,8 @@ class RiemannianGCM(nn.Module):
             self.column = ColumnPhysics(self.core, lsm_m, column_physics)
             # day-of-year climatological temperature [365, Lp, H, W] of the training years for the open
             # thermodynamic port ColumnOptions(newtonian_ref="climatology"), kept on the mesh
-            self.t_clim_mesh = None
+            # a buffer, so that Module.to moves it with the rest (design.md §64)
+            self.register_buffer("t_clim_mesh", None, persistent=False)
             if t_clim is not None:
                 tc = torch.as_tensor(np.asarray(t_clim), dtype=torch.float32)
                 self.t_clim_mesh = torch.cat([self.remap.scalar_to_mesh(tc[i:i + 32]) for i in range(0, len(tc), 32)])
@@ -423,7 +424,24 @@ class RiemannianGCM(nn.Module):
         return VARS + (("sp",) if self.vertical == "sigma" else ())
 
     # ------------------------------------------------------------------ encode / decode
+    def device(self) -> torch.device:
+        """Where the model's tensors live (``Module.to`` moves them; design.md §64)."""
+        for t in self.buffers():
+            return t.device
+        return torch.device("cpu")
+
+    def on_device(self, d: dict | None) -> dict | None:
+        """The tensors of a state or forcing dict on the model's device. The dict itself when nothing has to move, so
+        that ``forward`` still recognises yesterday's output as the state it continues (continuous_mesh)."""
+        if d is None:
+            return None
+        dev = self.device()
+        if all(not isinstance(v, torch.Tensor) or v.device == dev for v in d.values()):
+            return d
+        return {k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in d.items()}
+
     def encode(self, x: dict[str, torch.Tensor]):
+        x = self.on_device(x)
         if self.vertical == "sigma":
             return self._encode_sigma(x)
         return self._encode_isobaric(x)
@@ -584,6 +602,7 @@ class RiemannianGCM(nn.Module):
         return f
 
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
+        x, forcings = self.on_device(x), self.on_device(forcings)
         bc = None
         if self.column is not None:
             if "t2m" not in x or forcings is None or "time" not in forcings:

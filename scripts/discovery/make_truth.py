@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from ncore.discovery.harness import Harness
 from ncore.dynamics.primitive import KAPPA
+from ncore.device import save_host
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
@@ -61,6 +62,6 @@ for task, fn in tasks.items():
             states[h].append({k: getattr(s, k).detach().clone() for k in ("u", "temp", "q", "lnps")})
     pack = {h: {k: torch.cat([x[k] for x in v]) for k in v[0]} for h, v in states.items()}
     bad = {h: int((~torch.isfinite(p["temp"])).flatten(1).any(1).sum()) for h, p in pack.items()}
-    torch.save({"dates": dates, "splits": [r["split"] for r in rows], "states": pack},
+    save_host({"dates": dates, "splits": [r["split"] for r in rows], "states": pack},
                os.path.join(a.out, f"{task}.pt"))
     print(task, f"{time.time() - t_b:.0f} s", "non-finite ICs per hour", bad, flush=True)

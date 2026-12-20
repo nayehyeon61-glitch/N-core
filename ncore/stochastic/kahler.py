@@ -92,9 +92,11 @@ def kahler_parts(Bn: torch.Tensor, kinds, h: torch.Tensor) -> dict:
     {part: [P, R]} (physical units, the same regressor layout; they add up to Bn)."""
     P = Bn.shape[0]
     blk = blocks(Bn, kinds)
+    if h.device != Bn.device:
+        h = h.to(Bn.device)
     to = lambda g: h[:, None] * g / h[None, :]  # noqa: E731   K̃ = W^½ K W^-½
     back = lambda g: g / h[:, None] * h[None, :]  # noqa: E731
-    out = {p: {k: torch.zeros(P, P, dtype=torch.float64) for k in kinds} for p in PARTS}
+    out = {p: {k: torch.zeros(P, P, dtype=torch.float64, device=Bn.device) for k in kinds} for p in PARTS}
     if "x" in blk:
         a = to(blk["x"])
         out["conversion"]["x"] = back(_anti(a))
