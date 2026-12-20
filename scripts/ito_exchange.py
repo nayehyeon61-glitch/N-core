@@ -62,6 +62,9 @@ def main():
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--ic-batch", type=int, default=12)
     ap.add_argument("--ic-stride", type=int, default=1, help="keep every k-th of the --n-ics dates (a subset of the same dates)")
+    ap.add_argument("--dates-of", type=int, default=None, metavar="DAYS",
+                    help="take the start dates of a run of this many days (the dates depend on the length: a shorter "
+                         "run is paired with a longer one's dates only with this)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--variants", nargs="+", required=True, metavar="NAME=JSON|none")
     ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
@@ -105,7 +108,7 @@ def main():
     lat = fc.lat
     w = torch.tensor(np.cos(np.deg2rad(lat)), dtype=torch.float64)[:, None]
     w = (w / w.mean()).numpy()
-    n_days = 365 - a.days
+    n_days = 365 - max(a.days, a.dates_of or 0)
     ics = np.linspace(0, n_days - 1, a.n_ics).astype(int)
     dates = [(dt.date(a.year, 1, 1) + dt.timedelta(days=int(i))).isoformat() for i in ics]
     dates = dates[::a.ic_stride]

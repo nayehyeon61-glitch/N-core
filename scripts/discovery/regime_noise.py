@@ -31,7 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 from ncore.discovery import grammar as G  # noqa: E402
 from ncore.discovery.noise_score import TEXTBOOK, NoiseFit  # noqa: E402
-from ncore.discovery.regimes import (BANDS, HCLASS, band_of_layers, gates_from_static, horizontal_classes,  # noqa: E402
+from ncore.discovery.regimes import (BANDS, HCLASS, band_of_layers, degree_spectrum, gates_from_static,  # noqa: E402
+                                     horizontal_classes,
                                      mesh_lonlat)
 
 ap = argparse.ArgumentParser()
@@ -43,9 +44,15 @@ ap.add_argument("--tropics", type=float, default=25.0)
 ap.add_argument("--boot", type=int, default=2000)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--out", default=None)
-ap.add_argument("--patterns", default="measured", choices=["measured", "sppt"],
-                help="measured: the world's noise patterns get the horizontal scale and the vertical correlation of "
-                     "the residual, by regime (weakness 17); sppt: one 1500 km pattern for all layers, as before")
+ap.add_argument("--patterns", default="sppt", choices=["sppt", "measured", "spectrum"],
+                help="the horizontal structure of the world's noise patterns. sppt: one 1500 km pattern (the best in "
+                     "the core so far); measured: the one length of the residual's mesh-neighbour correlation, by "
+                     "regime (weakness 17; did less in the core than sppt); spectrum: the residual's own power per "
+                     "degree, by layer band (weakness 18)")
+ap.add_argument("--rho-v", default="measured", choices=["measured", "one"],
+                help="the patterns' correlation between adjacent layers with --patterns measured / spectrum: the "
+                     "residual's own, by regime, or one (the same pattern in all layers)")
+ap.add_argument("--n-max", type=int, default=30, help="highest degree of the measured spectrum (the patterns hold 30)")
 ap.add_argument("--world-out", default=None,
                 help="prefix: PREFIX_summary.json (the structure for noise_world.py --key REGIME / STATE) and "
                      "PREFIX_fields.pt (the regimes' stationary fields for its --fields)")
@@ -133,8 +140,10 @@ for name, _ in structures:
     print(f"    spread of the 12 ratios (max / min): {x.max() / x.min():.2f}; rms of (ratio − 1): {np.sqrt(((x - 1) ** 2).mean()):.3f}")
 
 # The correlation structure of the residual by regime (weakness 17): how far a one-day error reaches along the mesh
-# and through the layers. A noise pattern that is wider or deeper than this puts its variance into the wrong scales
-# (a 1500 km pattern that is the same in all layers moves the height field much more than the local temperature).
+# and through the layers. In the core the pattern with this one length did LESS than the 1500 km pattern (§62.22,
+# weakness 18): the mesh-neighbour correlation is one number, a pattern made from it is one Gaussian spectrum, and the
+# residual has more of the largest scales than that (degrees 1–5: 24 % of its variance, the pattern 14 %). So the
+# residual's power per degree is measured too, and a pattern can take it as it is (--patterns spectrum).
 RADIUS = 6371.0
 
 
@@ -148,7 +157,7 @@ def n_c_of(length: float) -> float:
     return float((-1.0 + np.sqrt(1.0 + 16.0 * RADIUS ** 2 / length ** 2)) / 2.0)
 
 
-corr = None
+corr, spec = None, None
 if "lap" in D:
     lap = D["lap"].to_dense() if D["lap"].is_sparse else D["lap"]
     adj = (lap.abs() > 0).numpy()
@@ -199,6 +208,30 @@ if "lap" in D:
     print(f"  all: ρ_h {c['rho_h']:.2f}, length {c['length_km']:.0f} km (n_c {c['n_c']:.1f}), ρ_v {c['rho_v']:.2f}; "
           f"the SPPT-like pattern of the world so far: n_c 8 = {2 * RADIUS / np.sqrt(72.0):.0f} km, ρ_v 1")
 
+    # the residual's power per degree, in units of the stationary map, by layer band (and of all layers)
+    SPEC_BANDS = ((1, 5), (6, 12), (13, 24), (25, a.n_max))
+    spec = {"n_max": a.n_max, "bands": [list(e) for e in SPEC_BANDS],
+            "by_band": [degree_spectrum(z[:, np.nonzero(bd == b)[0]], lon, lat_m, a.n_max).tolist()
+                        for b in range(len(BANDS))],
+            "all": degree_spectrum(z, lon, lat_m, a.n_max).tolist()}
+
+    def shares(p):
+        p = np.asarray(p)
+        return [float(p[lo:hi + 1].sum()) for lo, hi in SPEC_BANDS] + [float(p[-1])]
+
+    def gauss(nc):  # the shares of a pattern with the one length n_c (4n + 1 real coefficients' worth per degree)
+        n = np.arange(a.n_max + 1.0)
+        p = np.where(n > 0, (4 * n + 1) * np.exp(-2 * n * (n + 1) / (nc * (nc + 1.0))), 0.0)
+        return shares(np.append(p / p.sum(), 0.0))
+
+    head = "  ".join(f"n{lo}–{hi}" for lo, hi in SPEC_BANDS) + f"  n>{a.n_max}"
+    print(f"\nshare of the residual's variance by degree (held-out year): {head}")
+    for bn, p in zip(list(BANDS) + ["all layers"], spec["by_band"] + [spec["all"]]):
+        print(f"  {bn:17s} " + "  ".join(f"{v:5.3f}" for v in shares(p)))
+    print(f"  {'pattern n_c 8':17s} " + "  ".join(f"{v:5.3f}" for v in gauss(8.0)))
+    print(f"  {'pattern n_c %.1f' % corr['all']['n_c']:17s} " + "  ".join(f"{v:5.3f}" for v in gauss(corr["all"]["n_c"])))
+    spec["pattern_sppt"], spec["pattern_measured"] = gauss(8.0), gauss(corr["all"]["n_c"])
+
 pool = a.pool or list(dict.fromkeys([*a.base, *TEXTBOOK]))
 start = a.base + statics
 g0 = gains["+ regime map"]
@@ -219,7 +252,7 @@ for r in screen[:10]:
 
 if a.out:
     json.dump({"base": a.base, "structures": rows, "calibration": cal, "bands": list(BANDS), "classes": list(HCLASS),
-               "screen": screen, "correlation": corr}, open(a.out, "w"), indent=1)
+               "screen": screen, "correlation": corr, "spectrum": spec}, open(a.out, "w"), indent=1)
 
 if a.world_out:
     # The structure a world can hold: the amplitudes of the grammar (with their gates), the equation's own ω part as
@@ -234,7 +267,7 @@ if a.world_out:
     os.makedirs(os.path.dirname(a.world_out) or ".", exist_ok=True)
     save = {"fields": torch.stack(fields) if fields else torch.zeros(0), "names": fnames}
     patterns = None
-    if a.patterns == "measured" and corr is not None:
+    if a.patterns != "sppt" and corr is not None:
         # every pattern with the scale and the depth of the residual it stands for: a regime's field with its own
         # (the classes its gates open, in its layer band), the amplitudes of the state with the mean of all regimes
         CLS = {("Gl",): [2, 3], ("Gt",): [1, 3], ("Gl", "Gt"): [3]}
@@ -243,10 +276,16 @@ if a.world_out:
             gs, bn = tuple(n[2:n.index("[")].split("*")), n[n.index("[") + 1:-1]
             per.append(pooled([BANDS.index(bn)], CLS[gs]))
         clean = lambda v, d: float(d if not np.isfinite(v) else v)  # noqa: E731
+        one = a.rho_v == "one"
         save["n_c"] = [clean(c["n_c"], corr["all"]["n_c"]) for c in per]
-        save["rho_v"] = [min(max(clean(c["rho_v"], corr["all"]["rho_v"]), 0.0), 1.0) for c in per]
-        patterns = {"n_c": corr["all"]["n_c"], "rho_v": min(max(corr["all"]["rho_v"], 0.0), 1.0)}
-        print("\npatterns of the world: amplitudes of the state n_c %.1f, ρ_v %.2f; fields " % (patterns["n_c"], patterns["rho_v"])
+        save["rho_v"] = [1.0 if one else min(max(clean(c["rho_v"], corr["all"]["rho_v"]), 0.0), 1.0) for c in per]
+        patterns = {"n_c": corr["all"]["n_c"], "rho_v": 1.0 if one else min(max(corr["all"]["rho_v"], 0.0), 1.0)}
+        if a.patterns == "spectrum":  # the power per degree of the field's layer band; no power outside the pattern
+            cut = lambda p: [0.0] + [float(v) for v in p[1:a.n_max + 1]]  # noqa: E731
+            save["spectrum"] = [cut(spec["by_band"][BANDS.index(n[n.index("[") + 1:-1])]) for n in fnames]
+            patterns["spectrum"] = cut(spec["all"])
+        print("\npatterns of the world (%s, ρ_v %s): amplitudes of the state n_c %.1f, ρ_v %.2f; fields "
+              % (a.patterns, a.rho_v, patterns["n_c"], patterns["rho_v"])
               + ", ".join(f"{n} n_c {c:.1f} ρ_v {r:.2f}" for n, c, r in zip(fnames, save["n_c"], save["rho_v"])))
     torch.save(save, a.world_out + "_fields.pt")
     fs = NF.fit(list(a.base))

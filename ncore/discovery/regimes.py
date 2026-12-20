@@ -45,6 +45,42 @@ def mesh_lonlat(n_vertices: int) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(m.lon, dtype=np.float64), np.asarray(m.lat, dtype=np.float64)
 
 
+def degree_spectrum(x, lon, lat, n_max: int = 30) -> np.ndarray:
+    """Share of the mean square of the fields ``x`` [..., V] at every spherical-harmonic degree 0…``n_max`` and, as the
+    last entry, at the degrees above (the rest of a least-squares fit of the real harmonics on the vertices).
+
+    The spectrum of a one-day residual is what a noise pattern has to hold (§62.22, weakness 18): one correlation
+    length is one Gaussian spectrum, and a residual has more of the largest AND of the smallest scales than that."""
+    try:
+        from scipy.special import sph_harm_y
+
+        def harm(n, m, colat, lon_):
+            return sph_harm_y(n, m, colat, lon_)
+    except ImportError:  # scipy before 1.15
+        from scipy.special import sph_harm
+
+        def harm(n, m, colat, lon_):
+            return sph_harm(m, n, lon_, colat)
+    x = np.asarray(x, dtype=np.float64)
+    lon, colat = np.asarray(lon, dtype=np.float64), np.pi / 2 - np.asarray(lat, dtype=np.float64)
+    cols, deg = [], []
+    for n in range(n_max + 1):
+        for m in range(n + 1):
+            y = harm(n, m, colat, lon)
+            cols.append(y.real if m == 0 else np.sqrt(2.0) * y.real)
+            deg.append(n)
+            if m:
+                cols.append(np.sqrt(2.0) * y.imag)
+                deg.append(n)
+    Y, deg = np.stack(cols, 1), np.asarray(deg)  # [V, K], orthonormal on the sphere up to the factor 4π
+    c = x @ np.linalg.pinv(Y).T  # [..., K]
+    total = np.square(x).mean(-1).sum()
+    power = np.zeros(n_max + 2)
+    np.add.at(power, deg, np.square(c).reshape(-1, len(deg)).sum(0) / (4.0 * np.pi))
+    power[-1] = np.square(x - c @ Y.T).mean(-1).sum()
+    return power / max(total, 1e-300)
+
+
 def horizontal_classes(lat, data_dir: str, tropics_deg: float = 25.0) -> np.ndarray:
     """The horizontal class of every mesh vertex, an index into ``HCLASS``: land (the nearest cell of the land–sea
     mask in ``data_dir``/static.npz is more than half land) or sea, tropics (|latitude| < ``tropics_deg``) or not.

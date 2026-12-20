@@ -183,3 +183,20 @@ def test_the_core_takes_the_damping_out_regime_by_regime_when_the_equation_has_g
     eq.neutral = "damping"
     g2 = eq.tendency(c, None)
     assert bool((eq.damping >= 0).all()) and torch.allclose(g2 - g0, eq.damping * ta)  # only damping is removed
+
+
+def test_degree_spectrum_tells_the_scales_of_a_field_apart():
+    """§62.22, weakness 18: the share of a field's variance by spherical-harmonic degree, with the rest above."""
+    from scipy.special import sph_harm_y
+
+    lon, lat = R.mesh_lonlat(642)
+    colat = np.pi / 2 - lat
+    a, b, c = 2.0, 1.0, 0.5
+    days = np.asarray([1.0, -0.7, 0.4])[:, None]  # the same shares on every day
+    x = days * (a * np.sqrt(2) * sph_harm_y(3, 1, colat, lon).real + b * sph_harm_y(7, 0, colat, lon).real
+                + c * np.sqrt(2) * sph_harm_y(14, 5, colat, lon).imag)[None]
+    p = R.degree_spectrum(x, lon, lat, n_max=10)
+    tot = a * a + b * b + c * c
+    assert p.shape == (12,) and abs(p.sum() - 1.0) < 0.02
+    assert abs(p[3] - a * a / tot) < 0.02 and abs(p[7] - b * b / tot) < 0.02 and abs(p[-1] - c * c / tot) < 0.02
+    assert p[[0, 1, 2, 4, 5, 6, 8, 9, 10]].max() < 0.01

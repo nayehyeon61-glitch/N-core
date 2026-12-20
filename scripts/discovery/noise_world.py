@@ -70,6 +70,8 @@ if not a.stationary_only:
         noise["fields"] = a.fields
     if S.get("patterns"):  # weakness 17: the measured scale and depth of the residual, not the 1500 km SPPT pattern
         noise["n_c"], noise["rho_v"] = S["patterns"]["n_c"], S["patterns"]["rho_v"]
+        if S["patterns"].get("spectrum"):  # weakness 18: the residual's power per degree in place of the one length
+            noise["spectrum"] = S["patterns"]["spectrum"]
     v["equation"]["noise"] = noise
 name = a.name or os.path.basename(a.out)
 open(a.out + ".arg", "w").write(f"{name}=" + json.dumps(v))

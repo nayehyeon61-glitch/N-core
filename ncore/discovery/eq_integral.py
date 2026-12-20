@@ -232,7 +232,8 @@ class EquationIntegral(nn.Module):
                   n_c: int = 8, clip: float = 2.0, seed: int = 0, extra: list | None = None,
                   keep_sign: bool = True, backscatter: float = 0.0, cap_k_day: float = 5.0,
                   fields: str | dict | torch.Tensor | None = None, rho_v: float = 1.0,
-                  fields_n_c: list | None = None, fields_rho_v: list | None = None):
+                  fields_n_c: list | None = None, fields_rho_v: list | None = None,
+                  spectrum: list | None = None, fields_spectrum: list | None = None):
         """The equation's own noise: its tendency is not only a drift. In an ensemble world
 
             G̃ = (1 + α_Γ ξ_Γ) · δΓ(x) · ω/p + (1 + α₀ ξ₀) · G₀(x)
@@ -267,13 +268,21 @@ class EquationIntegral(nn.Module):
         layers (1 = the same pattern in all layers, the SPPT assumption and the behaviour before). The one-day
         residual itself is correlated over 460–760 km and 0.1–0.8 between adjacent layers, by regime, so the
         regimes' fields can carry their own: ``fields_n_c``, ``fields_rho_v`` (lists of J, or the keys "n_c",
-        "rho_v" of the fields' file)."""
+        "rho_v" of the fields' file).
+
+        One length is one Gaussian spectrum, and the residual's spectrum is wider than any (weakness 18: with the
+        length of the mesh-neighbour correlation the pattern had 14 % of its variance at degrees 1–5 where the
+        residual has 24 %, and did less in the core than the 1500 km pattern). ``spectrum`` gives the patterns the
+        power per degree that was measured (a list from degree 0 on; the degrees it does not name get none), and
+        ``fields_spectrum`` (J lists, or the key "spectrum" of the fields' file) one per field of a regime. Where
+        given they replace ``n_c``."""
         extra = [(G.parse(G.from_text(b)), float(amp)) for b, amp in (extra or [])]
         if isinstance(fields, str):
             fields = torch.load(fields, weights_only=False)
         if isinstance(fields, dict):
             fields_n_c = fields.get("n_c") if fields_n_c is None else fields_n_c
             fields_rho_v = fields.get("rho_v") if fields_rho_v is None else fields_rho_v
+            fields_spectrum = fields.get("spectrum") if fields_spectrum is None else fields_spectrum
             fields = fields["fields"]
         if fields is not None:
             fields = torch.as_tensor(fields).double()
@@ -288,9 +297,22 @@ class EquationIntegral(nn.Module):
         def weight(nc):
             return torch.exp(-n * (n + 1) / (float(nc) * (float(nc) + 1.0))).masked_fill(n == 0, 0.0)
 
-        w = weight(n_c)
+        def weight_of(power):
+            """The weights with which a pattern has the power ``power[n]`` at degree n: a coefficient of unit
+            variance gives the field the variance ⟨|Y_k|²⟩ (twice over for m > 0, which stands for ±m)."""
+            p = torch.as_tensor(power, dtype=torch.float64).clamp_min(0.0)
+            pi, deg = self.target.pi, self.nm[:, 0].long()
+            unit = ((pi.tr_y_re.double().square() + pi.tr_y_im.double().square()) * self.area).sum(-1)  # [K]
+            per_degree = torch.zeros(int(deg.max()) + 1, dtype=torch.float64).index_add_(0, deg, unit)
+            want = torch.where(deg < len(p), p[deg.clamp_max(len(p) - 1)], torch.zeros_like(unit))
+            return (want / per_degree[deg].clamp_min(1e-30)).sqrt().masked_fill(deg == 0, 0.0)
+
+        w = weight(n_c) if spectrum is None else weight_of(spectrum)
         J = 0 if fields is None else fields.shape[0]
-        if fields is None or fields_n_c is None:
+        if fields is not None and fields_spectrum is not None:
+            assert len(fields_spectrum) == J, "one spectrum per field"
+            w_f = torch.stack([weight_of(p) for p in fields_spectrum])  # [J, K]
+        elif fields is None or fields_n_c is None:
             w_f = None
         else:
             assert len(fields_n_c) == J, "one n_c per field"
@@ -304,7 +326,7 @@ class EquationIntegral(nn.Module):
                       "tau_days": float(tau_days), "n_c": float(n_c), "clip": float(clip), "w": w, "seed": int(seed),
                       "extra": extra, "keep_sign": bool(keep_sign), "backscatter": float(backscatter),
                       "cap_k_day": float(cap_k_day), "fields": fields, "rho_v": min(max(float(rho_v), 0.0), 1.0),
-                      "w_fields": w_f, "rho_v_fields": rv_f}
+                      "w_fields": w_f, "rho_v_fields": rv_f, "spectrum": spectrum is not None}
         self.noise_gen = torch.Generator().manual_seed(int(seed))
         self._xi = None
 

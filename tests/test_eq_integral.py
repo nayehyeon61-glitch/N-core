@@ -383,3 +383,42 @@ def test_noise_patterns_have_a_scale_and_a_depth():
     assert power(0, 4) / power(0, 1) < 1e-6 < 0.2 < power(1, 4) / power(1, 1)  # n_c = 1 has nothing at degree 4
     out = eq.extra_noise(ctx, torch.zeros_like(ctx["T"]))
     assert out.shape == ctx["T"].shape and float(out.abs().max()) > 0
+
+
+def test_noise_patterns_take_a_measured_spectrum():
+    """§62.22, weakness 18: one length is one Gaussian spectrum and the residual's is wider. ``spectrum`` gives the
+    patterns a power per degree as it was measured, ``fields_spectrum`` one per field of a regime."""
+    M, N = 4, 6
+    eq = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    L, V, K = eq.vb.shape[0], eq.area.shape[0], eq.nm.shape[0]
+    pi, deg = eq.target.pi, eq.nm[:, 0]
+    unit = ((pi.tr_y_re.square() + pi.tr_y_im.square()) * eq.area).sum(-1)  # variance of the field of one coefficient
+    want = [9.0, 0.5, 0.0, 0.3, 0.2]  # degree 0 is asked for and not given: a pattern has no area mean
+    eq.set_noise(alpha_om=0.4, members=M, n_c=3, seed=1, spectrum=want)
+    w = eq.noise["w"]
+    assert eq.noise["spectrum"] and w.shape == (K,) and float(w[deg == 0].abs().max()) == 0.0
+    got = [float((w.square() * unit)[deg == n].sum()) for n in range(5)]
+    assert got[0] == 0.0 and got[2] == 0.0 and max(abs(g - v) for g, v in zip(got[1:], want[1:])) < 1e-12
+    eq.advance_noise(N * M, restart=True)
+    xi = eq._xi
+    assert xi.shape == (N * M, 2, 1, V)  # no depth asked for: still one pattern for all layers
+    assert torch.allclose((xi.square() * eq.area).sum(-1).view(N, M, 2).mean(1), torch.ones(N, 2, dtype=F64), atol=1e-10)
+    basis = torch.cat([pi.tr_y_re, pi.tr_y_im, torch.ones(1, V, dtype=pi.tr_y_re.dtype)]).double()
+    coef = (xi @ torch.linalg.pinv(basis))[..., :K]
+    assert float(coef[..., deg == 2].square().mean()) < 1e-6 * float(coef[..., deg == 1].square().mean())
+
+    eq.set_noise(alpha_om=0.4, members=M, n_c=3, seed=1, spectrum=[0.0, 1.0])  # shorter than the pattern's degrees
+    assert float(eq.noise["w"][deg > 1].abs().max()) == 0.0 and float(eq.noise["w"][deg == 1].min()) > 0.0
+
+    # the regimes' fields: a spectrum each, from the fields' file; it wins over the file's n_c
+    fields = {"fields": torch.ones(2, L, V, dtype=F64), "n_c": [1.0, 1.0], "rho_v": [1.0, 0.5],
+              "spectrum": [[0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]]}
+    eq.set_noise(members=M, n_c=3, seed=2, clip=100.0, fields=fields)
+    wf = eq.noise["w_fields"]
+    assert wf.shape == (2, K) and not eq.noise["spectrum"]
+    assert float(wf[0][deg != 1].abs().max()) == 0.0 and float(wf[1][deg != 4].abs().max()) == 0.0
+    eq.advance_noise(N * M, restart=True)
+    f = eq._xi[:, 2:]  # [B, 2, L, V]
+    coef = (f @ torch.linalg.pinv(basis))[..., :K]
+    power = lambda j, k: float(coef[:, j][..., deg == k].square().mean())  # noqa: E731
+    assert power(0, 4) < 1e-6 * power(0, 1) and power(1, 1) < 1e-6 * power(1, 4)
