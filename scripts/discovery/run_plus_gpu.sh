@@ -12,7 +12,9 @@
 #   LLM    Qwen3-4B, LoRA rank 64, micro-batch 32, 4 000 stage-1 tasks, gates in the grammar
 #   Edit   Edit Flow "plus" (25.6 M parameters, was 0.6 M): trained in stage 1 on the same tasks with a third of its
 #          starts taken from the LLM's own drafts, then used in the search: half of each round's candidates are LLM
-#          drafts passed through the edit chain (LLM+EF), plus its own samples from noise (EF)
+#          drafts passed through the edit chain (LLM+EF), plus its own samples from noise (EF); and reinforced
+#          (…-RL) by what its terms do inside two simulators, N-core and Dinosaur, the latter with the round's terms
+#          as one ensemble and a 30-day run (ENV_ARGS; "--env ncore" to leave Dinosaur out)
 #
 # WHAT HAS RUN AND WHAT HAS NOT (12-20, a CPU container with 4 cores, 14 GB, no GPU):
 #   run     the 1.5° download and daily means (2018 only), the remaps for large grids, the periods module, the edit
@@ -129,7 +131,13 @@ export STAGE1_ARGS=${STAGE1_ARGS:-"--n 4000 --sft-batch 32 --gates --ef-steps 20
 #             gained, activity lost, −1 for a blow-up). LLM+EF and EF without -RL stay in the run as the controls.
 export METHODS=${METHODS:-"LLM LLM+EF LLM+EF-RL EF EF-RL RANDOM"}
 export POOL_METHODS=${POOL_METHODS:-"LLM LLM+EF LLM+EF-RL EF EF-RL"}
-export EXP2_ARGS=${EXP2_ARGS:-"--editflow $RUNS/discovery/stage1_pi_q4b/editflow.pt --gates --per-round 64 --rounds 10 --core-reward 4 --core-dates 8 --rl-steps 20"}
+# The edit model's reinforcement (§63.8–63.10): the round's best 8 written terms meet two simulators, our dual core
+# (one-day runs) and the Dinosaur spectral core (pip install -e <a dinosaur checkout>, or NCORE_DINOSAUR=<its path>;
+# needs jax with CUDA), where the 8 run 5 days as ONE ensemble, a member per term (the edit model's distribution,
+# sampled), and the best 2 run 30 days more. JAX must not take the whole GPU from torch:
+export XLA_PYTHON_CLIENT_PREALLOCATE=${XLA_PYTHON_CLIENT_PREALLOCATE:-false}
+ENV_ARGS=${ENV_ARGS:-"--env both --env-grid T85 --dist-days 5 --long-days 30"}
+export EXP2_ARGS=${EXP2_ARGS:-"--editflow $RUNS/discovery/stage1_pi_q4b/editflow.pt --gates --per-round 64 --rounds 10 --core-reward 8 --core-dates 8 --rl-steps 20 $ENV_ARGS"}
 export FIT_DAYS=${FIT_DAYS:-32} VAL_DAYS=${VAL_DAYS:-16} STEPS=${STEPS:-240}
 export NOISE_DATA_ARGS=${NOISE_DATA_ARGS:-"--n-fit 192 --n-val 48"}
 if has L || has E; then

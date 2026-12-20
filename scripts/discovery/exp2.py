@@ -62,6 +62,18 @@ ap.add_argument("--core-dates", type=int, default=4)
 ap.add_argument("--core-days", type=int, default=1)
 ap.add_argument("--core-weight", type=float, default=1.0, help="reward = offline + this × core reward")
 ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"), help="for --core-reward")
+ap.add_argument("--env", default="ncore", choices=("ncore", "dinosaur", "both"),
+                help="the simulator(s) behind --core-reward: our dual core, the Dinosaur spectral core "
+                     "(ncore.discovery.dino_reward; needs jax and dinosaur), or the mean of both")
+ap.add_argument("--env-grid", default="T21", help="Dinosaur's grid (T21, TL63, T85, TL127 …)")
+ap.add_argument("--dist-days", type=int, default=0, metavar="D",
+                help="with a Dinosaur environment and D > 0: the round's best K written terms run D days as ONE "
+                     "ensemble, a member per term from a perturbed start, and each term's reward is its part of that "
+                     "ensemble's score (CRPS, what the set loses without it, the growth rate it keeps; §63.10)")
+ap.add_argument("--long-days", type=int, default=0, metavar="N",
+                help="with a Dinosaur environment and N > 0: the best --long-top terms also run N days; −1 for a "
+                     "blow-up, else the drift of the mean state against the run without the term")
+ap.add_argument("--long-top", type=int, default=2)
 ap.add_argument("--gates", action="store_true", help="tell the LLM about the regimes' gates Gl, Gt (the data file "
                                                      "must carry them)")
 a = ap.parse_args()
@@ -342,17 +354,65 @@ def reward_of(e):
     return e["reward"]
 
 
+DINO = None
+
+
+def dino():
+    global DINO
+    if DINO is None:
+        from ncore.discovery.dino_reward import DinoReward
+
+        DINO = DinoReward(a.data, n_dates=a.core_dates, days=a.core_days, grid=a.env_grid, log=log)
+    return DINO
+
+
 def core_reward_of(e):
     """What the candidate does inside the core (None: not a single term; −1: the integration blew up)."""
     global CORE
-    if "core" not in e:
+    if "core_n" not in e and a.env in ("ncore", "both"):
         if CORE is None:
             from ncore.discovery.core_reward import CoreReward
 
             CORE = CoreReward(a.data, n_dates=a.core_dates, days=a.core_days, log=log)
-        e["core"] = CORE(e["expr"], e["coef"])
-        log(f"core reward {e['expr']}: {e['core']}")
+        e["core_n"] = CORE(e["expr"], e["coef"])
+        log(f"core reward {e['expr']}: {e['core_n']}")
+    if "core_d" not in e and a.env in ("dinosaur", "both") and not a.dist_days:
+        e["core_d"] = dino()(e["expr"], e["coef"])
+        log(f"dinosaur reward {e['expr']}: {e['core_d']}")
+    env_mean(e)
     return e["core"]
+
+
+def env_mean(e):
+    r = [e[k] for k in ("core_n", "core_d") if e.get(k) is not None]
+    e["core"] = float(np.mean(r)) + (e.get("long") or 0.0) if r else None
+
+
+def distribution_reward(es):
+    """The round's best terms as ONE ensemble in the Dinosaur core (the edit model's distribution, sampled): each
+    term's reward is its part of the set's score. A set under three single terms falls back to one run each."""
+    single = [e for e in es if dino().term(e["expr"], e["coef"]) is not None]
+    if len(single) < 3:
+        for e in single:
+            e["core_d"] = dino()(e["expr"], e["coef"])
+            env_mean(e)
+        return
+    out = dino().ensemble([(e["expr"], e["coef"]) for e in single], days=a.dist_days)
+    log(f"equation ensemble of {len(single)}: CRPS gain {out['shared']}, spread/error {out['spread_error']} "
+        f"(no terms {out['spread_error0']:.3f}), growth without terms {out['growth0']:.3f}/d")
+    for e, mres in zip(single, out["members"]):
+        e["core_d"], e["ens"] = mres["reward"], {k: mres[k] for k in ("det", "loo", "guard", "growth", "failed")}
+        env_mean(e)
+        log(f"  member {e['expr']}: {json.dumps(e['ens'])} → {e['core_d']}")
+
+
+def long_reward(es):
+    for e in sorted([e for e in es if e.get("core") is not None], key=lambda e: -e["core"])[: a.long_top]:
+        if "long" not in e:
+            st = dino().stability(e["expr"], e["coef"], days=a.long_days)
+            e["long"], e["long_run"] = (st or {}).get("reward"), st
+            log(f"long run {e['expr']}: {json.dumps(st)}")
+            env_mean(e)
 
 
 def edit(drafts, rng):
@@ -445,8 +505,13 @@ for seed in a.seeds:
             if tuner is not None:
                 ok = [(k, tk, e) for k, tk, e in scored if all(t in EFNET.vocab for t in tk)]
                 if a.core_reward:  # the best few by the offline reward meet the core
-                    for _, _, e in sorted(ok, key=lambda x: -reward_of(x[2]))[: a.core_reward]:
+                    top = [e for _, _, e in sorted(ok, key=lambda x: -reward_of(x[2]))[: a.core_reward]]
+                    for e in top:
                         core_reward_of(e)
+                    if a.dist_days and a.env != "ncore":
+                        distribution_reward(top)
+                    if a.long_days and a.env != "ncore":
+                        long_reward(top)
                 items = []
                 for k, tk, e in ok:
                     r = reward_of(e) + (a.core_weight * e["core"] if e.get("core") is not None else 0.0)
