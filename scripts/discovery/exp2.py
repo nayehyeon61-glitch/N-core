@@ -62,9 +62,12 @@ ap.add_argument("--core-dates", type=int, default=4)
 ap.add_argument("--core-days", type=int, default=1)
 ap.add_argument("--core-weight", type=float, default=1.0, help="reward = offline + this × core reward")
 ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"), help="for --core-reward")
-ap.add_argument("--env", default="ncore", choices=("ncore", "dinosaur", "both"),
-                help="the simulator(s) behind --core-reward: our dual core, the Dinosaur spectral core "
-                     "(ncore.discovery.dino_reward; needs jax and dinosaur), or the mean of both")
+ap.add_argument("--env", default="ncore", choices=("ncore", "dinosaur", "both", "ngcm", "ncore+ngcm"),
+                help="where a term is tried for --core-reward: N-core, the bare Dinosaur core, both (the mean), or a "
+                     "trained NeuralGCM as the host (ngcm; needs --ngcm-checkpoint), alone or with N-core")
+ap.add_argument("--ngcm-checkpoint", default=os.environ.get("NGCM_CHECKPOINT"), help="a released NeuralGCM .pkl")
+ap.add_argument("--ngcm-mode", default="replace", choices=("replace", "add"),
+                help="replace: the term takes the place of the learned temperature tendency's share along it")
 ap.add_argument("--env-grid", default="T21", help="Dinosaur's grid (T21, TL63, T85, TL127 …)")
 ap.add_argument("--dist-days", type=int, default=0, metavar="D",
                 help="with a Dinosaur environment and D > 0: the round's best K written terms run D days as ONE "
@@ -360,23 +363,31 @@ DINO = None
 def dino():
     global DINO
     if DINO is None:
-        from ncore.discovery.dino_reward import DinoReward
+        if "ngcm" in a.env:  # the same interface, a trained NeuralGCM as the host (design.md §63.12)
+            from ncore.discovery.ngcm_reward import NgcmReward
 
-        DINO = DinoReward(a.data, n_dates=a.core_dates, days=a.core_days, grid=a.env_grid, log=log)
+            if not a.ngcm_checkpoint:
+                raise SystemExit("--env ngcm needs --ngcm-checkpoint (or NGCM_CHECKPOINT)")
+            DINO = NgcmReward(a.ngcm_checkpoint, a.data, n_dates=a.core_dates, days=a.core_days, mode=a.ngcm_mode,
+                              cache=os.path.join(a.out, "ngcm_cache"), log=log)
+        else:
+            from ncore.discovery.dino_reward import DinoReward
+
+            DINO = DinoReward(a.data, n_dates=a.core_dates, days=a.core_days, grid=a.env_grid, log=log)
     return DINO
 
 
 def core_reward_of(e):
     """What the candidate does inside the core (None: not a single term; −1: the integration blew up)."""
     global CORE
-    if "core_n" not in e and a.env in ("ncore", "both"):
+    if "core_n" not in e and a.env in ("ncore", "both", "ncore+ngcm"):
         if CORE is None:
             from ncore.discovery.core_reward import CoreReward
 
             CORE = CoreReward(a.data, n_dates=a.core_dates, days=a.core_days, log=log)
         e["core_n"] = CORE(e["expr"], e["coef"])
         log(f"core reward {e['expr']}: {e['core_n']}")
-    if "core_d" not in e and a.env in ("dinosaur", "both") and not a.dist_days:
+    if "core_d" not in e and a.env in ("dinosaur", "both", "ngcm", "ncore+ngcm") and not a.dist_days:
         e["core_d"] = dino()(e["expr"], e["coef"])
         log(f"dinosaur reward {e['expr']}: {e['core_d']}")
     env_mean(e)

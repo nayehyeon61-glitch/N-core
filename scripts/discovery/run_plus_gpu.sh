@@ -136,7 +136,13 @@ export POOL_METHODS=${POOL_METHODS:-"LLM LLM+EF LLM+EF-RL EF EF-RL"}
 # needs jax with CUDA), where the 8 run 5 days as ONE ensemble, a member per term (the edit model's distribution,
 # sampled), and the best 2 run 30 days more. JAX must not take the whole GPU from torch:
 export XLA_PYTHON_CLIENT_PREALLOCATE=${XLA_PYTHON_CLIENT_PREALLOCATE:-false}
-ENV_ARGS=${ENV_ARGS:-"--env both --env-grid T85 --dist-days 5 --long-days 30"}
+# With NGCM_CHECKPOINT set (a released NeuralGCM .pkl; run_day1_gpu.sh's stage N fetches and checks one), the second
+# simulator is that trained model instead of the bare Dinosaur core (design.md §63.12).
+if [ -n "${NGCM_CHECKPOINT:-}" ]; then
+  ENV_ARGS=${ENV_ARGS:-"--env ncore+ngcm --ngcm-checkpoint $NGCM_CHECKPOINT --dist-days 5 --long-days 30"}
+else
+  ENV_ARGS=${ENV_ARGS:-"--env both --env-grid T85 --dist-days 5 --long-days 30"}
+fi
 export EXP2_ARGS=${EXP2_ARGS:-"--editflow $RUNS/discovery/stage1_pi_q4b/editflow.pt --gates --per-round 64 --rounds 10 --core-reward 8 --core-dates 8 --rl-steps 20 $ENV_ARGS"}
 export FIT_DAYS=${FIT_DAYS:-32} VAL_DAYS=${VAL_DAYS:-16} STEPS=${STEPS:-240}
 export NOISE_DATA_ARGS=${NOISE_DATA_ARGS:-"--n-fit 192 --n-val 48"}

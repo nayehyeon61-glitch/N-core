@@ -1,0 +1,45 @@
+{
+ "casimir_tau_s": 3600,
+ "zeta_hyper_scale": 0.5,
+ "conservation": [],
+ "column_physics": {
+  "bl_scalars": false,
+  "convection": false,
+  "condensation": false,
+  "radiation": false,
+  "newtonian": true,
+  "newtonian_ref": "climatology",
+  "oro_blocking": 2.0,
+  "oro_gwd": 2.0
+ },
+ "structure_preserving": true,
+ "continuous_mesh": true,
+ "output_remap": "face",
+ "input_remap": "face",
+ "dual_variables": {
+  "scalar_order": 4,
+  "pv_order": 4,
+  "cfl_max": 1.2
+ },
+ "energy_exchange": {
+  "tau_b_h": 24.0,
+  "band": [
+   6,
+   24
+  ],
+  "init": "zero",
+  "c_visc": 1.0,
+  "c_ape": 1.0,
+  "members": 4,
+  "stability": "local",
+  "release_profile": "mass"
+ },
+ "pi_field": {
+  "tables": "/home/user/runs/ftc/v6do_ipinn8_pi_s200.pt",
+  "evolution": "flow",
+  "noise": 0.8601,
+  "members": 4,
+  "transfer": "/home/user/runs/ftc/v6do_ipinn8cap_h_s200.pt"
+ },
+ "warm_start": true
+}
