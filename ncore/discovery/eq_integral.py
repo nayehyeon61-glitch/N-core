@@ -541,7 +541,8 @@ def term_scales(target, bodies: list[str], dates: list[str], pooled: bool = True
     s, doy, _, _ = target.states(dates)
     f = target.context(s, doy)
     none = torch.zeros(0, dtype=torch.float64)
-    g = torch.stack([G.evaluate(G.parse(G.from_text(b)), f, none) for b in bodies], 1).double()  # [B, K, L, V]
+    one = torch.ones_like(f["T"])  # a body made of gates alone (a static offset) is a field of the surface only
+    g = torch.stack([G.evaluate(G.parse(G.from_text(b)), f, none) * one for b in bodies], 1).double()  # [B, K, L, V]
     fT = target.forcing_T(s, doy).double()
     if pooled:
         L = g.shape[2]
