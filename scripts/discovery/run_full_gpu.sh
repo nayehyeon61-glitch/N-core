@@ -161,7 +161,10 @@ python -I scripts/discovery/noise_world.py --summary $NZ/loop/summary.json --key
 # × land / sea × tropics / extratropics) gives a factor on the stationary noise per regime and amplitudes of the state
 # that act in one regime, each with its own random pattern; the Π noise keeps the share β₀ that the fit leaves to
 # the stationary part, so the two are fitted to the same variance together. eqr = that world, eqs = the control with
-# the state amplitudes alone (no regime).
+# the state amplitudes alone (no regime). The patterns' horizontal scale and depth are the ones measured on the same
+# residual (regime_noise.py --patterns measured, the default: n_c and the adjacent-layer correlation per regime field
+# and one global pair for the state amplitudes); both worlds read them from the same summary, so eqr − eqs is the
+# regime part alone. --patterns sppt keeps the old 1500 km pattern, the same in all layers.
 VARS=("$(cat runs/ens_q4b/ip8.arg)" "$(cat runs/ens_q4b/eq.arg)" "$(cat runs/ens_q4b/eqn.arg)"); NAMES="eq eqn"
 if [ "${REGIME_NOISE:-1}" = "1" ]; then
   python -I scripts/discovery/regime_noise.py --data-file $NZ/data.pt --out $NZ/regime_noise.json \
