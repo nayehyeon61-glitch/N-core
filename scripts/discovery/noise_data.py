@@ -21,7 +21,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from ncore.discovery import grammar as G  # noqa: E402
-from ncore.discovery.eq_integral import Attached, EquationIntegral  # noqa: E402
+from ncore.discovery.eq_integral import Attached, EquationIntegral, q_saturation  # noqa: E402
 from ncore.discovery.pi_target import PiTarget, r0_world  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -58,7 +58,9 @@ def collect(dd):
     for i in range(0, len(dd), a.batch):
         d = dd[i:i + a.batch]
         s, doy, x0, t0 = P.states(d)
-        f = eq.features(P.context(s, doy), doy)  # as the terms see them (moisture capped at saturation)
+        f = P.context(s, doy)
+        if eq.q_cap:  # as the terms see it: the moisture capped at saturation (§62.12)
+            f["q"] = torch.minimum(f["q"], q_saturation(f["T"], f["p"]).to(f["q"].dtype))
         for k in G.STATE:
             out[k].append(f[k].expand_as(f["T"]).float())
         x1, _ = fc.initial_state([str(np.datetime64(x) + np.timedelta64(1, "D")) for x in d])

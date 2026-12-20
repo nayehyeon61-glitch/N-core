@@ -84,18 +84,64 @@ N=${N_TERMS:-6}
 ROLL="--pushforward 0.3 --push-days 3 --val-roll 3 --val-every 20"
 [ -f $E/A_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
   --coef-init json --no-pi --train eq --cond comp --vbasis 5 --steps 160 $ROLL --out $E/A_q4b
+# 5b. step 1.5 (§62.15): the equation as selected (its coefficients frozen), and only its own integral structure (the
+#     per-term transfer) is learned through the core. A15 is the equation the LLM and the selection made, integrated
+#     with a learned integral structure; A (above) also moved the coefficients.
+[ -f $E/A15_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
+  --coef-init json --no-pi --train transfer --cond comp --vbasis 5 --steps 160 $ROLL --out $E/A15_q4b
 # 6. B: the integral PINN on the core that contains the equation (Π law and transfer, the equation's coefficients and
-#    its structure-conditioned transfer, together); C: the same training without an equation (control)
+#    its structure-conditioned transfer, together); B2: step 2 after step 1.5 (equation and its transfer frozen, Π
+#    only); C: the same training without an equation (control)
 [ -f $E/B_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
   --eq-init $E/A_q4b/best/eq.pt --train eq pi --cond comp --vbasis 5 --steps 160 $ROLL --out $E/B_q4b
+[ -f $E/B2_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
+  --eq-init $E/A15_q4b/best/eq.pt --train pi --cond comp --vbasis 5 --steps 160 $ROLL --out $E/B2_q4b
 [ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps 160 $ROLL --out $E/C_q4b
 
 # 7. forecasts: 2017 chooses (number of terms, conditioning), 2018 reports. BARE = core alone, R0 = core + the
 #    integral PINN trained without an equation, A@nopi = core + equation, B = core + equation + PINN trained with it
 for Y in 2017 2018; do
-  python -I scripts/discovery/eq_core.py --year $Y --bare --world A=$E/A_q4b/best@nopi B=$E/B_q4b/best C=$E/C_q4b/best \
-    --out $E/core_q4b_$Y.json | tee $E/core_q4b_$Y.out
+  python -I scripts/discovery/eq_core.py --year $Y --bare --world A=$E/A_q4b/best@nopi B=$E/B_q4b/best \
+    B2=$E/B2_q4b/best C=$E/C_q4b/best --out $E/core_q4b_$Y.json | tee $E/core_q4b_$Y.out
 done
+
+# 8. chaos (§62.17): does the equation lower the model's own error (s) or only the growth rate (α)? Twin forecasts
+#    give each world's Lyapunov exponent, time horizon and activity; the 10-day error curves give (α, s).
+python -I scripts/discovery/eq_core.py --year 2018 --days 10 --n-ics 12 --world B=$E/B_q4b/best C=$E/C_q4b/best \
+  --out $E/core10_q4b_2018.json | tee $E/core10_q4b_2018.out
+python -I scripts/discovery/chaos_horizon.py --world B=$E/B_q4b/best C=$E/C_q4b/best --out $E/chaos_q4b.json \
+  | tee $E/chaos_q4b.out
+python -I scripts/discovery/error_growth.py --core $E/core10_q4b_2018.json --worlds R0 C B --base R0 \
+  --chaos $E/chaos_q4b.json | tee $E/growth_q4b.out
+
+# 9. the noise structure of the equation (§62.16): one-day residuals of the world that holds the equation → the LLM
+#    proposes noise amplitudes g(x), scored by how well the residual's variance follows g² (no core run), with the
+#    score and the still unexplained variance fed back as text → the selected structure becomes an ensemble world
+NZ=runs/noise_q4b
+[ -f $NZ/data.pt ] || python -I scripts/discovery/noise_data.py --run $E/B_q4b/best --ref --out $NZ/data.pt
+[ -f $NZ/loop/summary.json ] || python -I scripts/discovery/noise_loop.py --data-file $NZ/data.pt --llm $MODEL \
+  --lora $D/lora_q4b_s1 --seeds 7 17 27 --rounds 6 --per-round 32 --out $NZ/loop | tee $NZ/loop.out
+
+# 10. the 780-level condition (§62.14): 4 members, Itô exchange and Π noise on, 2018, 48 dates. ip8 = the integral
+#     PINN's world without the equation, eq = the equation inside the same world, eqn = with the selected noise
+#     structure of the equation and the Π noise scaled to what the equation left
+mkdir -p runs/ens_q4b
+python -I - <<PY
+import json
+w = json.load(open("$NCORE_IPINN/v6do_world_ipinn8cap.json"))
+w["pi_field"].update(tables="$NCORE_IPINN/v6do_ipinn8_pi_s200.pt", transfer="$NCORE_IPINN/v6do_ipinn8cap_h_s200.pt")
+base = json.loads(json.dumps(w))
+eq = json.loads(json.dumps(w))
+eq["pi_field"].update(tables="$E/B_q4b/best/pi_field.pt", transfer="$E/B_q4b/best/h.pt")
+eq["equation"] = {"eq": "$E/B_q4b/best/eq.pt", "q_cap": True}
+open("runs/ens_q4b/ip8.arg", "w").write("ip8=" + json.dumps(base))
+open("runs/ens_q4b/eq.arg", "w").write("eq=" + json.dumps(eq))
+PY
+python -I scripts/discovery/noise_world.py --summary $NZ/loop/summary.json --key LLM:7 --variant runs/ens_q4b/eq.arg \
+  --data-file $NZ/data.pt --name eqn --out runs/ens_q4b/eqn
+python -I scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ens_q4b/e48 --n-ics 48 --members 4 --days 10 \
+  --variants "$(cat runs/ens_q4b/ip8.arg)" "$(cat runs/ens_q4b/eq.arg)" "$(cat runs/ens_q4b/eqn.arg)" \
+  | tee runs/ens_q4b/e48.out
 
 if [ "${OLD_ORDER:-0}" = "1" ]; then
 # the 12-19 chain: the LLM fits the trained PINN's temperature law (y_law) and the formula replaces that law

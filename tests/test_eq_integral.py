@@ -275,9 +275,44 @@ def test_noise_structure_of_the_equation():
     # a further amplitude from the feedback loop (§62.16): amp · g(x) · ξ / day on top of the equation
     eq3 = _eq(cond="none", gamma_clamp=None, om_mode="factor")
     eq3.set_coef(c)
-    eq3.set_noise(members=M, n_c=3, clip=100.0, extra=[("Mul(Ta, omega_p)", 2.0)])
+    eq3.set_noise(members=M, n_c=3, clip=100.0, extra=[("Mul(Ta, omega_p)", 2.0)], cap_k_day=1e9)
     eq3.advance_noise(N * M, restart=True)
     add = eq3.tendency(ctx, None) - g0
-    want = (2.0 / 86400.0) * ctx["Ta"] * ctx["omega_p"] * eq3._xi[:, 2]
+    want = (2.0 / 86400.0) * (ctx["Ta"] * ctx["omega_p"]).abs() * eq3._xi[:, 2]  # the amplitude's size, not its sign
     assert float(want.abs().max()) > 1e-6 and torch.allclose(add, want, rtol=0, atol=1e-10)  # g0 is of order 1e4
     assert float(want.view(N, M, *want.shape[1:]).mean(1).abs().max()) < 1e-15  # centred over the members
+    eq3.set_noise(members=M, n_c=3, clip=100.0, extra=[("Mul(Ta, omega_p)", 2.0)], cap_k_day=1e-3)
+    eq3.advance_noise(N * M, restart=True)
+    assert float((eq3.tendency(ctx, None) - g0).abs().max()) <= 1e-3 / 86400.0 + 1e-10  # the cap (g0 is of order 1e4)
+    # the backscatter partner (§62.18): where the equation removes temperature variance (−T′·G > 0) the same place
+    # gets a noise of that size back, a_b · √(removed · day) · ξ / day, and nothing where the equation creates variance
+    eq4 = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    eq4.set_coef(c)
+    eq4.set_noise(members=M, n_c=3, clip=100.0, backscatter=0.7, cap_k_day=1e9)
+    eq4.advance_noise(N * M, restart=True)
+    add = eq4.tendency(ctx, None) - g0
+    removed = (-(ctx["Ta"] * g0)).clamp_min(0.0)
+    want = 0.7 * (removed / 86400.0).sqrt() * eq4._xi[:, 2]
+    assert float(want.abs().max()) > 1e-6 and torch.allclose(add, want, rtol=0, atol=1e-10)
+    assert float(add[(ctx["Ta"] * g0) > 0].abs().max()) == 0.0
+
+
+def test_neutral_equation_does_not_shrink_the_anomalies():
+    """§62.18: with neutral = "damping" the part of the equation that only shrinks a layer's temperature anomaly
+    (−d·T′ with d > 0) is taken out: the layer's anomaly variance no longer falls by the equation, a layer whose
+    anomalies the equation feeds keeps its tendency unchanged, and the rest of the tendency is what it was."""
+    eq = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    eq.set_coef(torch.randn(8, 3, generator=torch.Generator().manual_seed(6), dtype=F64))
+    ctx = _ctx(B=4)
+    g0 = eq.tendency(ctx, None)
+    ta = ctx["Ta"] - (ctx["Ta"] * eq.area).sum(-1, keepdim=True)
+    p0 = (g0 * ta * eq.area).sum(-1)  # [B, L]: half the rate of change of the layer's anomaly variance
+    assert bool((p0 < 0).any()) and bool((p0 > 0).any())
+    eq.neutral = "damping"
+    g1 = eq.tendency(ctx, None)
+    p1 = (g1 * ta * eq.area).sum(-1)
+    assert float(p1[p0 < 0].abs().max()) < 1e-9 * float(p0.abs().max())  # no net damping left
+    assert torch.equal(g1[p0 > 0], g0[p0 > 0])  # creation is untouched
+    d = eq.damping[..., 0]
+    assert torch.allclose(g1 - g0, d[..., None] * ta) and bool((d >= 0).all())  # only −d·T′ was removed
+    assert torch.allclose(d[p0 < 0], -p0[p0 < 0] / (ta * ta * eq.area).sum(-1)[p0 < 0])

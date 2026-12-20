@@ -139,6 +139,11 @@ def main():
                         "transfer are fitted to the residual of the core alone; continue with --eq-init and the Π "
                         "field back in)")
     p.add_argument("--prior", type=float, default=1e-3)
+    p.add_argument("--neutral", action="store_true",
+                   help="§62.18: the equation without the part that only shrinks the layer's temperature anomalies "
+                        "(−d·T′, d > 0). A squared one-day loss buys a little accuracy by removing much variability "
+                        "(the conditional mean); with this the equation cannot be paid for calming the flow, and "
+                        "what it learns is what moves, converts or creates the anomalies")
     p.add_argument("--pushforward", type=float, default=0.0,
                    help="share of steps whose loss is on a later day of the world's own (detached) rollout: the "
                         "gradient passes the last day only")
@@ -195,6 +200,8 @@ def main():
         eq = EquationIntegral(P, bodies, ts, tT, cond=a.cond, cap_n=a.cap_n, embed=embed, vbasis=a.vbasis,
                               zero_mean=not a.net_heating, sign=sign,
                               gamma_clamp=None if a.no_gamma_clamp else tuple(a.gamma_clamp), q_cap=not a.no_q_cap)
+        if a.neutral:
+            eq.neutral = "damping"
         if a.coef_init == "json":
             path, _, key = a.formula_json.partition(":")
             eq.set_coef(torch.tensor(json.load(open(path))["formulas"][key]["coef"]))

@@ -263,6 +263,26 @@ class ItoEnergyExchange(nn.Module):
         ok = (tot > 0) & (norm > 0)
         return torch.where(ok, pos * tot / torch.where(ok, norm, torch.ones_like(norm)), torch.zeros_like(e))
 
+    # The LLM equation's loss (design.md §62.18): a callable that returns the equation's temperature tendency of the
+    # last sub-step (K/s, [B, L, V]) or None, and the fraction of the available energy it removes that is booked.
+    eq_source = None
+    c_eq: float = 0.0
+
+    def equation_loss(self, core, s, w: torch.Tensor):
+        """ε_E ≥ 0 in W/kg, [B, L, V], or None: the available potential energy the equation G of §62 removes,
+        −c_p γ T′ G in the same quadratic form as ε_A (positive part with the layer's exact net; a layer where the
+        equation creates available energy on the whole books nothing). An equation that relaxes or diffuses the
+        temperature contrasts is a loss like the ∇⁴ diffusion is: with ``c_eq`` it goes to the reservoir and comes
+        back as the noise's generation instead of vanishing (the drift and its diffusion as one exchange)."""
+        if self.c_eq <= 0 or self.eq_source is None:
+            return None
+        g = self.eq_source()
+        if g is None or g.shape != s.temp.shape:
+            return None
+        tb = core.balanced_temperature(s)
+        tp = tb - (w * tb).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)
+        return self._positive(-CP_DRY * self.gamma_of(core, s) * tp * g.detach().to(tp.dtype), w, -1) * self.terrain
+
     def spread_pool(self, core, dt: float):
         """dk = κ_e Δk dt on every layer, κ_e = ℓ²/4τ_b: explicit steps below the positivity limit of the mesh
         Laplacian (an M-matrix on the icosahedral mesh), the energy of each layer kept to round-off."""
@@ -729,6 +749,9 @@ class DualItoExchange(ItoEnergyExchange):
         eps_k, eps_a = self.dissipation(core, s)
         eps_a = eps_a * self.terrain
         rate = self.c_visc * eps_k + self.c_ape * eps_a
+        eps_e = self.equation_loss(core, s, torch.exp(s.lnps).unsqueeze(-2) * core.area_cell)
+        if eps_e is not None:
+            rate = rate + self.c_eq * eps_e
         mpa = self._mpa(core, s)
         if self.path_kappa > 0:  # the column's dissipation (W/kg), the input of the path measure's fast memory
             self._eps_col = ((eps_k + eps_a) * mpa).sum(-2).detach() / mpa.sum(-2).detach()
@@ -752,6 +775,12 @@ class DualItoExchange(ItoEnergyExchange):
             cool = (w * dep).sum(-1, keepdim=True) / (CP_DRY * w.sum(-1, keepdim=True))
             s = type(s)(s.u, s.temp - cool, s.q, s.lnps)
             self._note("fed_ape", (dm * dep.double()).sum((-1, -2)))
+        if eps_e is not None:  # the equation keeps the layer's enthalpy too (its layer mean is removed): the same
+            dep = self.c_eq * eps_e * dt  # booking as the diffusion's loss, a uniform cooling of the layer
+            w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
+            cool = (w * dep).sum(-1, keepdim=True) / (CP_DRY * w.sum(-1, keepdim=True))
+            s = type(s)(s.u, s.temp - cool, s.q, s.lnps)
+            self._note("fed_eq", (dm * dep.double()).sum((-1, -2)))
         self.spread_pool(core, dt)
         return s
 

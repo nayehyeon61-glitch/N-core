@@ -153,6 +153,10 @@ class EquationIntegral(nn.Module):
         self.gamma_clamp = None if gamma_clamp is None else (float(gamma_clamp[0]), float(gamma_clamp[1]))
         self.om_mode = om_mode  # "factor": S[c f]·ω/p for the terms f·ω/p; "product": S[c f ω/p] (runs before §62.11)
         self.q_cap = bool(q_cap)  # the moisture the terms see is at most the saturation value (§62.12)
+        # §62.18: None, or "damping": the part of the equation's tendency that only shrinks the layer's temperature
+        # anomaly (−d·T′, d = −⟨G, T′⟩/⟨T′, T′⟩ > 0 per layer) is taken out: what is left moves, converts and creates
+        # anomalies but does not calm them. ``damping`` keeps the d (1/s per layer) of the last call.
+        self.neutral, self.damping = None, None
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
         self.noise = None  # the equation's noise structure (§62.15): see ``set_noise``
         self.acc = None  # {"n", "om", "rest"}: sums of the two parts of the tendency over the calls (noise data, §62.16)
@@ -220,7 +224,7 @@ class EquationIntegral(nn.Module):
     # ---- the noise structure of the equation (§62.15)
     def set_noise(self, alpha_om: float = 0.0, alpha_rest: float = 0.0, members: int = 1, tau_days: float = 3.0,
                   n_c: int = 8, clip: float = 2.0, seed: int = 0, extra: list | None = None,
-                  keep_sign: bool = True):
+                  keep_sign: bool = True, backscatter: float = 0.0, cap_k_day: float = 5.0):
         """The equation's own noise: its tendency is not only a drift. In an ensemble world
 
             G̃ = (1 + α_Γ ξ_Γ) · δΓ(x) · ω/p + (1 + α₀ ξ₀) · G₀(x)
@@ -234,17 +238,25 @@ class EquationIntegral(nn.Module):
         mean equation is the equation. δΓ is held inside the static-stability bound again after the noise.
 
         ``extra``: [(body, amp), …], further amplitudes g_j(x) in the grammar's text form, the ones the feedback
-        loop of §62.16 selects: each adds amp_j · g_j(x) · ξ_j / day to the tendency with a pattern of its own
-        (amp_j from the variance fit: amp_j·|g_j| is the standard deviation in K it gives the temperature in a day)."""
+        loop of §62.16 selects: each adds amp_j · |g_j(x)| · ξ_j / day to the tendency with a pattern of its own (the
+        sum of these and of the backscatter held within ±``cap_k_day`` K/day)
+        (amp_j from the variance fit: amp_j·|g_j| is the standard deviation in K it gives the temperature in a day).
+
+        ``backscatter`` a_b (§62.18): the partner of the equation's damping. Where the equation removes temperature
+        variance, D = max(−T′·G, 0) K²/s, the tendency gets a_b · √(D · day) · ξ_b / day: what the drift takes from
+        the anomalies comes back as a noise of the same place and size (Pope §12.3, §13.5.5; the stochastic
+        backscatter of Shutts 2005). a_b² / 2 is the backscatter ratio: the part of the removed variance returned
+        (1 = the fluctuation–dissipation relation of a linear system, white in time)."""
         extra = [(G.parse(G.from_text(b)), float(amp)) for b, amp in (extra or [])]
-        if alpha_om == 0.0 and alpha_rest == 0.0 and not extra:
+        if alpha_om == 0.0 and alpha_rest == 0.0 and not extra and backscatter == 0.0:
             self.noise, self._xi = None, None
             return
         n = self.nm[:, 0].double()
         w = torch.exp(-n * (n + 1) / (n_c * (n_c + 1.0))).masked_fill(n == 0, 0.0)
         self.noise = {"alpha_om": float(alpha_om), "alpha_rest": float(alpha_rest), "members": int(members),
                       "tau_days": float(tau_days), "n_c": int(n_c), "clip": float(clip), "w": w, "seed": int(seed),
-                      "extra": extra, "keep_sign": bool(keep_sign)}
+                      "extra": extra, "keep_sign": bool(keep_sign), "backscatter": float(backscatter),
+                      "cap_k_day": float(cap_k_day)}
         self.noise_gen = torch.Generator().manual_seed(int(seed))
         self._xi = None
 
@@ -253,7 +265,7 @@ class EquationIntegral(nn.Module):
         area mean, centred over the members of an initial state and of unit variance on the average of those members
         (one factor per initial state keeps them centred)."""
         pi, nz = self.target.pi, self.noise
-        dt, n = pi.tr_y_re.dtype, 2 + len(nz["extra"])
+        dt, n = pi.tr_y_re.dtype, 2 + len(nz["extra"]) + (1 if nz.get("backscatter") else 0)
         zr = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
         zi = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
         x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, V]
@@ -288,13 +300,24 @@ class EquationIntegral(nn.Module):
         return f_om, f_rest
 
     def extra_noise(self, f: dict, like: torch.Tensor):
-        """Σ_j amp_j g_j(x) ξ_j / day [B, L, V] of the further amplitudes, or None."""
-        if self.noise is None or not self.noise["extra"] or self._xi is None or self._xi.shape[0] != like.shape[0]:
+        """Σ_j amp_j g_j(x) ξ_j / day [B, L, V] of the further amplitudes, plus the backscatter partner of the
+        equation's own tendency ``like`` (a_b √(max(−T′·G, 0) · day) ξ_b / day), or None."""
+        nz = self.noise
+        if nz is None or self._xi is None or self._xi.shape[0] != like.shape[0]:
             return None
-        xi = self._xi.clamp(-self.noise["clip"], self.noise["clip"]).to(like.dtype)
+        if not nz["extra"] and not nz.get("backscatter"):
+            return None
+        xi = self._xi.clamp(-nz["clip"], nz["clip"]).to(like.dtype)
         none = torch.zeros(0, dtype=torch.float64)
-        return sum((amp / 86400.0) * (G.evaluate(node, f, none) * torch.ones_like(f["T"])).to(like.dtype) * xi[:, 2 + j]
-                   for j, (node, amp) in enumerate(self.noise["extra"]))
+        # |g_j|: only the size of an amplitude is fitted, and a signed g·ξ would be a drift of random sign (with
+        # g = ∇²T′ a diffusion that turns into an anti-diffusion whenever ξ < 0)
+        out = sum((amp / 86400.0) * (G.evaluate(node, f, none) * torch.ones_like(f["T"])).abs().to(like.dtype)
+                  * xi[:, 2 + j] for j, (node, amp) in enumerate(nz["extra"]))
+        if nz.get("backscatter"):
+            removed = (-(f["Ta"].to(like.dtype) * like.detach())).clamp_min(0.0)  # K²/s
+            out = out + nz["backscatter"] * (removed / 86400.0).sqrt() * xi[:, 2 + len(nz["extra"])]
+        cap = nz.get("cap_k_day", 5.0) / 86400.0  # no noise tendency beyond a few one-day errors per day
+        return out.clamp(-cap, cap)
 
     def parts(self) -> torch.Tensor:
         """[K, D + 1]: a one (the part every term shares) and the term's descriptor."""
@@ -405,6 +428,14 @@ class EquationIntegral(nn.Module):
             g = t[:, ~self.om].sum(1) + self.bound(t[:, self.om].sum(1), f)
         else:
             g = t.sum(1)
+        if self.neutral is not None:
+            ta, w = f["Ta"].to(g.dtype), self.area.to(g.dtype)
+            ta = ta - (ta * w).sum(-1, keepdim=True)
+            d = -(g * ta * w).sum(-1, keepdim=True) / (ta * ta * w).sum(-1, keepdim=True).clamp_min(1e-12)
+            if self.neutral == "damping":
+                d = d.clamp_min(0.0)
+            self.damping = d.detach()
+            g = g + d * ta
         ex = self.extra_noise(f, g)
         if ex is not None:
             g = g + ex
@@ -416,7 +447,7 @@ class EquationIntegral(nn.Module):
         return {"bodies": self.bodies, "cond": self.cond, "cap_n": self.cap_n, "term_scale": self.term_scale,
                 "t_scale": self.t_scale, "desc": self.desc, "state": self.state_dict(), "center": self.center,
                 "zero_mean": self.zero_mean, "gamma_clamp": self.gamma_clamp, "sign": self.sign.tolist(), "om_mode": self.om_mode,
-                "q_cap": self.q_cap,
+                "q_cap": self.q_cap, "neutral": self.neutral,
                 "vbasis": self.vb.shape[1], "hidden": self.h_net[0].out_features if self.cond != "none" else 0}
 
     @classmethod
@@ -429,6 +460,7 @@ class EquationIntegral(nn.Module):
         if "a" in st:  # runs saved before the vertical basis: one value per layer
             st["theta"] = st.pop("a")
         eq.load_state_dict(st, strict=False)
+        eq.neutral = d.get("neutral")
         return eq
 
 
@@ -441,6 +473,7 @@ class Attached:
         self.target, self.eq, self.in_balance, self.extra = target, eq, in_balance, extra
         self.doy = None
         self.balancing = False
+        self.last_g = None  # the equation's tendency of the last sub-step (K/s): what the reservoir books (§62.18)
         self.core, self.model = target.core, target.model
         self._saved = (self.core.adiabatic_mode, self.core.adiabatic_fn, self.model.balance)
         balance = self.model.balance
@@ -462,10 +495,23 @@ class Attached:
         if self.extra is not None:
             out = out + self.extra(ctx, self.doy).to(out.dtype)
         if self.eq is not None:
-            out = out + self.eq.tendency(ctx, self.doy).to(out.dtype)
+            g = self.eq.tendency(ctx, self.doy).to(out.dtype)
+            self.last_g = g.detach()
+            out = out + g
         return out
 
+    def feed_reservoir(self, c_eq: float = 1.0):
+        """Book the available potential energy the equation removes into the world's Itô reservoir (§62.18): the
+        equation's damping becomes a loss that the noise returns, like the ∇⁴ diffusion's."""
+        ex = getattr(self.model, "exchange", None)
+        if ex is None:
+            raise ValueError("this world has no Itô energy exchange")
+        ex.c_eq, ex.eq_source = float(c_eq), (lambda: self.last_g)
+
     def detach(self):
+        ex = getattr(self.model, "exchange", None)
+        if ex is not None:
+            ex.c_eq, ex.eq_source = 0.0, None
         self.core.adiabatic_mode, self.core.adiabatic_fn = self._saved[:2]
         object.__setattr__(self.model, "balance", self._saved[2])
 

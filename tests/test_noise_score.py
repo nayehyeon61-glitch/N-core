@@ -50,4 +50,23 @@ def test_feedback_points_at_what_is_missing():
     assert abs(after["corr"]["q"]) < 0.5 * abs(un["corr"]["q"])
     text = prompt(nf, nf.fit(["Mul(q, omega_p)"]), [{"expr": "Mul(c, Mul(q, omega_p))", "val": 30.0, "size": 5}])
     assert "Noise structure so far" in text and text.endswith("Answer: ")
+    assert "Mul(c, Mul(Ta, D))" not in text.split("Examples")[1]  # no strong amplitude among the format examples
     assert G.to_text(strip_coefficient(G.parse(G.from_text("Mul(cz, Mul(c, Ta))")))) == "Ta"
+
+
+def test_backscatter_partner_of_a_damping_equation():
+    """§62.18: an equation that relaxes the anomalies removes 2·T′²/τ of their variance per unit time; if half of it
+    comes back as the one-day error's variance, the fit of the backscatter partner finds that ratio."""
+    d = _data(seed=2)
+    c = 1.0 / (8 * 86400.0)
+    for k in ("fit", "val"):
+        s = d[k]
+        s["g_om"], s["g_rest"] = torch.zeros_like(s["Ta"]), -c * s["Ta"]  # a relaxation with an 8-day time scale
+        g = torch.Generator().manual_seed(5 + len(s["Ta"]))
+        back = 0.5 * 2 * c * 86400.0 * s["Ta"].square()  # K² in a day
+        s["e"] = (0.05 + back).sqrt() * torch.randn(s["Ta"].shape, generator=g, dtype=F64)
+    nf = NoiseFit(d, n_bands=8)
+    assert abs(nf.fdr["removed_gross"] / (2 * c * 86400.0 * nf.fdr["anomaly_var"]) - 1) < 1e-9
+    assert abs(nf.fdr["removed_net"] - nf.fdr["removed_gross"]) < 1e-12
+    f = nf.fit(["EQ_BACK"])
+    assert f["gain_val"] > 20 and abs(f["amp"][0] ** 2 / 2 - 0.5) < 0.05  # the backscatter ratio that was put in

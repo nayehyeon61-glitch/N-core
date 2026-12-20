@@ -21,6 +21,11 @@ from ncore.discovery import grammar as G
 
 DAY = 86400.0
 EQ_PARTS = {"EQ_OM": "g_om", "EQ_REST": "g_rest"}  # the equation's own two parts (the SPPT form of §62.15)
+# The backscatter partner of the equation (§62.18): g = √(max(−T′·G, 0) · day), the square root of the temperature
+# variance the equation removes at a point in a day. A drift that damps comes with the diffusion that returns what it
+# took (Pope §12.3: 2σ²/T_L = C0·ε; §13.5.5 backscatter; the fluctuation–dissipation relation L C + C Lᵀ + Q = 0).
+EQ_BACK = "EQ_BACK"
+EQ_ALWAYS = (*EQ_PARTS, EQ_BACK)
 FEEDBACK = ("omega_p", "q", "D", "Z", "Ta", "Tm", "Tz", "Pa", "T")
 
 
@@ -46,6 +51,15 @@ class NoiseFit:
         self.band, self.reg = band, {}
         for name, key in EQ_PARTS.items():
             self._store(name, {k: d[key].double() * DAY for k, d in self.sets.items()})
+        # −T′·G: the rate at which the equation removes temperature variance (K²/s; negative where it creates it)
+        rem = {k: -(d["Ta"].double() * (d["g_om"].double() + d["g_rest"].double())) for k, d in self.sets.items()}
+        self._store(EQ_BACK, {k: (v.clamp_min(0.0) * DAY).sqrt() for k, v in rem.items()})
+        e2 = self._mean(self.sets["fit"]["e"].double().square().mean((0, 1)))
+        # the fluctuation–dissipation numbers of the fit year, K² in a day: what the equation removes where it damps
+        # (gross), what it removes less what it creates (net), next to the squared one-day residual
+        self.fdr = {"removed_gross": 2 * DAY * self._mean(rem["fit"].clamp_min(0.0).mean((0, 1))),
+                    "removed_net": 2 * DAY * self._mean(rem["fit"].mean((0, 1))), "residual_e2": e2,
+                    "anomaly_var": self._mean(self.sets["fit"]["Ta"].double().square().mean((0, 1)))}
 
     # ---- regressors
     def _mean(self, x: torch.Tensor) -> float:
@@ -56,8 +70,13 @@ class NoiseFit:
         norm = self._mean(r["fit"])
         if not all(bool(torch.isfinite(v).all()) for v in r.values()) or not norm > 0:
             return False
-        self.reg[name] = {"fit": r["fit"] / norm, "val": r["val"] / norm, "norm": norm}
+        self.reg[name] = {"fit": (r["fit"] / norm).float(), "val": (r["val"] / norm).float(), "norm": norm}
         return True
+
+    def forget(self, keep):
+        """Drop the stored regressors that are not in ``keep`` (a candidate is 14 MB; ``add`` computes it again)."""
+        for k in [k for k in self.reg if k not in keep and k not in EQ_ALWAYS]:
+            del self.reg[k]
 
     def ctx(self, split: str) -> dict:
         d = self.sets[split]
@@ -84,7 +103,7 @@ class NoiseFit:
 
     def fit(self, names: list[str], iters: int = 60) -> dict:
         """β of the variance model with the regressors ``names`` and its gain over the stationary map alone."""
-        R = {k: torch.stack([self.reg[n][k] for n in names], -1) if names else None for k in self.sets}
+        R = {k: torch.stack([self.reg[n][k].double() for n in names], -1) if names else None for k in self.sets}
         raw = torch.zeros(len(names) + 1, dtype=torch.float64)
         raw[0], raw[1:] = 0.5413, -3.0  # softplus: β₀ = 1, β_j = 0.05
         raw.requires_grad_(True)
@@ -115,7 +134,7 @@ class NoiseFit:
     def variance(self, split: str, fit: dict) -> torch.Tensor:
         v = torch.full_like(self.z2[split], fit["beta0"])
         for n, b in zip(fit["names"], fit["beta"]):
-            v = v + b * self.reg[n][split]
+            v = v + b * self.reg[n][split].double()
         return v
 
     def unexplained(self, fit: dict | None = None) -> dict:
@@ -142,9 +161,28 @@ class NoiseFit:
         return out
 
 
-def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, feedback: bool = True) -> str:
+# Amplitudes the two textbooks suggest (design.md §62.17), written by hand: the loop's reference next to the LLM's own.
+# Pope, Turbulent Flows: §13.5.5 an eddy viscosity comes with a white-noise backscatter, §12.3 the Langevin model's
+# diffusion is C0·ε (the dissipation rate), §13.4 Smagorinsky's eddy viscosity ∝ the strain rate; Strogatz, Nonlinear
+# Dynamics and Chaos §9.3: errors grow where the flow separates trajectories fastest (gradients, rotation, ascent).
+TEXTBOOK = ("Lap(Ta)", "Sqrt(Add(Sq(D), Sq(Z)))", "Mul(Sqrt(Add(Sq(D), Sq(Z))), Ta)",
+            "Mul(Sqrt(Add(Sq(D), Sq(Z))), Lap(Ta))", "Mul(T, omega_p)", "Mul(Tz, omega_p)", "Mul(q, omega_p)", "Dl(Ta)")
+HINTS = ("Physics hints. Turbulence theory: a model that dissipates must also scatter energy back, and the noise is "
+         "large where the dissipation is large (Langevin model: variance rate proportional to the dissipation rate), "
+         "e.g. Lap(Ta) or the strain rate Sqrt(Add(Sq(D), Sq(Z))) times an anomaly. Chaos theory: forecast errors "
+         "grow fastest where the flow is unstable: strong gradients, strong rotation Z, moist rising air (q, omega_p).")
+
+
+# The format examples of the prompt. A small model copies them: the first run of the loop (12-20, Qwen3-0.6B without
+# LoRA) had Mul(c, Mul(Ta, D)) here and "found" exactly that. They are therefore two weak amplitudes (0.2 and 0.5
+# milli-nats), and the loop does not count a proposal that repeats one of them as the LLM's own.
+EXAMPLES = ("Mul(c, Mul(q, omega_p))", "Mul(c, Sqrt(Add(Sq(D), Sq(Z))))")
+
+
+def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, feedback: bool = True,
+           hints: bool = False) -> str:
     """The task text for the LLM: what a noise amplitude is, what the residual's variance still follows (the
-    feedback of the fit so far) and the best candidates with their scores."""
+    feedback of the fit so far), the best candidates with their scores, and optionally the textbooks' hints."""
     un = nf.unexplained(model)
     lines = [
         "Task: propose the noise amplitude g of a stochastic atmospheric model, dT = (equations) dt + g dW.",
@@ -165,10 +203,11 @@ def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, f
             f"{k} {v:+.2f}" for k, v in sorted(un["corr"].items(), key=lambda kv: -abs(kv[1]))) + ".")
         lines.append("Excess error by region: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["belt"].items()) +
                      "; by height: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["layers"].items()) + ".")
+    if hints:
+        lines.append(HINTS)
     if elites:
         lines.append("Best so far (gain on held-out days in milli-nats, size): " + "; ".join(
             f"{e['expr']} ({e['val']:.1f}, {e['size']})" for e in elites) + ". Propose a better or simpler amplitude.")
-    lines.append("Examples of the answer format: Mul(c, Mul(q, omega_p)) ; Mul(c, Sqrt(Add(Sq(D), Sq(Z)))) ; "
-                 "Mul(c, Mul(Ta, D))")
+    lines.append("Examples of the answer format: " + " ; ".join(EXAMPLES))
     lines.append("Answer with the expression in nested call form only.\nAnswer: ")
     return "\n".join(lines)

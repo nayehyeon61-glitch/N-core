@@ -5,6 +5,7 @@
                 equation inside the core, its coefficients and its structure-conditioned transfer)
   NAME=DIR@nopi the same run's equation in the bare core (no Π field): the equation before the integral PINN
   NAME=DIR@qcap a run saved before §62.12 with the moisture its terms see capped at saturation (flags combine: @nopi@qcap)
+  NAME=DIR@neutral the equation without its pure damping of the temperature anomalies (§62.18)
   --bare        the bare core (no Π, no equation) as BARE
   --legacy KEY  the 12-19 structure for comparison: Π without its temperature law + Π's seasonal source + the formula
                 KEY of --formula-json with its offline coefficients as a plain tendency (exp2_core.py's R2)
@@ -161,6 +162,8 @@ for spec in a.world:
         eq = EquationIntegral.load(P, torch.load(os.path.join(d, "eq.pt"), weights_only=False))
         if "qcap" in flags:  # a run saved before §62.12 with the guard switched on (q ≤ q_sat for the terms)
             eq.q_cap = True
+        if "neutral" in flags:  # §62.18: without the part of the equation that only shrinks the anomalies
+            eq.neutral = "damping"
         att = Attached(P, eq)
     res[name] = score(P, att)
     report(name)

@@ -4,9 +4,11 @@
       →  the fit's feedback as text (the structure so far, where the error is still larger than the noise, the best
          candidates)  →  LLM proposes again  …  →  the selected structure goes to the ensemble forecasts.
 
-Methods: LLM (with the feedback), LLM_NOFB (the same prompt without the feedback lines: what the loop adds), RANDOM
-(typed random expressions of the grammar: what the LLM adds). The equation's own two parts (EQ_OM = change of the
-static stability × ω/p, EQ_REST = its other terms: the SPPT form of §62.15) are always in the pool.
+Methods: LLM (with the feedback), LLM_NOFB (the same prompt without the feedback lines: what the loop adds), LLM_HINT
+(feedback and the two textbooks' hints, §62.17), RANDOM (typed random expressions of the grammar: what the LLM adds),
+TEXTBOOK (the hand-written amplitudes of noise_score.TEXTBOOK after Pope and Strogatz, no search). The equation's own
+two parts (EQ_OM = change of the static stability × ω/p, EQ_REST = its other terms: the SPPT form of §62.15) are
+always in the pool.
 
     python -I scripts/discovery/noise_data.py --run runs/eqipinn/kcomp2/best --q-cap --out runs/noise/data.pt
     python -I scripts/discovery/noise_loop.py --data-file runs/noise/data.pt --out runs/noise/loop
@@ -23,7 +25,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from ncore.discovery import grammar as G  # noqa: E402
 from ncore.discovery.eq_integral import split_terms  # noqa: E402
-from ncore.discovery.noise_score import EQ_PARTS, NoiseFit, prompt, strip_coefficient  # noqa: E402
+from ncore.discovery.noise_score import (EQ_ALWAYS, EQ_BACK, EQ_PARTS, EXAMPLES, TEXTBOOK, NoiseFit,  # noqa: E402
+                                         prompt, strip_coefficient)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default="data/era5_5p625_daily")
@@ -31,7 +34,7 @@ ap.add_argument("--data-file", default="runs/noise/data.pt")
 ap.add_argument("--out", default="runs/noise/loop")
 ap.add_argument("--llm", default="/home/user/hf/Qwen3-0.6B")
 ap.add_argument("--lora", default=None)
-ap.add_argument("--methods", nargs="+", default=["LLM", "LLM_NOFB", "RANDOM"])
+ap.add_argument("--methods", nargs="+", default=["TEXTBOOK", "RANDOM", "LLM", "LLM_NOFB", "LLM_HINT"])
 ap.add_argument("--seeds", type=int, nargs="+", default=[7])
 ap.add_argument("--rounds", type=int, default=4)
 ap.add_argument("--per-round", type=int, default=24)
@@ -59,17 +62,30 @@ log(f"data {a.data_file}: fit {tuple(NF.z2['fit'].shape)}, val {tuple(NF.z2['val
 SPPT = NF.fit(list(EQ_PARTS))
 log(f"SPPT form (the equation's own parts): gain fit {SPPT['gain_fit']:.2f} val {SPPT['gain_val']:.2f} milli-nats, "
     f"share {SPPT['share']:.3f}, alpha {[round(x, 3) for x in SPPT['amp']]}")
+BACK = NF.fit([EQ_BACK])
+log(f"backscatter partner alone: gain fit {BACK['gain_fit']:.2f} val {BACK['gain_val']:.2f} milli-nats, share "
+    f"{BACK['share']:.3f}, a_b {BACK['amp'][0]:.3f} (backscatter ratio a_b²/2 = {BACK['amp'][0] ** 2 / 2:.3f})")
+log(f"fluctuation–dissipation numbers (K² in a day): the equation removes {NF.fdr['removed_gross']:.3f} where it damps "
+    f"(net {NF.fdr['removed_net']:.3f}); squared one-day residual {NF.fdr['residual_e2']:.3f}; anomaly variance "
+    f"{NF.fdr['anomaly_var']:.2f} K²")
 CACHE, SINGLE, cand_f = {}, {}, open(os.path.join(a.out, "candidates.jsonl"), "a")
 
 
 def score(tokens, method, seed, rnd, k):
     rec = {"method": method, "seed": seed, "round": rnd, "k": k, "raw": " ".join(tokens)}
     node, why = G.check(tokens, CTX0)
+    if not why and method.startswith("LLM") and G.to_text(node) in EXAMPLES:
+        why = "a copy of the prompt's format example"  # not the LLM's own proposal
     if why:
         rec["rejected"] = why
         cand_f.write(json.dumps(rec) + "\n")
         return None
-    bodies = sorted({G.to_text(strip_coefficient(b)) for b in split_terms(node)})
+    try:
+        bodies = sorted({G.to_text(strip_coefficient(b)) for b in split_terms(node)})
+    except ValueError:  # a coefficient inside an operator: not a sum of amplitudes
+        rec["rejected"] = "not a sum of coefficient × amplitude terms"
+        cand_f.write(json.dumps(rec) + "\n")
+        return None
     key = " + ".join(bodies)
     if key not in CACHE:
         ok = all(NF.add(b) for b in bodies)
@@ -113,7 +129,7 @@ def select(pool):
     """Forward selection of at most --kmax amplitudes on the fit year; the equation's own parts are candidates too."""
     names, best = [], NF.fit([])
     top = sorted(pool, key=lambda b: -SINGLE.get(b, -1e9))[:a.pool_top]
-    cands = list(dict.fromkeys(list(EQ_PARTS) + top))
+    cands = [c for c in dict.fromkeys(list(EQ_ALWAYS) + top) if c in NF.reg or NF.add(c)]
     while len(names) < a.kmax:
         trials = [(NF.fit(names + [c]), c) for c in cands if c not in names]
         if not trials:
@@ -132,16 +148,20 @@ if any(m.startswith("LLM") for m in a.methods):
     TOK, MODEL = LM.load(a.llm, lora=a.lora if a.lora and os.path.exists(a.lora) else None)
     MODEL.eval()
 
-summary = {"data": a.data_file, "sppt": SPPT, "runs": {}}
+summary = {"data": a.data_file, "sppt": SPPT, "backscatter": BACK, "fdr": NF.fdr, "runs": {}}
 for seed in a.seeds:
     for m in a.methods:
         t_m = time.time()
         rng = np.random.default_rng(seed)
         seen, pool, n_valid, model, front = [], [], 0, None, []
-        for rnd in range(a.rounds):
+        for rnd in range(1 if m == "TEXTBOOK" else a.rounds):
             if m.startswith("LLM"):
-                text = prompt(NF, model, elites_of(front), feedback=m == "LLM")
+                text = prompt(NF, model, elites_of(front), feedback=m != "LLM_NOFB", hints=m == "LLM_HINT")
+                if rnd == 0 or rnd == a.rounds - 1:
+                    open(os.path.join(a.out, f"prompt_{m}_{seed}_{rnd}.txt"), "w").write(text)
                 props = [G.from_text(t) for t in LM.generate(TOK, MODEL, text, a.per_round, seed=seed * 100 + rnd)]
+            elif m == "TEXTBOOK":
+                props = [G.from_text(f"Mul(c, {b})") for b in TEXTBOOK]
             else:
                 props = [["Mul", "c"] + G.typed_expr(rng, G.TARGET_UNIT, max_depth=int(rng.integers(2, 5)))
                          for _ in range(a.per_round)]
@@ -154,7 +174,9 @@ for seed in a.seeds:
                     pool += [b for b in e["bodies"] if b not in pool]
             front = pareto(seen)
             model = select(pool)
-            log(f"seed {seed} {m} round {rnd}: valid {n_valid}/{(rnd + 1) * a.per_round}, unique {len(seen)}, "
+            # memory: only the regressors the next selection can use stay (the others are computed again if needed)
+            NF.forget(set(sorted(pool, key=lambda b: -SINGLE.get(b, -1e9))[:a.pool_top]) | set(model["names"]))
+            log(f"seed {seed} {m} round {rnd}: valid {n_valid}/{(rnd + 1) * len(props)}, unique {len(seen)}, "
                 f"structure {model['names']} β {[round(b, 3) for b in model['beta']]} β₀ {model['beta0']:.3f} "
                 f"gain fit {model['gain_fit']:.2f} val {model['gain_val']:.2f}")
             log(f"   front {[(f['expr'], round(f['val'], 2), f['size']) for f in front][:4]}")

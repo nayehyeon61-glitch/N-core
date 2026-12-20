@@ -7,7 +7,9 @@ A variant whose JSON has the key ``pi_field`` (and optionally ``energy_exchange`
 field of design.md §22, e.g. pi='{"pi_field": {"tables": "docs/results/pifield/pi_field.pt"}}'.
 Such a variant may also carry ``"equation": {"eq": "RUN/eq.pt", "q_cap": true}``: the LLM equation of design.md §62
 (its coefficients and its own integral transfer, a run of scripts/discovery/eq_ipinn.py) inside that world's core, so
-that the equation is scored in the ensemble world with the Itô exchange and the Π noise on (§62.14).
+that the equation is scored in the ensemble world with the Itô exchange and the Π noise on (§62.14). Its partners
+of §62.18: ``"noise": {"backscatter": a_b, …}`` returns the temperature variance the equation removes as a noise of
+the same place, ``"feed": 1.0`` books the available potential energy it removes into the Itô reservoir (budget fed_eq).
 
     python scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ito --n-ics 48 --members 4 \
         --variants base=none bs='{"coherent": 1.0}' ito='{}' mix='{"coherent": 0.5}'
@@ -166,8 +168,13 @@ def main():
                 eq.q_cap = bool(q["q_cap"])
             if q.get("noise"):  # the equation's own noise structure (§62.15): {"alpha_om": …, "alpha_rest": …, …}
                 eq.set_noise(members=M, seed=a.seed, **q["noise"])
+            if q.get("neutral"):  # without the equation's pure damping of the anomalies (§62.18)
+                eq.neutral = q["neutral"]
             att = Attached(P, eq)
-            log(f"{name}: equation {q['eq']} ({len(eq.bodies)} terms, q_cap {eq.q_cap}, noise {q.get('noise')})")
+            if q.get("feed"):  # the available energy the equation removes goes to the Itô reservoir (§62.18)
+                att.feed_reservoir(float(q["feed"]))
+            log(f"{name}: equation {q['eq']} ({len(eq.bodies)} terms, q_cap {eq.q_cap}, noise {q.get('noise')}, "
+                f"reservoir feed {q.get('feed', 0)})")
         se_mem = {c: np.zeros((len(dates), D)) for c in ch}  # per IC: mean over members of the weighted MSE
         se_mean = {c: np.zeros((len(dates), D)) for c in ch}
         var = {c: np.zeros((len(dates), D)) for c in ch}

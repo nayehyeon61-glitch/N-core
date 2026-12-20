@@ -21,7 +21,7 @@ import torch
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--summary", required=True)
-ap.add_argument("--key", default="sppt", help="'sppt' or a run of the loop, e.g. LLM:7")
+ap.add_argument("--key", default="sppt", help="'sppt', 'backscatter' or a run of the loop, e.g. LLM:7")
 ap.add_argument("--variant", required=True, help="NAME=JSON file of an ito_exchange.py variant with an equation")
 ap.add_argument("--data-file", default="runs/noise/data.pt")
 ap.add_argument("--name", default=None)
@@ -33,7 +33,7 @@ ap.add_argument("--out", required=True, help="prefix: OUT.arg (the variant) and 
 a = ap.parse_args()
 
 S = json.load(open(a.summary))
-fit = S["sppt"] if a.key == "sppt" else S["runs"][a.key]["structure"]
+fit = S[a.key] if a.key in ("sppt", "backscatter") else S["runs"][a.key]["structure"]
 data = torch.load(a.data_file, weights_only=False)
 name, _, js = open(a.variant).read().partition("=")
 v = json.loads(js)
@@ -57,6 +57,8 @@ if not a.stationary_only:
             noise["alpha_om"] = amp
         elif n == "EQ_REST":
             noise["alpha_rest"] = amp
+        elif n == "EQ_BACK":
+            noise["backscatter"] = amp
         else:
             noise["extra"].append([n, amp])
     v["equation"]["noise"] = noise
