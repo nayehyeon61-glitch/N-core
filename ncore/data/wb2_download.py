@@ -102,6 +102,7 @@ def main() -> None:
     ap.add_argument("--out", default=os.environ.get("NCORE_ERA5_ROOT", "data/era5_5p625_6h"))
     ap.add_argument("--years", type=int, nargs="+", default=[2015, 2016, 2017, 2018])
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--block-steps", type=int, default=120, help="time steps fetched and written at a time")
     ap.add_argument("--resolution", default="5.625", choices=sorted(STORES),
                     help="grid of the store in degrees (1.5 = 240x121 with poles: about 11 GB per year 6-hourly)")
     ap.add_argument("--extra", nargs="*", default=[], metavar="WB2_NAME=SHORT",
@@ -130,10 +131,20 @@ def main() -> None:
             path = os.path.join(ydir, f"{short}.npy")
             if os.path.exists(path):
                 continue
-            arr = _fetch_range(var, meta, i0, i1, a.workers)
-            np.save(path + ".tmp.npy", arr)
+            # in blocks of time chunks straight into the file: a year of one 1.5° variable is 2 GB, and the whole
+            # year in memory (with the copies of the concatenation and the axis swap) was killed for lack of it
+            za = meta[f"{var}/.zarray"]
+            ct, rest = za["chunks"][0], za["shape"][1:]
+            shape = (i1 - i0, *rest[:-2], rest[-1], rest[-2])  # [..., lat, lon]
+            out = np.lib.format.open_memmap(path + ".tmp.npy", mode="w+", dtype=np.float32, shape=shape)
+            block = max(ct, (a.block_steps // ct) * ct)
+            for j0 in range(i0, i1, block):
+                j1 = min(i1, j0 + block)
+                out[j0 - i0 : j1 - i0] = _fetch_range(var, meta, j0, j1, a.workers)
+            out.flush()
+            del out
             os.replace(path + ".tmp.npy", path)
-            print(f"{year} {short} {arr.shape}", flush=True)
+            print(f"{year} {short} {shape}", flush=True)
 
 
 if __name__ == "__main__":
