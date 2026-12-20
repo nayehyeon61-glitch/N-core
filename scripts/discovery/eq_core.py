@@ -31,6 +31,7 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from ncore.discovery import grammar as G  # noqa: E402
+from ncore.discovery import periods  # noqa: E402
 from ncore.discovery.eq_integral import Attached, EquationIntegral, split_terms, term_scales  # noqa: E402
 from ncore.discovery.pi_target import PiTarget, r0_world  # noqa: E402
 from ncore.dynamics.sigma_dual import BlowUp  # noqa: E402
@@ -133,7 +134,7 @@ if not (a.no_r0 and "R0" in res):
 for key in a.legacy:
     f = json.load(open(a.formula_json))["formulas"][key]
     bodies = [G.to_text(b) for b in split_terms(G.parse(G.from_text(f["expr"])))]
-    ts, tT = term_scales(P, bodies, ["2016-01-15", "2016-07-15"])
+    ts, tT = term_scales(P, bodies, [f"{periods.fit_years()[-1]}-01-15", f"{periods.fit_years()[-1]}-07-15"])
     eq = EquationIntegral(P, bodies, ts, tT, cond="none", zero_mean=False, gamma_clamp=None, q_cap=False)  # as it ran on 12-19
     eq.set_coef(torch.tensor(f["coef"]))
     P.pi.write = tuple(x for x in P.pi.fields if x != "temp")

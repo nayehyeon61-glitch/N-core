@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts", "ftc"))
 from ipinn import BANDS, IntegralPINN, install  # noqa: E402
 
 from ncore.discovery import grammar as G  # noqa: E402
+from ncore.discovery import periods  # noqa: E402
 from ncore.discovery import spectral_loss as SL  # noqa: E402
 from ncore.discovery.eq_integral import (Attached, EquationIntegral, split_terms, term_scales,  # noqa: E402
                                          wellposed_sign)
@@ -167,7 +168,7 @@ def main():
                         "the one-day loss alone kept falling while the three-day forecasts got worse (§62.10)")
     p.add_argument("--val-every", type=int, default=20)
     p.add_argument("--val-days", type=int, default=8)
-    p.add_argument("--train-years", type=int, nargs="+", default=[2015, 2016])
+    p.add_argument("--train-years", type=int, nargs="+", default=periods.fit_years())
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--screen", type=int, default=0,
                    help="no training: the gradient of the one-day integral loss with respect to every term's "
@@ -202,7 +203,7 @@ def main():
         raise SystemExit("--no-pi: there is no Π field to train")
     eq = None
     if bodies:
-        sample = [f"2016-{m:02d}-15" for m in (1, 3, 5, 7, 9, 11)]
+        sample = [f"{a.train_years[-1]}-{m:02d}-15" for m in (1, 3, 5, 7, 9, 11)]
         ts, tT = term_scales(P, bodies, sample, pooled=a.scale == "pooled")
         embed = None
         if a.embed:
@@ -249,7 +250,7 @@ def main():
         return pack(model.balance(model.encode(x))).double()
 
     # ---- validation days: the core alone (no Π, no equation), once
-    val = [dt.date(2017, 1, 5) + dt.timedelta(days=int(i * 360 / a.val_days)) for i in range(a.val_days)]
+    val = [dt.date(periods.val_year(), 1, 5) + dt.timedelta(days=int(i * 360 / a.val_days)) for i in range(a.val_days)]
     xv, tv = fc.initial_state([d.isoformat() for d in val])
     xv1, _ = fc.initial_state([(d + dt.timedelta(days=1)).isoformat() for d in val])
     with torch.no_grad():

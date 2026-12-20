@@ -10,6 +10,7 @@ Targets (K/s on A's cells):
             summarised the integral PINN instead of preceding it."""
 import argparse, os, time
 import numpy as np, torch
+from ncore.discovery import periods
 from ncore.discovery.pi_target import PiTarget
 
 ap = argparse.ArgumentParser()
@@ -25,7 +26,8 @@ core = P.core
 
 
 def dates(year, n):
-    return [str(np.datetime64(f"{year}-01-03") + np.timedelta64(int(d), "D")) for d in np.linspace(0, 355, n).astype(int)]
+    # one year as before; the fit days go over NCORE_FIT_YEARS when a longer record is named (periods.py)
+    return periods.dates_over(year if isinstance(year, list) else [year], n)
 
 
 def residual_T(x0, t0, dd):
@@ -69,7 +71,7 @@ from ncore.stochastic.pifield import mode_degrees  # noqa: E402
 
 with torch.no_grad():  # ∂/∂λ on A's cells (the generator of rotations about the axis, the Π law's "dx" regressor)
     dlam = P.pi.rotate(core, torch.eye(V, dtype=core.dsigma.dtype)).double().contiguous()
-pack = {"dlam": dlam, "train": collect(dates(2016, a.n_train)), "val": collect(dates(2017, a.n_val)), "lap": lap.to_sparse(),
+pack = {"dlam": dlam, "train": collect(dates(periods.fit_years() if periods.is_set() else 2016, a.n_train)), "val": collect(dates(periods.val_year(), a.n_val)), "lap": lap.to_sparse(),
         "fwd": core.hm_fwd.double(), "inv": core.hm_inv.double(), "deg": mode_degrees(core, P.pi.degree_map)}
 torch.save(pack, a.out)
 print(f"saved {a.out} ({time.time() - t0:.0f} s)")

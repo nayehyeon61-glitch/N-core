@@ -38,6 +38,7 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from ncore.discovery import grammar as G  # noqa: E402
+from ncore.discovery import periods  # noqa: E402
 from ncore.discovery.eq_integral import (Attached, EquationIntegral, split_terms, term_scales,  # noqa: E402
                                          wellposed_sign)
 from ncore.dynamics.sigma_dual import BlowUp  # noqa: E402
@@ -88,7 +89,7 @@ W[:, deg == 0] = 0
 sqW = W.sqrt()
 view = getattr(core, "vertex_view", None)
 pack = lambda st: PiField.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
-ts, tT = term_scales(P, bodies, [f"2016-{m:02d}-15" for m in (1, 3, 5, 7, 9, 11)])
+ts, tT = term_scales(P, bodies, [f"{periods.fit_years()[-1]}-{m:02d}-15" for m in (1, 3, 5, 7, 9, 11)])
 eq = EquationIntegral(P, bodies, ts, tT, cond="none", gamma_clamp=None if a.no_gamma_clamp else (0.75, 1.0))
 if a.neutral:
     eq.neutral = "both"
@@ -173,7 +174,9 @@ def stability(dates):
 
 
 fit = [dt.date(2015, 1, 9) + dt.timedelta(days=int(i * 720 / a.fit_days)) for i in range(a.fit_days)]
-val = [dt.date(2017, 1, 20) + dt.timedelta(days=int(i * 340 / a.val_days)) for i in range(a.val_days)]
+if periods.is_set():  # a longer record (the + version): the same number of days over all of its years
+    fit = [dt.date.fromisoformat(d) for d in periods.dates_over(periods.fit_years(), a.fit_days)]
+val = [dt.date(periods.val_year(), 1, 20) + dt.timedelta(days=int(i * 340 / a.val_days)) for i in range(a.val_days)]
 if a.stab_from:
     stab = json.load(open(a.stab_from))["stability"]
 elif a.stab_amp > 0:

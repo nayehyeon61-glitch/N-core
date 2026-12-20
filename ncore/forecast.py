@@ -340,7 +340,9 @@ def day_of_year(t: float) -> int:
 class Forecaster:
     """Builds the worlds once and runs them free from daily-mean initial states (one step = one day)."""
 
-    def __init__(self, data: str, worlds: dict[str, str], clim_years=(2015, 2016, 2017), substeps: int = 16):
+    def __init__(self, data: str, worlds: dict[str, str], clim_years=None, substeps: int = 16):
+        if clim_years is None:  # 2015–2017 unless NCORE_CLIM_YEARS names a longer record (the + version)
+            clim_years = [int(y) for y in os.environ.get("NCORE_CLIM_YEARS", "2015 2016 2017").replace(",", " ").split()]
         self.data, self.clim_years = data, list(clim_years)
         st = np.load(os.path.join(data, "static.npz"))
         self.lat, self.lon, self.levels = st["lat"], st["lon"], [int(p) for p in st["levels"]]
@@ -472,11 +474,21 @@ class Forecaster:
 
     def climatology_of(self, v: str) -> np.ndarray:
         """Day-of-year mean of the climatology years, ±15-day running mean (365, ...): as scripts/evaluate.py."""
-        m = np.mean([np.asarray(np.load(os.path.join(self.data, str(y), f"{v}.npy"), mmap_mode="r")[:365],
-                                dtype=np.float64) for y in self.clim_years], 0)
-        pad = np.concatenate([m[-15:], m, m[:15]])
-        cs = np.cumsum(pad, 0)
-        return ((cs[30:] - np.concatenate([np.zeros_like(cs[:1]), cs[:-31]])) / 31)[:365].astype(np.float32)
+        xs = [np.load(os.path.join(self.data, str(y), f"{v}.npy"), mmap_mode="r") for y in self.clim_years]
+
+        def smooth(sel) -> np.ndarray:
+            m = np.asarray(xs[0][sel], dtype=np.float64)
+            for x in xs[1:]:
+                m = m + np.asarray(x[sel], dtype=np.float64)
+            m = m / len(xs)
+            pad = np.concatenate([m[-15:], m, m[:15]])
+            cs = np.cumsum(pad, 0)
+            return ((cs[30:] - np.concatenate([np.zeros_like(cs[:1]), cs[:-31]])) / 31)[:365].astype(np.float32)
+
+        if xs[0].ndim == 3:
+            return smooth(np.s_[:365])
+        # one level at a time: the same numbers, and a 1.5° field does not need several GB of float64 at once
+        return np.stack([smooth(np.s_[:365, k]) for k in range(xs[0].shape[1])], 1)
 
     def surface_climatology_t(self, t_clim: np.ndarray) -> np.ndarray:
         """The climatological T [365, Lp, H, W] with the pressure levels below the climatological surface pressure

@@ -99,6 +99,7 @@ class RiemannianGCM(nn.Module):
         reference_state: str | None = None,
         poisson_correction: float = 0.0,
         output_remap: str = "p1",
+        remap_nmax: int = 30,
         input_remap: str = "p1",
         spectral_cover: int = 0,
         cover_poisson: bool = False,
@@ -167,7 +168,8 @@ class RiemannianGCM(nn.Module):
         if self.output_remap == "face" or self.input_remap != "p1":
             from ncore.manifold.face_spectral import FaceSpectralRemap
 
-            fs = FaceSpectralRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg), stokes=self.input_remap != "p1")
+            fs = FaceSpectralRemap(self.mesh, np.asarray(lat_deg), np.asarray(lon_deg), nmax=int(remap_nmax),
+                                   stokes=self.input_remap != "p1")
             self.remap_out = fs if self.output_remap == "face" else None
             self.remap_in = fs if self.input_remap != "p1" else None
         if self.input_remap != "p1" and vertical != "sigma":

@@ -21,6 +21,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from ncore.discovery import grammar as G  # noqa: E402
+from ncore.discovery import periods  # noqa: E402
 from ncore.discovery.eq_integral import Attached, EquationIntegral, q_saturation  # noqa: E402
 from ncore.discovery.pi_target import PiTarget, r0_world  # noqa: E402
 
@@ -69,7 +70,8 @@ R0 = PiTarget(a.data) if a.ref else None
 
 
 def dates(year, n):
-    return [str(np.datetime64(f"{year}-01-03") + np.timedelta64(int(d), "D")) for d in np.linspace(0, 355, n).astype(int)]
+    # one year as before; the fit days go over NCORE_FIT_YEARS when a longer record is named (periods.py)
+    return periods.dates_over(year if isinstance(year, list) else [year], n)
 
 
 @torch.no_grad()
@@ -104,7 +106,7 @@ def collect(dd):
     return {k: torch.cat(v) for k, v in out.items()}
 
 
-res = {"fit": collect(dates(2016, a.n_fit)), "val": collect(dates(2017, a.n_val)),
+res = {"fit": collect(dates(periods.fit_years() if periods.is_set() else 2016, a.n_fit)), "val": collect(dates(periods.val_year(), a.n_val)),
        "area": eq.area.float(), "lat": torch.asin(torch.as_tensor(core.ops.unit_xyz)[:, 2].clamp(-1, 1)).float(),
        "bodies": eq.bodies, "run": a.run, "q_cap": eq.q_cap,
        "rows_temp": list(range(*rows.indices(pi.P))) if isinstance(rows, slice) else [int(r) for r in rows],
