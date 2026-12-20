@@ -18,11 +18,16 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from ncore.discovery.grammar import VOCAB
+from ncore.discovery.grammar import GATES, VOCAB
 
 PAD, BOS = len(VOCAB), len(VOCAB) + 1
 NV = len(VOCAB)
 EPS = -1  # the blank in alignments
+# The "+" version (design.md §63): the regimes' gates are tokens too, so an edit can put a term under a gate, and the
+# network has a size for a GPU. A network keeps its own vocabulary (``net.vocab``); the functions below take it.
+VOCAB_PLUS = VOCAB + GATES
+SIZES = {"base": {"d": 128, "layers": 3, "heads": 4, "max_len": 40},
+         "plus": {"d": 512, "layers": 8, "heads": 8, "max_len": 64}}
 
 
 def align(a: list[int], b: list[int]) -> tuple[list[int], list[int]]:
@@ -54,20 +59,30 @@ def kappa_rate(s):
 
 
 class EditFlowNet(nn.Module):
-    def __init__(self, n_cond: int, d: int = 128, layers: int = 3, heads: int = 4, max_len: int = 40):
+    def __init__(self, n_cond: int, d: int = 128, layers: int = 3, heads: int = 4, max_len: int = 40,
+                 vocab: tuple = VOCAB):
         super().__init__()
-        self.tok = nn.Embedding(NV + 2, d)
+        self.vocab = tuple(vocab)
+        self.nv = nv = len(self.vocab)
+        self.pad, self.bos = nv, nv + 1
+        self.config = {"n_cond": n_cond, "d": d, "layers": layers, "heads": heads, "max_len": max_len,
+                       "vocab": list(self.vocab)}
+        self.tok = nn.Embedding(nv + 2, d)
         self.pos = nn.Embedding(max_len + 2, d)
         self.cond = nn.Sequential(nn.Linear(n_cond + 16, d), nn.GELU(), nn.Linear(d, d))
         enc = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, batch_first=True, norm_first=True)
         self.body = nn.TransformerEncoder(enc, layers)
-        self.tok_head = nn.Linear(d, 2 + NV)  # λ_del, λ_sub, Q_sub
-        self.gap_head = nn.Linear(2 * d, 1 + NV)  # λ_ins, Q_ins
+        self.tok_head = nn.Linear(d, 2 + nv)  # λ_del, λ_sub, Q_sub
+        self.gap_head = nn.Linear(2 * d, 1 + nv)  # λ_ins, Q_ins
         self.max_len = max_len
+
+    @property
+    def device(self):
+        return self.tok.weight.device
 
     @staticmethod
     def time_feat(s):
-        f = torch.arange(8, dtype=torch.float32)
+        f = torch.arange(8, dtype=torch.float32, device=s.device)
         ang = s[:, None] * (2.0 ** f)[None] * math.pi
         return torch.cat([torch.sin(ang), torch.cos(ang)], -1)
 
@@ -76,10 +91,10 @@ class EditFlowNet(nn.Module):
         [B, N], [B, N], [B, N, NV] and per-gap (λ_ins, logQ_ins) [B, N+1], [B, N+1, NV]."""
         B, N = x.shape
         c = self.cond(torch.cat([cond, self.time_feat(s)], -1))[:, None]  # [B, 1, d]
-        bos = torch.full((B, 1), BOS, dtype=torch.long)
+        bos = torch.full((B, 1), self.bos, dtype=torch.long, device=x.device)
         xx = torch.cat([bos, x], 1)
-        h = self.tok(xx) + self.pos(torch.arange(N + 1))[None] + c
-        m = torch.cat([torch.ones(B, 1, dtype=torch.bool), mask], 1)
+        h = self.tok(xx) + self.pos(torch.arange(N + 1, device=x.device))[None] + c
+        m = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=x.device), mask], 1)
         h = self.body(h, src_key_padding_mask=~m)
         ht = self.tok_head(h[:, 1:])
         lam_del = nn.functional.softplus(ht[..., 0])
@@ -121,27 +136,39 @@ def batch_loss(net: EditFlowNet, pairs: list[tuple[list[int], list[int]]], cond:
         xs.append(x[: net.max_len])
         targets.append(edits)
     N = max(1, max(len(x) for x in xs))
-    X = torch.full((B, N), PAD, dtype=torch.long)
+    dev = net.device
+    X = torch.full((B, N), net.pad, dtype=torch.long)
     M = torch.zeros(B, N, dtype=torch.bool)
     for b, x in enumerate(xs):
         X[b, : len(x)] = torch.tensor(x, dtype=torch.long)
         M[b, : len(x)] = True
-    ld, ls, lqs, li, lqi = net(X, M, s, cond)
+    X, M, s = X.to(dev), M.to(dev), s.to(dev)
+    ld, ls, lqs, li, lqi = net(X, M, s, cond.to(dev))
     total = (ld + ls).masked_fill(~M, 0).sum(1)
-    gm = torch.cat([torch.ones(B, 1, dtype=torch.bool), M], 1)
+    gm = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), M], 1)
     total = total + li.masked_fill(~gm, 0).sum(1)
     w = kappa_rate(s)
-    logp = torch.zeros(B)
+    # the log rate of every edit that moves z_s toward z1, gathered in one go (a loop over the edits is slow on a GPU)
+    idx = {"ins": [], "del": [], "sub": []}
     for b, edits in enumerate(targets):
         for kind, p, t in edits:
             if p > N or (kind != "ins" and p >= N):
                 continue
-            if kind == "ins":
-                logp[b] = logp[b] + torch.log(li[b, p] + 1e-8) + lqi[b, p, t]
-            elif kind == "del":
-                logp[b] = logp[b] + torch.log(ld[b, p] + 1e-8)
-            else:
-                logp[b] = logp[b] + torch.log(ls[b, p] + 1e-8) + lqs[b, p, t]
+            idx[kind].append((b, p, 0 if t is None else t))
+    logp = torch.zeros(B, device=dev)
+
+    def gather(kind, rate, logq):
+        if not idx[kind]:
+            return
+        bi, pi, ti = (torch.tensor(v, dtype=torch.long, device=dev) for v in zip(*idx[kind]))
+        val = torch.log(rate[bi, pi] + 1e-8)
+        if logq is not None:
+            val = val + logq[bi, pi, ti]
+        logp.index_add_(0, bi, val)
+
+    gather("ins", li, lqi)
+    gather("del", ld, None)
+    gather("sub", ls, lqs)
     return (total - w * logp).mean()
 
 
@@ -150,16 +177,18 @@ def sample(net: EditFlowNet, x0: list[int], cond: torch.Tensor, rng: torch.Gener
            steps: int = 40, max_len: int = 30) -> list[int]:
     """Euler simulation of the edit CTMC from x0 at time s0 to s = 1 (each move with probability rate·h, capped)."""
     x = list(x0)
+    dev = net.device
     ts = torch.linspace(s0, 1.0, steps + 1)
     for i in range(steps):
         s, h = float(ts[i]), float(ts[i + 1] - ts[i])
         N = max(1, len(x))
-        X = torch.full((1, N), PAD, dtype=torch.long)
+        X = torch.full((1, N), net.pad, dtype=torch.long)
         M = torch.zeros(1, N, dtype=torch.bool)
         if x:
             X[0, : len(x)] = torch.tensor(x)
             M[0, : len(x)] = True
-        ld, ls, lqs, li, lqi = net(X, M, torch.tensor([s]), cond[None])
+        out = net(X.to(dev), M.to(dev), torch.tensor([s], device=dev), cond[None].to(dev))
+        ld, ls, lqs, li, lqi = (o.cpu() for o in out)  # the draws stay on the CPU generator
         new = []
         u = torch.rand(len(x) + 1, 3, generator=rng)
         for g in range(len(x) + 1):
@@ -178,15 +207,15 @@ def sample(net: EditFlowNet, x0: list[int], cond: torch.Tensor, rng: torch.Gener
     return x
 
 
-def ids(tokens: list[str]) -> list[int]:
-    return [VOCAB.index(t) for t in tokens]
+def ids(tokens: list[str], vocab: tuple = VOCAB) -> list[int]:
+    return [vocab.index(t) for t in tokens]
 
 
-def toks(ids_: list[int]) -> list[str]:
-    return [VOCAB[i] for i in ids_ if 0 <= i < NV]
+def toks(ids_: list[int], vocab: tuple = VOCAB) -> list[str]:
+    return [vocab[i] for i in ids_ if 0 <= i < len(vocab)]
 
 
-def corrupt(x1: list[int], rng: np.random.Generator, n_edits: int | None = None) -> list[int]:
+def corrupt(x1: list[int], rng: np.random.Generator, n_edits: int | None = None, nv: int = NV) -> list[int]:
     """A corrupted draft: term deletion (drop a random subtree span), token substitution, spurious insertion."""
     x = list(x1)
     n_edits = int(rng.integers(1, 4)) if n_edits is None else n_edits
@@ -197,11 +226,39 @@ def corrupt(x1: list[int], rng: np.random.Generator, n_edits: int | None = None)
             j = min(len(x), i + int(rng.integers(1, 4)))
             del x[i:j]
         elif r < 0.7 and x:
-            x[int(rng.integers(len(x)))] = int(rng.integers(NV))
+            x[int(rng.integers(len(x)))] = int(rng.integers(nv))
         else:
-            x.insert(int(rng.integers(len(x) + 1)), int(rng.integers(NV)))
+            x.insert(int(rng.integers(len(x) + 1)), int(rng.integers(nv)))
     return x
 
 
-def random_tokens(rng: np.random.Generator) -> list[int]:
-    return [int(t) for t in rng.integers(0, NV, int(rng.integers(1, 8)))]
+def random_tokens(rng: np.random.Generator, nv: int = NV) -> list[int]:
+    return [int(t) for t in rng.integers(0, nv, int(rng.integers(1, 8)))]
+
+
+def start_of(x1: list[int], rng: np.random.Generator, draft: list[int] | None = None, nv: int = NV) -> list[int]:
+    """The start x0 of a training pair whose end is the answer ``x1``. Three couplings, a third each when a draft is
+    there (else half and half): random tokens (generation from nothing), the answer with a few random edits (repair
+    of small faults), and ``draft``: what the LLM itself wrote for this task. The third is what the search needs:
+    the edit model then learns the LLM's own mistakes, and LLM + edit is trained as the pair it is used as (§63)."""
+    r = rng.random()
+    if draft is not None and r < 1 / 3:
+        return list(draft)
+    if r < (2 / 3 if draft is not None else 0.5):
+        return random_tokens(rng, nv)
+    return corrupt(x1, rng, nv=nv)
+
+
+def save(net: EditFlowNet, path: str, **meta):
+    torch.save({"config": net.config, "state": {k: v.cpu() for k, v in net.state_dict().items()}, **meta}, path)
+
+
+def load(path: str, device: str = "cpu") -> tuple[EditFlowNet, dict]:
+    """A saved edit model with its own size and vocabulary (a bare state dict is the first, small model)."""
+    ck = torch.load(path, weights_only=False, map_location="cpu")
+    if "config" not in ck:
+        raise ValueError(f"{path} is a bare state dict: build the network of its experiment and load_state_dict")
+    cfg = dict(ck["config"])
+    net = EditFlowNet(cfg.pop("n_cond"), vocab=tuple(cfg.pop("vocab")), **cfg)
+    net.load_state_dict(ck["state"])
+    return net.to(device).eval(), {k: v for k, v in ck.items() if k not in ("config", "state")}

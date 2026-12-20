@@ -3,6 +3,8 @@
 ``correlations`` summarises a target (or a residual) by its correlation with each state variable and with the zonal
 rotation Dl(x) of the main ones; ``prompt`` writes the task text from such a summary.
 """
+import math
+
 import torch
 
 from ncore.discovery import grammar as G
@@ -26,6 +28,18 @@ def correlations(ys: list[torch.Tensor], ctxs: list[dict]) -> dict:
     return out
 
 
+COND_KEYS = tuple(POINT) + tuple(f"Dl({k})" for k in ROTATED)
+
+
+def feature_vector(summ: dict) -> torch.Tensor:
+    """The same summary as a condition vector for the edit model: the correlations in a fixed order (a missing or
+    undefined one is 0) and log10 of the rms."""
+    v = [float(summ.get(k, 0.0)) for k in COND_KEYS]
+    v = [0.0 if x != x else x for x in v]
+    rms = float(summ.get("rms", 0.0))
+    return torch.tensor(v + [math.log10(rms) if rms > 0 else -12.0], dtype=torch.float32)
+
+
 # The format example of the prompt. Until 12-20 it was Mul(cz, Ta), a pure relaxation of the anomalies: the kind of
 # term a squared loss rewards for calming the flow (design.md §62.18–62.19), and a small model copies its example
 # (§62.16). It is now a weak ω-proportional term (0.06 % of the one-day residual), and the search does not count a
@@ -38,7 +52,7 @@ def _corr_text(s: dict) -> str:
 
 
 def prompt(summ: dict, resid: dict | None = None, base: list[str] | None = None, base_val: float = 0.0,
-           elites: list[dict] | None = None, budget: str | None = None) -> str:
+           elites: list[dict] | None = None, budget: str | None = None, gates: bool = False) -> str:
     """``summ``: correlations of the target; ``resid``: {"terms", "train", "corr"} of what the best pool leaves;
     ``base``: terms already in the model; ``elites``: [{"expr", "val", "size"}] of the search so far; ``budget``:
     the variance budget of the terms tried so far (``noise_score.budget_text``, design.md §62.19)."""
@@ -53,6 +67,9 @@ def prompt(summ: dict, resid: dict | None = None, base: list[str] | None = None,
         "Operators: Add Sub Mul Div Neg Exp Log Tanh Sqrt Sq Lap (Laplacian on cells), Dl (d/dlongitude).",
         f"Residual the term must explain: rms {summ['rms']:.3g}; corr with {_corr_text(summ)}.",
     ]
+    if gates:  # the regimes of design.md §62.21 as words the model can write
+        lines.insert(4, "Gates: Gl = land fraction of the cell (0 to 1), Gt = 1 in the tropics and 0 outside. "
+                        "Mul(Gl, x) is a term that acts over land only, Mul(Gt, x) in the tropics only.")
     if resid:
         lines.append(f"What the best terms so far ({', '.join(resid['terms'])}) leave unexplained "
                      f"({100 * (1 - resid['train']):.1f}% of the target) correlates with: {_corr_text(resid['corr'])}.")

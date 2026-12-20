@@ -54,6 +54,7 @@ def collect(dd):
         f = P.context(s, doy)
         y_res, y_res_pi = residual_T(x0, t0, dd[i:i + 4])
         out.append({**{k: f[k] for k in ("T", "q", "omega_p", "p", "Ta", "Tz", "Tm", "Z", "Pa", "D")},
+                    **{g: f[g] for g in ("Gl", "Gt") if g in f},  # the regimes' static gates (§62.21, §63)
                     "y_all": P.forcing_T(s, doy), "y_law": P.forcing_T(s, doy) - P.source_T(doy),
                     "y_res": y_res, "y_res_pi": y_res_pi,
                     "w": core.area_cell * f["dp"], "dates": dd[i:i + 4]})

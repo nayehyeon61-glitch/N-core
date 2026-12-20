@@ -21,10 +21,16 @@ import urllib.request
 import numcodecs
 import numpy as np
 
-STORE = (
-    "https://storage.googleapis.com/weatherbench2/datasets/era5/"
-    "1959-2023_01_10-6h-64x32_equiangular_conservative.zarr"
-)
+ROOT = "https://storage.googleapis.com/weatherbench2/datasets/era5/"
+# the public stores by grid (all 13 pressure levels, 6-hourly). 1.5° has the poles (121 latitudes); 2.8125° and
+# 0.703° end in 2022.
+STORES = {
+    "5.625": ROOT + "1959-2023_01_10-6h-64x32_equiangular_conservative.zarr",
+    "2.8125": ROOT + "1959-2022-6h-128x64_equiangular_conservative.zarr",
+    "1.5": ROOT + "1959-2023_01_10-6h-240x121_equiangular_with_poles_conservative.zarr",
+    "0.703": ROOT + "1959-2022-6h-512x256_equiangular_conservative.zarr",
+}
+STORE = STORES["5.625"]
 LEVEL_VARS = {
     "geopotential": "z",
     "temperature": "t",
@@ -62,7 +68,8 @@ def _decode(raw: bytes, zarray: dict) -> np.ndarray:
 
 def _read_1d(name: str, meta: dict) -> np.ndarray:
     za = meta[f"{name}/.zarray"]
-    return _decode(_get(f"{STORE}/{name}/0"), za)[: za["shape"][0]]
+    n = -(-za["shape"][0] // za["chunks"][0])  # a coordinate can be stored in several chunks (the 1.5° time axis)
+    return np.concatenate([_decode(_get(f"{STORE}/{name}/{c}"), za) for c in range(n)])[: za["shape"][0]]
 
 
 def _time_index(meta: dict, year: int) -> tuple[int, int]:
@@ -95,9 +102,13 @@ def main() -> None:
     ap.add_argument("--out", default=os.environ.get("NCORE_ERA5_ROOT", "data/era5_5p625_6h"))
     ap.add_argument("--years", type=int, nargs="+", default=[2015, 2016, 2017, 2018])
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--resolution", default="5.625", choices=sorted(STORES),
+                    help="grid of the store in degrees (1.5 = 240x121 with poles: about 11 GB per year 6-hourly)")
     ap.add_argument("--extra", nargs="*", default=[], metavar="WB2_NAME=SHORT",
                     help="more variables of the store, e.g. vertical_velocity=w (the default set is skipped when given)")
     a = ap.parse_args()
+    global STORE
+    STORE = STORES[a.resolution]
     os.makedirs(a.out, exist_ok=True)
     meta = _meta()
     static_path = os.path.join(a.out, "static.npz")

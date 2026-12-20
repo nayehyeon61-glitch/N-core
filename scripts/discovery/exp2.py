@@ -46,7 +46,13 @@ ap.add_argument("--rounds", type=int, default=6)
 ap.add_argument("--per-round", type=int, default=32)
 ap.add_argument("--nmax", type=int, default=0, help="score in the band n ≤ nmax only (0 = all scales)")
 ap.add_argument("--library", default="local", choices=["local", "ext", "rot"])
-ap.add_argument("--methods", nargs="+", default=["LLM", "RANDOM"])
+ap.add_argument("--methods", nargs="+", default=["LLM", "RANDOM"],
+                help="LLM, RANDOM, and with --editflow: EF (the edit model from random tokens) and LLM+EF (the LLM's "
+                     "proposals of the round and each one passed through the edit model: draft → edit, §63)")
+ap.add_argument("--editflow", default=None, help="the edit model of stage1_pi.py --ef-steps (editflow.pt)")
+ap.add_argument("--ef-s0", type=float, default=0.5, help="generation time an LLM draft enters the edit chain at")
+ap.add_argument("--gates", action="store_true", help="tell the LLM about the regimes' gates Gl, Gt (the data file "
+                                                     "must carry them)")
 a = ap.parse_args()
 torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
 os.makedirs(a.out, exist_ok=True)
@@ -62,7 +68,9 @@ def log(msg):
 
 D = torch.load(a.data_file, weights_only=False)
 lap = G.LapOp(D["lap"], D.get("dlam"))
-VARS = G.STATE
+VARS = G.STATE + tuple(g for g in G.GATES if g in D["train"][0])  # the regimes' gates when the file has them
+if a.gates and len(VARS) == len(G.STATE):
+    raise SystemExit(f"--gates: {a.data_file} has no gate fields {G.GATES} (make it again with pi_data.py)")
 
 
 LOWPASS = None
@@ -117,7 +125,7 @@ if a.budget_file:  # the variance budget of the terms tried so far (term_budget.
 
 def prompt(elites):
     return PP.prompt(summ, resid=RESID if a.residual_prompt else None, base=a.base, base_val=BASE[1],
-                     elites=elites, budget=BUDGET)
+                     elites=elites, budget=BUDGET, gates=a.gates)
 
 
 def pareto(cands):
@@ -293,7 +301,31 @@ def score(tokens, method, seed, rnd, k):
 
 
 TOK = MODEL = None
-if "LLM" in a.methods:
+EFNET = EFGEN = None
+if any(m in ("EF", "LLM+EF") for m in a.methods):
+    from ncore.discovery import editflow as EF
+
+    if not a.editflow:
+        raise SystemExit("the methods EF and LLM+EF need --editflow")
+    EFNET, _ = EF.load(a.editflow, "cuda" if torch.cuda.is_available() else "cpu")
+    EFGEN = torch.Generator()
+
+
+def edit(drafts, rng):
+    """Every draft through the edit chain, conditioned on what is still unexplained (the residual's correlations
+    once there are terms, the target's before): the feedback reaches the edit model as it reaches the prompt. A
+    draft with a word outside the edit model's vocabulary, or no draft, starts from random tokens at time 0."""
+    cond = PP.feature_vector({**RESID["corr"], "rms": summ["rms"]} if RESID.get("corr") else summ)
+    out = []
+    for d in drafts:
+        ok = d is not None and 0 < len(d) <= EFNET.max_len and all(t in EFNET.vocab for t in d)
+        x0 = EF.ids(d, EFNET.vocab) if ok else EF.random_tokens(rng, EFNET.nv)
+        x = EF.sample(EFNET, x0, cond, EFGEN, s0=a.ef_s0 if ok else 0.0, max_len=EFNET.max_len)
+        out.append(EF.toks(x, EFNET.vocab))
+    return out
+
+
+if any(m.startswith("LLM") for m in a.methods):
     from ncore.discovery import llm as LM
 
     TOK, MODEL = LM.load(a.llm, lora=a.lora if a.lora and os.path.exists(a.lora) else None)
@@ -332,9 +364,16 @@ for seed in a.seeds:
         if a.residual_prompt and a.base:
             RESID.update(terms=a.base, train=BASE[0], corr=residual_summary(a.base))
         for rnd in range(a.rounds):
-            if m == "LLM":
+            if m in ("LLM", "LLM+EF"):
                 texts = LM.generate(TOK, MODEL, prompt(elites_of(front)), a.per_round, seed=seed * 100 + rnd)
                 props = [G.from_text(t) for t in texts]
+                if m == "LLM+EF":  # half the budget the LLM's own, half its drafts after the edit chain
+                    EFGEN.manual_seed(seed * 100 + rnd)
+                    half = a.per_round // 2
+                    props = props[:half] + edit(props[half:], rng)
+            elif m == "EF":
+                EFGEN.manual_seed(seed * 100 + rnd)
+                props = edit([None] * a.per_round, rng)
             else:
                 props = [G.typed_expr(rng, G.TARGET_UNIT, max_depth=int(rng.integers(2, 5))) for _ in range(a.per_round)]
                 props = [["Mul", "cz"] + p if rng.random() < 0.5 else ["Mul", "c"] + p for p in props]
@@ -354,7 +393,7 @@ for seed in a.seeds:
                 if all(f["expr"] != pe["expr"] for f in seen):
                     seen.append(pe)
                 front = pareto(seen)
-            if a.residual_prompt and pool is not None:
+            if (a.residual_prompt or EFNET is not None) and pool is not None:  # the edit model always reads it
                 RESID.clear()
                 RESID.update(terms=pool["terms"], train=pool["train"], corr=residual_summary(pool["terms"]))
                 log(f"seed {seed} {m} round {rnd}: residual corr " + json.dumps({k: round(v, 3) for k, v in RESID["corr"].items()}))
