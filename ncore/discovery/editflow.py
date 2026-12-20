@@ -262,3 +262,79 @@ def load(path: str, device: str = "cpu") -> tuple[EditFlowNet, dict]:
     net = EditFlowNet(cfg.pop("n_cond"), vocab=tuple(cfg.pop("vocab")), **cfg)
     net.load_state_dict(ck["state"])
     return net.to(device).eval(), {k: v for k, v in ck.items() if k not in ("config", "state")}
+
+
+class RewardTuner:
+    """Reinforcement of the edit model with a reward that cannot be differentiated (design.md §63.8): the score of a
+    written term on the residual and, for the best of a round, what the term does inside the core.
+
+    The update is reward-ranked self-imitation (priority-queue training, Abolafia et al. 2018; the risk-seeking rule
+    of deep symbolic regression, Petersen et al. 2021: only the top share of a round counts, because the search wants
+    the best expression, not a good average): the best distinct candidates so far are kept in a queue and the model
+    is trained on them with its own flow-matching loss, from the same starts it is used from (noise, a corrupted
+    copy, the LLM's draft that led to the candidate). It is NOT a likelihood-ratio policy gradient of the edit path.
+    ``anchor`` holds the weights near the supervised model (relative squared distance): the place of the KL term
+    of reward fine-tuning of discrete diffusion models (Wang et al. 2024; Zekri & Boullé 2025), without which a
+    reward-trained generator collapses onto a few sequences."""
+
+    def __init__(self, net: EditFlowNet, lr: float = 1e-4, queue: int = 32, top: float = 0.1, anchor: float = 1.0,
+                 seed: int = 0):
+        self.net, self.size, self.top, self.anchor = net, int(queue), float(top), float(anchor)
+        self.ref = [p.detach().clone() for p in net.parameters()]
+        self.ref_norm = float(sum(p.square().sum() for p in self.ref))
+        self.opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=0.0)
+        self.queue: list[tuple[float, tuple, tuple | None, torch.Tensor]] = []
+        self.rng = np.random.default_rng(seed)
+        self.threshold = float("nan")
+
+    def add(self, items: list[tuple[float, list[int], list[int] | None, torch.Tensor]]) -> int:
+        """A round's candidates (reward, answer ids, the draft it was edited from or None, condition). Those at or
+        above the round's (1 − top) quantile enter the queue (one entry per answer, its best reward). Returns how
+        many entered."""
+        ok = [it for it in items if np.isfinite(it[0]) and 0 < len(it[1]) <= self.net.max_len]
+        if not ok:
+            return 0
+        self.threshold = float(np.quantile([it[0] for it in ok], 1 - self.top))
+        best = {q[1]: q for q in self.queue}
+        n = 0
+        for r, x1, d, c in ok:
+            if r < self.threshold:
+                continue
+            key = tuple(x1)
+            if key not in best or r > best[key][0]:
+                best[key] = (float(r), key, None if d is None else tuple(d), c.detach().float().cpu())
+                n += 1
+        self.queue = sorted(best.values(), key=lambda q: -q[0])[: self.size]
+        return n
+
+    def distance(self) -> torch.Tensor:
+        """Relative squared distance of the weights from the supervised model."""
+        return sum((p - p0).square().sum() for p, p0 in zip(self.net.parameters(), self.ref)) / self.ref_norm
+
+    def step(self, steps: int = 10, batch: int = 16) -> float:
+        """``steps`` updates on the queue; returns the last flow-matching loss (nan with an empty queue)."""
+        if not self.queue:
+            return float("nan")
+        self.net.train()
+        last = float("nan")
+        # the queue is drawn by reward, w ∝ exp(2 (r − r_max) / std): with equal draws a queue that still holds the
+        # supervised model's own answers keeps teaching them (the first toy run did not move)
+        r = np.array([q[0] for q in self.queue])
+        w = np.exp(2 * (r - r.max()) / (r.std() + 1e-8))
+        w /= w.sum()
+        for _ in range(steps):
+            pick = self.rng.choice(len(self.queue), batch, p=w)
+            pairs, cond = [], []
+            for i in pick:
+                _, x1, d, c = self.queue[int(i)]
+                pairs.append((start_of(list(x1), self.rng, None if d is None else list(d), self.net.nv), list(x1)))
+                cond.append(c)
+            loss = batch_loss(self.net, pairs, torch.stack(cond), self.rng)
+            total = loss + self.anchor * self.distance()
+            self.opt.zero_grad()
+            total.backward()
+            nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+            self.opt.step()
+            last = float(loss)
+        self.net.eval()
+        return last

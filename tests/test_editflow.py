@@ -116,3 +116,49 @@ def test_the_plus_vocabulary_holds_the_gates_and_the_draft_coupling_is_used():
     loss = EF.batch_loss(net, [(s, x1) for s in starts[:8]], torch.zeros(8, 2), rng)
     assert torch.isfinite(loss)
     assert EF.SIZES["plus"]["d"] > EF.SIZES["base"]["d"]
+
+
+def test_reward_tuner_moves_the_edit_model_towards_rewarded_answers():
+    """Reward-ranked self-imitation (design.md §63.8): a model that writes A, rewarded for closeness to B, comes to
+    write sequences closer to B, and the queue holds only distinct answers at or above the round's threshold."""
+    import numpy as np
+    import torch
+
+    from ncore.discovery import editflow as E
+
+    def lev(a, b):
+        d = list(range(len(b) + 1))
+        for i, x in enumerate(a, 1):
+            p, d[0] = d[0], i
+            for j, y in enumerate(b, 1):
+                p, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, p + (x != y))
+        return d[-1]
+
+    torch.manual_seed(0)
+    torch.set_num_threads(1)
+    rng = np.random.default_rng(0)
+    net = E.EditFlowNet(2, d=48, layers=2, heads=4, max_len=12)
+    A, B = [1, 2, 3], [1, 2, 4, 5]
+    cond = torch.zeros(2)
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-3)
+    for _ in range(250):
+        loss = E.batch_loss(net, [(E.start_of(A, rng, nv=net.nv), A) for _ in range(16)], cond.expand(16, 2), rng)
+        opt.zero_grad(); loss.backward(); opt.step()
+    net.eval()
+    gen = torch.Generator().manual_seed(1)
+
+    def round_():
+        xs = [E.sample(net, E.random_tokens(rng, net.nv), cond, gen, max_len=12) for _ in range(16)]
+        return xs, [1 - lev(x, B) / max(len(x), len(B)) for x in xs]
+
+    tuner = E.RewardTuner(net, lr=1e-3, queue=8, top=0.25, anchor=0.1, seed=0)
+    first = None
+    for _ in range(12):
+        xs, r = round_()
+        first = float(np.mean(r)) if first is None else first
+        tuner.add([(ri, x, None, cond) for x, ri in zip(xs, r)])
+        assert len({q[1] for q in tuner.queue}) == len(tuner.queue) <= 8
+        tuner.step(steps=10, batch=8)
+    r = round_()[1] + round_()[1]
+    assert float(np.mean(r)) > first + 0.08, (first, float(np.mean(r)))
+    assert 0 < float(tuner.distance()) < 1

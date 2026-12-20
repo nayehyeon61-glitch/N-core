@@ -93,7 +93,7 @@ def formula_bodies(a) -> tuple[list[str], list[int]]:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--data", default="data/era5_5p625_daily")
+    p.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     p.add_argument("--formula", default=None, help="Σ coefficient × body in the nested call form of the grammar")
     p.add_argument("--formula-json", default=None, help="PATH:KEY of an exp2_core result (its formulas[KEY].expr)")
     p.add_argument("--coef-init", default="zero", choices=["zero", "json"],

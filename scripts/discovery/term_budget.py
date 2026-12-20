@@ -38,7 +38,7 @@ ap.add_argument("--formula-json", default=None, help="PATH:KEY of a pool (formul
 ap.add_argument("--bodies", nargs="*", default=[], help="further terms in the grammar's text form (no coefficient)")
 ap.add_argument("--ref", default="e0", help="the residual the terms are fitted to: e0 (world without the equation) or e")
 ap.add_argument("--world", action="store_true", help="build a world for Lap / Dl (when the data file has no matrices)")
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--out", default=None)
 a = ap.parse_args()
 

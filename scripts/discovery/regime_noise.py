@@ -36,7 +36,7 @@ from ncore.discovery.regimes import (BANDS, HCLASS, band_of_layers, degree_spect
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-file", default="runs/noise/data.pt")
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--base", nargs="+", default=["Lap(Ta)", "EQ_OM", "Dl(Ta)"])
 ap.add_argument("--pool", nargs="+", default=None, help="amplitudes screened with a gate (default: --base and TEXTBOOK)")
 ap.add_argument("--tropics", type=float, default=25.0)

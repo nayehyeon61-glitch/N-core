@@ -7,7 +7,7 @@ from ncore.discovery.pi_target import PiTarget
 from ncore.dynamics.primitive import KAPPA
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--out", default="runs/discovery/pi_check.json")
 ap.add_argument("--n", type=int, default=16)
 ap.add_argument("--part", default="all", choices=["all", "law"], help="law = Π_T minus its seasonal source")

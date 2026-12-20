@@ -26,7 +26,7 @@ from ncore.discovery.eq_integral import Attached, EquationIntegral, q_saturation
 from ncore.discovery.pi_target import PiTarget, r0_world  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--run", required=True, help="a run of eq_ipinn.py (pi_field.pt, h.pt, eq.pt)")
 ap.add_argument("--q-cap", action="store_true", help="a run saved before §62.12: cap the moisture its terms see")
 ap.add_argument("--ref", action="store_true",

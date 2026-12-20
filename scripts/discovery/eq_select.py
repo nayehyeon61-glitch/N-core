@@ -47,7 +47,7 @@ from ncore.model.riemann_gcm import day_of_year  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--formula-json", required=True, help="PATH:KEY of the pool (formulas[KEY].expr)")
 ap.add_argument("--pi-tables", default=f"{IPINN}/v6do_ipinn8_pi_s200.pt")
 ap.add_argument("--transfer", default=f"{IPINN}/v6do_ipinn8cap_h_s200.pt")

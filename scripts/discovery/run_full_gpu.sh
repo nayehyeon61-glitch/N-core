@@ -28,7 +28,19 @@ MODEL=${1:-models/Qwen3-4B-Instruct-2507}
 SKIP_EXP1=${2:-0}
 export NCORE_IPINN=${NCORE_IPINN:-ncore-ipinn}
 export NCORE_THREADS=${NCORE_THREADS:-4}
-R=runs/discovery
+# Sizes and places come from the environment, with the values this script has always used as defaults, so that
+# run_plus_gpu.sh (design.md §63: 1.5° data, a finer mesh, larger models) runs the same chain with other sizes.
+RUNS=${RUNS:-runs}                                   # root of every output
+export NCORE_DATA=${NCORE_DATA:-data/era5_5p625_daily}   # every script's --data default
+DATA=$NCORE_DATA
+MICRO=${MICRO:-8}                                    # LoRA SFT micro-batch
+STEPS=${STEPS:-160}                                  # training steps through the core (eq_ipinn.py)
+FIT_DAYS=${FIT_DAYS:-16}; VAL_DAYS=${VAL_DAYS:-8}    # days of the selection through the core (eq_select.py)
+N_ICS=${N_ICS:-48}                                   # start dates of the 780-level ensemble
+METHODS=${METHODS:-"LLM RANDOM"}                     # proposers of the search (exp2.py --methods)
+POOL_METHODS=${POOL_METHODS:-LLM}                    # whose terms go into the core
+R=$RUNS/discovery
+ENS=$RUNS/ens_q4b
 mkdir -p "$R"
 [ -f "$NCORE_IPINN/v6do_ipinn8_pi_s200.pt" ] || { echo "integral-PINN tables not found in $NCORE_IPINN"; exit 1; }
 
@@ -42,15 +54,15 @@ if [ ! -f "$MODEL/config.json" ]; then
   done
 fi
 
-E=runs/eqipinn
+E=$RUNS/eqipinn
 mkdir -p $E
 
 # 1. the LLM's target: the one-day temperature residual of the core alone (y_res) on 2016 (fit) and 2017 (select)
-[ -f $R/pi_data.pt ] || python -I scripts/discovery/pi_data.py --out $R/pi_data.pt
+[ -f $R/pi_data.pt ] || python -I scripts/discovery/pi_data.py --out $R/pi_data.pt ${PI_DATA_ARGS:-}
 
 # 2. stage-1 LoRA on the experiment-II variables and prompt
-[ -f $R/stage1_pi_q4b/holdout.json ] || python -I scripts/discovery/stage1_pi.py --llm "$MODEL" --micro 8 \
-  --out $R/stage1_pi_q4b
+[ -f $R/stage1_pi_q4b/holdout.json ] || python -I scripts/discovery/stage1_pi.py --llm "$MODEL" --micro $MICRO \
+  --data-file $R/pi_data.pt ${STAGE1_ARGS:-} --out $R/stage1_pi_q4b
 
 # 3. search (3 seeds × 6 rounds × 32): the LLM proposes terms; the offline fit only keeps the pool of what it proposed
 #    NEUTRAL=1 (default, §62.19): a candidate is scored by what it explains WITHOUT its part proportional to the
@@ -59,27 +71,30 @@ mkdir -p $E
 NEUTRAL=${NEUTRAL:-1}
 NS=""; NQ=""; [ "$NEUTRAL" = "1" ] && NS="--neutral-score" && NQ="--neutral"
 [ -f $R/exp2_q4b_res/summary.json ] || python -I scripts/discovery/exp2.py --llm "$MODEL" \
-  --lora $R/stage1_pi_q4b/lora.pt --library rot --residual-prompt --target y_res $NS --out $R/exp2_q4b_res
+  --lora $R/stage1_pi_q4b/lora.pt --library rot --residual-prompt --target y_res $NS --data-file $R/pi_data.pt \
+  --methods $METHODS ${EXP2_ARGS:-} --out $R/exp2_q4b_res
+
+[ "${STOP_AFTER_SEARCH:-0}" = "1" ] && { echo "stopped after the search (STOP_AFTER_SEARCH=1)"; exit 0; }
 
 # 4. the pool of every term the LLM proposed → the core. Stability first (a term with the right units can still blow
 #    the integration up), then forward selection by the terms' one-day integral responses in the bare core
-python -I - <<'PY'
-import json
-s = json.load(open("runs/discovery/exp2_q4b_res/summary.json"))
+python -I - "$R/exp2_q4b_res/summary.json" "$E/pool_q4b.json" $POOL_METHODS <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
 pool = []
 for v in s["seeds"].values():
-    for m in ("LLM",):
+    for m in sys.argv[3:]:
         for t in (v.get(m) or {}).get("pool", []):
             if t not in pool:
                 pool.append(t)
 expr = f"Mul(cz, {pool[-1]})"
 for t in reversed(pool[:-1]):
     expr = f"Add(Mul(cz, {t}), {expr})"
-json.dump({"formulas": {"POOL": {"expr": expr}}, "terms": pool}, open("runs/eqipinn/pool_q4b.json", "w"), indent=1)
+json.dump({"formulas": {"POOL": {"expr": expr}}, "terms": pool}, open(sys.argv[2], "w"), indent=1)
 print(len(pool), "terms in the pool")
 PY
 [ -f $E/select_q4b/select.json ] || python -I scripts/discovery/eq_select.py --formula-json $E/pool_q4b.json:POOL \
-  --no-pi --fit-days 16 --val-days 8 $NQ --out $E/select_q4b
+  --no-pi --fit-days $FIT_DAYS --val-days $VAL_DAYS $NQ --out $E/select_q4b
 N=${N_TERMS:-6}
 
 # 5. A: the equation in the bare core (coefficient profiles and the terms' transfer through the core, no Π).
@@ -88,12 +103,12 @@ N=${N_TERMS:-6}
 #    the smallest own 3-day error on the validation days, not the last one.
 ROLL="--pushforward 0.3 --push-days 3 --val-roll 3 --val-every 20"
 [ -f $E/A_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --coef-init json --no-pi --train eq --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/A_q4b
+  --coef-init json --no-pi --train eq --cond comp --vbasis 5 --steps $STEPS $ROLL $NQ --out $E/A_q4b
 # 5b. step 1.5 (§62.15): the equation as selected (its coefficients frozen), and only its own integral structure (the
 #     per-term transfer) is learned through the core. A15 is the equation the LLM and the selection made, integrated
 #     with a learned integral structure; A (above) also moved the coefficients.
 [ -f $E/A15_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --coef-init json --no-pi --train transfer --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/A15_q4b
+  --coef-init json --no-pi --train transfer --cond comp --vbasis 5 --steps $STEPS $ROLL $NQ --out $E/A15_q4b
 # 6. B: the integral PINN on the core that contains the equation (Π law and transfer, the equation's coefficients and
 #    its structure-conditioned transfer, together); B2: step 2 after step 1.5 (the transfer of step 1.5 kept, the
 #    equation's COEFFICIENTS and Π together); C: the same training without an equation (control).
@@ -102,10 +117,10 @@ ROLL="--pushforward 0.3 --push-days 3 --val-roll 3 --val-every 20"
 #    was worse than the Π field alone (2017 one-day 0.688 against 0.666; 780-level condition 832 m against 801 m).
 #    With the coefficients free beside Π it passed (0.651; §62.20, weakness 15).
 [ -f $E/B_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --eq-init $E/A_q4b/best/eq.pt --train eq pi --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/B_q4b
+  --eq-init $E/A_q4b/best/eq.pt --train eq pi --cond comp --vbasis 5 --steps $STEPS $ROLL $NQ --out $E/B_q4b
 [ -f $E/B2_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --eq-init $E/A15_q4b/best/eq.pt --train coef pi --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/B2_q4b
-[ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps 160 $ROLL --out $E/C_q4b
+  --eq-init $E/A15_q4b/best/eq.pt --train coef pi --cond comp --vbasis 5 --steps $STEPS $ROLL $NQ --out $E/B2_q4b
+[ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps $STEPS $ROLL --out $E/C_q4b
 
 # 7. forecasts: 2017 chooses (number of terms, conditioning), 2018 reports. BARE = core alone, R0 = core + the
 #    integral PINN trained without an equation, A@nopi = core + equation, B = core + equation + PINN trained with it
@@ -133,17 +148,17 @@ python -I scripts/discovery/error_growth.py --core $E/core10_q4b_2018.json --wor
 #    score and the still unexplained variance fed back as text → the selected structure becomes an ensemble world
 #    GATES=1 (default, §62.22): the prompt names the regimes' gates (Gl land, Gt tropics), so a candidate may be an
 #    amplitude that acts in one regime, Mul(Gl, g), and the feedback lists the excess error by regime.
-NZ=runs/noise_q4b
+NZ=$RUNS/noise_q4b
 GATES=${GATES:-1}
 NG=""; [ "$GATES" = "1" ] && NG="--gates"
-[ -f $NZ/data.pt ] || python -I scripts/discovery/noise_data.py --run $E/$ENS_RUN/best --ref --out $NZ/data.pt
+[ -f $NZ/data.pt ] || python -I scripts/discovery/noise_data.py --run $E/$ENS_RUN/best --ref --out $NZ/data.pt ${NOISE_DATA_ARGS:-}
 [ -f $NZ/loop/summary.json ] || python -I scripts/discovery/noise_loop.py --data-file $NZ/data.pt --llm $MODEL \
   --lora $R/stage1_pi_q4b/lora.pt --seeds 7 17 27 --rounds 6 --per-round 32 $NG --out $NZ/loop | tee $NZ/loop.out
 
 # 10. the 780-level condition (§62.14): 4 members, Itô exchange and Π noise on, 2018, 48 dates. ip8 = the integral
 #     PINN's world without the equation, eq = the equation inside the same world, eqn = with the selected noise
 #     structure of the equation and the Π noise scaled to what the equation left
-mkdir -p runs/ens_q4b
+mkdir -p $ENS
 python -I - <<PY
 import json
 w = json.load(open("$NCORE_IPINN/v6do_world_ipinn8cap.json"))
@@ -152,37 +167,38 @@ base = json.loads(json.dumps(w))
 eq = json.loads(json.dumps(w))
 eq["pi_field"].update(tables="$E/$ENS_RUN/best/pi_field.pt", transfer="$E/$ENS_RUN/best/h.pt")
 eq["equation"] = {"eq": "$E/$ENS_RUN/best/eq.pt", "q_cap": True}
-open("runs/ens_q4b/ip8.arg", "w").write("ip8=" + json.dumps(base))
-open("runs/ens_q4b/eq.arg", "w").write("eq=" + json.dumps(eq))
+open("$ENS/ip8.arg", "w").write("ip8=" + json.dumps(base))
+open("$ENS/eq.arg", "w").write("eq=" + json.dumps(eq))
 PY
-python -I scripts/discovery/noise_world.py --summary $NZ/loop/summary.json --key LLM:7 --variant runs/ens_q4b/eq.arg \
-  --data-file $NZ/data.pt --name eqn --out runs/ens_q4b/eqn
+python -I scripts/discovery/noise_world.py --summary $NZ/loop/summary.json --key LLM:7 --variant $ENS/eq.arg \
+  --data-file $NZ/data.pt --name eqn --out $ENS/eqn
 # REGIME_NOISE=1 (default, §62.22): the noise of the regimes. The one-day residual's variance by regime (3 layer bands
 # × land / sea × tropics / extratropics) gives a factor on the stationary noise per regime and amplitudes of the state
 # that act in one regime, each with its own random pattern; the Π noise keeps the share β₀ that the fit leaves to
 # the stationary part, so the two are fitted to the same variance together. eqr = that world, eqs = the control with
 # the state amplitudes alone (no regime). The patterns' horizontal scale and depth are the ones measured on the same
-# residual (regime_noise.py --patterns measured, the default: n_c and the adjacent-layer correlation per regime field
-# and one global pair for the state amplitudes); both worlds read them from the same summary, so eqr − eqs is the
-# regime part alone. --patterns sppt keeps the old 1500 km pattern, the same in all layers.
-VARS=("$(cat runs/ens_q4b/ip8.arg)" "$(cat runs/ens_q4b/eq.arg)" "$(cat runs/ens_q4b/eqn.arg)"); NAMES="eq eqn"
+# residual and are the same in both worlds, so eqr − eqs is the regime part alone. PATTERNS=sppt (default since the
+# 12-20 evening: the wide 1500 km pattern of SPPT, the same in all layers, did best in the core) | measured (one
+# measured correlation length and layer correlation per regime field: did less, §62.22 weakness 18) | spectrum (the
+# residual's own power per degree).
+VARS=("$(cat $ENS/ip8.arg)" "$(cat $ENS/eq.arg)" "$(cat $ENS/eqn.arg)"); NAMES="eq eqn"
 if [ "${REGIME_NOISE:-1}" = "1" ]; then
   python -I scripts/discovery/regime_noise.py --data-file $NZ/data.pt --out $NZ/regime_noise.json \
-    --world-out runs/ens_q4b/eqr_noise | tee $NZ/regime_noise.out
-  python -I scripts/discovery/noise_world.py --summary runs/ens_q4b/eqr_noise_summary.json --key REGIME \
-    --fields runs/ens_q4b/eqr_noise_fields.pt --variant runs/ens_q4b/eq.arg --data-file $NZ/data.pt --name eqr \
-    --out runs/ens_q4b/eqr
-  python -I scripts/discovery/noise_world.py --summary runs/ens_q4b/eqr_noise_summary.json --key STATE \
-    --variant runs/ens_q4b/eq.arg --data-file $NZ/data.pt --name eqs --out runs/ens_q4b/eqs
-  VARS+=("$(cat runs/ens_q4b/eqr.arg)" "$(cat runs/ens_q4b/eqs.arg)"); NAMES="$NAMES eqr eqs"
+    --patterns ${PATTERNS:-sppt} --world-out $ENS/eqr_noise | tee $NZ/regime_noise.out
+  python -I scripts/discovery/noise_world.py --summary $ENS/eqr_noise_summary.json --key REGIME \
+    --fields $ENS/eqr_noise_fields.pt --variant $ENS/eq.arg --data-file $NZ/data.pt --name eqr \
+    --out $ENS/eqr
+  python -I scripts/discovery/noise_world.py --summary $ENS/eqr_noise_summary.json --key STATE \
+    --variant $ENS/eq.arg --data-file $NZ/data.pt --name eqs --out $ENS/eqs
+  VARS+=("$(cat $ENS/eqr.arg)" "$(cat $ENS/eqs.arg)"); NAMES="$NAMES eqr eqs"
 fi
-python -I scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ens_q4b/e48 --n-ics 48 --members 4 --days 10 \
-  --variants "${VARS[@]}" | tee runs/ens_q4b/e48.out
+python -I scripts/ito_exchange.py --data $DATA --out $ENS/e48 --n-ics $N_ICS --members 4 --days 10 \
+  --variants "${VARS[@]}" | tee $ENS/e48.out
 # what the 4-member mean is made of (§62.20): the centre (many-member) error, the spread and their ratio. A world
 # with less spread has a smaller 4-member-mean error at the same centre, so worlds are compared by the centre error,
 # spread / centre (1 = reliable) and the fair CRPS; the 4-member mean is only the number the 780-level record is in.
-python -I scripts/discovery/ens_centre.py runs/ens_q4b/e48/result.json --base ip8 --names $NAMES \
-  --json runs/ens_q4b/e48/centre.json | tee runs/ens_q4b/centre.out
+python -I scripts/discovery/ens_centre.py $ENS/e48/result.json --base ip8 --names $NAMES \
+  --json $ENS/e48/centre.json | tee $ENS/centre.out
 
 # 11. (ROUND2=1, off by default; written on 12-20 and NOT run anywhere yet) the loop closes on the equation side
 #     (§62.19–62.20): the variance budget of every term of the pool on the one-day residual of the world that now
@@ -223,7 +239,7 @@ json.dump({"formulas": {"GATED": {"expr": expr}}, "terms": pool}, open(sys.argv[
 print(len(pool), "terms in the gated pool")
 PY
   [ -f $E/select_gated_q4b/select.json ] || python -I scripts/discovery/eq_select.py \
-    --formula-json $E/pool_gated_q4b.json:GATED --no-pi --neutral --groups 3 --kmax 12 --fit-days 16 --val-days 8 \
+    --formula-json $E/pool_gated_q4b.json:GATED --no-pi --neutral --groups 3 --kmax 12 --fit-days $FIT_DAYS --val-days $VAL_DAYS \
     --out $E/select_gated_q4b
   python -I scripts/discovery/regime_select.py --run $E/select_gated_q4b --k 4 6 8 10 | tee $E/regime_select_q4b.out
 fi

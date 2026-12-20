@@ -27,7 +27,7 @@ def main():
     p.add_argument("--tables", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--world", required=True, help="the world JSON of dt_transfer.py (for the law's mode maps)")
-    p.add_argument("--data", default="data/era5_5p625_daily")
+    p.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     p.add_argument("--omega", type=float, default=1.0)
     p.add_argument("--ridge", type=float, default=0.01)
     a = p.parse_args()

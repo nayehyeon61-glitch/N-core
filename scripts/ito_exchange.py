@@ -54,7 +54,7 @@ MODEL_KEYS = ("pi_field", "energy_exchange", "commutator", "column_physics", "co
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data/era5_5p625_daily")
+    ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--year", type=int, default=2018)
     ap.add_argument("--n-ics", type=int, default=48)

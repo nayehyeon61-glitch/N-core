@@ -642,7 +642,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("collect")
-    c.add_argument("--data", default="data/era5_5p625_daily")
+    c.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     c.add_argument("--out", required=True)
     c.add_argument("--years", type=int, nargs="+", default=[2015, 2016, 2017])
     c.add_argument("--stride", type=int, default=1)
@@ -658,7 +658,7 @@ def main():
     c.add_argument("--fields", default=",".join(FIELDS),
                    help="state components of the law, layered fields then lnps (all: zeta,div,temp,q,lnps)")
     f = sub.add_parser("fit")
-    f.add_argument("--data", default="data/era5_5p625_daily")
+    f.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     f.add_argument("--out", required=True)
     f.add_argument("--tables", required=True)
     f.add_argument("--n-max", type=int, default=30)

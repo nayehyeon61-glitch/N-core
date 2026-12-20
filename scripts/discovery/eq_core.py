@@ -38,7 +38,7 @@ from ncore.dynamics.sigma_dual import BlowUp  # noqa: E402
 from ncore.model.riemann_gcm import day_of_year  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--world", nargs="*", default=[], help="NAME=DIR of eq_ipinn.py runs")
 ap.add_argument("--legacy", nargs="*", default=[], help="keys of --formula-json run in the 12-19 structure")
 ap.add_argument("--formula-json", default="/mnt/project-files/ncore-discovery/exp2_core_d10.json")

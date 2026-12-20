@@ -29,7 +29,7 @@ from ncore.discovery.pi_target import PiTarget, r0_world  # noqa: E402
 from ncore.model.riemann_gcm import day_of_year  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--world", nargs="*", default=[], help="NAME=DIR[@qcap][@nopi][@neutral] of eq_ipinn.py runs (R0 always runs)")
 ap.add_argument("--year", type=int, default=2017)
 ap.add_argument("--n-ics", type=int, default=6)

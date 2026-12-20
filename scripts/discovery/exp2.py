@@ -51,6 +51,17 @@ ap.add_argument("--methods", nargs="+", default=["LLM", "RANDOM"],
                      "proposals of the round and each one passed through the edit model: draft → edit, §63)")
 ap.add_argument("--editflow", default=None, help="the edit model of stage1_pi.py --ef-steps (editflow.pt)")
 ap.add_argument("--ef-s0", type=float, default=0.5, help="generation time an LLM draft enters the edit chain at")
+ap.add_argument("--rl-steps", type=int, default=10, help="methods EF-RL / LLM+EF-RL: updates of the edit model per round")
+ap.add_argument("--rl-lr", type=float, default=1e-4)
+ap.add_argument("--rl-top", type=float, default=0.1, help="share of a round's candidates that is reinforced")
+ap.add_argument("--rl-queue", type=int, default=32, help="best distinct candidates kept for the updates")
+ap.add_argument("--rl-anchor", type=float, default=1.0, help="weight of the distance from the supervised edit model")
+ap.add_argument("--core-reward", type=int, default=0, metavar="K",
+                help="the K best candidates of a round (by the offline reward) also run inside the core (core_reward.py)")
+ap.add_argument("--core-dates", type=int, default=4)
+ap.add_argument("--core-days", type=int, default=1)
+ap.add_argument("--core-weight", type=float, default=1.0, help="reward = offline + this × core reward")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"), help="for --core-reward")
 ap.add_argument("--gates", action="store_true", help="tell the LLM about the regimes' gates Gl, Gt (the data file "
                                                      "must carry them)")
 a = ap.parse_args()
@@ -302,20 +313,53 @@ def score(tokens, method, seed, rnd, k):
 
 TOK = MODEL = None
 EFNET = EFGEN = None
-if any(m in ("EF", "LLM+EF") for m in a.methods):
+if any("EF" in m for m in a.methods):
     from ncore.discovery import editflow as EF
 
     if not a.editflow:
         raise SystemExit("the methods EF and LLM+EF need --editflow")
     EFNET, _ = EF.load(a.editflow, "cuda" if torch.cuda.is_available() else "cpu")
     EFGEN = torch.Generator()
+    EF_STATE0 = {k: v.clone() for k, v in EFNET.state_dict().items()}  # every method and seed starts from it
+
+
+def edit_cond():
+    return PP.feature_vector({**RESID["corr"], "rms": summ["rms"]} if RESID.get("corr") else summ)
+
+
+CORE = None
+
+
+def reward_of(e):
+    """The offline reward of a scored candidate: what it explains on the FIT days (the selection days stay out of the
+    reinforcement), without its anomaly-proportional part when the search scores that way (§62.19)."""
+    if "reward" not in e:
+        r = e["train"]
+        if a.neutral_score:
+            node = G.parse(G.from_text(e["expr"]))
+            r = float(explained(node, torch.tensor(e["coef"], dtype=torch.float64), CTX, Y, W, neutral=True))
+        e["reward"] = float(r)
+    return e["reward"]
+
+
+def core_reward_of(e):
+    """What the candidate does inside the core (None: not a single term; −1: the integration blew up)."""
+    global CORE
+    if "core" not in e:
+        if CORE is None:
+            from ncore.discovery.core_reward import CoreReward
+
+            CORE = CoreReward(a.data, n_dates=a.core_dates, days=a.core_days, log=log)
+        e["core"] = CORE(e["expr"], e["coef"])
+        log(f"core reward {e['expr']}: {e['core']}")
+    return e["core"]
 
 
 def edit(drafts, rng):
     """Every draft through the edit chain, conditioned on what is still unexplained (the residual's correlations
     once there are terms, the target's before): the feedback reaches the edit model as it reaches the prompt. A
     draft with a word outside the edit model's vocabulary, or no draft, starts from random tokens at time 0."""
-    cond = PP.feature_vector({**RESID["corr"], "rms": summ["rms"]} if RESID.get("corr") else summ)
+    cond = edit_cond()
     out = []
     for d in drafts:
         ok = d is not None and 0 < len(d) <= EFNET.max_len and all(t in EFNET.vocab for t in d)
@@ -357,6 +401,15 @@ for seed in a.seeds:
     for m in a.methods:
         t_m = time.time()
         rng = np.random.default_rng(seed)
+        # "-RL": the same proposer, and between the rounds the edit model is reinforced with the rewards of what
+        # was written (editflow.RewardTuner): the search's own results teach the generator (§63.8)
+        rl, base_m = m.endswith("-RL"), m[:-3] if m.endswith("-RL") else m
+        tuner = None
+        if EFNET is not None and "EF" in m:
+            EFNET.load_state_dict(EF_STATE0)
+            EFNET.eval()
+            if rl:
+                tuner = EF.RewardTuner(EFNET, lr=a.rl_lr, queue=a.rl_queue, top=a.rl_top, anchor=a.rl_anchor, seed=seed)
         seen, front, n_valid = [], [], 0
         TERMS.clear()
         RESID.clear()
@@ -364,19 +417,23 @@ for seed in a.seeds:
         if a.residual_prompt and a.base:
             RESID.update(terms=a.base, train=BASE[0], corr=residual_summary(a.base))
         for rnd in range(a.rounds):
-            if m in ("LLM", "LLM+EF"):
+            drafts = {}  # proposal index → the LLM draft it was edited from
+            if base_m in ("LLM", "LLM+EF"):
                 texts = LM.generate(TOK, MODEL, prompt(elites_of(front)), a.per_round, seed=seed * 100 + rnd)
                 props = [G.from_text(t) for t in texts]
-                if m == "LLM+EF":  # half the budget the LLM's own, half its drafts after the edit chain
+                if base_m == "LLM+EF":  # half the budget the LLM's own, half its drafts after the edit chain
                     EFGEN.manual_seed(seed * 100 + rnd)
                     half = a.per_round // 2
+                    drafts = {half + i: d for i, d in enumerate(props[half:])}
                     props = props[:half] + edit(props[half:], rng)
-            elif m == "EF":
+            elif base_m == "EF":
                 EFGEN.manual_seed(seed * 100 + rnd)
                 props = edit([None] * a.per_round, rng)
             else:
                 props = [G.typed_expr(rng, G.TARGET_UNIT, max_depth=int(rng.integers(2, 5))) for _ in range(a.per_round)]
                 props = [["Mul", "cz"] + p if rng.random() < 0.5 else ["Mul", "c"] + p for p in props]
+            cond_now = edit_cond() if tuner is not None else None
+            scored = []
             for k, tk in enumerate(props):
                 e = score(tk, m, seed, rnd, k)
                 if e is not None:
@@ -384,6 +441,23 @@ for seed in a.seeds:
                     n_valid += 1
                     if e not in seen:
                         seen.append(e)
+                    scored.append((k, tk, e))
+            if tuner is not None:
+                ok = [(k, tk, e) for k, tk, e in scored if all(t in EFNET.vocab for t in tk)]
+                if a.core_reward:  # the best few by the offline reward meet the core
+                    for _, _, e in sorted(ok, key=lambda x: -reward_of(x[2]))[: a.core_reward]:
+                        core_reward_of(e)
+                items = []
+                for k, tk, e in ok:
+                    r = reward_of(e) + (a.core_weight * e["core"] if e.get("core") is not None else 0.0)
+                    d = drafts.get(k)
+                    d = EF.ids(d, EFNET.vocab) if d and all(t in EFNET.vocab for t in d) and len(d) <= EFNET.max_len else None
+                    items.append((r, EF.ids(tk, EFNET.vocab), d, cond_now))
+                n_in = tuner.add(items)
+                fm = tuner.step(a.rl_steps)
+                log(f"seed {seed} {m} round {rnd}: reinforced with {n_in} of {len(items)} (threshold {tuner.threshold:.4f}, "
+                    f"queue {len(tuner.queue)}, best {tuner.queue[0][0] if tuner.queue else float('nan'):.4f}), loss {fm:.3f}, "
+                    f"distance from the supervised model {float(tuner.distance()):.2e}")
             front = pareto(seen)
             pool = pool_select()
             KEEP.clear()
@@ -400,6 +474,9 @@ for seed in a.seeds:
             log(f"seed {seed} {m} round {rnd}: pool {len(TERMS)} terms → {pool and (pool['terms'], round(pool['val'], 3))}")
             log(f"seed {seed} {m} round {rnd}: valid so far {n_valid}, unique {len(seen)}, front "
                 f"{[(f['expr'], round(f['val'], 3), f['size']) for f in front][:5]}")
+        if tuner is not None:
+            EF.save(EFNET, os.path.join(a.out, f"editflow_rl_{base_m.replace('+', '_')}_s{seed}.pt"), queue=[
+                {"reward": q[0], "tokens": EF.toks(list(q[1]), EFNET.vocab)} for q in tuner.queue])
         sel = select(front)
         summary["seeds"][seed][m] = {"valid": n_valid, "unique": len(seen), "budget": a.rounds * a.per_round,
                                      "front": front, "selected": sel, "seconds": time.time() - t_m,

@@ -26,7 +26,7 @@ from ncore.dynamics.primitive import KAPPA
 from ncore.dynamics.sigma_dual import SigmaDualState
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--truth", default="runs/discovery/truth")
 ap.add_argument("--task", default="original", choices=["original", "hidden_coef", "hidden_struct"])
 ap.add_argument("--out", default="runs/discovery/exp1_original")

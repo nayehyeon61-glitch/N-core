@@ -37,7 +37,7 @@ def log(msg):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--data", default="data/era5_5p625_daily")
+    p.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     p.add_argument("--world", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--years", type=int, nargs="+", default=[2017])

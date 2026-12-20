@@ -126,7 +126,7 @@ def fair_crps(f: torch.Tensor, y: torch.Tensor, centred: bool = True) -> torch.T
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", default="data/era5_5p625_daily")
+    p.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     p.add_argument("--world", required=True, help="a full stochastic world (pi_field with noise, energy_exchange)")
     p.add_argument("--sums", required=True, help="dt_transfer.py sums (the one-day residual rms per degree and row)")
     p.add_argument("--out", required=True)

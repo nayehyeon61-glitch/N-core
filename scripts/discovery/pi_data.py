@@ -14,7 +14,7 @@ from ncore.discovery import periods
 from ncore.discovery.pi_target import PiTarget
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--out", default="runs/discovery/pi_data.pt")
 ap.add_argument("--n-train", type=int, default=24)
 ap.add_argument("--n-val", type=int, default=12)

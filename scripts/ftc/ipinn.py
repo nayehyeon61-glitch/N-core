@@ -48,6 +48,8 @@ class IntegralPINN(nn.Module):
                  hidden: int = 32, mu_rank: int = 0, row_scale=None, freeze_n: int = 0, finv_rank: int = 0,
                  zrow=None, contract_n: int = 0, contract_beta: float = 8.0):
         super().__init__()
+        # the + version names wider nets once for every script that builds or loads them (design.md §63)
+        hidden = int(os.environ.get("NCORE_IPINN_HIDDEN", hidden))
         self.freeze_n = freeze_n
         # small-scale contraction (design.md §59.10): |h| ≤ 1 by construction at n ≥ contract_n, a smooth min(log|h|, 0)
         self.contract_n, self.contract_beta = contract_n, contract_beta
@@ -162,7 +164,7 @@ def install(pi: PiField, net: IntegralPINN, Bm0: torch.Tensor):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--data", default="data/era5_5p625_daily")
+    p.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     p.add_argument("--world", required=True)
     p.add_argument("--h0", required=True, help="closed-form SO(2) transfer (dt_so2.py --out)")
     p.add_argument("--sums", required=True, help="dt_transfer.py sums of the law without θ (loss weights)")

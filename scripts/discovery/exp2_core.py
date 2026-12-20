@@ -22,7 +22,7 @@ from ncore.dynamics.primitive import KAPPA
 from ncore.model.riemann_gcm import day_of_year
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--data-file", default="runs/discovery/pi_data.pt")
 ap.add_argument("--formula", nargs="*", default=[], help="NAME=EXPR (nested call form); coefficients fitted to Π_T law")
 ap.add_argument("--year", type=int, default=2018)

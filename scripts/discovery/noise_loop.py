@@ -29,7 +29,7 @@ from ncore.discovery.noise_score import (EQ_ALWAYS, EQ_BACK, EQ_PARTS, EXAMPLES,
                                          prompt, strip_coefficient)
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="data/era5_5p625_daily")
+ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
 ap.add_argument("--data-file", default="runs/noise/data.pt")
 ap.add_argument("--out", default="runs/noise/loop")
 ap.add_argument("--llm", default="/home/user/hf/Qwen3-0.6B")
