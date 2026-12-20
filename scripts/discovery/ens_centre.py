@@ -45,6 +45,21 @@ def rm(x: np.ndarray) -> np.ndarray:
     return np.sqrt(np.maximum(x.mean(0), 0.0))
 
 
+def by_variable(v: dict) -> dict:
+    """Centre error and spread of every verified variable (z500, t850, u250, q700, sp) from the RMSEs over all
+    dates: the mean squared error is linear, so the same two formulas hold for the totals (no bootstrap: the
+    per-date errors are kept for z500 only)."""
+    n, out = v["members"], {}
+    for var, mem in v.get("rmse_member", {}).items():
+        if n < 2 or var not in v.get("rmse_mean", {}):
+            continue
+        mem, mean = np.asarray(mem, dtype=float) ** 2, np.asarray(v["rmse_mean"][var], dtype=float) ** 2
+        spr, cen = np.sqrt(np.maximum((mem - mean) * n / (n - 1), 0.0)), np.sqrt(np.maximum((n * mean - mem) / (n - 1), 0.0))
+        out[var] = {"centre": cen.tolist(), "spread": spr.tolist(),
+                    "spread_over_centre": (spr / np.maximum(cen, 1e-30)).tolist()}
+    return out
+
+
 def feedback_text(v: dict, o: dict, days) -> str:
     """The ensemble check of a world as text for the LLM that proposes the noise amplitude: where the spread is
     too small or too large against the centre error, and whether wind and temperature are as active as the truth."""
@@ -52,6 +67,13 @@ def feedback_text(v: dict, o: dict, days) -> str:
     lines = [f"Ensemble check through the core ({v['members']} members): spread / error of the ensemble centre on day "
              + ", ".join(f"{d + 1}: {o['spread_over_centre'][d]:.2f}" for d in days)
              + " (1 = reliable; below 1 the noise is too small at that lead, above 1 too large)."]
+    names = {"t850": "temperature at 850 hPa", "q700": "humidity at 700 hPa", "u250": "wind at 250 hPa",
+             "sp": "surface pressure"}
+    bv = {k: x for k, x in by_variable(v).items() if k in names}
+    if bv:  # the height field alone hides that the temperature and the humidity are far from reliable early on
+        lines.append("The same ratio by variable: " + "; ".join(
+            f"{names[k]} " + ", ".join(f"day {d + 1}: {x['spread_over_centre'][d]:.2f}" for d in days)
+            for k, x in bv.items()) + ".")
     for key, name in (("tvar_ratio", "temperature variance"), ("ke_ratio", "kinetic energy")):
         if key in v:
             lines.append(f"Activity against the reanalysis on day {last + 1}, {name}: " + "; ".join(
@@ -110,6 +132,15 @@ def main():
             lo, hi = np.percentile(bs, [2.5, 97.5], axis=0)
             out[k]["vs_" + a.base][tag] = {"diff": d0.tolist(), "lo": lo.tolist(), "hi": hi.tolist()}
             print(f"   {tag:8s}" + "  ".join(f"d{d + 1} {d0[d]:+6.1f} [{lo[d]:+6.1f}, {hi[d]:+6.1f}]" for d in days))
+    for k in [a.base] + a.names:  # the other verified variables, from the totals
+        out[k]["variables"] = by_variable(res[k])
+    for var in ("t850", "u250", "q700", "sp"):
+        if var in out[a.base]["variables"]:
+            print(f"{var}: centre error and spread / centre on day " + ", ".join(str(d + 1) for d in days))
+            for k in [a.base] + a.names:
+                x = out[k]["variables"][var]
+                print(f"{k:>6s}  " + " ".join(f"{x['centre'][d]:9.4g}" for d in days) + "   |"
+                      + " ".join(f"{x['spread_over_centre'][d]:6.2f}" for d in days))
     if a.feedback:
         out["feedback"] = feedback_text(res[a.feedback], out[a.feedback], days)
         print(out["feedback"])
