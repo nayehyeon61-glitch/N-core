@@ -230,7 +230,8 @@ class EquationIntegral(nn.Module):
     # ---- the noise structure of the equation (§62.15)
     def set_noise(self, alpha_om: float = 0.0, alpha_rest: float = 0.0, members: int = 1, tau_days: float = 3.0,
                   n_c: int = 8, clip: float = 2.0, seed: int = 0, extra: list | None = None,
-                  keep_sign: bool = True, backscatter: float = 0.0, cap_k_day: float = 5.0):
+                  keep_sign: bool = True, backscatter: float = 0.0, cap_k_day: float = 5.0,
+                  fields: str | dict | torch.Tensor | None = None):
         """The equation's own noise: its tendency is not only a drift. In an ensemble world
 
             G̃ = (1 + α_Γ ξ_Γ) · δΓ(x) · ω/p + (1 + α₀ ξ₀) · G₀(x)
@@ -252,9 +253,23 @@ class EquationIntegral(nn.Module):
         variance, D = max(−T′·G, 0) K²/s, the tendency gets a_b · √(D · day) · ξ_b / day: what the drift takes from
         the anomalies comes back as a noise of the same place and size (Pope §12.3, §13.5.5; the stochastic
         backscatter of Shutts 2005). a_b² / 2 is the backscatter ratio: the part of the removed variance returned
-        (1 = the fluctuation–dissipation relation of a linear system, white in time)."""
+        (1 = the fluctuation–dissipation relation of a linear system, white in time).
+
+        ``fields`` (§62.22): the regimes' own stationary noise, [J, L, V] standard deviations in K per day (or a .pt
+        file / dict with "fields"), e.g. √(β_r · S² · gate) in one layer band from scripts/discovery/regime_noise.py.
+        Each field adds field_j · ξ_j / day with a pattern of its own: the noise of the surface layers over land is
+        not the noise of the free troposphere over the sea, and no amplitude of the state says so."""
         extra = [(G.parse(G.from_text(b)), float(amp)) for b, amp in (extra or [])]
-        if alpha_om == 0.0 and alpha_rest == 0.0 and not extra and backscatter == 0.0:
+        if isinstance(fields, str):
+            fields = torch.load(fields, weights_only=False)
+        if isinstance(fields, dict):
+            fields = fields["fields"]
+        if fields is not None:
+            fields = torch.as_tensor(fields).double()
+            fields = fields[None] if fields.dim() == 2 else fields
+            if fields.shape[0] == 0:
+                fields = None
+        if alpha_om == 0.0 and alpha_rest == 0.0 and not extra and backscatter == 0.0 and fields is None:
             self.noise, self._xi = None, None
             return
         n = self.nm[:, 0].double()
@@ -262,7 +277,7 @@ class EquationIntegral(nn.Module):
         self.noise = {"alpha_om": float(alpha_om), "alpha_rest": float(alpha_rest), "members": int(members),
                       "tau_days": float(tau_days), "n_c": int(n_c), "clip": float(clip), "w": w, "seed": int(seed),
                       "extra": extra, "keep_sign": bool(keep_sign), "backscatter": float(backscatter),
-                      "cap_k_day": float(cap_k_day)}
+                      "cap_k_day": float(cap_k_day), "fields": fields}
         self.noise_gen = torch.Generator().manual_seed(int(seed))
         self._xi = None
 
@@ -272,6 +287,7 @@ class EquationIntegral(nn.Module):
         (one factor per initial state keeps them centred)."""
         pi, nz = self.target.pi, self.noise
         dt, n = pi.tr_y_re.dtype, 2 + len(nz["extra"]) + (1 if nz.get("backscatter") else 0)
+        n += 0 if nz.get("fields") is None else nz["fields"].shape[0]  # the regimes' fields come last
         zr = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
         zi = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
         x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, V]
@@ -311,7 +327,7 @@ class EquationIntegral(nn.Module):
         nz = self.noise
         if nz is None or self._xi is None or self._xi.shape[0] != like.shape[0]:
             return None
-        if not nz["extra"] and not nz.get("backscatter"):
+        if not nz["extra"] and not nz.get("backscatter") and nz.get("fields") is None:
             return None
         xi = self._xi.clamp(-nz["clip"], nz["clip"]).to(like.dtype)
         none = torch.zeros(0, dtype=torch.float64)
@@ -322,6 +338,10 @@ class EquationIntegral(nn.Module):
         if nz.get("backscatter"):
             removed = (-(f["Ta"].to(like.dtype) * like.detach())).clamp_min(0.0)  # K²/s
             out = out + nz["backscatter"] * (removed / 86400.0).sqrt() * xi[:, 2 + len(nz["extra"])]
+        if nz.get("fields") is not None:
+            j0 = 2 + len(nz["extra"]) + (1 if nz.get("backscatter") else 0)
+            fl = nz["fields"].to(like.dtype) / 86400.0  # [J, L, V]
+            out = out + (fl[None] * xi[:, j0:j0 + fl.shape[0]]).sum(1)  # ξ: [B, J, 1, V]
         cap = nz.get("cap_k_day", 5.0) / 86400.0  # no noise tendency beyond a few one-day errors per day
         return out.clamp(-cap, cap)
 

@@ -29,6 +29,9 @@ ap.add_argument("--tau-days", type=float, default=1.0)
 ap.add_argument("--n-c", type=int, default=8)
 ap.add_argument("--no-ref-ratio", action="store_true")
 ap.add_argument("--stationary-only", action="store_true", help="only the re-fitted stationary noise (a control)")
+ap.add_argument("--fields", default=None,
+                help="§62.22: the .pt of scripts/discovery/regime_noise.py with the regimes' own stationary noise "
+                     "(the structure's names that start with S* are these fields, not expressions)")
 ap.add_argument("--out", required=True, help="prefix: OUT.arg (the variant) and OUT_gain.pt (the Π noise gain)")
 a = ap.parse_args()
 
@@ -53,6 +56,8 @@ v["pi_field"]["noise_gain"] = a.out + "_gain.pt"
 noise = {"tau_days": a.tau_days, "n_c": a.n_c, "extra": []}
 if not a.stationary_only:
     for n, amp in zip(fit["names"], fit["amp"]):
+        if n.startswith("S*"):  # a regime's stationary field: in --fields
+            continue
         if n == "EQ_OM":
             noise["alpha_om"] = amp
         elif n == "EQ_REST":
@@ -61,6 +66,8 @@ if not a.stationary_only:
             noise["backscatter"] = amp
         else:
             noise["extra"].append([n, amp])
+    if a.fields:
+        noise["fields"] = a.fields
     v["equation"]["noise"] = noise
 name = a.name or os.path.basename(a.out)
 open(a.out + ".arg", "w").write(f"{name}=" + json.dumps(v))

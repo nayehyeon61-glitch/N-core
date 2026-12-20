@@ -37,8 +37,11 @@ def strip_coefficient(node: G.Node) -> G.Node:
 
 
 class NoiseFit:
-    def __init__(self, data: dict, ops=None, n_bands: int = 16):
+    def __init__(self, data: dict, ops=None, n_bands: int = 16, gates: dict | None = None):
         self.sets = {"fit": data["fit"], "val": data["val"]}
+        # the regimes' gates (§62.22; regimes.gate_fields: Gl land, Gt tropics, [V]): with them a candidate may be
+        # an amplitude that acts in one regime, Mul(Gl, body), or a regime's own stationary noise (the gate alone)
+        self.gates = {k: v.double() for k, v in (gates or {}).items()}
         self.ops = ops  # the core's Lap / Dl for candidates that use them (None: pointwise candidates only)
         if ops is None and "lap" in data:  # saved matrices (noise_data.py): no world has to be built
             self.ops = G.LapOp(data["lap"], data.get("dlam"))
@@ -82,7 +85,34 @@ class NoiseFit:
 
     def ctx(self, split: str) -> dict:
         d = self.sets[split]
-        return {**{k: d[k].double() for k in G.STATE}, "core": self.ops}
+        return {**{k: d[k].double() for k in G.STATE}, "core": self.ops, **self.gates}
+
+    def add_gated(self, name: str, gate: str) -> str | None:
+        """The stored amplitude ``name`` acting in the regime of ``gate`` only (also for the equation's own parts,
+        which are not expressions of the grammar). Returns the new regressor's name, None if it is empty."""
+        new = f"Mul({gate}, {name})"
+        if new in self.reg:
+            return new
+        if name not in self.reg and not self.add(name):
+            return None
+        g2 = self.gates[gate].square()
+        r = {k: self.reg[name][k].double() * g2 for k in self.sets}
+        norm = self._mean(r["fit"])
+        if not norm > 0:
+            return None
+        self.reg[new] = {"fit": (r["fit"] / norm).float(), "val": (r["val"] / norm).float(),
+                         "norm": norm * self.reg[name]["norm"]}
+        return new
+
+    def day_gain(self, fit: dict, split: str = "val") -> torch.Tensor:
+        """[days]: the gain of ``fit`` over the stationary map alone on every day of ``split`` (milli-nats per point)."""
+        z2 = self.z2[split]
+        c0 = self._mean(self.z2["fit"])
+
+        def nll(v):
+            return 0.5 * ((torch.log(v) + z2 / v) * self.w).mean((1, 2))
+
+        return 1000.0 * (nll(torch.full_like(z2, c0)) - nll(self.variance(split, fit)))
 
     def add(self, body: str) -> bool:
         """A candidate amplitude g(x) in the grammar's text form (no coefficient). False if it cannot be evaluated."""

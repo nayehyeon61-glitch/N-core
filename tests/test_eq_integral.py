@@ -295,6 +295,25 @@ def test_noise_structure_of_the_equation():
     want = 0.7 * (removed / 86400.0).sqrt() * eq4._xi[:, 2]
     assert float(want.abs().max()) > 1e-6 and torch.allclose(add, want, rtol=0, atol=1e-10)
     assert float(add[(ctx["Ta"] * g0) > 0].abs().max()) == 0.0
+    # the regimes' own stationary noise (§62.22): fields [J, L, V] in K per day, each with a pattern of its own, next
+    # to an amplitude of the state; a layer or a place where a field is zero gets none of its noise
+    eq5 = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    eq5.set_coef(c)
+    L, V = g0.shape[1:]
+    fl = torch.rand(2, L, V, generator=torch.Generator().manual_seed(3), dtype=F64)
+    fl[0, 1:], fl[1, :, : V // 2] = 0.0, 0.0  # field 0: the first layer only; field 1: half of the sphere only
+    eq5.set_noise(members=M, n_c=3, clip=100.0, extra=[("Mul(Ta, omega_p)", 2.0)], cap_k_day=1e9, fields=fl)
+    eq5.advance_noise(N * M, restart=True)
+    assert eq5._xi.shape[1] == 2 + 1 + 2
+    add = eq5.tendency(ctx, None) - g0
+    want = (2.0 / 86400.0) * (ctx["Ta"] * ctx["omega_p"]).abs() * eq5._xi[:, 2] \
+        + (fl[None] / 86400.0 * eq5._xi[:, 3:5]).sum(1)
+    assert torch.allclose(add, want, rtol=0, atol=1e-10)
+    only = eq5.tendency(ctx, None) - g0 - (2.0 / 86400.0) * (ctx["Ta"] * ctx["omega_p"]).abs() * eq5._xi[:, 2]
+    assert float(only[:, 1:, : V // 2].abs().max()) < 1e-10 and float(only[:, 0].abs().max()) > 1e-8
+    assert float(want.view(N, M, *want.shape[1:]).mean(1).abs().max()) < 1e-15  # centred over the members
+    eq5.set_noise(members=M, fields={"fields": torch.zeros(0)})  # an empty set of fields is no noise
+    assert eq5.noise is None
 
 
 def test_neutral_equation_does_not_shrink_the_anomalies():

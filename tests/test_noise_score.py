@@ -107,3 +107,28 @@ def test_in_core_feedback_is_part_of_the_prompt_only_with_feedback():
     core = "Ensemble check through the core (4 members): spread / error of the ensemble centre on day 1: 0.89."
     assert core in prompt(nf, None, core=core)
     assert core not in prompt(nf, None, feedback=False, core=core)
+
+
+def test_gated_noise_of_a_regime():
+    """§62.22: with the regimes' gates a candidate can be an amplitude that acts in one regime. A variance that the
+    state drives over "land" only is found by the gated amplitude, not by the amplitude everywhere; the per-day gains
+    average to the fit's gain."""
+    d = _data(seed=3, share=0.0)
+    V = d["area"].shape[0]
+    land = (torch.arange(V) % 3 == 0).double()  # a gate that the latitude bands of the stationary map cannot draw
+    for k in ("fit", "val"):
+        x = d[k]
+        true = (x["q"] * x["omega_p"]).square()
+        r = true / true.mean()
+        s2 = x["e"].square().mean() * 0 + 1.0
+        x["e"] = x["e"] * (1.0 + 2.0 * land * r).sqrt() * s2
+    nf = NoiseFit(d, n_bands=8, gates={"Gl": land})
+    assert nf.add("Mul(q, omega_p)")
+    name = nf.add_gated("Mul(q, omega_p)", "Gl")
+    assert name == "Mul(Gl, Mul(q, omega_p))" and nf.add_gated("Mul(q, omega_p)", "Gl") == name
+    plain, gated = nf.fit(["Mul(q, omega_p)"]), nf.fit([name])
+    assert gated["gain_val"] > plain["gain_val"] + 5 and gated["gain_val"] > 20
+    both = nf.fit(["Mul(q, omega_p)", name])
+    assert both["beta"][1] > 5 * both["beta"][0]  # the variance sits in the regime
+    assert abs(float(nf.day_gain(gated).mean()) - gated["gain_val"]) < 1e-6
+    assert nf.add("Mul(Gl, Mul(q, omega_p))")  # the same candidate as an expression of the grammar: the gate is in ctx
