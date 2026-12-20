@@ -197,7 +197,7 @@ if a.ef_steps > 0:
             c = PP.feature_vector(p["summary"])
             if name == "EditFlow":
                 x = EF.sample(net, EF.random_tokens(rng, net.nv), c, gen, max_len=net.max_len)
-            elif known(hold_drafts[k]):
+            elif known(hold_drafts[k]) and 0 < len(hold_drafts[k]) <= net.max_len:  # the net has no place beyond
                 x = EF.sample(net, EF.ids(hold_drafts[k], vocab), c, gen, s0=0.5, max_len=net.max_len)
             else:
                 x = EF.sample(net, EF.random_tokens(rng, net.nv), c, gen, max_len=net.max_len)

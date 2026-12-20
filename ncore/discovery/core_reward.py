@@ -20,6 +20,8 @@ from ncore.discovery import grammar as G
 from ncore.discovery import periods
 from ncore.discovery.eq_integral import Attached, EquationIntegral, split_terms
 from ncore.discovery.pi_target import PiTarget
+from ncore.dynamics.sigma_dual import BlowUp
+from ncore.model.riemann_gcm import day_of_year
 
 
 class CoreReward:
@@ -48,7 +50,14 @@ class CoreReward:
     def _score(self, att):
         fc = self.P.fc
         with torch.no_grad():
-            out = fc.run(self.x0, self.t0, self.days)["r0"]
+            if att is None:
+                out = fc.run(self.x0, self.t0, self.days)["r0"]
+            else:  # the day of year of the equation's variables moves with the lead (as eq_core.py)
+                def step_log(msg):
+                    att.doy = day_of_year(self.t0 + 86400.0 * int(msg.split()[1].split("/")[0]))
+
+                att.doy = day_of_year(self.t0)
+                out = fc.run(self.x0, self.t0, self.days, log=step_log)["r0"]
         if fc.failed["r0"]:
             return None
         o, t, c = (a[:, -1][:, self.chan] for a in (out, self.truth, self.clim))  # [N, F, H, W] at the last day
@@ -78,8 +87,8 @@ class CoreReward:
         att = Attached(P, eq)
         try:
             sc = self._score(att)
-        except Exception as e:  # noqa: BLE001  (a blow-up inside the core)
-            self.log(f"core reward: {body}: {type(e).__name__}")
+        except (BlowUp, FloatingPointError) as e:  # the integration, not the code: any other error is raised
+            self.log(f"core reward: {body}: {type(e).__name__}: {str(e)[:80]}")
             sc = None
         finally:
             att.detach()

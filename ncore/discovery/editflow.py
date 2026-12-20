@@ -176,7 +176,7 @@ def batch_loss(net: EditFlowNet, pairs: list[tuple[list[int], list[int]]], cond:
 def sample(net: EditFlowNet, x0: list[int], cond: torch.Tensor, rng: torch.Generator, s0: float = 0.0,
            steps: int = 40, max_len: int = 30) -> list[int]:
     """Euler simulation of the edit CTMC from x0 at time s0 to s = 1 (each move with probability rate·h, capped)."""
-    x = list(x0)
+    x = list(x0)[: net.max_len]  # a longer start has no positions in the net
     dev = net.device
     ts = torch.linspace(s0, 1.0, steps + 1)
     for i in range(steps):

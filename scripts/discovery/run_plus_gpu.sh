@@ -5,7 +5,7 @@
 #   data   ERA5 1.5° (240 × 119 after the two pole rows are left out), 13 levels, daily means;
 #          32 years 1985–2016 fit, 2017 selection, 2018 report (the + version's reading of "32 years": change
 #          FIRST_YEAR / LAST_YEAR / NCORE_VAL_YEAR / REPORT_YEAR)
-#   core   dual-icosahedral σ core on mesh level 5 (10 242 cells, ~240 km; level 4 = 2 562, ~480 km), 32 sub-steps a
+#   core   dual-icosahedral σ core on mesh level 5 (10 242 cells, ~240 km; level 4 = 2 562, ~480 km), 64 sub-steps a
 #          day, the grid → mesh spectral fit to degree 63 (was 30)
 #   PINN   the Π field and its integral PINN refitted on THAT core (their tables hold fields on the mesh's cells, so
 #          the level-4 tables cannot be loaded); nets 4 × wider, rank 4
@@ -41,7 +41,7 @@ export NCORE_CLIM_YEARS="$NCORE_FIT_YEARS"
 export NCORE_DATA=${NCORE_DATA:-data/era5_1p5_daily}
 export NCORE_MESH_LEVEL=${NCORE_MESH_LEVEL:-5}
 export NCORE_REMAP_NMAX=${NCORE_REMAP_NMAX:-63}
-export NCORE_SUBSTEPS=${NCORE_SUBSTEPS:-32}
+export NCORE_SUBSTEPS=${NCORE_SUBSTEPS:-64}  # 32 blows up within a day on level 5 (design.md §63.7)
 export NCORE_LORA_RANK=${NCORE_LORA_RANK:-64}
 export NCORE_IPINN_HIDDEN=${NCORE_IPINN_HIDDEN:-128}
 export NCORE_THREADS=${NCORE_THREADS:-$(nproc)}

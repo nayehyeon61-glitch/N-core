@@ -518,6 +518,9 @@ for seed in a.seeds:
                     d = drafts.get(k)
                     d = EF.ids(d, EFNET.vocab) if d and all(t in EFNET.vocab for t in d) and len(d) <= EFNET.max_len else None
                     items.append((r, EF.ids(tk, EFNET.vocab), d, cond_now))
+                    if e.get("core") is not None:  # the environments' verdict, kept beside the candidates
+                        cand_f.write(json.dumps({"seed": seed, "method": m, "round": rnd, "expr": e["expr"], "reward": r, **{
+                            k2: e[k2] for k2 in ("core", "core_n", "core_d", "ens", "long") if e.get(k2) is not None}}) + "\n")
                 n_in = tuner.add(items)
                 fm = tuner.step(a.rl_steps)
                 log(f"seed {seed} {m} round {rnd}: reinforced with {n_in} of {len(items)} (threshold {tuner.threshold:.4f}, "
