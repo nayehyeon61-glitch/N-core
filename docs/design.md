@@ -8592,7 +8592,8 @@ LoRA 전문가는 그다음이다. 이유는 셋이다. (1) 지금 병목은 LLM
 연직으로 깊게 이어지고(0.7–0.8) 상층은 층마다 거의 따로 논다(0.1–0.2).
 
 **웹에서 가져온 것.** ECMWF의 SPPT는 세 무늬를 쓴다: 500 km / 6시간(표준편차 0.52), 1,000 km / 3일(0.18), 2,000 km /
-30일(0.06). 중기 앙상블에서 가장 중요한 것은 첫째다(Palmer 외 2009, ECMWF Tech. Memo 598; Leutbecher 외 2017, QJRMS).
+30일(0.06). 중기 앙상블에서 가장 중요한 것은 첫째다(ECMWF Newsletter 129, 2011, "Representing model uncertainty:
+stochastic parametrizations at ECMWF"; 한계는 Leutbecher 외 2017, QJRMS).
 우리가 잰 470–760 km는 그 첫째 무늬의 규모다. 고해상도 모의를 거칠게 평균해 SPPT의 가정을 검증한 Christensen 2020
 (QJRMS, arXiv:1904.04503)은 곱셈 꼴과 시공간 상관은 지지되지만 연직으로 한 덩어리, 매개변수화 사이의 일치, 변수
 사이의 일치는 근거가 약하다고 했다. 두 가지 모두 우리 측정과 같은 방향이다.
