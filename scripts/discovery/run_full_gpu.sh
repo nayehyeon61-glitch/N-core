@@ -53,8 +53,13 @@ mkdir -p $E
   --out $R/stage1_pi_q4b
 
 # 3. search (3 seeds × 6 rounds × 32): the LLM proposes terms; the offline fit only keeps the pool of what it proposed
+#    NEUTRAL=1 (default, §62.19): a candidate is scored by what it explains WITHOUT its part proportional to the
+#    temperature anomaly, so a relaxation or a diffusion of T′ (which a squared loss rewards for calming the flow)
+#    scores zero; NEUTRAL=0 is the 12-20-morning behaviour.
+NEUTRAL=${NEUTRAL:-1}
+NS=""; NQ=""; [ "$NEUTRAL" = "1" ] && NS="--neutral-score" && NQ="--neutral"
 [ -f $R/exp2_q4b_res/summary.json ] || python -I scripts/discovery/exp2.py --llm "$MODEL" \
-  --lora $R/stage1_pi_q4b/lora.pt --library rot --residual-prompt --target y_res --out $R/exp2_q4b_res
+  --lora $R/stage1_pi_q4b/lora.pt --library rot --residual-prompt --target y_res $NS --out $R/exp2_q4b_res
 
 # 4. the pool of every term the LLM proposed → the core. Stability first (a term with the right units can still blow
 #    the integration up), then forward selection by the terms' one-day integral responses in the bare core
@@ -74,7 +79,7 @@ json.dump({"formulas": {"POOL": {"expr": expr}}, "terms": pool}, open("runs/eqip
 print(len(pool), "terms in the pool")
 PY
 [ -f $E/select_q4b/select.json ] || python -I scripts/discovery/eq_select.py --formula-json $E/pool_q4b.json:POOL \
-  --no-pi --fit-days 16 --val-days 8 --out $E/select_q4b
+  --no-pi --fit-days 16 --val-days 8 $NQ --out $E/select_q4b
 N=${N_TERMS:-6}
 
 # 5. A: the equation in the bare core (coefficient profiles and the terms' transfer through the core, no Π).
@@ -83,19 +88,19 @@ N=${N_TERMS:-6}
 #    the smallest own 3-day error on the validation days, not the last one.
 ROLL="--pushforward 0.3 --push-days 3 --val-roll 3 --val-every 20"
 [ -f $E/A_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --coef-init json --no-pi --train eq --cond comp --vbasis 5 --steps 160 $ROLL --out $E/A_q4b
+  --coef-init json --no-pi --train eq --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/A_q4b
 # 5b. step 1.5 (§62.15): the equation as selected (its coefficients frozen), and only its own integral structure (the
 #     per-term transfer) is learned through the core. A15 is the equation the LLM and the selection made, integrated
 #     with a learned integral structure; A (above) also moved the coefficients.
 [ -f $E/A15_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --coef-init json --no-pi --train transfer --cond comp --vbasis 5 --steps 160 $ROLL --out $E/A15_q4b
+  --coef-init json --no-pi --train transfer --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/A15_q4b
 # 6. B: the integral PINN on the core that contains the equation (Π law and transfer, the equation's coefficients and
 #    its structure-conditioned transfer, together); B2: step 2 after step 1.5 (equation and its transfer frozen, Π
 #    only); C: the same training without an equation (control)
 [ -f $E/B_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --eq-init $E/A_q4b/best/eq.pt --train eq pi --cond comp --vbasis 5 --steps 160 $ROLL --out $E/B_q4b
+  --eq-init $E/A_q4b/best/eq.pt --train eq pi --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/B_q4b
 [ -f $E/B2_q4b/eq.pt ] || python -I scripts/discovery/eq_ipinn.py --formula-json $E/select_q4b/select.json:TOP$N \
-  --eq-init $E/A15_q4b/best/eq.pt --train pi --cond comp --vbasis 5 --steps 160 $ROLL --out $E/B2_q4b
+  --eq-init $E/A15_q4b/best/eq.pt --train pi --cond comp --vbasis 5 --steps 160 $ROLL $NQ --out $E/B2_q4b
 [ -f $E/C_q4b/h.pt ] || python -I scripts/discovery/eq_ipinn.py --train pi --steps 160 $ROLL --out $E/C_q4b
 
 # 7. forecasts: 2017 chooses (number of terms, conditioning), 2018 reports. BARE = core alone, R0 = core + the
