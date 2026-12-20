@@ -306,6 +306,12 @@ def main():
              "z500_mse_member_ic": se_mem["z500"].round(3).tolist(),
              "z500_mse_mean_ic": se_mean["z500"].round(3).tolist(),
              "z500_crps_ic": crps["z500"].round(4).tolist(), "done": True}
+        # every verified variable by date [dates, days], for paired comparisons of worlds (six significant digits:
+        # the humidity's squared errors are 1e-6). The z500 keys above stay as they were for the older result files.
+        sig = lambda x: [[float(f"{v:.6g}") for v in row] for row in np.asarray(x)]  # noqa: E731
+        r["mse_member_ic"] = {c: sig(se_mem[c]) for c in ch}
+        r["mse_mean_ic"] = {c: sig(se_mean[c]) for c in ch}
+        r["crps_ic"] = {c: sig(crps[c]) for c in ch}
         if cpair is not None and M > 1:
             r["crps_pair"] = {c: cpair[c].mean(0).round(6).tolist() for c in ch}
             r["crps_centred"] = {c: (crps[c] + (1 - ((M - 1) / M) ** 0.5) * cpair[c]).mean(0).round(6).tolist()

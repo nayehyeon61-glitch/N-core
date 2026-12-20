@@ -32,8 +32,7 @@ sys.path.insert(0, ROOT)
 from ncore.discovery import grammar as G  # noqa: E402
 from ncore.discovery.noise_score import TEXTBOOK, NoiseFit  # noqa: E402
 from ncore.discovery.regimes import (BANDS, HCLASS, band_of_layers, degree_spectrum, gates_from_static,  # noqa: E402
-                                     horizontal_classes,
-                                     mesh_lonlat)
+                                     horizontal_classes, mesh_lonlat)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-file", default="runs/noise/data.pt")
