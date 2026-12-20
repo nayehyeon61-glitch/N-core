@@ -190,6 +190,17 @@ class NoiseFit:
         L = rho.shape[1]
         for name, sl in (("upper", slice(0, L // 3)), ("middle", slice(L // 3, 2 * L // 3)), ("lower", slice(2 * L // 3, L))):
             out["layers"][name] = float((rho[:, sl] * self.w).mean())
+        if self.gates:  # by regime (§62.22): the same excess, weighted with each gate and with what it leaves out
+            out["gates"] = {}
+            low, n_low = slice(2 * L // 3, L), L - 2 * L // 3
+            for g, (yes, no) in {"Gl": ("land", "sea"), "Gt": ("tropics", "extratropics")}.items():
+                if g not in self.gates:
+                    continue
+                for name, wt in ((yes, self.gates[g]), (no, 1 - self.gates[g])):
+                    ww = self.w * wt
+                    out["gates"][name] = float((rho * ww).sum() / (ww.sum() * rho.shape[0] * L))
+                    out["gates"][f"{name}, lower layers"] = float(
+                        (rho[:, low] * ww).sum() / (ww.sum() * rho.shape[0] * n_low))
         return out
 
 
@@ -313,6 +324,11 @@ def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, f
         "c = free coefficient (any units).",
         "Operators: Add Sub Mul Div Neg Exp Log Tanh Sqrt Sq Lap (Laplacian on cells), Dl (d/dlongitude).",
     ]
+    if nf.gates:  # §62.22: the regimes of the atmosphere as gates of the noise
+        lines.append("Gates (between 0 and 1, no units): Gl = land fraction, Gt = 1 in the tropics and 0 poleward of "
+                     "about 30 degrees. Mul(Gl, g) is a noise that acts over land only: the turbulence of the surface "
+                     "layer over land, of the trade-wind sea and of the storm tracks is not the same, and the "
+                     "amplitude may differ between such regimes.")
     if feedback:
         if model and model["names"]:
             lines.append("Noise structure so far: g² = " + " + ".join(
@@ -322,6 +338,8 @@ def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, f
             f"{k} {v:+.2f}" for k, v in sorted(un["corr"].items(), key=lambda kv: -abs(kv[1]))) + ".")
         lines.append("Excess error by region: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["belt"].items()) +
                      "; by height: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["layers"].items()) + ".")
+        if un.get("gates"):
+            lines.append("Excess error by regime: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["gates"].items()) + ".")
         if core:
             lines.append(core.strip())
     if hints:

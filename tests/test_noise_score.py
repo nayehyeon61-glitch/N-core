@@ -132,3 +132,10 @@ def test_gated_noise_of_a_regime():
     assert both["beta"][1] > 5 * both["beta"][0]  # the variance sits in the regime
     assert abs(float(nf.day_gain(gated).mean()) - gated["gain_val"]) < 1e-6
     assert nf.add("Mul(Gl, Mul(q, omega_p))")  # the same candidate as an expression of the grammar: the gate is in ctx
+    # the LLM is told about the gates and where, by regime, the error still exceeds the noise; without gates the
+    # prompt is the one it was
+    un = nf.unexplained(plain)
+    assert un["gates"]["land"] > un["gates"]["sea"] + 0.1 and "land, lower layers" in un["gates"]
+    text = prompt(nf, plain)
+    assert "Gl = land fraction" in text and "Excess error by regime: land +" in text
+    assert "Gl" not in prompt(NoiseFit(_data(), n_bands=8), None)

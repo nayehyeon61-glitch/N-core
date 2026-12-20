@@ -42,6 +42,9 @@ ap.add_argument("--kmax", type=int, default=3, help="most amplitudes in the sele
 ap.add_argument("--min-gain", type=float, default=0.5, help="milli-nats a further amplitude must add on the fit year")
 ap.add_argument("--pool-top", type=int, default=8, help="the selection looks at the best single amplitudes only")
 ap.add_argument("--no-world", action="store_true", help="pointwise candidates only (no Lap / Dl: the core is not built)")
+ap.add_argument("--gates", action="store_true",
+                help="§62.22: the regimes' gates (Gl land, Gt tropics) are part of the candidates' context and of the "
+                     "prompt, with the excess error by regime as feedback: the LLM may propose Mul(Gl, …) amplitudes")
 ap.add_argument("--core-feedback", default=None,
                 help="ens_centre.py's JSON (its 'feedback' text) or a text file: the ensemble check of the current "
                      "noise structure through the core (spread / centre by lead, activity by band), added to the "
@@ -68,7 +71,11 @@ ops = None
 if not a.no_world and "lap" not in DATA:  # a file of noise_data.py from 12-20 on carries the mesh operators itself
     from ncore.discovery.pi_target import PiTarget
     ops = PiTarget(a.data).ops
-NF = NoiseFit(DATA, ops=ops)
+GATES = None
+if a.gates:
+    from ncore.discovery.regimes import gates_from_static
+    GATES = gates_from_static(DATA["lat"].double().numpy(), a.data)
+NF = NoiseFit(DATA, ops=ops, gates=GATES)
 CTX0 = [{k: (v[:2] if torch.is_tensor(v) else v) for k, v in NF.ctx("fit").items()}] if NF.ops is not None else None
 log(f"data {a.data_file}: fit {tuple(NF.z2['fit'].shape)}, val {tuple(NF.z2['val'].shape)}")
 SPPT = NF.fit(list(EQ_PARTS))
