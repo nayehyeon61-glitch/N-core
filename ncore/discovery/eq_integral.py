@@ -436,6 +436,8 @@ class EquationIntegral(nn.Module):
                 d = d.clamp_min(0.0)
             self.damping = d.detach()
             g = g + d * ta
+            if self.acc is not None and "rest" in self.acc:  # the realised non-ω part carries the correction
+                self.acc["rest"] = self.acc["rest"] + (d * ta).detach()
         ex = self.extra_noise(f, g)
         if ex is not None:
             g = g + ex

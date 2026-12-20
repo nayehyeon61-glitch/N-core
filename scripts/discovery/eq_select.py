@@ -13,6 +13,11 @@ Before any term is fitted it has to be integrable (§62.7): every term is run fo
 a term with no admissible sign leaves the pool, and a term that is a (hyper)diffusion of T keeps the sign that damps
 (``wellposed_sign``). Forward selection then only takes a term when every chosen coefficient has an admissible sign.
 
+``--neutral`` (§62.19): every response is that of the term without its part proportional to the temperature anomaly
+T′ (per layer and time step). A squared one-day or three-day loss rewards a term that shrinks the anomalies (the
+conditional mean), and such a term slows the core's error growth by calming the flow (§62.18); with the projection the
+selection sees only what a term moves, converts or creates.
+
 Writes OUT/select.json: the stability table, the order of selection with the explained share of the residual energy on the fitting and
 the held-out days, and formulas TOPk with their coefficients (uniform over the layers of each vertical group, in the
 units each term needs) for ``eq_ipinn.py --formula-json OUT/select.json:TOP6 --coef-init json``.
@@ -59,6 +64,9 @@ ap.add_argument("--stab-from", default=None, help="select.json of another run: t
 ap.add_argument("--stab-dt", type=float, default=40.0, help="largest one-day change of a temperature (K) still stable")
 ap.add_argument("--split-max", type=int, default=6)
 ap.add_argument("--no-gamma-clamp", action="store_true")
+ap.add_argument("--neutral", action="store_true",
+                help="responses of the terms without their part proportional to T′ (both signs, a linear projection; "
+                     "§62.19): a term cannot be chosen for shrinking or inflating the anomalies")
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
@@ -82,6 +90,8 @@ view = getattr(core, "vertex_view", None)
 pack = lambda st: PiField.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
 ts, tT = term_scales(P, bodies, [f"2016-{m:02d}-15" for m in (1, 3, 5, 7, 9, 11)])
 eq = EquationIntegral(P, bodies, ts, tT, cond="none", gamma_clamp=None if a.no_gamma_clamp else (0.75, 1.0))
+if a.neutral:
+    eq.neutral = "both"
 att = Attached(P, eq)
 core.cfl_split_max = a.split_max
 if a.no_pi:

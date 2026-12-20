@@ -18,6 +18,7 @@ import torch
 
 from ncore.discovery import grammar as G
 from ncore.discovery import piprompt as PP
+from ncore.discovery.noise_score import neutral_part
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-file", default="runs/discovery/pi_data.pt")
@@ -33,6 +34,13 @@ ap.add_argument("--target", default="y_law", choices=["y_law", "y_all", "y_res",
                 help="y_res: the core's own one-day temperature residual (the equation-first order of design.md §62); "
                      "y_res_pi: what the core with its integral PINN still leaves; y_law / y_all: the trained "
                      "integral PINN's forcing (the 12-19 order)")
+ap.add_argument("--neutral-score", action="store_true",
+                help="score a candidate (val) by what it explains WITHOUT its part proportional to the anomaly Ta, per "
+                     "sample and layer (design.md §62.19): a term that only rescales the anomalies scores zero; the "
+                     "raw score is kept as val_raw")
+ap.add_argument("--budget-file", default=None,
+                help="term_budget.py's JSON (its feedback text) or a text file: the variance budget of the terms tried "
+                     "so far, added to the LLM's prompt")
 ap.add_argument("--seeds", type=int, nargs="+", default=[7, 17, 37])
 ap.add_argument("--rounds", type=int, default=6)
 ap.add_argument("--per-round", type=int, default=32)
@@ -78,9 +86,15 @@ CTXV, YV, WV = split("val")
 L = CTX[0]["T"].shape[-2]
 
 
-def explained(node, coef, ctx, y, w):
+def explained(node, coef, ctx, y, w, neutral=False):
+    """Explained share of the target; ``neutral``: by the term without its part proportional to the anomaly Ta."""
     with torch.no_grad():
-        sse = sum(float((wi * (band(G.evaluate(node, x, coef)) - t) ** 2).sum()) for x, t, wi in zip(ctx, y, w))
+        sse = 0.0
+        for x, t, wi in zip(ctx, y, w):
+            g = G.evaluate(node, x, coef) * torch.ones_like(t)
+            if neutral:
+                g = neutral_part(g, x["Ta"], wi)
+            sse += float((wi * (band(g) - t) ** 2).sum())
     ss = sum(float((wi * t**2).sum()) for t, wi in zip(y, w))
     return 1 - sse / ss
 
@@ -92,9 +106,18 @@ log(f"target {a.target}: {json.dumps({k: float(f'{v:.4g}') for k, v in summ.item
     f"{[f'{v:.1e}' for v in rms_lev.tolist()]}")
 
 
+BUDGET = None
+if a.budget_file:  # the variance budget of the terms tried so far (term_budget.py), as feedback for the LLM
+    BUDGET = open(a.budget_file).read()
+    try:
+        BUDGET = json.loads(BUDGET)["feedback"]
+    except ValueError:
+        pass
+
+
 def prompt(elites):
     return PP.prompt(summ, resid=RESID if a.residual_prompt else None, base=a.base, base_val=BASE[1],
-                     elites=elites)
+                     elites=elites, budget=BUDGET)
 
 
 def pareto(cands):
@@ -248,6 +271,10 @@ def score(tokens, method, seed, rnd, k):
         cand_f.write(json.dumps(rec) + "\n")
         return None
     key = G.to_text(node)
+    if method.startswith("LLM") and key == PP.EXAMPLE:  # §62.16: a small model copies the prompt's format example
+        rec["rejected"] = "copy of the prompt's format example"
+        cand_f.write(json.dumps(rec) + "\n")
+        return None
     try:
         key = G.canonical(node)
     except Exception:  # noqa: BLE001
@@ -257,6 +284,8 @@ def score(tokens, method, seed, rnd, k):
         v = explained(node, c, CTXV, YV, WV) if np.isfinite(loss) else -np.inf
         CACHE[key] = {"expr": G.to_text(node), "coef": c.tolist(), "train": 1 - loss, "val": float(v),
                       "size": len(tokens), "n_coef": G.n_coef(node, L)}
+        if a.neutral_score and np.isfinite(v):  # §62.19: what the term explains besides rescaling the anomalies
+            CACHE[key].update(val_raw=float(v), val=float(explained(node, c, CTXV, YV, WV, neutral=True)))
     e = CACHE[key]
     rec.update(e, canonical=key)
     cand_f.write(json.dumps(rec) + "\n")

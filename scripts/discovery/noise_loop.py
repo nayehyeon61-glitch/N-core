@@ -52,12 +52,13 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+DATA = torch.load(a.data_file, weights_only=False)
 ops = None
-if not a.no_world:
+if not a.no_world and "lap" not in DATA:  # a file of noise_data.py from 12-20 on carries the mesh operators itself
     from ncore.discovery.pi_target import PiTarget
     ops = PiTarget(a.data).ops
-NF = NoiseFit(torch.load(a.data_file, weights_only=False), ops=ops)
-CTX0 = [{k: (v[:2] if torch.is_tensor(v) else v) for k, v in NF.ctx("fit").items()}] if ops is not None else None
+NF = NoiseFit(DATA, ops=ops)
+CTX0 = [{k: (v[:2] if torch.is_tensor(v) else v) for k, v in NF.ctx("fit").items()}] if NF.ops is not None else None
 log(f"data {a.data_file}: fit {tuple(NF.z2['fit'].shape)}, val {tuple(NF.z2['val'].shape)}")
 SPPT = NF.fit(list(EQ_PARTS))
 log(f"SPPT form (the equation's own parts): gain fit {SPPT['gain_fit']:.2f} val {SPPT['gain_val']:.2f} milli-nats, "
@@ -100,7 +101,7 @@ def score(tokens, method, seed, rnd, k):
             CACHE[key] = None
     e = CACHE[key]
     if e is None:
-        rec["rejected"] = "cannot be evaluated" + ("" if ops is not None else " (Lap / Dl need the core)")
+        rec["rejected"] = "cannot be evaluated" + ("" if NF.ops is not None else " (Lap / Dl need the core)")
     else:
         rec.update(e)
     cand_f.write(json.dumps(rec) + "\n")

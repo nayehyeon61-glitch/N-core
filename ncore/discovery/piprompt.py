@@ -26,14 +26,22 @@ def correlations(ys: list[torch.Tensor], ctxs: list[dict]) -> dict:
     return out
 
 
+# The format example of the prompt. Until 12-20 it was Mul(cz, Ta), a pure relaxation of the anomalies: the kind of
+# term a squared loss rewards for calming the flow (design.md §62.18–62.19), and a small model copies its example
+# (§62.16). It is now a weak ω-proportional term (0.06 % of the one-day residual), and the search does not count a
+# proposal that repeats it as the LLM's own (``exp2.py``).
+EXAMPLE = "Mul(cz, Mul(Ta, omega_p))"
+
+
 def _corr_text(s: dict) -> str:
     return ", ".join(f"{k} {v:+.2f}" for k, v in s.items() if k != "rms" and v == v)
 
 
 def prompt(summ: dict, resid: dict | None = None, base: list[str] | None = None, base_val: float = 0.0,
-           elites: list[dict] | None = None) -> str:
+           elites: list[dict] | None = None, budget: str | None = None) -> str:
     """``summ``: correlations of the target; ``resid``: {"terms", "train", "corr"} of what the best pool leaves;
-    ``base``: terms already in the model; ``elites``: [{"expr", "val", "size"}] of the search so far."""
+    ``base``: terms already in the model; ``elites``: [{"expr", "val", "size"}] of the search so far; ``budget``:
+    the variance budget of the terms tried so far (``noise_score.budget_text``, design.md §62.19)."""
     lines = [
         "Task: propose the missing term of an atmospheric primitive-equation model.",
         "Target: temperature tendency dT/dt, units K/s, a correction the dynamical core lacks (it already has "
@@ -54,5 +62,7 @@ def prompt(summ: dict, resid: dict | None = None, base: list[str] | None = None,
     if elites:
         lines.append("Best so far (explained fraction on held-out days, size): " + "; ".join(
             f"{e['expr']} ({100 * e['val']:.1f}%, {e['size']})" for e in elites) + ". Propose a better or simpler term.")
-    lines.append("Answer with the expression in nested call form only, e.g. Mul(cz, Ta).\nAnswer: ")
+    if budget:
+        lines.append(budget)
+    lines.append(f"Answer with the expression in nested call form only, e.g. {EXAMPLE}.\nAnswer: ")
     return "\n".join(lines)

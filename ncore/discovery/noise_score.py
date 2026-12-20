@@ -40,6 +40,8 @@ class NoiseFit:
     def __init__(self, data: dict, ops=None, n_bands: int = 16):
         self.sets = {"fit": data["fit"], "val": data["val"]}
         self.ops = ops  # the core's Lap / Dl for candidates that use them (None: pointwise candidates only)
+        if ops is None and "lap" in data:  # saved matrices (noise_data.py): no world has to be built
+            self.ops = G.LapOp(data["lap"], data.get("dlam"))
         self.area = data["area"].double()
         band = ((torch.sin(data["lat"].double()) + 1) / 2 * n_bands).long().clamp(0, n_bands - 1)  # equal areas
         onehot = torch.nn.functional.one_hot(band, n_bands).double()  # [V, bands]
@@ -171,6 +173,91 @@ HINTS = ("Physics hints. Turbulence theory: a model that dissipates must also sc
          "large where the dissipation is large (Langevin model: variance rate proportional to the dissipation rate), "
          "e.g. Lap(Ta) or the strain rate Sqrt(Add(Sq(D), Sq(Z))) times an anomaly. Chaos theory: forecast errors "
          "grow fastest where the flow is unstable: strong gradients, strong rotation Z, moist rising air (q, omega_p).")
+
+
+# ---- the variance budget of DRIFT terms (design.md §62.19)
+def neutral_part(g: torch.Tensor, ta: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """g [..., V] without its part proportional to the anomalies ta, per sample and layer (cell weights w, [V] or
+    broadcastable to g; the layer means of both are left out first). The same projection as
+    ``EquationIntegral.neutral`` with both signs: it is linear in g, so a regression on projected terms is a
+    regression of projected sums."""
+    wn = w / w.sum(-1, keepdim=True)
+    g = g - (g * wn).sum(-1, keepdim=True)
+    ta = ta - (ta * wn).sum(-1, keepdim=True)
+    return g - (g * ta * wn).sum(-1, keepdim=True) / (ta * ta * wn).sum(-1, keepdim=True).clamp_min(1e-300) * ta
+
+
+def drift_budget(nf: NoiseFit, bodies: list[str], ref: str = "e0", fields: dict | None = None) -> list[dict]:
+    """What a candidate drift term buys and what it costs in variability, on the stored one-day residuals.
+
+    A term g(x) with one coefficient per layer, fitted to the one-day residual ``ref`` of the world (K), lowers the
+    mean squared residual by ``gain`` (K²) and changes the variance of the temperature anomalies T′ by
+    ``var_rate`` = 2 c ⟨T′, g⟩ (K² in a day; negative: the term removes variability). ``neutral`` is the gain that
+    is left when the part of g proportional to T′ is taken out (per day and layer, the projection the core applies
+    with ``EquationIntegral.neutral``): a term whose gain was a shrinkage of the anomalies (the conditional mean of
+    a squared loss) loses it, a term that moves or converts the anomalies keeps it. ``damping_share`` =
+    1 − neutral / gain. The layer mean of every field is left out, as in the loss. ``fields``: terms already
+    evaluated, {name: {"fit": g, "val": g}} (e.g. the parts of an attached equation). A body that cannot be
+    evaluated (Lap / Dl without the core's operators) is skipped.
+    """
+    w = nf.w
+
+    def am(x):
+        return (x * w).mean(-1, keepdim=True)
+
+    def ip(u, v):  # [L]: mean over days and cells
+        return (u * v * w).mean((0, 2))
+
+    base = {k: (d[ref].double() - am(d[ref].double()), d["Ta"].double() - am(d["Ta"].double()))
+            for k, d in nf.sets.items()}
+    none, rows = torch.zeros(0, dtype=torch.float64), []
+    for body in [*bodies, *(fields or {})]:
+        if fields and body in fields:
+            g = {k: fields[body][k].double() for k in nf.sets}
+        else:
+            try:
+                node = strip_coefficient(G.parse(G.from_text(body)))
+                g = {}
+                for k in nf.sets:
+                    c = nf.ctx(k)
+                    g[k] = G.evaluate(node, c, none) * torch.ones_like(c["T"])
+            except Exception:  # noqa: BLE001
+                continue
+        part = {}
+        for k in nf.sets:
+            e, ta = base[k]
+            part[k] = (e, ta, g[k] - am(g[k]), neutral_part(g[k], ta, w))
+        e, ta, x, xn = part["fit"]
+        if not bool(torch.isfinite(x).all()) or float(ip(x, x).max()) == 0.0:
+            continue
+        c = (ip(e, x) / ip(x, x).clamp_min(1e-300))[None, :, None]
+        left = ip(xn, xn) > 1e-10 * ip(x, x)  # a term that IS the anomaly (a relaxation) leaves only rounding
+        cn = torch.where(left, ip(e, xn) / ip(xn, xn).clamp_min(1e-300), torch.zeros_like(left, dtype=xn.dtype))[None, :, None]
+        row = {"body": body, "e2": float(ip(e, e).mean()), "var_rate": float((2 * c[0, :, 0] * ip(ta, x)).mean())}
+        for k in nf.sets:
+            e, ta, x, xn = part[k]
+            row[f"gain_{k}"] = float((ip(e, e) - ip(e - c * x, e - c * x)).mean())
+            row[f"neutral_{k}"] = float((ip(e, e) - ip(e - cn * xn, e - cn * xn)).mean())
+        row["damping_share"] = 1.0 - row["neutral_fit"] / row["gain_fit"] if row["gain_fit"] > 0 else float("nan")
+        rows.append(row)
+    return rows
+
+
+def budget_text(rows: list[dict], top: int = 8) -> str:
+    """The variance budget as feedback for the LLM that proposes drift terms (``piprompt.prompt(budget=...)``)."""
+    rows = sorted(rows, key=lambda r: -r["gain_fit"])[:top]
+    if not rows:
+        return ""
+    e2 = rows[0]["e2"]
+    lines = ["Variance budget of terms tried so far (one-day error explained; share of that gain that is only a "
+             "rescaling of the anomalies Ta; change of the variance of Ta in K^2 per day): " + "; ".join(
+                 f"{r['body']} ({100 * r['gain_fit'] / e2:.1f}%, {100 * min(max(r['damping_share'], 0.0), 1.0):.0f}%, "
+                 f"{r['var_rate']:+.2f})" for r in rows) + ".",
+             "A term whose gain comes from rescaling the anomalies Ta (second number near 100%: a relaxation or a "
+             "diffusion of Ta) is not counted: fitted to forecasts of several days such a term shrinks the anomalies, "
+             "lowers the error a little and calms the flow's chaos instead of correcting the model. Propose terms "
+             "that move, convert or create anomalies (their gain stays when the part proportional to Ta is removed)."]
+    return "\n".join(lines)
 
 
 # The format examples of the prompt. A small model copies them: the first run of the loop (12-20, Qwen3-0.6B without

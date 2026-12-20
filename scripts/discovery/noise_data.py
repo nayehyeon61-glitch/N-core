@@ -35,6 +35,8 @@ ap.add_argument("--n-fit", type=int, default=72)
 ap.add_argument("--n-val", type=int, default=36)
 ap.add_argument("--batch", type=int, default=6)
 ap.add_argument("--out", default="runs/noise/data.pt")
+ap.add_argument("--add-ops", action="store_true",
+                help="only add the mesh operators (lap, dlam) to the existing file OUT, collected before they were saved")
 a = ap.parse_args()
 torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
 t_start = time.time()
@@ -45,6 +47,24 @@ if a.q_cap:
 att = Attached(P, eq)
 m, pi, fc, core = P.model, P.pi, P.fc, P.core
 rows = pi.rows["temp"]
+
+
+def mesh_operators() -> dict:
+    """The A-cell Laplacian and ∂/∂λ as matrices (x @ M), as ``pi_data.py`` saves them: with them the candidates that
+    use Lap / Dl are evaluated from the file alone (``grammar.LapOp``), and no world has to be built for the loop."""
+    V = core.area_cell.shape[-1]
+    with torch.no_grad():
+        eye = torch.eye(V, dtype=core.dsigma.dtype)
+        return {"lap": core.lap_cells(eye).double().contiguous().to_sparse(),
+                "dlam": pi.rotate(core, eye).double().contiguous()}
+
+
+if a.add_ops:
+    res = torch.load(a.out, weights_only=False)
+    res.update(mesh_operators())
+    torch.save(res, a.out)
+    print(f"added lap, dlam to {a.out} ({time.time() - t_start:.0f} s)")
+    sys.exit(0)
 R0 = PiTarget(a.data) if a.ref else None
 
 
@@ -88,7 +108,7 @@ res = {"fit": collect(dates(2016, a.n_fit)), "val": collect(dates(2017, a.n_val)
        "area": eq.area.float(), "lat": torch.asin(torch.as_tensor(core.ops.unit_xyz)[:, 2].clamp(-1, 1)).float(),
        "bodies": eq.bodies, "run": a.run, "q_cap": eq.q_cap,
        "rows_temp": list(range(*rows.indices(pi.P))) if isinstance(rows, slice) else [int(r) for r in rows],
-       "P": int(pi.P), "n_max": int(pi.n_max)}
+       "P": int(pi.P), "n_max": int(pi.n_max), **mesh_operators()}
 os.makedirs(os.path.dirname(a.out), exist_ok=True)
 torch.save(res, a.out)
 print(f"saved {a.out} ({time.time() - t_start:.0f} s)")

@@ -70,3 +70,32 @@ def test_backscatter_partner_of_a_damping_equation():
     assert abs(nf.fdr["removed_net"] - nf.fdr["removed_gross"]) < 1e-12
     f = nf.fit(["EQ_BACK"])
     assert f["gain_val"] > 20 and abs(f["amp"][0] ** 2 / 2 - 0.5) < 0.05  # the backscatter ratio that was put in
+
+
+def test_variance_budget_separates_damping_from_a_real_term():
+    """§62.19: a relaxation of the anomalies explains part of a squared one-day residual only by shrinking them; a
+    term that carries its own information keeps its gain when the part proportional to T′ is taken out."""
+    from ncore.discovery.noise_score import budget_text, drift_budget, neutral_part
+
+    d = _data(seed=3)
+    g = torch.Generator().manual_seed(30)
+    for k in ("fit", "val"):
+        s = d[k]
+        s["e0"] = -0.2 * s["Ta"] + 0.5 * s["Tm"] + 0.7 * torch.randn(s["Ta"].shape, generator=g, dtype=F64)
+    nf = NoiseFit(d, n_bands=8)
+    rows = {r["body"]: r for r in drift_budget(nf, ["Ta", "Tm", "Mul(Ta, Ta)", "Lap(Ta)"], ref="e0")}
+    assert "Lap(Ta)" not in rows  # no mesh operators here: skipped, not an error
+    ta, tm = rows["Ta"], rows["Tm"]
+    # the relaxation: gain 0.2² · var(T′) = 0.04, removes 2 · 0.2 · var(T′) = 0.4 K² a day, and all of it is damping
+    assert abs(ta["gain_fit"] - 0.04) < 0.01 and abs(ta["var_rate"] + 0.4) < 0.03
+    assert ta["neutral_fit"] < 1e-12 and abs(ta["damping_share"] - 1) < 1e-9
+    # the independent term: gain 0.5² = 0.25, kept without its T′ part, and no first-order change of the variance
+    assert abs(tm["gain_fit"] - 0.25) < 0.02 and abs(tm["neutral_val"] - tm["gain_val"]) < 0.01
+    assert tm["damping_share"] < 0.02 and abs(tm["var_rate"]) < 0.03
+    # the projection is exact per sample and layer, and linear
+    w = nf.w
+    x = neutral_part(nf.sets["fit"]["Tm"].double(), nf.sets["fit"]["Ta"].double(), w)
+    tac = nf.sets["fit"]["Ta"].double() - (nf.sets["fit"]["Ta"].double() * w).mean(-1, keepdim=True)
+    assert float((x * tac * w).mean(-1).abs().max()) < 1e-12
+    text = budget_text(list(rows.values()))
+    assert "Tm (" in text and "Ta (" in text and "not counted" in text
