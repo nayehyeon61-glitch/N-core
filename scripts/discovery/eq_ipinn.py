@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts", "ftc"))
 from ipinn import BANDS, IntegralPINN, install  # noqa: E402
 
 from ncore.discovery import grammar as G  # noqa: E402
+from ncore.discovery import spectral_loss as SL  # noqa: E402
 from ncore.discovery.eq_integral import (Attached, EquationIntegral, split_terms, term_scales,  # noqa: E402
                                          wellposed_sign)
 from ncore.dynamics.sigma_dual import BlowUp  # noqa: E402
@@ -144,6 +145,16 @@ def main():
                         "(−d·T′, d > 0). A squared one-day loss buys a little accuracy by removing much variability "
                         "(the conditional mean); with this the equation cannot be paid for calming the flow, and "
                         "what it learns is what moves, converts or creates the anomalies")
+    p.add_argument("--loss", default="mse", choices=["mse", "amse"],
+                   help="§62.20. mse: the squared error in the law's energy metric. amse: the adjusted squared error "
+                        "of Subich et al. (ICML 2025) on the anomalies from the annual cycle: per row and total "
+                        "wavenumber an amplitude part plus a decorrelation part that a smaller forecast amplitude "
+                        "does not lower, so nothing is paid for calming scales that have decorrelated (the double "
+                        "penalty of the 2–3-day loss). The rollout score that chooses OUT/best is then the same")
+    p.add_argument("--clim-days", type=int, default=0,
+                   help="days of the training years from which the annual cycle of the truth is fitted (mean + two "
+                        "harmonics per cell and row). 0: none, unless --loss amse (then 120). With a climatology "
+                        "every validation also reports the rollout's anomaly amplitude and coherence by band")
     p.add_argument("--pushforward", type=float, default=0.0,
                    help="share of steps whose loss is on a later day of the world's own (detached) rollout: the "
                         "gradient passes the last day only")
@@ -250,6 +261,26 @@ def main():
     cD = (Tv - F0v) @ fwd
     N0 = float((W[None] * cD.square()).sum() / len(val))  # mean residual energy of the core alone per day
 
+    # ---- annual cycle of the truth on the mesh (training years only): what the anomalies are taken from
+    clim = None
+    if a.loss == "amse" and a.clim_days <= 0:
+        a.clim_days = 120
+    if a.clim_days > 0:
+        per = max(a.clim_days // len(a.train_years), 12)
+        cdays = [dt.date(y, 1, 1) + dt.timedelta(days=int((i + 0.5) * 364 / per)) for y in a.train_years
+                 for i in range(per)]
+        with torch.no_grad():
+            Tc = torch.cat([truth(fc.initial_state([d.isoformat() for d in cdays[i:i + 8]])[0])
+                            for i in range(0, len(cdays), 8)])
+        doy_of = lambda days: torch.tensor([min(d.timetuple().tm_yday - 1, 364) for d in days])  # noqa: E731
+        coef_c = SL.harmonic_climatology(Tc, doy_of(cdays))
+        del Tc
+        clim = lambda days: SL.annual_cycle(coef_c, doy_of(days))  # noqa: E731
+        ya = (Tv - clim([d + dt.timedelta(days=1) for d in val])) @ fwd
+        log(f"annual cycle from {len(cdays)} days of {a.train_years}: anomaly energy of the validation days "
+            f"{float((W[None] * ya.square()).sum() / (len(val) * N0)):.2f} (in units of the core's one-day residual)")
+        del ya
+
     att = Attached(P, eq)
     cap = {}
     forcing0 = pi.forcing
@@ -297,6 +328,8 @@ def main():
         with torch.no_grad():
             TvK = truth(xvK)
 
+    roll_extra = {}
+
     def validate_rollout():
         """The error energy after ``--val-roll`` days of the world's own rollout from the validation days (in units
         of the core's one-day residual energy); inf when a day blows up."""
@@ -312,8 +345,21 @@ def main():
                     x = y
             except BlowUp:
                 return float("inf")
-            e = (TvK - pack(model._last[1]).double()) @ fwd
+            FK = pack(model._last[1]).double()
+            e = (TvK - FK) @ fwd
             v = float((W[None] * e.square()).sum() / (len(val) * N0))
+            roll_extra.clear()
+            if clim is not None:
+                cK = clim([d + dt.timedelta(days=a.val_roll) for d in val])
+                xa, ya = (FK - cK) @ fwd, (TvK - cK) @ fwd
+                r = pi.rows["temp"]
+                for b, q in SL.amplitude_ratio(xa[:, r], ya[:, r], W[r], deg, BANDS).items():
+                    roll_extra[f"T amp {b}"], roll_extra[f"T coh {b}"] = q["amp"], q["coh"]
+                adj = float(SL.amse(xa, ya, W, deg) / (len(val) * N0))
+                if a.loss == "amse":  # the state kept as best is chosen in the measure it was trained in
+                    roll_extra[f"roll{a.val_roll}_mse"], v = round(v, 5), adj
+                else:
+                    roll_extra[f"roll{a.val_roll}_amse"] = round(adj, 5)
             return v if v == v else float("inf")
 
     def save(step):
@@ -394,6 +440,7 @@ def main():
         v = validate()
         if a.val_roll > 1:
             v[f"roll{a.val_roll}"] = round(validate_rollout(), 5)
+            v.update(roll_extra)
         return v
 
     if step0 == 0:
@@ -456,6 +503,10 @@ def main():
             continue
         e = (T1 - F) @ fwd
         loss_int = (W[None] * e.square()).sum() / (e.shape[0] * N0)
+        mse_int = float(loss_int)
+        if a.loss == "amse":
+            cL = clim([d + dt.timedelta(days=lead) for d in dd])
+            loss_int = SL.amse((F - cL) @ fwd, (T1 - cL) @ fwd, W, deg) / (e.shape[0] * N0)
         pn = pi_norm()
         loss = loss_int + a.pi_norm * pn
         if "pi" in a.train:
@@ -468,12 +519,15 @@ def main():
         opt.step()
         rec = {"step": step, "loss": float(loss), "loss_int": float(loss_int), "pi_T": float(pn), "grad_norm": gn,
                "lead": lead, "days": [d.isoformat() for d in dd]}
+        if a.loss == "amse":
+            rec["mse_int"] = mse_int
         if eq is not None:
             eq.project()
             rec["a_rms"] = [round(float(x), 4) for x in eq.a.detach().square().mean(1).sqrt()]
             rec["clamped"] = round(eq.clamped, 4)
         hist.append(rec)
-        log(f"step {step}{f' (day {lead})' if two else ''} loss {float(loss_int):.4f} Π_T {float(pn):.4f} |g| {gn:.3g}"
+        log(f"step {step}{f' (day {lead})' if two else ''} loss {float(loss_int):.4f}"
+            + (f" (mse {mse_int:.4f})" if a.loss == "amse" else "") + f" Π_T {float(pn):.4f} |g| {gn:.3g}"
             + (f" |a| {rec['a_rms']} Γ-bound {100 * eq.clamped:.1f} %" if eq is not None else "")
             + f" ({time.time() - t_start:.0f} s, {rss_gb():.1f} GB)")
         # the day's graph hangs in reference cycles (the model's per-call closures) until the cyclic collector runs:
