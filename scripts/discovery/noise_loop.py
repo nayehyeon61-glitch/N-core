@@ -42,6 +42,10 @@ ap.add_argument("--kmax", type=int, default=3, help="most amplitudes in the sele
 ap.add_argument("--min-gain", type=float, default=0.5, help="milli-nats a further amplitude must add on the fit year")
 ap.add_argument("--pool-top", type=int, default=8, help="the selection looks at the best single amplitudes only")
 ap.add_argument("--no-world", action="store_true", help="pointwise candidates only (no Lap / Dl: the core is not built)")
+ap.add_argument("--core-feedback", default=None,
+                help="ens_centre.py's JSON (its 'feedback' text) or a text file: the ensemble check of the current "
+                     "noise structure through the core (spread / centre by lead, activity by band), added to the "
+                     "feedback of every prompt (not to LLM_NOFB's)")
 a = ap.parse_args()
 torch.set_num_threads(int(os.environ.get("NCORE_THREADS", 4)))
 os.makedirs(a.out, exist_ok=True)
@@ -52,6 +56,13 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+CORE_FB = None
+if a.core_feedback:  # the in-core check of the current structure (ens_centre.py --feedback), as text
+    CORE_FB = open(a.core_feedback).read()
+    try:
+        CORE_FB = json.loads(CORE_FB)["feedback"]
+    except ValueError:
+        pass
 DATA = torch.load(a.data_file, weights_only=False)
 ops = None
 if not a.no_world and "lap" not in DATA:  # a file of noise_data.py from 12-20 on carries the mesh operators itself
@@ -157,7 +168,8 @@ for seed in a.seeds:
         seen, pool, n_valid, model, front = [], [], 0, None, []
         for rnd in range(1 if m == "TEXTBOOK" else a.rounds):
             if m.startswith("LLM"):
-                text = prompt(NF, model, elites_of(front), feedback=m != "LLM_NOFB", hints=m == "LLM_HINT")
+                text = prompt(NF, model, elites_of(front), feedback=m != "LLM_NOFB", hints=m == "LLM_HINT",
+                              core=CORE_FB)
                 if rnd == 0 or rnd == a.rounds - 1:
                     open(os.path.join(a.out, f"prompt_{m}_{seed}_{rnd}.txt"), "w").write(text)
                 props = [G.from_text(t) for t in LM.generate(TOK, MODEL, text, a.per_round, seed=seed * 100 + rnd)]

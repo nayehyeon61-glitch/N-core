@@ -147,6 +147,11 @@ python -I scripts/discovery/noise_world.py --summary $NZ/loop/summary.json --key
 python -I scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ens_q4b/e48 --n-ics 48 --members 4 --days 10 \
   --variants "$(cat runs/ens_q4b/ip8.arg)" "$(cat runs/ens_q4b/eq.arg)" "$(cat runs/ens_q4b/eqn.arg)" \
   | tee runs/ens_q4b/e48.out
+# what the 4-member mean is made of (§62.20): the centre (many-member) error, the spread and their ratio. A world
+# with less spread has a smaller 4-member-mean error at the same centre, so worlds are compared by the centre error,
+# spread / centre (1 = reliable) and the fair CRPS; the 4-member mean is only the number the 780-level record is in.
+python -I scripts/discovery/ens_centre.py runs/ens_q4b/e48/result.json --base ip8 --names eq eqn \
+  --json runs/ens_q4b/e48/centre.json | tee runs/ens_q4b/centre.out
 
 # 11. (ROUND2=1, off by default; written on 12-20 and NOT run anywhere yet) the loop closes on the equation side
 #     (§62.19–62.20): the variance budget of every term of the pool on the one-day residual of the world that now

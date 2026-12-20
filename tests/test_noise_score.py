@@ -99,3 +99,11 @@ def test_variance_budget_separates_damping_from_a_real_term():
     assert float((x * tac * w).mean(-1).abs().max()) < 1e-12
     text = budget_text(list(rows.values()))
     assert "Tm (" in text and "Ta (" in text and "not counted" in text
+
+
+def test_in_core_feedback_is_part_of_the_prompt_only_with_feedback():
+    """§62.20: the ensemble check through the core (ens_centre.py --feedback) reaches the LLM with the fit's own."""
+    nf = NoiseFit(_data(), n_bands=8)
+    core = "Ensemble check through the core (4 members): spread / error of the ensemble centre on day 1: 0.89."
+    assert core in prompt(nf, None, core=core)
+    assert core not in prompt(nf, None, feedback=False, core=core)

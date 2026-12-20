@@ -267,9 +267,11 @@ EXAMPLES = ("Mul(c, Mul(q, omega_p))", "Mul(c, Sqrt(Add(Sq(D), Sq(Z))))")
 
 
 def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, feedback: bool = True,
-           hints: bool = False) -> str:
+           hints: bool = False, core: str | None = None) -> str:
     """The task text for the LLM: what a noise amplitude is, what the residual's variance still follows (the
-    feedback of the fit so far), the best candidates with their scores, and optionally the textbooks' hints."""
+    feedback of the fit so far), the best candidates with their scores, and optionally the textbooks' hints.
+    ``core``: the in-core check of the current structure as text (``ens_centre.py --feedback``: spread against the
+    centre error by lead, activity by band), the part of the feedback only an ensemble through the core can give."""
     un = nf.unexplained(model)
     lines = [
         "Task: propose the noise amplitude g of a stochastic atmospheric model, dT = (equations) dt + g dW.",
@@ -290,6 +292,8 @@ def prompt(nf: NoiseFit, model: dict | None, elites: list[dict] | None = None, f
             f"{k} {v:+.2f}" for k, v in sorted(un["corr"].items(), key=lambda kv: -abs(kv[1]))) + ".")
         lines.append("Excess error by region: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["belt"].items()) +
                      "; by height: " + ", ".join(f"{k} {100 * v:+.0f}%" for k, v in un["layers"].items()) + ".")
+        if core:
+            lines.append(core.strip())
     if hints:
         lines.append(HINTS)
     if elites:

@@ -45,6 +45,23 @@ def rm(x: np.ndarray) -> np.ndarray:
     return np.sqrt(np.maximum(x.mean(0), 0.0))
 
 
+def feedback_text(v: dict, o: dict, days) -> str:
+    """The ensemble check of a world as text for the LLM that proposes the noise amplitude: where the spread is
+    too small or too large against the centre error, and whether wind and temperature are as active as the truth."""
+    last = days[-1]
+    lines = [f"Ensemble check through the core ({v['members']} members): spread / error of the ensemble centre on day "
+             + ", ".join(f"{d + 1}: {o['spread_over_centre'][d]:.2f}" for d in days)
+             + " (1 = reliable; below 1 the noise is too small at that lead, above 1 too large)."]
+    for key, name in (("tvar_ratio", "temperature variance"), ("ke_ratio", "kinetic energy")):
+        if key in v:
+            lines.append(f"Activity against the reanalysis on day {last + 1}, {name}: " + "; ".join(
+                f"{lev} hPa " + ", ".join(f"{b} {r[last]:.2f}" for b, r in bands.items())
+                for lev, bands in v[key].items()) + " (1 = as active as the truth).")
+    lines.append("The amplitude you propose acts on temperature: it should add noise where and at the scales where "
+                 "the temperature variance is too small, early in the forecast, without growing with the lead.")
+    return " ".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("result")
@@ -52,6 +69,9 @@ def main():
     ap.add_argument("--names", nargs="*", default=[])
     ap.add_argument("--record", default=None)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--feedback", default=None,
+                    help="a world of the result file: its check is also written as text (key 'feedback' of --json), "
+                         "the in-core part of the feedback of the noise loop (noise_loop.py --core-feedback)")
     ap.add_argument("--boot", type=int, default=4000)
     a = ap.parse_args()
     res = json.load(open(a.result))
@@ -90,6 +110,9 @@ def main():
             lo, hi = np.percentile(bs, [2.5, 97.5], axis=0)
             out[k]["vs_" + a.base][tag] = {"diff": d0.tolist(), "lo": lo.tolist(), "hi": hi.tolist()}
             print(f"   {tag:8s}" + "  ".join(f"d{d + 1} {d0[d]:+6.1f} [{lo[d]:+6.1f}, {hi[d]:+6.1f}]" for d in days))
+    if a.feedback:
+        out["feedback"] = feedback_text(res[a.feedback], out[a.feedback], days)
+        print(out["feedback"])
     if a.json:
         json.dump(out, open(a.json, "w"), indent=1)
 
