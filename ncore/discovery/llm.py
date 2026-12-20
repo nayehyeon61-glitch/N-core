@@ -8,6 +8,8 @@ import math
 import random
 import time
 
+import os
+
 import torch
 
 
@@ -18,6 +20,9 @@ def load(path: str, lora: str | None = None, rank: int = 16, alpha: int = 32, dt
 
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     dtype = dtype or (torch.bfloat16 if device == "cuda" else torch.float32)
+    # the + version names a larger adapter once for every script that loads it (a saved adapter fits only its rank)
+    rank = int(os.environ.get("NCORE_LORA_RANK", rank))
+    alpha = int(os.environ.get("NCORE_LORA_ALPHA", 2 * rank if "NCORE_LORA_RANK" in os.environ else alpha))
     tok = AutoTokenizer.from_pretrained(path)
     model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype).to(device)
     cfg = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=0.05, task_type="CAUSAL_LM",

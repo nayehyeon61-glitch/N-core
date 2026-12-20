@@ -63,7 +63,8 @@ def _rings(faces: np.ndarray, n_vertices: int, k: int):
     return ring
 
 
-def face_cubic_weights(mesh: SphereMesh, points: np.ndarray, rings: int = 2, ridge: float = 1e-6):
+def face_cubic_weights(mesh: SphereMesh, points: np.ndarray, rings: int = 2, ridge: float = 1e-6,
+                       sparse: bool = False):
     """Rows: unit points [P, 3]; columns: mesh vertices. Each point is evaluated in the face its ray crosses, with
     the face's P1 interpolant plus seven bubbles fitted to the vertices around the face (in the face plane)."""
     xyz = mesh.xyz / mesh.radius
@@ -94,8 +95,9 @@ def face_cubic_weights(mesh: SphereMesh, points: np.ndarray, rings: int = 2, rid
     rows, cols, vals = [], [], []
     cache = {}
     h = np.linalg.norm(p1 - p0, axis=1).mean()
+    centroid = xyz[F].mean(1)
     for k, q in enumerate(points):
-        cand = np.argsort(-(xyz[F].mean(1) @ q))[:8]
+        cand = np.argsort(-(centroid @ q))[:8]
         fsel = None
         for f in cand:
             L = bary(f, project(f, q[None]))[0]
@@ -123,6 +125,11 @@ def face_cubic_weights(mesh: SphereMesh, points: np.ndarray, rings: int = 2, rid
         rows += [k] * (3 + len(st))
         cols += list(fv) + list(st)
         vals += list(wF) + list(b)
+    if sparse:  # a row holds the face's three vertices and its rings: tens of entries (large grids, design.md §63)
+        import scipy.sparse as sp
+
+        return sp.coo_matrix((np.array(vals), (np.array(rows), np.array(cols))),
+                             shape=(len(points), mesh.n_vertices)).tocsr()
     W = np.zeros((len(points), mesh.n_vertices))
     np.add.at(W, (np.array(rows), np.array(cols)), np.array(vals))
     return W
@@ -159,7 +166,7 @@ class FaceSpectralRemap(nn.Module):
     vorticity–divergence path of the winds."""
 
     def __init__(self, mesh: SphereMesh, lat_deg: np.ndarray, lon_deg: np.ndarray, nmax: int = 30, rings: int = 2,
-                 ridge_sh: float = 1e-8, dtype=torch.float32, stokes: bool = False):
+                 ridge_sh: float = 1e-8, dtype=torch.float32, stokes: bool = False, lean_above: int = 2**26):
         super().__init__()
         lat, lon = np.deg2rad(lat_deg), np.deg2rad(lon_deg)
         H, W = len(lat), len(lon)
@@ -169,35 +176,73 @@ class FaceSpectralRemap(nn.Module):
         Yg, Yl, Yp, deg, _ = real_sh(nmax, np.pi / 2 - la, lo)
         Ym, _, _, _, _ = real_sh(nmax, np.pi / 2 - mesh.lat, mesh.lon)
         wts = np.cos(la)
-        Gs = (Yg.T * wts) @ Yg
-        Ps = np.linalg.solve(Gs + ridge_sh * np.eye(len(deg)), Yg.T * wts)            # [K, HW]
-        lam = deg * (deg + 1) / a**2
-        cosl = np.cos(la)[:, None]
-        Upsi, Uchi = -Yp / a, Yl / (a * cosl)
-        Vpsi, Vchi = Yl / (a * cosl), Yp / a
-        nz = deg > 0
-        A = np.block([[Upsi[:, nz], Uchi[:, nz]], [Vpsi[:, nz], Vchi[:, nz]]])        # [2HW, 2K']
-        w2 = np.concatenate([wts, wts])
-        Gv = (A.T * w2) @ A
-        Pv = np.linalg.solve(Gv + ridge_sh * np.trace(Gv) / len(Gv) * np.eye(len(Gv)), A.T * w2)  # [2K', 2HW]
-        Kn = int(nz.sum())
-        to_mesh = Ym @ Ps                                                              # [V, HW]
-        # winds (u, v) → ζ, δ at the vertices: ζ = −λ ψ
-        Zm = -(Ym[:, nz] * lam[nz])                                                    # [V, K']
-        pts = np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], -1)
-        to_grid = face_cubic_weights(mesh, pts, rings=rings)                           # [HW, V]
-        # grid ζ, δ → (u, v): ψ = −ζ/λ (degree 0 dropped)
-        Pz = Ps[nz] / (-lam[nz])[:, None]                                              # [K', HW] ζ → ψ coefficients
-        self.H, self.W, self.Kn = H, W, Kn
-        self.nmax, self.radius = nmax, a
+        # Up to the sizes the core has run with, the maps are dense [V, HW] matrices and their numbers stay bit for
+        # bit. Above that (the 1.5° grid on a finer mesh, design.md §63) the same maps in factors: grid → harmonic
+        # coefficients [K, HW] and coefficients → mesh [V, K] applied one after the other, the cubic mesh → grid
+        # weights sparse, and the wind fit solved from its normal equations block by block instead of through the
+        # [2HW, 2K'] design matrix (which alone is 3.7 GB at degree 63)
+        self.lean = H * W * mesh.n_vertices > lean_above
         t = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=dtype)  # noqa: E731
-        self.register_buffer("to_mesh_T", t(to_mesh.T), persistent=False)
-        self.register_buffer("to_grid_T", t(to_grid.T), persistent=False)
-        self.register_buffer("uv_to_coef_T", t(Pv.T), persistent=False)              # [2HW, 2K']
-        self.register_buffer("coef_to_vort_T", t(Zm.T), persistent=False)            # [K', V]
-        self.register_buffer("vort_to_coef_T", t(Pz.T), persistent=False)            # [HW, K']
-        self.register_buffer("coef_to_u_T", t(np.concatenate([Upsi[:, nz], Uchi[:, nz]], 1).T), persistent=False)  # [2K', HW]
-        self.register_buffer("coef_to_v_T", t(np.concatenate([Vpsi[:, nz], Vchi[:, nz]], 1).T), persistent=False)
+        if not self.lean:
+            Gs = (Yg.T * wts) @ Yg
+            Ps = np.linalg.solve(Gs + ridge_sh * np.eye(len(deg)), Yg.T * wts)            # [K, HW]
+            lam = deg * (deg + 1) / a**2
+            cosl = np.cos(la)[:, None]
+            Upsi, Uchi = -Yp / a, Yl / (a * cosl)
+            Vpsi, Vchi = Yl / (a * cosl), Yp / a
+            nz = deg > 0
+            A = np.block([[Upsi[:, nz], Uchi[:, nz]], [Vpsi[:, nz], Vchi[:, nz]]])        # [2HW, 2K']
+            w2 = np.concatenate([wts, wts])
+            Gv = (A.T * w2) @ A
+            Pv = np.linalg.solve(Gv + ridge_sh * np.trace(Gv) / len(Gv) * np.eye(len(Gv)), A.T * w2)  # [2K', 2HW]
+            Kn = int(nz.sum())
+            to_mesh = Ym @ Ps                                                              # [V, HW]
+            # winds (u, v) → ζ, δ at the vertices: ζ = −λ ψ
+            Zm = -(Ym[:, nz] * lam[nz])                                                    # [V, K']
+            pts = np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], -1)
+            to_grid = face_cubic_weights(mesh, pts, rings=rings)                           # [HW, V]
+            # grid ζ, δ → (u, v): ψ = −ζ/λ (degree 0 dropped)
+            Pz = Ps[nz] / (-lam[nz])[:, None]                                              # [K', HW] ζ → ψ coefficients
+            self.H, self.W, self.Kn = H, W, Kn
+            self.nmax, self.radius = nmax, a
+            t = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=dtype)  # noqa: E731
+            self.register_buffer("to_mesh_T", t(to_mesh.T), persistent=False)
+            self.register_buffer("to_grid_T", t(to_grid.T), persistent=False)
+            self.register_buffer("uv_to_coef_T", t(Pv.T), persistent=False)              # [2HW, 2K']
+            self.register_buffer("coef_to_vort_T", t(Zm.T), persistent=False)            # [K', V]
+            self.register_buffer("vort_to_coef_T", t(Pz.T), persistent=False)            # [HW, K']
+            self.register_buffer("coef_to_u_T", t(np.concatenate([Upsi[:, nz], Uchi[:, nz]], 1).T), persistent=False)  # [2K', HW]
+            self.register_buffer("coef_to_v_T", t(np.concatenate([Vpsi[:, nz], Vchi[:, nz]], 1).T), persistent=False)
+        else:
+            lam = deg * (deg + 1) / a**2
+            nz = deg > 0
+            Kn = int(nz.sum())
+            Ps = np.linalg.solve((Yg.T * wts) @ Yg + ridge_sh * np.eye(len(deg)), Yg.T * wts)   # [K, HW]
+            cosl = np.cos(la)[:, None]
+            Upsi, Uchi = -Yp[:, nz] / a, Yl[:, nz] / (a * cosl)                                 # [HW, K']
+            Vpsi, Vchi = Uchi, -Upsi
+            Wu, Wv = Upsi * wts[:, None], Vpsi * wts[:, None]
+            Gv = np.block([[Upsi.T @ Wu + Vpsi.T @ Wv, Wu.T @ Uchi + Wv.T @ Vchi],
+                           [Uchi.T @ Wu + Vchi.T @ Wv, Uchi.T @ (Uchi * wts[:, None]) + Vchi.T @ (Vchi * wts[:, None])]])
+            Gv = 0.5 * (Gv + Gv.T) + ridge_sh * np.trace(Gv) / len(Gv) * np.eye(len(Gv))
+            Pv = np.empty((2 * Kn, 2 * H * W), np.float32)                                      # [2K', 2HW]
+            Pv[:, : H * W] = np.linalg.solve(Gv, np.concatenate([Wu.T, (Uchi * wts[:, None]).T]))
+            Pv[:, H * W:] = np.linalg.solve(Gv, np.concatenate([Wv.T, (Vchi * wts[:, None]).T]))
+            del Wu, Wv, Gv
+            pts = np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], -1)
+            tg = face_cubic_weights(mesh, pts, rings=rings, sparse=True).tocoo()                # [HW, V]
+            self.H, self.W, self.Kn = H, W, Kn
+            self.nmax, self.radius = nmax, a
+            self.register_buffer("sh_fit_T", t(Ps.T), persistent=False)                         # [HW, K]
+            self.register_buffer("sh_mesh_T", t(Ym.T), persistent=False)                        # [K, V]
+            self.register_buffer("to_grid_S", torch.sparse_coo_tensor(
+                np.stack([tg.row, tg.col]), torch.as_tensor(tg.data, dtype=dtype), tg.shape).coalesce(), persistent=False)
+            self.register_buffer("uv_to_coef_T", torch.as_tensor(Pv.T.copy(), dtype=dtype), persistent=False)
+            del Pv
+            self.register_buffer("coef_to_vort_T", t(-(Ym[:, nz] * lam[nz]).T), persistent=False)
+            self.register_buffer("vort_to_coef_T", t((Ps[nz] / (-lam[nz])[:, None]).T), persistent=False)
+            self.register_buffer("coef_to_u_T", t(np.concatenate([Upsi, Uchi], 1).T), persistent=False)
+            self.register_buffer("coef_to_v_T", t(np.concatenate([Vpsi, Vchi], 1).T), persistent=False)
         self.stokes = bool(stokes)
         if stokes:
             # the winds as a 1-form on the rhombi of the two staggered manifolds (design.md §33.7): circulation along
@@ -216,16 +261,28 @@ class FaceSpectralRemap(nn.Module):
             flux = (Ue * (east * nu).sum(1)[:, None] + Vn * (north * nu).sum(1)[:, None]) * lB[:, None]  # out of i, into j
             self.register_buffer("coef_to_circ_T", t((circ * sgn[:, None]).T), persistent=False)   # counter-clockwise around i
             self.register_buffer("coef_to_flux_T", t(flux.T), persistent=False)
-            self.register_buffer("to_cross_T", t((Ye @ Ps).T), persistent=False)                    # scalars at the crossing points
+            if self.lean:
+                self.register_buffer("sh_cross_T", t(Ye.T), persistent=False)                       # [K, E]
+            else:
+                self.register_buffer("to_cross_T", t((Ye @ Ps).T), persistent=False)                # scalars at the crossing points
             self.register_buffer("edge_i", torch.as_tensor(i, dtype=torch.long), persistent=False)
             self.register_buffer("edge_j", torch.as_tensor(j, dtype=torch.long), persistent=False)
             self.register_buffer("mass", t(mesh.mass), persistent=False)
 
+    def _grid(self, x: torch.Tensor) -> torch.Tensor:
+        """Mesh [..., V] → grid points [..., HW] through the cubic face weights."""
+        if not self.lean:
+            return x @ self.to_grid_T
+        m = self.to_grid_S
+        return torch.sparse.mm(m, x.reshape(-1, x.shape[-1]).T.to(m.dtype)).T.reshape(*x.shape[:-1], m.shape[0]).to(x.dtype)
+
     def scalar_to_mesh(self, x: torch.Tensor) -> torch.Tensor:
+        if self.lean:
+            return (x.flatten(-2) @ self.sh_fit_T) @ self.sh_mesh_T
         return x.flatten(-2) @ self.to_mesh_T
 
     def scalar_to_grid(self, x: torch.Tensor) -> torch.Tensor:
-        return (x @ self.to_grid_T).unflatten(-1, (self.H, self.W))
+        return self._grid(x).unflatten(-1, (self.H, self.W))
 
     def winds_to_mesh(self, u: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Grid (u, v) [..., H, W] → ζ, δ [..., V] at the mesh vertices through ψ, χ harmonics."""
@@ -235,8 +292,8 @@ class FaceSpectralRemap(nn.Module):
 
     def vortdiv_to_grid(self, zeta: torch.Tensor, div: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Mesh ζ, δ [..., V] → grid (u, v) [..., H, W]: face polynomials to the grid, harmonics, ψ, χ, winds."""
-        cz = (zeta @ self.to_grid_T) @ self.vort_to_coef_T
-        cd = (div @ self.to_grid_T) @ self.vort_to_coef_T
+        cz = self._grid(zeta) @ self.vort_to_coef_T
+        cd = self._grid(div) @ self.vort_to_coef_T
         c = torch.cat([cz, cd], -1)
         return (c @ self.coef_to_u_T).unflatten(-1, (self.H, self.W)), (c @ self.coef_to_v_T).unflatten(-1, (self.H, self.W))
 
@@ -272,7 +329,7 @@ class FaceSpectralRemap(nn.Module):
             rows.append(Ue * te + Vn * tn)
         M = np.concatenate(rows).reshape(len(dual.i1), quad, -1)
         M = (M * wq[None, :, None]).sum(1)  # [E, 2K']
-        self.register_buffer("coef_to_uedge_T", torch.as_tensor(np.ascontiguousarray(M.T), dtype=self.to_mesh_T.dtype),
+        self.register_buffer("coef_to_uedge_T", torch.as_tensor(np.ascontiguousarray(M.T), dtype=self.coef_to_vort_T.dtype),
                              persistent=False)
 
     def winds_to_dual_edges(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -283,6 +340,8 @@ class FaceSpectralRemap(nn.Module):
     # ------------------------------------------------------------------ winds as a 1-form on the rhombi (Stokes)
     def scalar_to_crossings(self, x: torch.Tensor) -> torch.Tensor:
         """Grid scalar [..., H, W] → its harmonic value at the crossing points of the rhombi [..., E]."""
+        if self.lean:
+            return (x.flatten(-2) @ self.sh_fit_T) @ self.sh_cross_T
         return x.flatten(-2) @ self.to_cross_T
 
     def winds_to_edges(self, u: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

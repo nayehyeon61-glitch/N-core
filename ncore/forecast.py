@@ -360,6 +360,12 @@ class Forecaster:
     # ------------------------------------------------------------------ worlds
     def _build(self, physics=None, meta=None, **kw):
         meta = meta or {}
+        # the + version (design.md §63) names a finer mesh once for every script that builds a world: the mesh level,
+        # the degree of the grid → mesh fit and the sub-steps of a day, unless the world's own spec gives them
+        for env, key in (("NCORE_MESH_LEVEL", "mesh_level"), ("NCORE_REMAP_NMAX", "remap_nmax"),
+                         ("NCORE_SUBSTEPS", "n_substeps")):
+            if os.environ.get(env) and key not in kw:
+                kw[key] = int(os.environ[env])
         col = kw.pop("column_physics", None)
         if "conservation" in kw:
             kw["conservation"] = tuple(kw["conservation"])
