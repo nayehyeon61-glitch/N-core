@@ -166,7 +166,7 @@ class EquationIntegral(nn.Module):
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
         self.noise = None  # the equation's noise structure (§62.15): see ``set_noise``
         self.acc = None  # {"n", "om", "rest"}: sums of the two parts of the tendency over the calls (noise data, §62.16)
-        self._xi = None  # the random patterns of the members now [B, 2, 1, V]
+        self._xi = None  # the random patterns of the members now [B, 2 + J, 1 or L, V]
         K, L = len(self.nodes), term_scale.shape[-1]
         core = getattr(target, "core", None)
         mass = (torch.as_tensor(core.ops.mass) if core is not None else torch.ones(target.pi.tr_w_re.shape[0])).double()
@@ -231,7 +231,8 @@ class EquationIntegral(nn.Module):
     def set_noise(self, alpha_om: float = 0.0, alpha_rest: float = 0.0, members: int = 1, tau_days: float = 3.0,
                   n_c: int = 8, clip: float = 2.0, seed: int = 0, extra: list | None = None,
                   keep_sign: bool = True, backscatter: float = 0.0, cap_k_day: float = 5.0,
-                  fields: str | dict | torch.Tensor | None = None):
+                  fields: str | dict | torch.Tensor | None = None, rho_v: float = 1.0,
+                  fields_n_c: list | None = None, fields_rho_v: list | None = None):
         """The equation's own noise: its tendency is not only a drift. In an ensemble world
 
             G̃ = (1 + α_Γ ξ_Γ) · δΓ(x) · ω/p + (1 + α₀ ξ₀) · G₀(x)
@@ -258,11 +259,21 @@ class EquationIntegral(nn.Module):
         ``fields`` (§62.22): the regimes' own stationary noise, [J, L, V] standard deviations in K per day (or a .pt
         file / dict with "fields"), e.g. √(β_r · S² · gate) in one layer band from scripts/discovery/regime_noise.py.
         Each field adds field_j · ξ_j / day with a pattern of its own: the noise of the surface layers over land is
-        not the noise of the free troposphere over the sea, and no amplitude of the state says so."""
+        not the noise of the free troposphere over the sea, and no amplitude of the state says so.
+
+        The correlation structure of the patterns (§62.22, weakness 17). ``n_c`` sets the horizontal scale: the
+        power exp(−2n(n+1)/(n_c(n_c+1))) is a Gaussian correlation of length a·2/√(n_c(n_c+1)) (n_c = 8: 1500 km,
+        25: 500 km). ``rho_v`` is the correlation of a pattern between adjacent layers, an AR(1) chain over the
+        layers (1 = the same pattern in all layers, the SPPT assumption and the behaviour before). The one-day
+        residual itself is correlated over 460–760 km and 0.1–0.8 between adjacent layers, by regime, so the
+        regimes' fields can carry their own: ``fields_n_c``, ``fields_rho_v`` (lists of J, or the keys "n_c",
+        "rho_v" of the fields' file)."""
         extra = [(G.parse(G.from_text(b)), float(amp)) for b, amp in (extra or [])]
         if isinstance(fields, str):
             fields = torch.load(fields, weights_only=False)
         if isinstance(fields, dict):
+            fields_n_c = fields.get("n_c") if fields_n_c is None else fields_n_c
+            fields_rho_v = fields.get("rho_v") if fields_rho_v is None else fields_rho_v
             fields = fields["fields"]
         if fields is not None:
             fields = torch.as_tensor(fields).double()
@@ -273,31 +284,73 @@ class EquationIntegral(nn.Module):
             self.noise, self._xi = None, None
             return
         n = self.nm[:, 0].double()
-        w = torch.exp(-n * (n + 1) / (n_c * (n_c + 1.0))).masked_fill(n == 0, 0.0)
+
+        def weight(nc):
+            return torch.exp(-n * (n + 1) / (float(nc) * (float(nc) + 1.0))).masked_fill(n == 0, 0.0)
+
+        w = weight(n_c)
+        J = 0 if fields is None else fields.shape[0]
+        if fields is None or fields_n_c is None:
+            w_f = None
+        else:
+            assert len(fields_n_c) == J, "one n_c per field"
+            w_f = torch.stack([weight(c) for c in fields_n_c])  # [J, K]
+        if fields is None or fields_rho_v is None:
+            rv_f = None
+        else:
+            assert len(fields_rho_v) == J, "one rho_v per field"
+            rv_f = torch.as_tensor(fields_rho_v, dtype=torch.float64).clamp(0.0, 1.0)
         self.noise = {"alpha_om": float(alpha_om), "alpha_rest": float(alpha_rest), "members": int(members),
-                      "tau_days": float(tau_days), "n_c": int(n_c), "clip": float(clip), "w": w, "seed": int(seed),
+                      "tau_days": float(tau_days), "n_c": float(n_c), "clip": float(clip), "w": w, "seed": int(seed),
                       "extra": extra, "keep_sign": bool(keep_sign), "backscatter": float(backscatter),
-                      "cap_k_day": float(cap_k_day), "fields": fields}
+                      "cap_k_day": float(cap_k_day), "fields": fields, "rho_v": min(max(float(rho_v), 0.0), 1.0),
+                      "w_fields": w_f, "rho_v_fields": rv_f}
         self.noise_gen = torch.Generator().manual_seed(int(seed))
         self._xi = None
 
     def _pattern(self, batch: int) -> torch.Tensor:
-        """Smooth patterns [batch, 2 + J, 1, V] (the equation's two parts and the J further amplitudes) without an
-        area mean, centred over the members of an initial state and of unit variance on the average of those members
-        (one factor per initial state keeps them centred)."""
+        """Smooth patterns [batch, 2 + J, 1 or L, V] (the equation's two parts and the J further amplitudes) without
+        an area mean, centred over the members of an initial state and of unit variance on the average of those
+        members (one factor per initial state keeps them centred). With a vertical correlation below one (``rho_v``,
+        ``fields_rho_v``) or a scale of their own for the fields, the patterns have the layers' axis: an AR(1) chain
+        over the layers, each pattern with its own horizontal weight."""
         pi, nz = self.target.pi, self.noise
         dt, n = pi.tr_y_re.dtype, 2 + len(nz["extra"]) + (1 if nz.get("backscatter") else 0)
-        n += 0 if nz.get("fields") is None else nz["fields"].shape[0]  # the regimes' fields come last
-        zr = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
-        zi = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
-        x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, V]
-        x = x - (x * self.area).sum(-1, keepdim=True)
+        J = 0 if nz.get("fields") is None else nz["fields"].shape[0]
+        n += J  # the regimes' fields come last
         M = nz["members"] if nz["members"] > 1 and batch % nz["members"] == 0 else 1
-        x = x.view(batch // M, M, n, -1)
+        rv, w_f, rv_f = nz.get("rho_v", 1.0), nz.get("w_fields"), nz.get("rho_v_fields")
+        if rv >= 1.0 and w_f is None and rv_f is None:  # one pattern for all layers (the draw as it was before)
+            zr = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+            zi = torch.randn(batch, n, self.nm.shape[0], generator=self.noise_gen, dtype=torch.float64) * nz["w"]
+            x = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, V]
+            x = x - (x * self.area).sum(-1, keepdim=True)
+            x = x.view(batch // M, M, n, -1)
+            if M > 1:
+                x = x - x.mean(1, keepdim=True)
+            var = (x.square() * self.area).sum(-1, keepdim=True).mean(1, keepdim=True)
+            return (x / var.sqrt().clamp_min(1e-30)).view(batch, n, 1, -1)
+        L = self.vb.shape[0]
+        W = nz["w"][None].repeat(n, 1)  # [n, K]: the horizontal weight of every pattern
+        rho = torch.full((n,), float(rv), dtype=torch.float64)
+        if J and w_f is not None:
+            W[n - J:] = w_f
+        if J and rv_f is not None:
+            rho[n - J:] = rv_f
+        shape = (batch, n, L, self.nm.shape[0])
+        zr = torch.randn(shape, generator=self.noise_gen, dtype=torch.float64) * W[None, :, None, :]
+        zi = torch.randn(shape, generator=self.noise_gen, dtype=torch.float64) * W[None, :, None, :]
+        e = (zr.to(dt) @ pi.tr_y_re - zi.to(dt) @ pi.tr_y_im).double()  # [batch, n, L, V], independent by layer
+        e = e - (e * self.area).sum(-1, keepdim=True)
+        r, q = rho[None, :, None], (1 - rho * rho).sqrt()[None, :, None]
+        x = [e[:, :, 0]]
+        for k in range(1, L):  # ξ_k = ρ ξ_{k−1} + √(1 − ρ²) η_k: the same variance in every layer
+            x.append(r * x[-1] + q * e[:, :, k])
+        x = torch.stack(x, 2).view(batch // M, M, n, L, -1)
         if M > 1:
             x = x - x.mean(1, keepdim=True)
-        var = (x.square() * self.area).sum(-1, keepdim=True).mean(1, keepdim=True)
-        return (x / var.sqrt().clamp_min(1e-30)).view(batch, n, 1, -1)
+        var = (x.square() * self.area).sum(-1, keepdim=True).mean((1, 3), keepdim=True)
+        return (x / var.sqrt().clamp_min(1e-30)).view(batch, n, L, -1)
 
     def advance_noise(self, batch: int, days: float = 1.0, restart: bool = False):
         """The patterns one step of ``days`` on (``restart``: a new draw from the stationary chain)."""

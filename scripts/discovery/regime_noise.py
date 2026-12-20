@@ -31,7 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 from ncore.discovery import grammar as G  # noqa: E402
 from ncore.discovery.noise_score import TEXTBOOK, NoiseFit  # noqa: E402
-from ncore.discovery.regimes import BANDS, HCLASS, band_of_layers, gates_from_static, horizontal_classes  # noqa: E402
+from ncore.discovery.regimes import (BANDS, HCLASS, band_of_layers, gates_from_static, horizontal_classes,  # noqa: E402
+                                     mesh_lonlat)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-file", default="runs/noise/data.pt")
@@ -42,6 +43,9 @@ ap.add_argument("--tropics", type=float, default=25.0)
 ap.add_argument("--boot", type=int, default=2000)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--out", default=None)
+ap.add_argument("--patterns", default="measured", choices=["measured", "sppt"],
+                help="measured: the world's noise patterns get the horizontal scale and the vertical correlation of "
+                     "the residual, by regime (weakness 17); sppt: one 1500 km pattern for all layers, as before")
 ap.add_argument("--world-out", default=None,
                 help="prefix: PREFIX_summary.json (the structure for noise_world.py --key REGIME / STATE) and "
                      "PREFIX_fields.pt (the regimes' stationary fields for its --fields)")
@@ -128,6 +132,73 @@ for name, _ in structures:
     x = np.asarray(cal[name])
     print(f"    spread of the 12 ratios (max / min): {x.max() / x.min():.2f}; rms of (ratio − 1): {np.sqrt(((x - 1) ** 2).mean()):.3f}")
 
+# The correlation structure of the residual by regime (weakness 17): how far a one-day error reaches along the mesh
+# and through the layers. A noise pattern that is wider or deeper than this puts its variance into the wrong scales
+# (a 1500 km pattern that is the same in all layers moves the height field much more than the local temperature).
+RADIUS = 6371.0
+
+
+def length_of(rho: float, r: float) -> float:
+    """The Gaussian correlation length (km) that gives the correlation ``rho`` at the distance ``r``."""
+    return float(r / np.sqrt(-2.0 * np.log(rho))) if 0.0 < rho < 1.0 else float("nan")
+
+
+def n_c_of(length: float) -> float:
+    """The pattern's n_c with that length: power exp(−2n(n+1)/(n_c(n_c+1))) ↔ length 2a/√(n_c(n_c+1))."""
+    return float((-1.0 + np.sqrt(1.0 + 16.0 * RADIUS ** 2 / length ** 2)) / 2.0)
+
+
+corr = None
+if "lap" in D:
+    lap = D["lap"].to_dense() if D["lap"].is_sparse else D["lap"]
+    adj = (lap.abs() > 0).numpy()
+    np.fill_diagonal(adj, False)
+    ei, ej = np.nonzero(np.triu(adj))  # the mesh's edges
+    lon, lat_m = mesh_lonlat(adj.shape[0])
+    xyz = np.stack([np.cos(lat_m) * np.cos(lon), np.cos(lat_m) * np.sin(lon), np.sin(lat_m)], 1)
+    dist = RADIUS * np.arccos(np.clip((xyz[ei] * xyz[ej]).sum(1), -1.0, 1.0))
+    z = (D["val"]["e"].double() / NF.S2.sqrt()[None]).numpy()  # [days, L, V] in units of the stationary map
+    hc, bd = hcl.numpy(), band.numpy()
+    num_h = np.zeros((Nv, len(BANDS), len(HCLASS)))
+    den_h, num_v, den_v = np.zeros_like(num_h), np.zeros_like(num_h), np.zeros_like(num_h)
+    edge_km = np.zeros((len(BANDS), len(HCLASS)))
+    for b in range(len(BANDS)):
+        lay = np.nonzero(bd == b)[0]
+        for h in range(len(HCLASS)):
+            m = (hc[ei] == h) & (hc[ej] == h)
+            zi, zj = z[:, lay][:, :, ei[m]], z[:, lay][:, :, ej[m]]
+            num_h[:, b, h], den_h[:, b, h] = (zi * zj).sum((1, 2)), 0.5 * (zi ** 2 + zj ** 2).sum((1, 2))
+            edge_km[b, h] = dist[m].mean()
+            if len(lay) > 1:
+                u, v = z[:, lay[:-1]][:, :, hc == h], z[:, lay[1:]][:, :, hc == h]
+                num_v[:, b, h], den_v[:, b, h] = (u * v).sum((1, 2)), 0.5 * (u ** 2 + v ** 2).sum((1, 2))
+
+    def pooled(bs, hs):
+        """ρ_h with its bootstrap over the days, the mean edge, ρ_v: pooled over the bands ``bs`` and classes ``hs``."""
+        sel = np.ix_(range(Nv), bs, hs)
+        n, d = num_h[sel].sum((1, 2)), den_h[sel].sum((1, 2))
+        w = den_h[sel].sum(0)
+        r = float((edge_km[np.ix_(bs, hs)] * w).sum() / w.sum())
+        rho = float(n.sum() / d.sum())
+        boot = n[idx].sum(1) / d[idx].sum(1)
+        dv = den_v[sel].sum()
+        rv = float(num_v[sel].sum() / dv) if dv > 0 else float("nan")
+        return {"rho_h": rho, "rho_h_ci": [float(np.quantile(boot, 0.025)), float(np.quantile(boot, 0.975))],
+                "edge_km": r, "length_km": length_of(rho, r), "n_c": n_c_of(length_of(rho, r)), "rho_v": rv}
+
+    corr = {"by_regime": [[pooled([b], [h]) for h in range(len(HCLASS))] for b in range(len(BANDS))],
+            "all": pooled(list(range(len(BANDS))), list(range(len(HCLASS))))}
+    print("\ncorrelation of the residual by regime (held-out year): between mesh neighbours "
+          f"({dist.mean():.0f} km), the Gaussian length it means, and between adjacent layers")
+    for b, bn in enumerate(BANDS):
+        for h, hn in enumerate(HCLASS):
+            c = corr["by_regime"][b][h]
+            print(f"  {bn:17s} {hn:19s} ρ_h {c['rho_h']:.2f} [{c['rho_h_ci'][0]:.2f}, {c['rho_h_ci'][1]:.2f}]  "
+                  f"length {c['length_km']:4.0f} km (n_c {c['n_c']:4.1f})  ρ_v {c['rho_v']:.2f}")
+    c = corr["all"]
+    print(f"  all: ρ_h {c['rho_h']:.2f}, length {c['length_km']:.0f} km (n_c {c['n_c']:.1f}), ρ_v {c['rho_v']:.2f}; "
+          f"the SPPT-like pattern of the world so far: n_c 8 = {2 * RADIUS / np.sqrt(72.0):.0f} km, ρ_v 1")
+
 pool = a.pool or list(dict.fromkeys([*a.base, *TEXTBOOK]))
 start = a.base + statics
 g0 = gains["+ regime map"]
@@ -148,7 +219,7 @@ for r in screen[:10]:
 
 if a.out:
     json.dump({"base": a.base, "structures": rows, "calibration": cal, "bands": list(BANDS), "classes": list(HCLASS),
-               "screen": screen}, open(a.out, "w"), indent=1)
+               "screen": screen, "correlation": corr}, open(a.out, "w"), indent=1)
 
 if a.world_out:
     # The structure a world can hold: the amplitudes of the grammar (with their gates), the equation's own ω part as
@@ -161,10 +232,26 @@ if a.world_out:
             fields.append((amp * (NF.reg[n]["fit"][0].double() * NF.reg[n]["norm"] * NF.S2).sqrt()).float())
             fnames.append(n)
     os.makedirs(os.path.dirname(a.world_out) or ".", exist_ok=True)
-    torch.save({"fields": torch.stack(fields) if fields else torch.zeros(0), "names": fnames}, a.world_out + "_fields.pt")
+    save = {"fields": torch.stack(fields) if fields else torch.zeros(0), "names": fnames}
+    patterns = None
+    if a.patterns == "measured" and corr is not None:
+        # every pattern with the scale and the depth of the residual it stands for: a regime's field with its own
+        # (the classes its gates open, in its layer band), the amplitudes of the state with the mean of all regimes
+        CLS = {("Gl",): [2, 3], ("Gt",): [1, 3], ("Gl", "Gt"): [3]}
+        per = []
+        for n in fnames:  # "S*Gl*Gt[near the surface]"
+            gs, bn = tuple(n[2:n.index("[")].split("*")), n[n.index("[") + 1:-1]
+            per.append(pooled([BANDS.index(bn)], CLS[gs]))
+        clean = lambda v, d: float(d if not np.isfinite(v) else v)  # noqa: E731
+        save["n_c"] = [clean(c["n_c"], corr["all"]["n_c"]) for c in per]
+        save["rho_v"] = [min(max(clean(c["rho_v"], corr["all"]["rho_v"]), 0.0), 1.0) for c in per]
+        patterns = {"n_c": corr["all"]["n_c"], "rho_v": min(max(corr["all"]["rho_v"], 0.0), 1.0)}
+        print("\npatterns of the world: amplitudes of the state n_c %.1f, ρ_v %.2f; fields " % (patterns["n_c"], patterns["rho_v"])
+              + ", ".join(f"{n} n_c {c:.1f} ρ_v {r:.2f}" for n, c, r in zip(fnames, save["n_c"], save["rho_v"])))
+    torch.save(save, a.world_out + "_fields.pt")
     fs = NF.fit(list(a.base))
-    json.dump({"runs": {"REGIME": {"structure": fw}, "STATE": {"structure": fs}}}, open(a.world_out + "_summary.json", "w"),
-              indent=1)
+    json.dump({"runs": {"REGIME": {"structure": fw}, "STATE": {"structure": fs}}, "patterns": patterns},
+              open(a.world_out + "_summary.json", "w"), indent=1)
     rms = [round(float((f.double().square().mean(0) * NF.w).mean().sqrt()), 3) for f in fields]
     print(f"\nworld structure: gain {fw['gain_val']:.2f} milli-nats, β₀ {fw['beta0']:.3f}; regime fields (rms K/day over "
           f"their layers' sphere) " + ", ".join(f"{n} {r}" for n, r in zip(fnames, rms)))

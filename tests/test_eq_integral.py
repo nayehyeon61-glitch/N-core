@@ -335,3 +335,51 @@ def test_neutral_equation_does_not_shrink_the_anomalies():
     d = eq.damping[..., 0]
     assert torch.allclose(g1 - g0, d[..., None] * ta) and bool((d >= 0).all())  # only −d·T′ was removed
     assert torch.allclose(d[p0 < 0], -p0[p0 < 0] / (ta * ta * eq.area).sum(-1)[p0 < 0])
+
+
+def test_noise_patterns_have_a_scale_and_a_depth():
+    """§62.22, weakness 17: the patterns were 1500 km wide and the same in all layers, the one-day residual is not.
+    ``rho_v`` makes a pattern an AR(1) chain over the layers, the regimes' fields carry a horizontal weight and a
+    vertical correlation of their own; with neither the draw is the one it was."""
+    M, N = 4, 12
+    eq = _eq(cond="none", gamma_clamp=None, om_mode="factor")
+    L, V = eq.vb.shape[0], eq.area.shape[0]
+    eq.set_noise(alpha_om=0.4, members=M, n_c=3, seed=1)
+    eq.advance_noise(N * M, restart=True)
+    old = eq._xi.clone()
+    assert old.shape == (N * M, 2, 1, V)
+    eq.set_noise(alpha_om=0.4, members=M, n_c=3, seed=1, rho_v=1.0)
+    eq.advance_noise(N * M, restart=True)
+    assert torch.equal(eq._xi, old)  # nothing asked for: the same numbers
+
+    def corr(u, v):
+        m = lambda x: float((x * eq.area).sum(-1).mean())  # noqa: E731
+        return m(u * v) / (m(u * u) * m(v * v)) ** 0.5
+
+    eq.set_noise(alpha_om=0.4, members=M, n_c=3, seed=1, rho_v=0.5)
+    eq.advance_noise(N * M, restart=True)
+    xi = eq._xi
+    assert xi.shape == (N * M, 2, L, V)
+    assert abs(corr(xi[:, :, :-1], xi[:, :, 1:]) - 0.5) < 0.12 and abs(corr(xi[:, :, :-2], xi[:, :, 2:]) - 0.25) < 0.12
+    var = (xi.square() * eq.area).sum(-1).view(N, M, 2, L)
+    assert torch.allclose(var.mean((1, 3)), torch.ones(N, 2, dtype=F64), atol=1e-10)  # unit variance per start and pattern
+    assert float(xi.view(N, M, 2, L, V).mean(1).abs().max()) < 1e-10  # centred over the members
+    ctx = {k: (v.repeat_interleave(M, 0) if torch.is_tensor(v) else v) for k, v in _ctx(B=N).items()}
+    eq.set_coef(torch.randn(8, 3, generator=torch.Generator().manual_seed(6), dtype=F64))
+    assert eq.tendency(ctx, None).shape == ctx["T"].shape  # the layered patterns enter the tendency as they are
+
+    # the regimes' fields: one wide and deep, one narrow and shallow
+    fields = torch.ones(2, L, V, dtype=F64)
+    eq.set_noise(members=M, n_c=3, seed=2, clip=100.0, fields={"fields": fields, "n_c": [1.0, 40.0], "rho_v": [1.0, 0.0]})
+    assert eq.noise["w_fields"].shape == (2, eq.nm.shape[0]) and eq.noise["rho_v_fields"].tolist() == [1.0, 0.0]
+    eq.advance_noise(N * M, restart=True)
+    f = eq._xi[:, 2:]  # [B, 2, L, V]
+    assert abs(corr(f[:, 0, :-1], f[:, 0, 1:]) - 1.0) < 1e-10 and abs(corr(f[:, 1, :-1], f[:, 1, 1:])) < 0.15
+    pi = eq.target.pi  # the patterns' coefficients: real parts, imaginary parts and the removed area mean
+    basis = torch.cat([pi.tr_y_re, pi.tr_y_im, torch.ones(1, V, dtype=pi.tr_y_re.dtype)]).double()
+    coef = (f @ torch.linalg.pinv(basis))[..., :eq.nm.shape[0]]
+    n = eq.nm[:, 0]
+    power = lambda j, k: float(coef[:, j][..., n == k].square().mean())  # noqa: E731
+    assert power(0, 4) / power(0, 1) < 1e-6 < 0.2 < power(1, 4) / power(1, 1)  # n_c = 1 has nothing at degree 4
+    out = eq.extra_noise(ctx, torch.zeros_like(ctx["T"]))
+    assert out.shape == ctx["T"].shape and float(out.abs().max()) > 0
