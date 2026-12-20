@@ -24,6 +24,13 @@ LEAVES = ("T", "q", "omega_p", "p", "T0", "p0", "one", "c", "Ta", "D", "cz", "Tz
 STATE = ("T", "q", "omega_p", "p", "Ta", "D", "Tz", "Tm", "Z", "Pa")  # the leaves read from the state
 VOCAB = BINARY + UNARY + LEAVES
 ARITY = {**{t: 2 for t in BINARY}, **{t: 1 for t in UNARY}, **{t: 0 for t in LEAVES}}
+# Static gates of the regimes (design.md §62.21): Gl = the land fraction of a cell, Gt = 1 in the tropics and 0 outside
+# them (a smooth step). A gate can stand in a term's body, Mul(Gl, ...), is dimensionless and is read from the context
+# like a state field. The gates are NOT in LEAVES / VOCAB: the generators (random search, Edit Flow) and the structure
+# descriptor of the terms keep their size, and a search for one regime attaches its gate from outside
+# (``ncore.discovery.regimes.gated``).
+GATES = ("Gl", "Gt")
+ARITY.update({t: 0 for t in GATES})
 # units over (K, s, Pa, m)
 UNIT = {"T": (1, 0, 0, 0), "q": (0, 0, 0, 0), "omega_p": (0, -1, 0, 0), "p": (0, 0, 1, 0), "T0": (1, 0, 0, 0),
         "p0": (0, 0, 1, 0), "one": (0, 0, 0, 0), "c": None, "Ta": (1, 0, 0, 0), "D": (0, -1, 0, 0), "cz": None,
@@ -100,7 +107,7 @@ class UnitError(ValueError):
 def unit(n: Node):
     """Units of the expression, None if a free coefficient sets them; raises UnitError on a clash."""
     if not n.kids:
-        return UNIT[n.tok]
+        return (0, 0, 0, 0) if n.tok in GATES else UNIT[n.tok]
     u = [unit(k) for k in n.kids]
     z = (0, 0, 0, 0)
     t = n.tok
@@ -146,7 +153,8 @@ def n_ops(n: Node) -> int:
 # ------------------------------------------------------------------ sympy forms
 _SYM = {"Ta": sp.Symbol("Ta", real=True), "D": sp.Symbol("D", real=True), "Tz": sp.Symbol("Tz", real=True),
         "Tm": sp.Symbol("Tm", real=True), "Z": sp.Symbol("Z", real=True), "Pa": sp.Symbol("Pa", real=True), "T": sp.Symbol("T", positive=True), "q": sp.Symbol("q", nonnegative=True), "omega_p": sp.Symbol("w", real=True),
-        "p": sp.Symbol("p", positive=True), "T0": sp.Float(273.15), "p0": sp.Float(1e5), "one": sp.Integer(1)}
+        "p": sp.Symbol("p", positive=True), "T0": sp.Float(273.15), "p0": sp.Float(1e5), "one": sp.Integer(1),
+        "Gl": sp.Symbol("Gl", nonnegative=True), "Gt": sp.Symbol("Gt", nonnegative=True)}
 
 
 def to_sympy(n: Node, coefs=None):
@@ -196,6 +204,10 @@ def evaluate(n: Node, ctx: dict, coef: torch.Tensor):
         if t in CONST:
             return torch.as_tensor(CONST[t], dtype=ctx["T"].dtype)
         if t in STATE:
+            return ctx[t]
+        if t in GATES:
+            if t not in ctx:
+                raise KeyError(f"the context has no gate {t} (ncore.discovery.regimes.gate_fields)")
             return ctx[t]
         a = [rec(k) for k in m.kids]
         if t == "Add":

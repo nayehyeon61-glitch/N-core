@@ -103,6 +103,8 @@ def wellposed_sign(body: G.Node) -> int:
     rises with the resolution (anti-diffusion: no solution continuous in its data)."""
     n_lap = n_dl = 0
     n = body
+    while n.tok == "Mul" and (n.kids[0].tok in G.GATES or n.kids[1].tok in G.GATES):
+        n = n.kids[1] if n.kids[0].tok in G.GATES else n.kids[0]  # a gate (≥ 0) in front leaves the rule as it is
     while n.tok in ("Lap", "Dl"):
         n_lap, n_dl = n_lap + (n.tok == "Lap"), n_dl + (n.tok == "Dl")
         n = n.kids[0]
@@ -157,6 +159,10 @@ class EquationIntegral(nn.Module):
         # anomaly (−d·T′, d = −⟨G, T′⟩/⟨T′, T′⟩ > 0 per layer) is taken out: what is left moves, converts and creates
         # anomalies but does not calm them. ``damping`` keeps the d (1/s per layer) of the last call.
         self.neutral, self.damping = None, None
+        # §62.21: the regime gates the terms carry. A gated term could be the relaxation of one regime's anomalies (the
+        # layer-wide rule above does not see it), so with gates the damping rate is d(x) = Σ_s d_s b_s(x) over the
+        # gate products b_s and is taken out regime by regime.
+        self.gate_names = tuple(g for g in G.GATES if any(g in G.tokens_of(n) for n in self.nodes))
         self.clamped = 0.0  # share of cells where the static-stability bound was active at the last call (diagnostic)
         self.noise = None  # the equation's noise structure (§62.15): see ``set_noise``
         self.acc = None  # {"n", "om", "rest"}: sums of the two parts of the tendency over the calls (noise data, §62.16)
@@ -431,7 +437,14 @@ class EquationIntegral(nn.Module):
         if self.neutral is not None:
             ta, w = f["Ta"].to(g.dtype), self.area.to(g.dtype)
             ta = ta - (ta * w).sum(-1, keepdim=True)
-            d = -(g * ta * w).sum(-1, keepdim=True) / (ta * ta * w).sum(-1, keepdim=True).clamp_min(1e-12)
+            if self.gate_names:
+                from ncore.discovery.regimes import GATE_SETS, damping_rate, gate_products
+
+                sets = tuple(gs for gs in GATE_SETS if set(gs) <= set(self.gate_names))
+                basis = gate_products({k: f[k] for k in self.gate_names}, sets).to(g.dtype)
+                d = damping_rate(g, ta, w, basis)  # [B, L, V]
+            else:
+                d = -(g * ta * w).sum(-1, keepdim=True) / (ta * ta * w).sum(-1, keepdim=True).clamp_min(1e-12)
             if self.neutral == "damping":
                 d = d.clamp_min(0.0)
             self.damping = d.detach()
