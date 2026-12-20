@@ -125,7 +125,7 @@ python -I scripts/discovery/error_growth.py --core $E/core10_q4b_2018.json --wor
 NZ=runs/noise_q4b
 [ -f $NZ/data.pt ] || python -I scripts/discovery/noise_data.py --run $E/B_q4b/best --ref --out $NZ/data.pt
 [ -f $NZ/loop/summary.json ] || python -I scripts/discovery/noise_loop.py --data-file $NZ/data.pt --llm $MODEL \
-  --lora $D/lora_q4b_s1 --seeds 7 17 27 --rounds 6 --per-round 32 --out $NZ/loop | tee $NZ/loop.out
+  --lora $R/stage1_pi_q4b/lora.pt --seeds 7 17 27 --rounds 6 --per-round 32 --out $NZ/loop | tee $NZ/loop.out
 
 # 10. the 780-level condition (§62.14): 4 members, Itô exchange and Π noise on, 2018, 48 dates. ip8 = the integral
 #     PINN's world without the equation, eq = the equation inside the same world, eqn = with the selected noise
@@ -147,6 +147,25 @@ python -I scripts/discovery/noise_world.py --summary $NZ/loop/summary.json --key
 python -I scripts/ito_exchange.py --data data/era5_5p625_daily --out runs/ens_q4b/e48 --n-ics 48 --members 4 --days 10 \
   --variants "$(cat runs/ens_q4b/ip8.arg)" "$(cat runs/ens_q4b/eq.arg)" "$(cat runs/ens_q4b/eqn.arg)" \
   | tee runs/ens_q4b/e48.out
+
+# 11. (ROUND2=1, off by default; written on 12-20 and NOT run anywhere yet) the loop closes on the equation side
+#     (§62.19–62.20): the variance budget of every term of the pool on the one-day residual of the world that now
+#     holds the equation (what that term explains, how much of it is only a rescaling of the anomalies, what it does
+#     to the variance) goes back to the LLM as text, and the second search only adds terms on top of the selected
+#     equation (--base), scored without their anomaly-proportional part.
+if [ "${ROUND2:-0}" = "1" ]; then
+  python -I scripts/discovery/term_budget.py --data-file $NZ/data.pt --formula-json $E/pool_q4b.json:POOL --ref e \
+    --out $NZ/budget_e.json | tee $NZ/budget_e.out
+  readarray -t SEL < <(python -I -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+for st in s["steps"][:int(sys.argv[2])]:
+    print(st["term"])
+' $E/select_q4b/select.json $N)
+  [ -f $R/exp2_q4b_res2/summary.json ] || python -I scripts/discovery/exp2.py --llm "$MODEL" \
+    --lora $R/stage1_pi_q4b/lora.pt --library rot --residual-prompt --target y_res $NS --base "${SEL[@]}" \
+    --budget-file $NZ/budget_e.json --out $R/exp2_q4b_res2
+fi
 
 if [ "${OLD_ORDER:-0}" = "1" ]; then
 # the 12-19 chain: the LLM fits the trained PINN's temperature law (y_law) and the formula replaces that law
