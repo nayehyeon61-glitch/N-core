@@ -71,6 +71,9 @@ def main():
     ap.add_argument("--core-kw", default=None, help="JSON of extra RiemannianGCM kwargs for every variant")
     ap.add_argument("--verbose", action="store_true", help="log every forecast day")
     ap.add_argument("--hybrid", default=None, help="a hybrid checkpoint: the variants run on it instead of the pure core")
+    ap.add_argument("--save-fields", nargs="*", default=[], metavar="CHANNEL",
+                    help="keep these channels (z500 t850 …) of every member, NAME.fields.npy [N, M, D, K, H, W], and "
+                         "of ERA5, truth.fields.npy [N, D, K, H, W] (the persistence diagrams of design.md §65)")
     ap.add_argument("--no-save-mean", action="store_true",
                     help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
                          "(kept by default: a Kalman graph world, design.md §19)")
@@ -261,6 +264,17 @@ def main():
                 log(f"{name}: noise drive A/Abar {dl[:, 0].mean():.3f} R/Rbar {dl[:, 1].mean():.3f} "
                     f"factor {dl[:, 2].mean():.3f} (last day {dl[-len(dl) // max(D, 1):, 2].mean():.3f})")
             tr = truth_of(i0, t0)
+            if a.save_fields:
+                ci = [ch[c] for c in a.save_fields]
+                fp, tp = os.path.join(a.out, f"{name}.fields.npy"), os.path.join(a.out, "truth.fields.npy")
+                shp = (len(dates), M, D, len(ci), len(lat), len(fc.lon))
+                fa = np.lib.format.open_memmap(fp, mode="r+" if os.path.exists(fp) and i0 > 0 else "w+",
+                                               dtype=np.float32, shape=shp)
+                fa[i0:i0 + n] = out[:, :, ci].reshape(n, M, D, len(ci), *out.shape[3:])
+                ta = np.lib.format.open_memmap(tp, mode="r+" if os.path.exists(tp) else "w+", dtype=np.float32,
+                                               shape=(shp[0], *shp[2:]))
+                ta[i0:i0 + n] = tr[:, :, ci]
+                del fa, ta
             if model.exchange is not None:
                 bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
                     {**from_arr(torch.as_tensor(out[:, -1]), L), "t2m": xm["t2m"]})).items()}

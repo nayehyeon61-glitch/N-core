@@ -1,0 +1,237 @@
+"""Persistent homology of a scalar field on the mesh (design.md §65): the births and deaths of its structures.
+
+A field f on the vertices of a simplicial complex has a lower-star filtration: the sub-complex of the simplices whose
+vertices all lie below a level a, for a rising. Its 0-dimensional persistent homology is exact and cheap (a union-find
+over the edges sorted by their higher end): every local minimum gives birth to a component (a low: its centre value is
+the birth) and the component dies where it merges into a deeper one (the saddle on the lowest path out of its basin:
+the death; the elder rule). Death − birth = the persistence = how deep the low sits in its surroundings. Highs are
+the same for −f. On the sphere the 1-dimensional classes of f are the 0-dimensional ones of −f (Alexander duality), so
+lows and highs together are the whole persistent homology of the field.
+
+Every birth and death is the value of f at one vertex, so the diagram is differentiable in f where the order of the
+values is locally constant (Brüel-Gabrielsson et al. 2020, arXiv:1905.12200): the pairing is found on the host with
+integers, the values are gathered with autograd.
+
+    pairs = lower_star_pairs(f_numpy, edges)          # [(birth vertex, death vertex)], the global minimum left out
+    D = diagram(f_torch, edges)                       # [k, 2] (birth, death), differentiable
+    sliced_wasserstein(D1, D2)                        # distance of two diagrams (Carrière et al. 2017), no matching
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+
+
+def grid_edges(nlat: int, nlon: int) -> np.ndarray:
+    """Edges of a triangulated lat–lon grid (vertex = j * nlon + i): zonal (periodic), meridional, one diagonal, and
+    the two pole rows closed across the pole (i ↔ i + nlon/2), so the complex is a sphere."""
+    j, i = np.meshgrid(np.arange(nlat), np.arange(nlon), indexing="ij")
+    idx = j * nlon + i
+    e = [np.stack([idx, j * nlon + (i + 1) % nlon], -1).reshape(-1, 2)]
+    e.append(np.stack([idx[:-1], idx[1:]], -1).reshape(-1, 2))
+    e.append(np.stack([idx[:-1], (j[1:] * nlon + (i[1:] + 1) % nlon)], -1).reshape(-1, 2))
+    for row in (0, nlat - 1):
+        k = np.arange(nlon // 2)
+        e.append(np.stack([row * nlon + k, row * nlon + k + nlon // 2], -1))
+    e = np.concatenate(e)
+    return np.unique(np.sort(e, axis=1), axis=0)
+
+
+def lower_star_pairs(f: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Birth–death vertex pairs [k, 2] of the 0-dimensional lower-star persistence of ``f`` [V] on the graph
+    ``edges`` [E, 2]. The oldest component (global minimum) never dies and is left out; pairs of zero persistence
+    are kept out as well."""
+    f = np.asarray(f, dtype=np.float64)
+    V = f.shape[0]
+    order = np.argsort(f, kind="stable")
+    rank = np.empty(V, dtype=np.int64)
+    rank[order] = np.arange(V)
+    hi = np.where(rank[edges[:, 0]] > rank[edges[:, 1]], edges[:, 0], edges[:, 1])
+    es = edges[np.argsort(rank[hi], kind="stable")]
+    hi = hi[np.argsort(rank[hi], kind="stable")]
+    parent = np.arange(V)
+    low = np.arange(V)  # the minimum of the component, stored at its root
+
+    def find(a: int) -> int:
+        r = a
+        while parent[r] != r:
+            r = parent[r]
+        while parent[a] != r:
+            parent[a], a = r, parent[a]
+        return r
+
+    out = []
+    for (a, b), h in zip(es.tolist(), hi.tolist()):
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            continue
+        la, lb = low[ra], low[rb]
+        young, old = (la, lb) if rank[la] > rank[lb] else (lb, la)  # the younger component dies (elder rule)
+        if young != h:  # a component born at the edge's own higher end has zero persistence
+            out.append((young, h))
+        parent[ra] = rb
+        low[rb] = old
+    return np.asarray(out, dtype=np.int64).reshape(-1, 2)
+
+
+def diagram(f: torch.Tensor, edges: np.ndarray, sign: float = 1.0, min_persistence: float = 0.0):
+    """(D [k, 2], pairs [k, 2]): the diagram of ``sign * f`` [V] (sign −1: highs), sorted by falling persistence.
+    D is in the units of ``sign * f`` and differentiable in f."""
+    g = sign * f
+    pairs = lower_star_pairs(g.detach().cpu().numpy(), edges)
+    idx = torch.as_tensor(pairs, device=f.device)
+    D = torch.stack([g[idx[:, 0]], g[idx[:, 1]]], -1) if len(pairs) else g.new_zeros(0, 2)
+    pers = D[:, 1] - D[:, 0]
+    keep = torch.argsort(pers.detach(), descending=True)
+    keep = keep[pers.detach()[keep] > min_persistence]
+    return D[keep], pairs[keep.cpu().numpy()]
+
+
+def sliced_wasserstein(D1: torch.Tensor, D2: torch.Tensor, n_dir: int = 16) -> torch.Tensor:
+    """Sliced Wasserstein distance of two diagrams (Carrière, Cuturi, Oudot 2017, arXiv:1706.03358): each diagram
+    is completed by the diagonal projections of the other, both are projected on ``n_dir`` directions of the
+    half-circle and compared sorted (the 1-D optimal transport), so no matching is solved. Differentiable."""
+    def diag(D):
+        m = D.mean(-1, keepdim=True)
+        return torch.cat([m, m], -1)
+
+    A, B = torch.cat([D1, diag(D2)]), torch.cat([D2, diag(D1)])
+    if A.shape[0] == 0:
+        return D1.sum() * 0 + D2.sum() * 0
+    th = (torch.arange(n_dir, dtype=A.dtype, device=A.device) + 0.5) * math.pi / n_dir - math.pi / 2
+    w = torch.stack([torch.cos(th), torch.sin(th)])  # [2, n_dir]
+    return (torch.sort(A @ w, 0).values - torch.sort(B @ w, 0).values).abs().sum(0).mean()
+
+
+def total_persistence(D: torch.Tensor, p: float = 1.0) -> torch.Tensor:
+    return ((D[:, 1] - D[:, 0]) ** p).sum()
+
+
+def neighbours(edges: np.ndarray, V: int) -> list:
+    nb = [[] for _ in range(V)]
+    for a, b in np.asarray(edges).tolist():
+        nb[a].append(b)
+        nb[b].append(a)
+    return nb
+
+
+def basin_persistence(f: np.ndarray, edges: np.ndarray, nb: list | None = None) -> np.ndarray:
+    """A vertex field [V]: the persistence of the low whose closed contours hold the vertex.
+
+    The vertices enter in rising order of f. A vertex with no lower neighbour starts a component (a low); any other
+    joins the component of its lowest neighbour and is labelled with that component's living minimum; where it
+    joins several components the younger ones die at its value (elder rule). A vertex therefore lies inside the
+    last closed contour of its label's low (it entered before that low died), and gets that low's persistence. The
+    vertices of the oldest component (the surroundings every low finally merges into) get 0. Highs: pass −f.
+    This is the input of the PH gate (design.md §65.4): where a structure is, and how deep it is."""
+    f = np.asarray(f, dtype=np.float64)
+    V = f.shape[0]
+    nb = neighbours(edges, V) if nb is None else nb
+    order = np.argsort(f, kind="stable").tolist()
+    rank = [0] * V
+    for r, v in enumerate(order):
+        rank[v] = r
+    parent = list(range(V))
+    low = list(range(V))
+    label = [0] * V
+    death = {}
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    fl = f.tolist()
+    for v in order:
+        rv = rank[v]
+        below = [w for w in nb[v] if rank[w] < rv]
+        if not below:
+            label[v] = v
+            continue
+        w0 = min(below, key=rank.__getitem__)
+        r0 = find(w0)
+        label[v] = low[r0]
+        parent[v] = r0
+        for w in below:
+            rw, r0 = find(w), find(v)
+            if rw == r0:
+                continue
+            la, lb = low[rw], low[r0]
+            young, old = (la, lb) if rank[la] > rank[lb] else (lb, la)
+            death[young] = fl[v]
+            parent[rw] = r0
+            low[r0] = old
+    pers = np.zeros(V)
+    for m, d in death.items():
+        pers[m] = d - fl[m]
+    return pers[np.asarray(label)]
+
+
+class TopoMeasure:
+    """The topological part of the integral PINN's loss (design.md §65.3): the persistence diagrams of smooth fields
+    read from a packed mesh state [B, P, V] (rows of the Π law), against those of the truth.
+
+    Fields: the streamfunction ψ = ∇⁻² ζ of the chosen vorticity rows (its lows and highs are the cyclones and
+    anticyclones; the inverse Laplacian is taken in the law's modes, so it is exact on the mesh) and the temperature
+    of the chosen rows. Each field is scaled by the truth's spatial standard deviation, so the loss is in units of
+    it and of comparable size for every field.
+
+        topo = TopoMeasure(mesh.edges, fwd, inv, deg, radius, {"psi": zeta_rows, "temp": temp_rows})
+        topo.loss(F, T)     # mean sliced Wasserstein distance of the diagrams (lows and highs), differentiable in F
+        topo.stats(F, T)    # counts and total persistence against the truth (no gradient)
+    """
+
+    def __init__(self, edges: np.ndarray, fwd: torch.Tensor, inv: torch.Tensor, deg: torch.Tensor, radius: float,
+                 rows: dict, min_persistence: float = 0.05, n_dir: int = 16):
+        self.edges, self.rows, self.min_p, self.n_dir = np.asarray(edges), rows, min_persistence, n_dir
+        d = deg.double()
+        ilap = torch.where(d > 0, -radius**2 / (d * (d + 1)).clamp_min(1), torch.zeros_like(d))
+        self.psi_op = (fwd.double() * ilap[None]) @ inv.double()  # [V, V]: ζ → ψ
+
+    def fields(self, X: torch.Tensor):
+        """{name: [B, k, V]} of a packed state."""
+        out = {}
+        for name, r in self.rows.items():
+            x = X[:, r].double()
+            out[name] = x @ self.psi_op.to(x.device) if name == "psi" else x
+        return out
+
+    def _diagrams(self, f: torch.Tensor, scale: torch.Tensor):
+        g = f / scale
+        return [diagram(g, self.edges, s, self.min_p)[0] for s in (1.0, -1.0)]
+
+    def loss(self, F: torch.Tensor, T: torch.Tensor) -> torch.Tensor:
+        fF, fT = self.fields(F), self.fields(T.detach())
+        tot, n = F.sum() * 0, 0
+        for name in fF:
+            B, K, _ = fF[name].shape
+            for b in range(B):
+                for k in range(K):
+                    sc = fT[name][b, k].std()
+                    for DF, DT in zip(self._diagrams(fF[name][b, k], sc), self._diagrams(fT[name][b, k], sc)):
+                        tot = tot + sliced_wasserstein(DF, DT, self.n_dir)
+                        n += 1
+        return tot / max(n, 1)
+
+    @torch.no_grad()
+    def stats(self, F: torch.Tensor, T: torch.Tensor) -> dict:
+        """Per field: number of structures and total persistence of F over those of T, and the mean SW distance."""
+        fF, fT = self.fields(F), self.fields(T)
+        out = {}
+        for name in fF:
+            B, K, _ = fF[name].shape
+            nF = nT = pF = pT = sw = 0.0
+            for b in range(B):
+                for k in range(K):
+                    sc = fT[name][b, k].std()
+                    for DF, DT in zip(self._diagrams(fF[name][b, k], sc), self._diagrams(fT[name][b, k], sc)):
+                        nF, nT = nF + len(DF), nT + len(DT)
+                        pF, pT = pF + float(total_persistence(DF)), pT + float(total_persistence(DT))
+                        sw += float(sliced_wasserstein(DF, DT, self.n_dir))
+            out[f"{name} n"] = round(nF / max(nT, 1), 4)
+            out[f"{name} pers"] = round(pF / max(pT, 1e-30), 4)
+            out[f"{name} sw"] = round(sw / (2 * B * K), 4)
+        return out

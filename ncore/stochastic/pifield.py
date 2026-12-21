@@ -228,8 +228,10 @@ class PiField(nn.Module):
                  metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None,
                  noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = (),
                  noise_gain: str | dict | None = None,
-                 transfer: str | dict | None = None):
-        """``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
+                 transfer: str | dict | None = None, topo_gate: str | dict | None = None):
+        """``topo_gate`` (design.md §65.4, "flow" only): the PH gate of the law's forcing, the file or dict of
+        ``TopoGate.export`` (``{"feats": …}`` alone: a new gate that starts at 1).
+        ``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
         ``tables["flow"]``, or at the top level), ``B`` [N+1, P, R], ``Q`` [N+1, P, P], ``sx`` [R], ``sd`` [P] (the
         scales the regression was done in) and optionally ``lag1`` [N+1] (day-to-day correlation of the random
@@ -435,6 +437,8 @@ class PiField(nn.Module):
         # factor h per (n, m) and row of the true harmonics Y_nm, applied to the deterministic forcing (law + source)
         # at every refresh; its phase moves the forcing so that the pattern the core carries over the day lands where
         # the law meant it, its modulus makes up for what the core damps or radiates away
+        self.topo_gate = None
+        self._topo_gate_spec = topo_gate  # built at the end of __init__ (it needs fwd, inv, deg)
         self.transfer = None
         if transfer is not None:
             if evolution != "flow":
@@ -529,9 +533,25 @@ class PiField(nn.Module):
         self._c_last: torch.Tensor | None = None  # the state (modes) at the last sub-step and what the Π field itself
         self._d_last: torch.Tensor | None = None  # was doing to it then (the core's own change is the difference)
         self._ar_par: dict = {}
+        if self._topo_gate_spec is not None:
+            if evolution != "flow":
+                raise ValueError("topo_gate is implemented for evolution='flow'")
+            self.set_topo_gate(core, self._topo_gate_spec)
         self.to(core.ops.mass.device)  # built beside a world already on a GPU (design.md §64): follow its device
 
     # ------------------------------------------------------------------ the state as the fit sees it
+    def set_topo_gate(self, core, spec):
+        """Attach (or with None remove) the PH gate (``ncore.stochastic.topogate.TopoGate``)."""
+        if spec is None:
+            self.topo_gate = None
+            return None
+        from ncore.stochastic.topogate import TopoGate
+        if isinstance(spec, str):
+            spec = torch.load(spec, map_location="cpu", weights_only=False)
+        self.topo_gate = TopoGate(core, self, feats=spec.get("feats", "both"), hidden=int(spec.get("hidden", 16)),
+                                  every=int(spec.get("every", 4)), state=spec.get("state"))
+        return self.topo_gate
+
     @staticmethod
     def pack(s, fields=FIELDS) -> torch.Tensor:
         """[B, P, V]: the layered ``fields`` of the state (default ζ and T) and ln pₛ."""
@@ -828,6 +848,8 @@ class PiField(nn.Module):
     def reset(self):
         """Empty the ledger and forget the random force and the momentum (call before a new forecast; what
         ``warm_start`` and ``momentum_start`` were given is kept for its first sub-step)."""
+        if getattr(self, "topo_gate", None) is not None:
+            self.topo_gate.reset()
         self.book = {}
         self.ar = None
         self.mom, self._c_last, self._d_last = None, None, None
@@ -898,6 +920,8 @@ class PiForcing:
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
                 self.det = pi.apply_transfer(self.det)
+            if getattr(pi, "topo_gate", None) is not None:  # the PH gate (§65.4)
+                self.det = pi.topo_gate.apply(core, xa + self.xbar, self.det)
             y = None
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)

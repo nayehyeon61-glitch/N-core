@@ -99,7 +99,7 @@ def main():
     p.add_argument("--formula-json", default=None, help="PATH:KEY of an exp2_core result (its formulas[KEY].expr)")
     p.add_argument("--coef-init", default="zero", choices=["zero", "json"],
                    help="zero: the world starts as R0; json: the offline coefficients stored with --formula-json")
-    p.add_argument("--train", nargs="+", default=["eq", "pi"], choices=["eq", "coef", "transfer", "pi"],
+    p.add_argument("--train", nargs="+", default=["eq", "pi"], choices=["eq", "coef", "transfer", "pi", "gate"],
                    help="eq: coefficients and the terms' transfer; coef: coefficients only (the transfer network stays "
                         "as it starts, e.g. the one of --hnet-init); transfer: the terms' transfer only (step 1.5, "
                         "§62.14: the equation and its coefficients stay as they start, the integral PINN learns the "
@@ -153,6 +153,17 @@ def main():
                         "wavenumber an amplitude part plus a decorrelation part that a smaller forecast amplitude "
                         "does not lower, so nothing is paid for calming scales that have decorrelated (the double "
                         "penalty of the 2–3-day loss). The rollout score that chooses OUT/best is then the same")
+    p.add_argument("--topo-gate", default=None, choices=["ph", "state", "both"],
+                   help="§65.4: the PH gate of the Π forcing (train it with --train … gate). ph: persistence of the "
+                        "low and high that hold the vertex; state: ψ′ alone (the control without topology); both")
+    p.add_argument("--gate-init", default=None, help="gate.pt of another run")
+    p.add_argument("--lr-gate", type=float, default=1e-2)
+    p.add_argument("--topo", type=float, default=0.0,
+                   help="§65.3: weight of the topological loss (sliced Wasserstein distance of the persistence "
+                        "diagrams of ψ = ∇⁻²ζ and T at --topo-layers against the truth's; in units of the fields' "
+                        "standard deviation). The validation always reports the diagrams' statistics.")
+    p.add_argument("--topo-layers", type=int, nargs="+", default=[4, 7, 10],
+                   help="layer indices (0 = top) whose ψ and T diagrams are compared")
     p.add_argument("--clim-days", type=int, default=0,
                    help="days of the training years from which the annual cycle of the truth is fitted (mean + two "
                         "harmonics per cell and row). 0: none, unless --loss amse (then 120). With a climatology "
@@ -196,6 +207,12 @@ def main():
     pack = lambda st: PiField.pack(view(st) if view is not None else st, pi.fields)  # noqa: E731
     area = torch.as_tensor(core.ops.mass).double()
     area = area / area.sum()
+
+    # ---- the topological measure (design.md §65.3): births and deaths of the lows and highs on the mesh itself
+    from ncore.manifold.persistence import TopoMeasure
+    zr, tr_ = pi.rows["zeta"], pi.rows["temp"]
+    topo = TopoMeasure(model.mesh.edges, fwd, pi.inv, pi.deg, model.mesh.radius,
+                       {"psi": [zr.start + k for k in a.topo_layers], "temp": [tr_.start + k for k in a.topo_layers]})
 
     # ---- the equation
     bodies, sign = formula_bodies(a)
@@ -244,6 +261,12 @@ def main():
         params.append({"params": list(net.parameters()), "lr": a.lr})
     if eq is not None:
         params += eq.param_groups(a.train, a.lr, a.lr_coef)
+    gate = None
+    if a.gate_init or a.topo_gate:
+        gate = pi.set_topo_gate(core, a.gate_init or {"feats": a.topo_gate})
+        gate.to(model.device())
+        if "gate" in a.train:
+            params.append({"params": list(gate.parameters()), "lr": a.lr_gate})
     if not params:
         raise SystemExit("nothing to train")
     opt = torch.optim.Adam(params)
@@ -323,6 +346,7 @@ def main():
                     sel = (deg >= lo) & (deg <= hi)
                     DD = cD[:, r][..., sel].square().sum()
                     out[f"{f} {b}"] = round(float(1 - (cD[:, r][..., sel] - cR[:, r][..., sel]).square().sum() / DD), 4)
+            out.update({f"topo {k}": v for k, v in topo.stats(Fv, Tv).items()})
         return out
 
     xvK = None
@@ -352,6 +376,7 @@ def main():
             e = (TvK - FK) @ fwd
             v = float((W[None] * e.square()).sum() / (len(val) * N0))
             roll_extra.clear()
+            roll_extra.update({f"topo{a.val_roll} {k}": q for k, q in topo.stats(FK, TvK).items()})
             if clim is not None:
                 cK = clim([d + dt.timedelta(days=a.val_roll) for d in val])
                 xa, ya = (FK - cK) @ fwd, (TvK - cK) @ fwd
@@ -367,6 +392,7 @@ def main():
 
     def save(step):
         save_host({"net": net.state_dict(), "eq": None if eq is None else eq.state_dict(), "opt": opt.state_dict(),
+                    "gate": None if gate is None else gate.net.state_dict(),
                     "step": step, "hist": hist}, ck + ".tmp")
         os.replace(ck + ".tmp", ck)
         with torch.no_grad():
@@ -378,9 +404,11 @@ def main():
                        os.path.join(a.out, "pi_field.pt"))
             if eq is not None:
                 save_host(eq.export(), os.path.join(a.out, "eq.pt"))
+            if gate is not None:
+                save_host(gate.export(), os.path.join(a.out, "gate.pt"))
         snap = os.path.join(a.out, f"s{step}")
         os.makedirs(snap, exist_ok=True)
-        for f in ("h.pt", "pi_field.pt", "eq.pt"):
+        for f in ("h.pt", "pi_field.pt", "eq.pt", "gate.pt"):
             if os.path.exists(os.path.join(a.out, f)):
                 shutil.copy(os.path.join(a.out, f), os.path.join(snap, f))
         rolls = [(h["val"][f"roll{a.val_roll}"], h["step"]) for h in hist if "val" in h and f"roll{a.val_roll}" in h["val"]]
@@ -436,6 +464,8 @@ def main():
         net.load_state_dict(st["net"])
         if eq is not None:
             eq.load_state_dict(st["eq"])
+        if gate is not None and st.get("gate") is not None:
+            gate.net.load_state_dict(st["gate"])
         opt.load_state_dict(st["opt"])
         step0, hist = st["step"], st["hist"]
         log(f"resumed at step {step0}")
@@ -512,6 +542,10 @@ def main():
             loss_int = SL.amse((F - cL) @ fwd, (T1 - cL) @ fwd, W, deg) / (e.shape[0] * N0)
         pn = pi_norm()
         loss = loss_int + a.pi_norm * pn
+        loss_topo = None
+        if a.topo > 0:
+            loss_topo = topo.loss(F, T1)
+            loss = loss + a.topo * loss_topo
         if "pi" in a.train:
             loss = loss + a.prior * (net.h_net(net.feats).square().mean() + net.u_net(net.nfeats).square().mean())
         if not torch.isfinite(loss):
@@ -524,6 +558,8 @@ def main():
                "lead": lead, "days": [d.isoformat() for d in dd]}
         if a.loss == "amse":
             rec["mse_int"] = mse_int
+        if loss_topo is not None:
+            rec["topo"] = float(loss_topo)
         if eq is not None:
             eq.project()
             rec["a_rms"] = [round(float(x), 4) for x in eq.a.detach().square().mean(1).sqrt()]
@@ -531,6 +567,7 @@ def main():
         hist.append(rec)
         log(f"step {step}{f' (day {lead})' if two else ''} loss {float(loss_int):.4f}"
             + (f" (mse {mse_int:.4f})" if a.loss == "amse" else "") + f" Π_T {float(pn):.4f} |g| {gn:.3g}"
+            + (f" topo {rec['topo']:.4f}" if "topo" in rec else "")
             + (f" |a| {rec['a_rms']} Γ-bound {100 * eq.clamped:.1f} %" if eq is not None else "")
             + f" ({time.time() - t_start:.0f} s, {rss_gb():.1f} GB)")
         # the day's graph hangs in reference cycles (the model's per-call closures) until the cyclic collector runs:
