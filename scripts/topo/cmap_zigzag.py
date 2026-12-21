@@ -166,17 +166,28 @@ def solve2(a):
     U = np.linspace(np.log(a.g_min), np.log(a.g_max), 161)
     S = np.linspace(0.0, a.s_max, 151)
 
+    def count(e, collapse=False):
+        c = np.array(r["truth"]["n" if e == "births" else "n_split"])
+        return c.sum((-1, -2), keepdims=True) if collapse else c
+
     def fit(collapse):
         lg = lambda x: np.log(np.maximum(x, 1e-9))  # noqa: E731
-        res = np.zeros((len(U), len(S)) + np.shape(rate("truth", "births", collapse)))
+        Ug = U.reshape((-1, 1) + (1,) * 5)
+        Ss = S.reshape((1, -1) + (1,) * 5)
+        res = a.ridge * (Ug ** 2 + Ss ** 2)  # with no information: stay at g = 1, s = 0
         K = {}
+        tot = sum(rate("truth", e, collapse) for e in ev)
         for e in ev:
             t, b0 = rate("truth", e, collapse), rate(a.base, e, collapse)
             kg = (lg(rate(a.probe, e, collapse)) - lg(b0)) / np.log(a.g0)
             ks = (lg(rate(a.probe_s, e, collapse)) - lg(b0)) / a.s0
             K[e] = (kg, ks)
-            pred = lg(b0) + kg * U.reshape((-1, 1) + (1,) * kg.ndim) + ks * S.reshape((1, -1) + (1,) * ks.ndim)
-            res += (pred - lg(t)) ** 2
+            n = count(e, collapse)
+            # each event type counts by its share of ERA5's new structures in the node (a relative miss of the rare
+            # type matters less) and by how many ERA5 events the node has
+            w = t / np.maximum(tot, 1e-12) * n / (n + a.n_target)
+            res = res + w * (lg(b0) + kg * Ug + ks * Ss - lg(t)) ** 2
+        res = np.broadcast_to(res, (len(U), len(S)) + res.shape[2:])
         iu, js = np.unravel_index(res.reshape(len(U) * len(S), -1).argmin(0), (len(U), len(S)))
         shape = res.shape[2:]
         return np.exp(U[iu].reshape(shape)), S[js].reshape(shape), K
@@ -233,6 +244,8 @@ def main():
     s2.add_argument("--g-max", type=float, default=3.0)
     s2.add_argument("--s-max", type=float, default=1.5)
     s2.add_argument("--n0", type=float, default=20.0)
+    s2.add_argument("--n-target", type=float, default=5.0, help="ERA5 events in a node at which its target gets half weight")
+    s2.add_argument("--ridge", type=float, default=0.02)
     s2.add_argument("--out", required=True)
     a = ap.parse_args()
     {"measure": measure, "solve": solve, "solve2": solve2}[a.cmd](a)
