@@ -265,7 +265,8 @@ def main():
                     f"factor {dl[:, 2].mean():.3f} (last day {dl[-len(dl) // max(D, 1):, 2].mean():.3f})")
             tr = truth_of(i0, t0)
             if a.save_fields:
-                ci = [ch[c] for c in a.save_fields]
+                allch = {f"{v}{p}": VARS.index(v) * L + lev.index(p) for v in VARS for p in lev}
+                ci = [ch[c] if c in ch else allch[c] for c in a.save_fields]
                 fp, tp = os.path.join(a.out, f"{name}.fields.npy"), os.path.join(a.out, "truth.fields.npy")
                 shp = (len(dates), M, D, len(ci), len(lat), len(fc.lon))
                 fa = np.lib.format.open_memmap(fp, mode="r+" if os.path.exists(fp) and i0 > 0 else "w+",
