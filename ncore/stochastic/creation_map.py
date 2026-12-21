@@ -113,6 +113,14 @@ class CreationMap(nn.Module):
                 raise ValueError(f"field {f!r} is not a row of the law ({list(pi.rows)})")
         dt = pi.inv.dtype
         self.register_buffer("gains", g, persistent=False)
+        st = None
+        if "stim" in spec:
+            st = torch.as_tensor(spec["stim"], dtype=torch.float64)
+        elif float(spec.get("stim_gain", 0.0)) > 0:
+            st = torch.full(node_shape, float(spec["stim_gain"]), dtype=torch.float64)
+        if st is not None and (tuple(st.shape) != node_shape or (st < 0).any()):
+            raise ValueError(f"stim must be ≥ 0 of shape {node_shape}, got {tuple(st.shape)}")
+        self.register_buffer("stim", st, persistent=False)
         sinlat = core.ops.unit_xyz[:, 2].double()
         self.register_buffer("sign", torch.sign(sinlat).to(dt), persistent=False)
         self.register_buffer("w_lat", hat_weights(torch.rad2deg(torch.asin(sinlat.clamp(-1, 1))).abs(),
@@ -169,21 +177,27 @@ class CreationMap(nn.Module):
         c = torch.cos(2 * math.pi * (d - 14) / YEAR_DAYS).to(self.sign)
         return c[:, None] * self.sign[None]
 
-    def amplitude(self, doy, B: int, state: torch.Tensor | None = None, q: torch.Tensor | None = None) -> torch.Tensor:
-        """[B, bands, fields, V]: a_b,f(x, t)."""
+    def _cover(self, doy, B: int, state: torch.Tensor | None = None, q: torch.Tensor | None = None):
+        """The partition of unity of the cover at this refresh: ("state", w_ro [nr, B, V], w_st [ns, B, V]) or
+        ("static", w_sea [B, 2, V]) (times ``w_lat`` [nl, V] in ``_field``)."""
         if self.cover == "state":
             if state is None:
                 raise ValueError("the state cover needs the state")
             ro, S = self.conditions(state, q)
             self.last_conditions = (ro.detach(), S.detach())
-            w_ro = hat_weights(ro, self.ro_nodes)  # [nr, B, V]
-            w_st = hat_weights(S, self.stab_nodes)  # [ns, B, V]
-            g = self.gains.to(ro)
-            return torch.einsum("bflrs,lv,rnv,snv->nbfv", g, self.w_lat, w_ro, w_st)
+            return "state", hat_weights(ro, self.ro_nodes), hat_weights(S, self.stab_nodes)
         s = self.winter(doy, B)
-        w_sea = torch.stack([(1 - s) / 2, (1 + s) / 2], 1)  # [B, 2, V] (summer, winter)
-        g = self.gains.to(s)  # [nb, nf, nl, 2]
-        return torch.einsum("bflk,lv,nkv->nbfv", g, self.w_lat, w_sea)
+        return "static", torch.stack([(1 - s) / 2, (1 + s) / 2], 1)  # (summer, winter)
+
+    def _field(self, g: torch.Tensor, W) -> torch.Tensor:
+        """Node values g → [B, bands, fields, V] through the partition of unity W of ``_cover``."""
+        if W[0] == "state":
+            return torch.einsum("bflrs,lv,rnv,snv->nbfv", g.to(W[1]), self.w_lat, W[1], W[2])
+        return torch.einsum("bflk,lv,nkv->nbfv", g.to(W[1]), self.w_lat, W[1])
+
+    def amplitude(self, doy, B: int, state: torch.Tensor | None = None, q: torch.Tensor | None = None) -> torch.Tensor:
+        """[B, bands, fields, V]: a_b,f(x, t)."""
+        return self._field(self.gains, self._cover(doy, B, state, q))
 
     def weights(self, doy, B: int) -> torch.Tensor:
         """[B, lat nodes, 2, V]: the partition of unity of the cover (for the calibration)."""
@@ -191,17 +205,31 @@ class CreationMap(nn.Module):
         w_sea = torch.stack([(1 - s) / 2, (1 + s) / 2], 1)
         return self.w_lat[None, :, None] * w_sea[:, None]
 
-    def apply(self, y: torch.Tensor, doy, state: torch.Tensor | None = None, q: torch.Tensor | None = None) -> torch.Tensor:
+    def apply(self, y: torch.Tensor, doy, state: torch.Tensor | None = None, q: torch.Tensor | None = None,
+              anom: torch.Tensor | None = None) -> torch.Tensor:
         """y [B, P, V] (the random force on the vertices) → y with its band parts modulated and projected back.
-        ``state``: the packed state [B, P, V] (needed by the state cover)."""
+        ``state``: the packed state [B, P, V] (needed by the state cover); ``anom``: its anomaly from the law's
+        mean state (needed by the stimulated creation)."""
         B = y.shape[0]
-        a = self.amplitude(doy, B, state, q).to(y)  # [B, nb, nf, V]
+        W = self._cover(doy, B, state, q)
+        a = self._field(self.gains, W).to(y)  # [B, nb, nf, V]
+        st = ca = None
+        if self.stim is not None:
+            if anom is None:
+                raise ValueError("the stimulated creation needs the state anomaly")
+            st = self._field(self.stim, W).to(y)
+            ca = anom.to(y) @ self.fwd
         out = y
         cy = y @ self.fwd  # [B, P, M]
         for i in range(len(self.bands)):
             yb = (cy * self.mask[i]) @ self.inv  # the band part on the vertices
             fac = 1 + torch.einsum("fp,bfv->bpv", self.rowsel, a[:, i] - 1)  # rows outside the fields: 1
-            out = out - yb + ((yb * fac) @ self.fwd * self.mask[i]) @ self.inv
+            new = yb * fac
+            if st is not None:  # stimulated: a random fraction of the structures that are there
+                xb = (ca * self.mask[i]) @ self.inv
+                xi = yb / yb.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-30)  # unit variance, same pattern
+                new = new + torch.einsum("fp,bfv->bpv", self.rowsel, st[:, i]) * xb * xi
+            out = out - yb + (new @ self.fwd * self.mask[i]) @ self.inv
         return out
 
     def export(self) -> dict:
@@ -209,4 +237,6 @@ class CreationMap(nn.Module):
                "gains": self.gains.tolist(), "cover": self.cover}
         if self.cover == "state":
             out.update(ro_nodes=self.ro_nodes, stab_nodes=self.stab_nodes, env_n=self.env_n)
+        if self.stim is not None:
+            out["stim"] = self.stim.tolist()
         return out

@@ -70,6 +70,8 @@ def measure(a):
         births = np.zeros((nb, nf, len(LAT_NODES), len(RO_NODES), len(ST_NODES)))
         occ = np.zeros((len(LAT_NODES), len(RO_NODES), len(ST_NODES)))
         nbirth = np.zeros_like(births)
+        splits = np.zeros_like(births)
+        nsplit = np.zeros_like(births)
         for i in range(N):
             for m in range(M):
                 F = np.asarray(X[i, m], dtype=np.float64)  # [D, K, H, W]
@@ -86,12 +88,17 @@ def measure(a):
                         xb = ((c * mk) @ inv).numpy()
                         for sgn in (1.0, -1.0):
                             for bar in zigzag_h0(sgn * xb, E, -a.level * sig[FIELDS[fi][0]][bi]):
-                                if bar["how"] == "birth" and bar["birth"] >= a.t0:
+                                if bar["how"] in ("birth", "split") and bar["birth"] >= a.t0:
                                     w = W[bar["birth"], :, :, :, bar["vertex"]]
-                                    births[bi, fi] += w
-                                    nbirth[bi, fi] += w > 0.25
+                                    if bar["how"] == "birth":
+                                        births[bi, fi] += w
+                                        nbirth[bi, fi] += w > 0.25
+                                    else:
+                                        splits[bi, fi] += w
+                                        nsplit[bi, fi] += w > 0.25
         res[v] = {"births": (births / (N * M)).tolist(), "occ": (occ / (N * M)).tolist(),
-                  "n": (nbirth / (N * M) * N).tolist(), "members": M}
+                  "n": (nbirth / (N * M) * N).tolist(), "members": M,
+                  "splits": (splits / (N * M)).tolist(), "n_split": (nsplit / (N * M) * N).tolist()}
         rate = births / (N * M) / np.maximum(occ / (N * M), 1e-9)
         print(v, "births/day per unit occupancy, lat-node means:",
               {f"{FIELDS[f][0]} n{BANDS[b][0]}-{BANDS[b][1]}": np.round(rate[b, f].mean((1, 2)), 1).tolist()
@@ -141,6 +148,61 @@ def solve(a):
     print("wrote", a.out)
 
 
+def solve2(a):
+    """Two modes, two targets per node: the spontaneous gain g (additive, probe A: g = g0) and the stimulated
+    fraction s (probe S: s = s0) against the zigzag births and splits. log r_e = log r_e,0 + K_e,g log g + K_e,s s,
+    K from the probes; (log g, s) by least squares on a grid inside the trust region, shrunk to the latitude-only
+    solution where ERA5 has few events."""
+    r = json.load(open(os.path.join(a.run, "zigzag_measure.json")))
+    meta = r["_meta"]
+    ev = ("births", "splits")
+
+    def rate(v, e, collapse=False):
+        b, o = np.array(r[v][e]), np.array(r[v]["occ"])
+        if collapse:
+            return b.sum((-1, -2), keepdims=True) / np.maximum(o.sum((-1, -2), keepdims=True), 1e-12)
+        return b / np.maximum(o, 1e-12)
+
+    U = np.linspace(np.log(a.g_min), np.log(a.g_max), 161)
+    S = np.linspace(0.0, a.s_max, 151)
+
+    def fit(collapse):
+        lg = lambda x: np.log(np.maximum(x, 1e-9))  # noqa: E731
+        res = np.zeros((len(U), len(S)) + np.shape(rate("truth", "births", collapse)))
+        K = {}
+        for e in ev:
+            t, b0 = rate("truth", e, collapse), rate(a.base, e, collapse)
+            kg = (lg(rate(a.probe, e, collapse)) - lg(b0)) / np.log(a.g0)
+            ks = (lg(rate(a.probe_s, e, collapse)) - lg(b0)) / a.s0
+            K[e] = (kg, ks)
+            pred = lg(b0) + kg * U.reshape((-1, 1) + (1,) * kg.ndim) + ks * S.reshape((1, -1) + (1,) * ks.ndim)
+            res += (pred - lg(t)) ** 2
+        iu, js = np.unravel_index(res.reshape(len(U) * len(S), -1).argmin(0), (len(U), len(S)))
+        shape = res.shape[2:]
+        return np.exp(U[iu].reshape(shape)), S[js].reshape(shape), K
+
+    g_full, s_full, K = fit(False)
+    g_lat, s_lat, _ = fit(True)
+    n = np.array(r["truth"]["n"]) + np.array(r["truth"]["n_split"])
+    w = n / (n + a.n0)
+    g = np.exp(w * np.log(g_full) + (1 - w) * np.log(np.broadcast_to(g_lat, g_full.shape)))
+    st = w * s_full + (1 - w) * np.broadcast_to(s_lat, s_full.shape)
+    names = [f"{f} n{b[0]}-{b[1]}" for b in BANDS for f, _ in FIELDS]
+    for bi in range(len(BANDS)):
+        for fi in range(len(FIELDS)):
+            print(f"{FIELDS[fi][0]} n{BANDS[bi][0]}-{BANDS[bi][1]}: lat-only g {np.round(g_lat[bi, fi, :, 0, 0], 2).tolist()}"
+                  f" s {np.round(s_lat[bi, fi, :, 0, 0], 2).tolist()}; K_g(births, splits) "
+                  f"{[np.round(K[e][0][bi, fi].mean((1, 2)), 2).tolist() for e in ev]} K_s "
+                  f"{[np.round(K[e][1][bi, fi].mean((1, 2)), 2).tolist() for e in ev]}")
+    spec = {"cover": "state", "bands": BANDS, "fields": [f for _, f in FIELDS], "lat_nodes": meta["lat_nodes"],
+            "ro_nodes": meta["ro_nodes"], "stab_nodes": meta["stab_nodes"], "env_n": 12, "gains": g.tolist(),
+            "stim": st.tolist(),
+            "calibrated_on": {"run": a.run, "base": a.base, "probe": a.probe, "g0": a.g0, "probe_s": a.probe_s,
+                              "s0": a.s0, "target": "zigzag births + splits", "names": names}}
+    json.dump(spec, open(a.out, "w"), indent=1)
+    print("wrote", a.out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -160,8 +222,20 @@ def main():
     s.add_argument("--g-max", type=float, default=6.0)
     s.add_argument("--n0", type=float, default=20.0, help="ERA5 births in a node at which its own gain gets half weight")
     s.add_argument("--out", required=True)
+    s2 = sub.add_parser("solve2")
+    s2.add_argument("--run", required=True)
+    s2.add_argument("--base", required=True)
+    s2.add_argument("--probe", required=True, help="spontaneous probe (gain g0)")
+    s2.add_argument("--g0", type=float, required=True)
+    s2.add_argument("--probe-s", required=True, help="stimulated probe (stim s0)")
+    s2.add_argument("--s0", type=float, required=True)
+    s2.add_argument("--g-min", type=float, default=1 / 3)
+    s2.add_argument("--g-max", type=float, default=3.0)
+    s2.add_argument("--s-max", type=float, default=1.5)
+    s2.add_argument("--n0", type=float, default=20.0)
+    s2.add_argument("--out", required=True)
     a = ap.parse_args()
-    {"measure": measure, "solve": solve}[a.cmd](a)
+    {"measure": measure, "solve": solve, "solve2": solve2}[a.cmd](a)
 
 
 if __name__ == "__main__":

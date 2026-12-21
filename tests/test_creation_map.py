@@ -122,3 +122,40 @@ def test_state_cover_reads_pressure_levels_and_moves_with_the_state(setup):
     a = cm2.amplitude(100, 2, st)
     pole = sinlat.abs() > 0.9
     assert a[0, 0, 0, pole].min() > 2.5 and (a[1, 0, 0, pole] - 1).abs().max() < 1e-6
+
+
+def test_stimulated_creation_is_a_random_fraction_of_the_structures_there(setup):
+    core, tb, pi, y = setup
+    g = torch.Generator().manual_seed(1)
+    xa = (torch.randn(y.shape, generator=g, dtype=F64) @ pi.fwd) @ pi.inv
+    base = CreationMap(core, pi, {"bands": BANDS, "fields": ["temp"], "gain": 1.0})
+    zero = CreationMap(core, pi, {"bands": BANDS, "fields": ["temp"], "gain": 1.0, "stim_gain": 0.0})
+    assert zero.stim is None and torch.allclose(zero.apply(y, 100, anom=xa), y, atol=1e-12)
+    cm = CreationMap(core, pi, {"bands": BANDS, "fields": ["temp"], "gain": 1.0, "stim_gain": 0.3})
+    with pytest.raises(ValueError):
+        cm.apply(y, 100)
+    assert torch.allclose(cm.apply(y, 100, anom=torch.zeros_like(xa)), base.apply(y, 100), atol=1e-12)  # nothing there
+    d1 = cm.apply(y, 100, anom=xa) - y
+    d2 = cm.apply(y, 100, anom=2 * xa) - y
+    assert torch.allclose(d2, 2 * d1, atol=1e-8)  # proportional to the structures
+    c = d1 @ pi.fwd
+    inb = (pi.deg >= 3) & (pi.deg <= 6)
+    T = pi.rows["temp"]
+    big = c[:, T][..., inb].abs().max()
+    assert big > 1e-3
+    assert c[:, :, ~inb].abs().max() < 1e-8 * big  # only its bands
+    other = torch.ones(c.shape[1], dtype=torch.bool)
+    other[T] = False
+    assert c[:, other].abs().max() < 1e-8 * big  # only its fields
+    # the band part: P_b[0.3 · x_b · ξ_b], ξ_b = the band noise at unit variance
+    cy, cx = y @ pi.fwd, xa @ pi.fwd
+    want = torch.zeros_like(y)
+    for lo, hi in BANDS:
+        m = ((pi.deg >= lo) & (pi.deg <= hi)).to(F64)
+        yb, xb = (cy * m) @ pi.inv, (cx * m) @ pi.inv
+        xi = yb / yb.pow(2).mean(-1, keepdim=True).sqrt()
+        add = torch.zeros_like(y)
+        add[:, T] = 0.3 * xb[:, T] * xi[:, T]
+        want = want + (add @ pi.fwd * m) @ pi.inv
+    assert torch.allclose(d1, want, atol=1e-8)
+    assert "stim" in cm.export()
