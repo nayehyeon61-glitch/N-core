@@ -58,7 +58,7 @@ def measure(a):
     dates = [dt.date.fromisoformat(d) for d in meta["dates"]]
     T = np.load(os.path.join(a.run, "truth.fields.npy"))  # [N, D, K, H, W]
     N, D = T.shape[:2]
-    leads = range(min(D, a.leads))
+    leads = range(a.lead_from, min(D, a.leads))
 
     def bands_of(x):  # [n, H, W] → [bands][n, V]
         c = remap.scalar_to_mesh(torch.as_tensor(np.asarray(x), dtype=rdt)).double() @ fwd
@@ -102,8 +102,8 @@ def measure(a):
             for name in a.variants:
                 r_m = (acc[name][0] / acc["truth"][0]).tolist()
                 r_v = (acc[name][1] / acc["truth"][1]).sqrt().tolist()
-                res.setdefault(name, {}).setdefault(fname, {})[f"n{band[0]}-{band[1]}"] = {"topo": r_m, "amp": r_v}
-                print(f"{name} {fname} n{band[0]}-{band[1]} (thr {thr:.3g}): topological mass ratio [lat node][summer, winter]",
+                res.setdefault(name + a.tag, {}).setdefault(fname, {})[f"n{band[0]}-{band[1]}"] = {"topo": r_m, "amp": r_v}
+                print(f"{name}{a.tag} {fname} n{band[0]}-{band[1]} (thr {thr:.3g}): topological mass ratio [lat node][summer, winter]",
                       " ".join(f"{LAT_NODES[l]}°:{r_m[l][0]:.2f}/{r_m[l][1]:.2f}" for l in range(len(LAT_NODES))),
                       "| amplitude", " ".join(f"{r_v[l][0]:.2f}/{r_v[l][1]:.2f}" for l in range(len(LAT_NODES))), flush=True)
     out = os.path.join(a.run, "cmap_measure.json")
@@ -142,7 +142,9 @@ def main():
     m = sub.add_parser("measure")
     m.add_argument("--run", required=True)
     m.add_argument("--variants", nargs="+", required=True)
-    m.add_argument("--leads", type=int, default=5)
+    m.add_argument("--leads", type=int, default=5, help="last lead (days) of the window")
+    m.add_argument("--lead-from", type=int, default=0, help="first lead index of the window (0 = day 1)")
+    m.add_argument("--tag", default="", help="suffix of the result key (e.g. a lead window)")
     m.add_argument("--c", type=float, default=0.5)
     m.add_argument("--law", default="runs/topo/law.arg")
     m.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
