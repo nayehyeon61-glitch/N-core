@@ -9133,3 +9133,57 @@ LLM 식(EquationIntegral), 적분 PINN은 CPU에서만 돌았다. 이 절은 그
 - **확인 단계.** `run_day1_gpu.sh` 단계 N의 처음(N0)이 `scripts/gpu_check.py`로 기준 세계와 앙상블 세계를 CPU와 GPU에서
   하루씩 돌려, 채널마다 최대 차이를 그 채널의 퍼짐으로 나눈 값이 1e-3 미만이고 한쪽만 NaN인 곳이 없으면 OK. 아니면 그 뒤
   단계의 N-core는 CPU로 돌아간다(`runs/day1/ncore_device`).
+
+## 65. 위상(PH)으로 본 Π의 생성·소멸 (12-21 14:45 KST 요청)
+
+요청(감자): "Π 장 즉 생성 소멸도 pinn 에 넣었는데 이제 이걸 좀더 강화해 볼려고 합니다. … 생성과 소멸에 topology즉 ph를 통한
+생성 소멸 구조의 network를 통해서 network 강화를 시킬수 있지 않을까요?" 함께 받은 논문: Louw & Ortega, "Learning the
+climate of dynamical systems with state-space systems" (arXiv:2512.15530), Aktas, Akbas, El Fatmaoui, "Persistence
+homology of networks: methods and applications" (arXiv:1907.08708).
+
+### 65.1 생각
+
+지금 Π 법칙은 차수 n마다 선형 법칙 B_n과 가우스 잡음 Q_n이다. 같은 차수의 모든 이상(anomaly)을 똑같이 감쇠하거나
+키운다. 그래서 "어떤 구조(저기압·고기압)가 생기고, 합쳐져 사라지는가"를 모른다. 0차원 persistent homology가 바로
+그것을 센다. 메시는 이미 simplicial complex이므로 정점 값 f의 lower-star filtration(Aktas §3.4, vertex-based)의 H0를
+union–find로 정확히 계산한다: 극소 하나 = 막대 하나(탄생 = 중심값), 더 깊은 계와 합쳐지는 안장점 = 소멸(elder rule),
+소멸 − 탄생 = persistence(주변보다 얼마나 깊은가). 고기압은 −f. 구면에서 f의 1차원 류는 −f의 0차원 류(Alexander
+쌍대)이므로 저·고기압 둘이면 장의 PH 전체다.
+
+막대 끝값은 모두 어떤 정점의 f 값이라, 값의 순서가 국소적으로 그대로인 곳에서 diagram은 f에 대해 미분 가능하다
+(Brüel-Gabrielsson et al., arXiv:1905.12200). gradient는 중심과 안장점 두 정점에만 간다(성긴 gradient; 보완책
+Nigmetov et al., arXiv:2011.05290). 대기 선행 연구: SLP의 PH로 저·고기압 크기·수명·상호작용 추적(arXiv:2511.19938).
+예보 모델의 생성·소멸을 PH로 학습시킨 연구는 찾지 못했다.
+
+Louw–Ortega와의 관계: 점 예보 오차는 Lyapunov 지수로 지수 성장하지만, 계가 구조 안정이고 mixing/attracting 측도를
+가지면 C¹-근접 대리 모델의 분포 예보는 모든 시간에 균일하게 가깝다. PH 통계(구조 수·깊이·수명의 분포)는 그런 분포의
+관측량이고, diagram은 sup-노름에 대해 안정하다(bottleneck ≤ ‖f − g‖∞). 단 그 정리는 C¹ 근접을 요구하므로 위상 손실은
+적분(궤적) 손실을 대신할 수 없고 보조여야 한다.
+
+### 65.2 측정 (2018, 12날짜 = `--n-ics 48 --ic-stride 4`, 10일)
+
+`ito_exchange.py --save-fields z500 t850`, `scripts/topo/ph_measure.py`. 위경도 격자(32 × 64)를 삼각화(극 행은 극을
+건너 닫음)한 구면 위에서. 문턱: z500 200 m²/s²(≈ 20 m), t850 1 K.
+
+| z500 저기압 수 | 1일 | 3일 | 5일 | 7일 | 10일 |
+|---|---|---|---|---|---|
+| ERA5 | 11.0 | 11.0 | 12.8 | 12.1 | 11.3 |
+| 순수 코어 | 9.2 | 7.0 | 6.2 | 5.9 | 5.4 |
+| Π 법칙(잡음 0, ip8 표) | 10.5 | 8.2 | 8.3 | 7.7 | 7.0 |
+
+t850 극값(저+고) 10일: ERA5 25.6, 순수 코어 23.8, Π 법칙 16.7. 즉 코어는 z500 구조의 절반을 10일에 잃고, Π 법칙은 그
+일부를 되살리지만 온도 구조는 오히려 과하게 소멸시킨다(약점 10 "식의 이득은 감쇠"의 위상적 모습).
+
+### 65.3 위상 손실 (`eq_ipinn.py --topo W`)
+
+`TopoMeasure`: 묶음 상태 [B, P, V]에서 ψ = ∇⁻²ζ(법칙의 모드에서 정확히)와 T를 `--topo-layers` 층에서 읽어, 각
+장을 진실의 공간 표준편차로 나눈 뒤 저·고기압 diagram의 sliced Wasserstein 거리(Carrière et al. 2017; 매칭 없이
+방향 16개에 사영해 1차원 수송)를 평균한다. 검증은 위상 손실을 쓰지 않을 때도 diagram 통계(구조 수 비, 총 persistence
+비, SW)를 1일과 roll 날에 보고한다.
+
+### 65.4 PH 게이트 (`PiField(topo_gate=…)`, `ncore/stochastic/topogate.py`)
+
+상태의 순압 ψ에서 정점마다 "그 정점을 닫힌 등치선 안에 품은 저기압/고기압의 persistence"(`basin_persistence`)를 읽고,
+작은 망이 그것으로 Π의 결정적 강제력의 이득 g_f(v) = exp(net(p_low, p_high, ψ′))를 ζ 행과 T 행에 따로 준다. g = 1에서
+출발(법칙 그대로). ζ 강제력은 면적 평균 0을 유지(순환을 만들지 않음), 압력 행은 건드리지 않음(질량을 만들지 않음).
+특징은 4번 부르기마다 다시 읽는다. 대조군 `--topo-gate state`는 ψ′만 쓴다(위상 없는 같은 크기의 게이트).

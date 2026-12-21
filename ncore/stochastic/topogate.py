@@ -13,6 +13,11 @@ vorticity forcing keeps its zero area mean (Stokes: no net circulation is create
 alone (no mass is created).
 
 ``feats``: "ph" (p_low, p_high), "state" (ψ′ alone: the control that has no topology in it) or "both".
+
+``noise_seed`` = κ > 0 (design.md §65.7, no learning): the Π random force of the ζ and T rows is moved toward the
+seeds of new lows: vertices inside the closed contours of a low whose persistence is below ``seed_max`` (in units of
+ψ's standard deviation; a structure too weak to count yet) get the amplitude √(1 + κ), the rest 1, and the envelope is
+divided by its area rms, so the total variance of the random force is unchanged: only where creation happens moves.
 """
 from __future__ import annotations
 
@@ -26,8 +31,11 @@ FEATS = {"ph": (0, 1), "state": (2,), "both": (0, 1, 2)}
 
 
 class TopoGate(nn.Module):
-    def __init__(self, core, pi, feats: str = "both", hidden: int = 16, every: int = 4, state: dict | None = None):
+    def __init__(self, core, pi, feats: str = "both", hidden: int = 16, every: int = 4, state: dict | None = None,
+                 noise_seed: float = 0.0, seed_max: float = 0.3):
         super().__init__()
+        self.noise_seed, self.seed_max = float(noise_seed), float(seed_max)
+        self.register_buffer("area", (core.ops.mass / core.ops.mass.sum()).double(), persistent=False)
         mesh = core.ops.mesh
         self.edges = np.asarray(mesh.edges)
         self.nb = neighbours(self.edges, mesh.n_vertices)
@@ -67,6 +75,26 @@ class TopoGate(nn.Module):
         self._k += 1
         return torch.exp(self.net(self._f[..., self.sel])).transpose(1, 2)
 
+    def noise_envelope(self, x: torch.Tensor) -> torch.Tensor:
+        """[B, V]: the amplitude of the random force at each vertex (area rms 1)."""
+        if self._f is None or self._f.shape[0] != x.shape[0]:
+            self._f = self.features(x)
+        p = self._f[..., 0]
+        seed = ((p > 0) & (p < self.seed_max)).double()
+        a = torch.sqrt(1 + self.noise_seed * seed)
+        return a / torch.sqrt((a.square() * self.area.to(a)).sum(-1, keepdim=True))
+
+    def apply_noise(self, core, x: torch.Tensor, rand: torch.Tensor) -> torch.Tensor:
+        if self.noise_seed <= 0:
+            return rand
+        a = self.noise_envelope(x).to(rand.dtype)[:, None]
+        z = rand[:, self.zr] * a
+        z = z - core.ops.mean(z)[..., None]
+        out = rand.clone()
+        out[:, self.zr] = z
+        out[:, self.tr] = rand[:, self.tr] * a
+        return out
+
     def apply(self, core, x: torch.Tensor, det: torch.Tensor) -> torch.Tensor:
         """The gated forcing [B, P, V] of the state x (packed, full) and the law's forcing det."""
         g = self.gain(x).to(det.dtype)
@@ -79,4 +107,5 @@ class TopoGate(nn.Module):
 
     def export(self) -> dict:
         return {"feats": self.feats, "every": self.every, "hidden": self.net[0].out_features,
+                "noise_seed": self.noise_seed, "seed_max": self.seed_max,
                 "state": {k: v.detach().cpu() for k, v in self.net.state_dict().items()}}

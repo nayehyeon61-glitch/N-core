@@ -549,7 +549,9 @@ class PiField(nn.Module):
         if isinstance(spec, str):
             spec = torch.load(spec, map_location="cpu", weights_only=False)
         self.topo_gate = TopoGate(core, self, feats=spec.get("feats", "both"), hidden=int(spec.get("hidden", 16)),
-                                  every=int(spec.get("every", 4)), state=spec.get("state"))
+                                  every=int(spec.get("every", 4)), state=spec.get("state"),
+                                  noise_seed=float(spec.get("noise_seed", 0.0)),
+                                  seed_max=float(spec.get("seed_max", 0.3)))
         return self.topo_gate
 
     @staticmethod
@@ -934,6 +936,8 @@ class PiForcing:
                     self.rand = pi.noise * (y @ pi.inv)
                 if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
+            if self.rand is not None and getattr(pi, "topo_gate", None) is not None:  # creation moved to seeds (§65.7)
+                self.rand = pi.topo_gate.apply_noise(core, xa + self.xbar, self.rand)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
                 d = det_m + self.src_m + (pi.noise * y if pi.noise > 0 else 0)  # the written fields)
                 if set(pi.write) != set(pi.fields):
