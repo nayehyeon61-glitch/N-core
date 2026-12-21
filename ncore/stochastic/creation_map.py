@@ -121,6 +121,18 @@ class CreationMap(nn.Module):
         if st is not None and (tuple(st.shape) != node_shape or (st < 0).any()):
             raise ValueError(f"stim must be ≥ 0 of shape {node_shape}, got {tuple(st.shape)}")
         self.register_buffer("stim", st, persistent=False)
+        mv = spec.get("move")  # topology-preserving displacement (design.md §65.14)
+        self.move_km = None
+        if mv:
+            km = mv["km"] if isinstance(mv, dict) else mv
+            km = torch.as_tensor(km, dtype=torch.float64).reshape(-1).expand(nb).clone()
+            if (km < 0).any():
+                raise ValueError("move km must be ≥ 0")
+            lo, hi = (mv.get("src", [6, 20]) if isinstance(mv, dict) else [6, 20])
+            self.move_src = (int(lo), int(hi))
+            self.move_km = km
+            self.ops = core.ops
+            self.zrows = pi.rows["zeta"]
         sinlat = core.ops.unit_xyz[:, 2].double()
         self.register_buffer("sign", torch.sign(sinlat).to(dt), persistent=False)
         self.register_buffer("w_lat", hat_weights(torch.rad2deg(torch.asin(sinlat.clamp(-1, 1))).abs(),
@@ -133,6 +145,9 @@ class CreationMap(nn.Module):
         self.register_buffer("rowsel", rowsel, persistent=False)  # [nf, P]
         self.fwd, self.inv = pi.fwd, pi.inv
         self.rows = pi.rows
+        if self.move_km is not None:
+            lo, hi = self.move_src
+            self.register_buffer("src_mask", ((pi.deg >= lo) & (pi.deg <= hi)).to(dt), persistent=False)
         self.register_buffer("lnsig", torch.log(core.sigma.double()).to(dt), persistent=False)  # [L]
         self.register_buffer("env", (pi.deg <= int(spec.get("env_n", 12))).to(dt), persistent=False)  # [M]
         self.register_buffer("fcor", (2 * OMEGA * torch.clamp(sinlat.abs(), min=math.sin(math.radians(15)))).to(dt),
@@ -205,30 +220,50 @@ class CreationMap(nn.Module):
         w_sea = torch.stack([(1 - s) / 2, (1 + s) / 2], 1)
         return self.w_lat[None, :, None] * w_sea[:, None]
 
+    def displacement_stream(self, y: torch.Tensor) -> torch.Tensor:
+        """The random displacement of the small structures: ψ̂ [B, V] from the barotropic (column-mean) random
+        vorticity of Π kept to the degrees ``src``, ψ = Δ⁻¹ζ, normalised so that the area-mean |∇ψ̂|² = 1 on the unit
+        sphere. u = k × ∇ψ̂ is non-divergent: it moves the structures and keeps their areas."""
+        ops = self.ops
+        z = y[:, self.zrows].mean(1)
+        zs = ((z @ self.fwd) * self.src_mask) @ self.inv
+        psi = ops.inverse_laplacian(zs.to(ops.mass.dtype))
+        m = ops.mass.to(psi)
+        nrm = ((ops.grad_dot(psi, psi) * m).sum(-1) / m.sum()).clamp_min(1e-60).sqrt()
+        return psi / nrm[:, None]
+
     def apply(self, y: torch.Tensor, doy, state: torch.Tensor | None = None, q: torch.Tensor | None = None,
               anom: torch.Tensor | None = None) -> torch.Tensor:
         """y [B, P, V] (the random force on the vertices) → y with its band parts modulated and projected back.
         ``state``: the packed state [B, P, V] (needed by the state cover); ``anom``: its anomaly from the law's
-        mean state (needed by the stimulated creation)."""
+        mean state (needed by the stimulated creation and the displacement)."""
         B = y.shape[0]
         W = self._cover(doy, B, state, q)
         a = self._field(self.gains, W).to(y)  # [B, nb, nf, V]
-        st = ca = None
-        if self.stim is not None:
+        st = ca = psi = None
+        if self.stim is not None or self.move_km is not None:
             if anom is None:
-                raise ValueError("the stimulated creation needs the state anomaly")
-            st = self._field(self.stim, W).to(y)
+                raise ValueError("the stimulated creation and the displacement need the state anomaly")
             ca = anom.to(y) @ self.fwd
+        if self.stim is not None:
+            st = self._field(self.stim, W).to(y)
+        if self.move_km is not None:
+            psi = self.displacement_stream(y)
+            rows_f = self.rowsel.sum(0).clamp(max=1).to(y)  # [P]
         out = y
         cy = y @ self.fwd  # [B, P, M]
         for i in range(len(self.bands)):
             yb = (cy * self.mask[i]) @ self.inv  # the band part on the vertices
             fac = 1 + torch.einsum("fp,bfv->bpv", self.rowsel, a[:, i] - 1)  # rows outside the fields: 1
             new = yb * fac
+            xb = None if ca is None else (ca * self.mask[i]) @ self.inv
             if st is not None:  # stimulated: a random fraction of the structures that are there
-                xb = (ca * self.mask[i]) @ self.inv
                 xi = yb / yb.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-30)  # unit variance, same pattern
                 new = new + torch.einsum("fp,bfv->bpv", self.rowsel, st[:, i]) * xb * xi
+            if psi is not None and float(self.move_km[i]) > 0:  # moved, not made: −δ·∇x′_b, δ = D km per day
+                xd = xb.to(psi)
+                adv = self.ops.jacobian(psi[:, None, :].expand_as(xd), xd).to(y)  # = (k × ∇ψ̂)·∇x′_b / a
+                new = new - float(self.move_km[i]) * 1.0e3 * adv * rows_f[None, :, None]
             out = out - yb + (new @ self.fwd * self.mask[i]) @ self.inv
         return out
 
@@ -239,4 +274,6 @@ class CreationMap(nn.Module):
             out.update(ro_nodes=self.ro_nodes, stab_nodes=self.stab_nodes, env_n=self.env_n)
         if self.stim is not None:
             out["stim"] = self.stim.tolist()
+        if self.move_km is not None:
+            out["move"] = {"km": self.move_km.tolist(), "src": list(self.move_src)}
         return out

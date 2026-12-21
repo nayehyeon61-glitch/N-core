@@ -159,3 +159,65 @@ def test_stimulated_creation_is_a_random_fraction_of_the_structures_there(setup)
         want = want + (add @ pi.fwd * m) @ pi.inv
     assert torch.allclose(d1, want, atol=1e-8)
     assert "stim" in cm.export()
+
+
+def test_displacement_moves_structures_and_keeps_their_topology(setup):
+    from ncore.manifold.persistence import diagram
+    core, tb, pi, y = setup
+    ops = core.ops
+    g = torch.Generator().manual_seed(2)
+    xa = (torch.randn(y.shape, generator=g, dtype=F64) @ pi.fwd) @ pi.inv
+    spec = {"bands": BANDS, "fields": ["temp"], "gain": 1.0}
+    base = CreationMap(core, pi, spec)
+    still = CreationMap(core, pi, {**spec, "move": {"km": 0.0, "src": [1, 6]}})
+    assert torch.allclose(still.apply(y, 100, anom=xa), base.apply(y, 100), atol=1e-12)
+    cm = CreationMap(core, pi, {**spec, "move": {"km": 200.0, "src": [1, 6]}})
+    with pytest.raises(ValueError):
+        cm.apply(y, 100)
+    d1 = cm.apply(y, 100, anom=xa) - base.apply(y, 100)
+    d2 = cm.apply(y, 100, anom=2 * xa) - base.apply(y, 100)
+    assert torch.allclose(d2, 2 * d1, atol=1e-8 * d1.abs().max())  # proportional to the structures
+    c = d1 @ pi.fwd
+    inb = (pi.deg >= 3) & (pi.deg <= 6)
+    T = pi.rows["temp"]
+    big = c[:, T][..., inb].abs().max()
+    assert big > 0
+    assert c[:, :, ~inb].abs().max() < 1e-8 * big
+    other = torch.ones(c.shape[1], dtype=torch.bool)
+    other[T] = False
+    assert c[:, other].abs().max() < 1e-8 * big
+    # the stream is normalised: area-mean |∇ψ̂|² = 1 on the unit sphere
+    psi = cm.displacement_stream(y)
+    m = ops.mass
+    assert torch.allclose((ops.grad_dot(psi, psi) * m).sum(-1) / m.sum(), torch.ones(3, dtype=F64), atol=1e-8)
+    # −D·∇f by a solid rotation about the axis: f(λ + α) − f(λ) for f = cos φ cos λ, ψ̂ = z/√(2/3) (westward)
+    xyz = ops.unit_xyz.double()
+    a = 6.371e6
+    D = 50.0  # km per day, rms over the sphere
+    psi_r = a * xyz[:, 2] / math.sqrt(2 / 3)  # SI operators: area-mean |∇ψ|² = 1
+    inc = -D * 1e3 * ops.jacobian(psi_r, xyz[:, 0])
+    alpha = D * 1e3 / a / math.sqrt(2 / 3)  # radians of rotation for this rms displacement
+    want = -alpha * xyz[:, 1]  # cos φ cos(λ + α) − cos φ cos λ ≈ −α cos φ sin λ
+    assert torch.allclose(inc, want, atol=0.05 * want.abs().max())
+    # topology: moving the band field changes its persistence diagram far less than an additive perturbation of
+    # the same size (W₂² of the diagrams, lows and highs; on this coarse mesh 8–20×, finer meshes more)
+    from ncore.manifold.persistence import diagram_matching
+    E = np.asarray(SphereMesh.icosahedral(3).edges)
+    f = ((xa[0, T.start + 3] @ pi.fwd) * inb.to(F64)) @ pi.inv
+    mv = -1e3 * ops.jacobian(psi[0], f)
+    noise = ((torch.randn(f.shape, generator=g, dtype=F64) @ pi.fwd) * inb.to(F64)) @ pi.inv
+    noise = noise * mv.norm() / noise.norm()
+
+    def dgm(h):
+        out = []
+        for sg in (1.0, -1.0):
+            Dg, _ = diagram(h, E, sg)
+            Dg = Dg.numpy()
+            out.append(Dg[np.isfinite(Dg).all(1)])
+        return out
+
+    def w2(h1, h2):
+        return sum(diagram_matching(a, b)[-1] for a, b in zip(dgm(h1), dgm(h2)))
+
+    eps = 0.03 * float(f.abs().max() / mv.abs().max())
+    assert w2(f, f + eps * mv) < 0.2 * w2(f, f + eps * noise)
