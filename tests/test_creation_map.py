@@ -94,3 +94,31 @@ def test_forcing_uses_the_map_and_members_share_the_day(setup):
     assert c[:, pi2.rows["temp"]][..., inb].abs().max() < 1e-12  # gain 0: no temperature creation there
     assert c[:, pi2.rows["temp"]][..., (pi2.deg > 0) & ~inb].abs().max() > 0
     assert c[:, pi2.rows["zeta"]][..., inb].abs().max() > 0
+
+
+def test_state_cover_reads_pressure_levels_and_moves_with_the_state(setup):
+    core, tb, pi, y = setup
+    L, V = len(core.sigma), core.ops.mass.shape[0]
+    cm = CreationMap(core, pi, {"bands": BANDS, "cover": "state", "ro_nodes": [-0.2, 0.0, 0.2],
+                                "stab_nodes": [-3.0, 8.0, 18.0], "gain": 1.0, "env_n": N_MAX})
+    # a field linear in ln p is read exactly at 500 hPa (inside the column)
+    lnps = torch.full((2, V), math.log(1.0e5), dtype=F64)
+    lp = torch.log(core.sigma.double())[None, :, None] + lnps[:, None]
+    x = 3.0 * lp + 1.0
+    assert torch.allclose(cm._at_pressure(x, lnps, 5.0e4), torch.full((2, V), 3.0 * math.log(5.0e4) + 1.0, dtype=F64))
+    rest = torch.zeros(2, pi.P, V, dtype=F64)
+    rest[:, pi.rows["lnps"]], rest[:, pi.rows["temp"]] = math.log(1.0e5), 250.0
+    assert torch.allclose(cm.apply(y[:2], 100, state=rest), y[:2], atol=1e-12)
+    # gain 3 at the cyclonic node only: the amplitude follows the sign of the 500 hPa vorticity of the state
+    g = torch.ones(2, 2, 4, 3, 3, dtype=F64)
+    g[:, :, :, 2, :] = 3.0
+    cm2 = CreationMap(core, pi, {"bands": BANDS, "cover": "state", "gains": g.tolist(), "env_n": N_MAX})
+    sinlat = core.ops.unit_xyz[:, 2]
+    st = torch.zeros(2, pi.P, V, dtype=F64)
+    st[:, pi.rows["lnps"]] = math.log(1.0e5)
+    st[:, pi.rows["temp"]] = 250.0
+    st[0, pi.rows["zeta"]] = 2e-4 * sinlat  # cyclonic everywhere (Ro ≈ +1.4 at the poles)
+    st[1, pi.rows["zeta"]] = -2e-4 * sinlat  # anticyclonic
+    a = cm2.amplitude(100, 2, st)
+    pole = sinlat.abs() > 0.9
+    assert a[0, 0, 0, pole].min() > 2.5 and (a[1, 0, 0, pole] - 1).abs().max() < 1e-6

@@ -960,7 +960,7 @@ class PiForcing:
                 if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
             if self.rand is not None and getattr(pi, "creation_map", None) is not None:  # PH creation map (§65.12)
-                self.rand = pi.creation_map.apply(self.rand, self.doy)
+                self.rand = pi.creation_map.apply(self.rand, self.doy, xa + self.xbar, getattr(s, "q", None))
             if self.rand is not None and getattr(pi, "topo_gate", None) is not None:  # creation moved to seeds (§65.7)
                 self.rand = pi.topo_gate.apply_noise(core, xa + self.xbar, self.rand)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;

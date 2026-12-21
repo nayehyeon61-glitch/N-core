@@ -109,3 +109,31 @@ def test_diagram_matching_events():
     pairs, died, born, cost = diagram_matching(P, Q)
     assert pairs == [(0, 0)] and died == [1] and born == [1]
     assert abs(cost - (0.1**2 + 0.1**2 + 2.0**2)) < 1e-9
+
+
+def test_zigzag_follows_a_moving_blob_and_sees_birth_merge_split_death():
+    from ncore.manifold.persistence import zigzag_h0
+    # a path graph of 12 vertices; regions (value −1) are intervals
+    E = np.array([[i, i + 1] for i in range(11)])
+
+    def day(*intervals):
+        f = np.zeros(12)
+        for a, b, d in intervals:
+            f[a:b] = d
+        return f
+
+    F = np.stack([
+        day((0, 3, -2.0)),                     # one blob
+        day((2, 5, -2.0)),                     # moved, overlaps → same bar
+        day((4, 7, -2.0), (9, 11, -1.0)),      # moved; a new blob far away → birth
+        day((5, 11, -1.5)),                    # the two meet → the younger ends by merge
+        day((5, 7, -1.5), (9, 11, -1.2)),      # split → the elder goes on, a new bar by split
+        day((9, 11, -1.2)),                    # the elder's region is gone → death
+    ])
+    bars = zigzag_h0(F, E, -0.5)
+    first = [b for b in bars if b["how"] == "start"]
+    assert len(first) == 1 and first[0]["death"] == 4 and first[0]["end"] == "death"
+    born = [b for b in bars if b["how"] == "birth"]
+    assert len(born) == 1 and born[0]["birth"] == 2 and born[0]["end"] == "merge" and born[0]["death"] == 2
+    split = [b for b in bars if b["how"] == "split"]
+    assert len(split) == 1 and split[0]["birth"] == 4 and split[0]["death"] is None

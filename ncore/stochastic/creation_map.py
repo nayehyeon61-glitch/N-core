@@ -20,6 +20,15 @@ ensemble's topological mass in the band (the persistence of its structures, by t
 the distribution view of Louw & Ortega (arXiv:2512.15530) on topological statistics. Like SKEB (Shutts 2005, Berner et
 al. 2009) the creation is band-limited and random; unlike it, its amplitude is set per condition by topology, and the
 temperature part (which SKEB leaves out and the Itô kicks of this core do not make) is calibrated on its own.
+
+State cover (design.md §65.13, 감자 12-21 22:40 KST: the PH structure should not be held fixed; it should follow the
+changes in time made by the Earth's rotation and by convection). With ``cover = "state"`` the cover is recomputed from
+the forecast state at every refresh of the Π field, so its nodes move with the weather: |latitude| × the local Rossby
+number of the 500 hPa flow (Ro = ζ₅₀₀ sign φ / (2Ω max(|sin φ|, sin 15°)): anticyclonic, weak, cyclonic) × the lower
+tropospheric convective stability S = θe₅₀₀ − θe₈₅₀ (θe ≈ θ exp(L q / (c_p T)); negative = potentially unstable,
+convective; the dry θ difference does not see tropical convection). Both are taken from the state on the σ
+levels (interpolated in ln p, p = σ pₛ) and kept to n ≤ ``env_n`` (the environment of the small structures, not the
+small structures themselves). The diurnal cycle is not represented (the data are daily means).
 """
 from __future__ import annotations
 
@@ -29,6 +38,8 @@ import torch
 from torch import nn
 
 YEAR_DAYS = 365.25
+OMEGA = 7.292e-5
+KAPPA = 0.2857
 
 
 def hat_weights(x: torch.Tensor, nodes) -> torch.Tensor:
@@ -55,6 +66,16 @@ def hat_weights(x: torch.Tensor, nodes) -> torch.Tensor:
     return torch.stack(w)
 
 
+def theta_e(T, q, p_rel):
+    """Equivalent potential temperature (simple form) θ exp(L q / (c_p T)) at pressure p_rel × 1000 hPa."""
+    if isinstance(q, (int, float)) and q == 0:
+        return T * p_rel ** (-KAPPA)
+    if not isinstance(T, torch.Tensor):
+        import numpy as np
+        return T * p_rel ** (-KAPPA) * np.exp(2.5e6 * q / (1004.0 * T))
+    return T * p_rel ** (-KAPPA) * torch.exp(2.5e6 * q / (1004.0 * T))
+
+
 class CreationMap(nn.Module):
     """Condition-dependent amplitude of Π's spontaneous creation in the small-scale bands (see the module text).
 
@@ -69,14 +90,24 @@ class CreationMap(nn.Module):
         self.fields = list(spec.get("fields", ["zeta", "temp"]))
         self.lat_nodes = [float(v) for v in spec.get("lat_nodes", [0, 30, 60, 90])]
         nb, nf, nl = len(self.bands), len(self.fields), len(self.lat_nodes)
+        self.cover = spec.get("cover", "static")
+        if self.cover not in ("static", "state"):
+            raise ValueError(f"cover must be 'static' or 'state', got {self.cover!r}")
+        if self.cover == "state":
+            self.ro_nodes = [float(v) for v in spec.get("ro_nodes", [-0.15, 0.0, 0.15])]
+            self.stab_nodes = [float(v) for v in spec.get("stab_nodes", [-5.0, 5.0, 15.0])]
+            self.env_n = int(spec.get("env_n", 12))
+            node_shape = (nb, nf, nl, len(self.ro_nodes), len(self.stab_nodes))
+        else:
+            node_shape = (nb, nf, nl, 2)
         if "gains" in spec:
             g = torch.as_tensor(spec["gains"], dtype=torch.float64)
         elif "theta" in spec:
             g = torch.exp(torch.as_tensor(spec["theta"], dtype=torch.float64))
         else:
-            g = torch.full((nb, nf, nl, 2), float(spec.get("gain", 1.0)), dtype=torch.float64)
-        if g.shape != (nb, nf, nl, 2) or (g < 0).any():
-            raise ValueError(f"gains must be ≥ 0 of shape [bands {nb}, fields {nf}, lat nodes {nl}, 2], got {tuple(g.shape)}")
+            g = torch.full(node_shape, float(spec.get("gain", 1.0)), dtype=torch.float64)
+        if tuple(g.shape) != node_shape or (g < 0).any():
+            raise ValueError(f"gains must be ≥ 0 of shape {node_shape}, got {tuple(g.shape)}")
         for f in self.fields:
             if f not in pi.rows:
                 raise ValueError(f"field {f!r} is not a row of the law ({list(pi.rows)})")
@@ -93,6 +124,38 @@ class CreationMap(nn.Module):
             rowsel[j, pi.rows[f]] = 1
         self.register_buffer("rowsel", rowsel, persistent=False)  # [nf, P]
         self.fwd, self.inv = pi.fwd, pi.inv
+        self.rows = pi.rows
+        self.register_buffer("lnsig", torch.log(core.sigma.double()).to(dt), persistent=False)  # [L]
+        self.register_buffer("env", (pi.deg <= int(spec.get("env_n", 12))).to(dt), persistent=False)  # [M]
+        self.register_buffer("fcor", (2 * OMEGA * torch.clamp(sinlat.abs(), min=math.sin(math.radians(15)))).to(dt),
+                             persistent=False)
+        self.last_conditions = None
+
+    def _at_pressure(self, x: torch.Tensor, lnps: torch.Tensor, p: float) -> torch.Tensor:
+        """x [B, L, V] on the σ levels (top → bottom) → [B, V] at pressure p (Pa), linear in ln p, held at the ends."""
+        lp = self.lnsig[None, :, None] + lnps[:, None, :]  # [B, L, V]
+        t = math.log(p)
+        k = ((lp <= t).sum(1) - 1).clamp(0, lp.shape[1] - 2)  # [B, V]
+        g = lambda a, i: a.gather(1, i[:, None]).squeeze(1)  # noqa: E731
+        l0, l1 = g(lp, k), g(lp, k + 1)
+        w = ((t - l0) / (l1 - l0)).clamp(0, 1)
+        return (1 - w) * g(x, k) + w * g(x, k + 1)
+
+    def conditions(self, state: torch.Tensor, q: torch.Tensor | None = None):
+        """Packed state [B, P, V] (the law's layout) and specific humidity q [B, L, V] (kg/kg; None: dry) → (Ro, S)
+        [B, V], each kept to the environment degrees."""
+        lnps = state[:, self.rows["lnps"]][:, 0]
+        zeta = self._at_pressure(state[:, self.rows["zeta"]], lnps, 5.0e4)
+        T5 = self._at_pressure(state[:, self.rows["temp"]], lnps, 5.0e4)
+        T8 = self._at_pressure(state[:, self.rows["temp"]], lnps, 8.5e4)
+        q5 = q8 = 0.0
+        if q is not None:
+            q5 = self._at_pressure(q.to(state), lnps, 5.0e4)
+            q8 = self._at_pressure(q.to(state), lnps, 8.5e4)
+        S = theta_e(T5, q5, 0.5) - theta_e(T8, q8, 0.85)
+        ro = zeta * self.sign / self.fcor
+        sm = lambda f: (((f.to(self.fwd) @ self.fwd) * self.env.to(self.fwd)) @ self.inv).to(state)  # noqa: E731
+        return sm(ro), sm(S)
 
     def winter(self, doy, B: int) -> torch.Tensor:
         """[B, V]: local winter-ness s = cos(2π(doy − 14)/365.25) · sign φ (+1 midwinter, −1 midsummer)."""
@@ -106,8 +169,17 @@ class CreationMap(nn.Module):
         c = torch.cos(2 * math.pi * (d - 14) / YEAR_DAYS).to(self.sign)
         return c[:, None] * self.sign[None]
 
-    def amplitude(self, doy, B: int) -> torch.Tensor:
+    def amplitude(self, doy, B: int, state: torch.Tensor | None = None, q: torch.Tensor | None = None) -> torch.Tensor:
         """[B, bands, fields, V]: a_b,f(x, t)."""
+        if self.cover == "state":
+            if state is None:
+                raise ValueError("the state cover needs the state")
+            ro, S = self.conditions(state, q)
+            self.last_conditions = (ro.detach(), S.detach())
+            w_ro = hat_weights(ro, self.ro_nodes)  # [nr, B, V]
+            w_st = hat_weights(S, self.stab_nodes)  # [ns, B, V]
+            g = self.gains.to(ro)
+            return torch.einsum("bflrs,lv,rnv,snv->nbfv", g, self.w_lat, w_ro, w_st)
         s = self.winter(doy, B)
         w_sea = torch.stack([(1 - s) / 2, (1 + s) / 2], 1)  # [B, 2, V] (summer, winter)
         g = self.gains.to(s)  # [nb, nf, nl, 2]
@@ -119,10 +191,11 @@ class CreationMap(nn.Module):
         w_sea = torch.stack([(1 - s) / 2, (1 + s) / 2], 1)
         return self.w_lat[None, :, None] * w_sea[:, None]
 
-    def apply(self, y: torch.Tensor, doy) -> torch.Tensor:
-        """y [B, P, V] (the random force on the vertices) → y with its band parts modulated and projected back."""
+    def apply(self, y: torch.Tensor, doy, state: torch.Tensor | None = None, q: torch.Tensor | None = None) -> torch.Tensor:
+        """y [B, P, V] (the random force on the vertices) → y with its band parts modulated and projected back.
+        ``state``: the packed state [B, P, V] (needed by the state cover)."""
         B = y.shape[0]
-        a = self.amplitude(doy, B).to(y)  # [B, nb, nf, V]
+        a = self.amplitude(doy, B, state, q).to(y)  # [B, nb, nf, V]
         out = y
         cy = y @ self.fwd  # [B, P, M]
         for i in range(len(self.bands)):
@@ -132,5 +205,8 @@ class CreationMap(nn.Module):
         return out
 
     def export(self) -> dict:
-        return {"bands": [list(b) for b in self.bands], "fields": self.fields, "lat_nodes": self.lat_nodes,
-                "gains": self.gains.tolist()}
+        out = {"bands": [list(b) for b in self.bands], "fields": self.fields, "lat_nodes": self.lat_nodes,
+               "gains": self.gains.tolist(), "cover": self.cover}
+        if self.cover == "state":
+            out.update(ro_nodes=self.ro_nodes, stab_nodes=self.stab_nodes, env_n=self.env_n)
+        return out

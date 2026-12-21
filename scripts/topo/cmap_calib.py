@@ -162,3 +162,22 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def grid_conditions(u5, v5, t5, t8, lat_deg, q5=0.0, q8=0.0):
+    """The state-cover conditions from pressure-level grid fields [n, H, W] (as the model takes them from its σ levels):
+    Ro = ζ₅₀₀ sign φ / (2Ω max(|sin φ|, sin 15°)) and S = θe₅₀₀ − θe₈₅₀ (K). Kept on the grid; smooth them on the mesh."""
+    from ncore.stochastic.creation_map import theta_e
+    a, om = 6.371e6, 7.292e-5
+    phi = np.deg2rad(np.asarray(lat_deg))[:, None]
+    W = u5.shape[-1]
+    dl = 2 * np.pi / W
+    dvdl = (np.roll(v5, -1, -1) - np.roll(v5, 1, -1)) / (2 * dl)
+    uc = u5 * np.cos(phi)
+    dphi = np.gradient(phi[:, 0])
+    duc = np.gradient(uc, axis=-2) / dphi[:, None]
+    zeta = (dvdl - duc) / (a * np.cos(phi))
+    f = 2 * om * np.maximum(np.abs(np.sin(phi)), np.sin(np.deg2rad(15)))
+    ro = zeta * np.sign(np.sin(phi)) / f
+    S = theta_e(t5, q5, 0.5) - theta_e(t8, q8, 0.85)
+    return ro, S

@@ -264,3 +264,89 @@ def diagram_matching(P: np.ndarray, Q: np.ndarray, power: float = 2.0):
         elif j < m:
             born.append(j)
     return pairs, died, born, float(C[r, c].sum())
+
+
+def _components(mask: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Labels [V] of the connected components of the full subcomplex on the vertices where ``mask`` holds (-1 outside)."""
+    V = mask.shape[0]
+    parent = np.arange(V)
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    e = edges[mask[edges[:, 0]] & mask[edges[:, 1]]]
+    for a, b in e:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    lab = np.full(V, -1)
+    idx = np.where(mask)[0]
+    lab[idx] = [find(i) for i in idx]
+    return lab
+
+
+def zigzag_h0(F: np.ndarray, edges: np.ndarray, level: float):
+    """H0 zigzag persistence of the sublevel sets X_t = {F[t] ≤ level} of a sequence of fields F [T, V] on a mesh,
+    joined by the inclusions X_t ⊂ X_t ∪ X_{t+1} ⊃ X_{t+1} (Carlsson & de Silva 2010).
+
+    The union is the union of subcomplexes (an edge is in it when it is in X_t or in X_{t+1}), so a region of day t and
+    a region of day t+1 are the same structure exactly when they are connected inside it: no distance is used. Bars
+    follow the elder rule both ways: when regions of day t meet in the union the youngest bars end there ("merge";
+    ties go to the deeper minimum), a union component that holds no region of day t+1 ends its bar ("death"), a
+    region of day t+1 in a union component without a region of day t starts a bar ("birth"), and when a union component
+    holds several regions of day t+1 the surviving bar goes on in the one that overlaps it most (then the deepest) and
+    the others start bars ("split").
+
+    Returns a list of bars: dicts with birth, death (last day alive; None if alive at the end), how ("birth"/"split"/
+    "start", "merge"/"death"/None), vertex (the minimum of the region at birth) and depth (its value there)."""
+    T, V = F.shape
+    masks = F <= level
+    labs = [_components(masks[t], edges) for t in range(T)]
+    bars = []
+    alive = {}  # component label of day t → bar index
+
+    def new_bar(t, lab_val, lab, how):
+        reg = np.where(lab == lab_val)[0]
+        v = int(reg[np.argmin(F[t, reg])])
+        bars.append({"birth": t, "death": None, "how": how, "end": None, "vertex": v, "depth": float(F[t, v])})
+        return len(bars) - 1
+
+    for c in np.unique(labs[0][labs[0] >= 0]):
+        alive[int(c)] = new_bar(0, c, labs[0], "start")
+    for t in range(T - 1):
+        A, B = labs[t], labs[t + 1]
+        lu = _components(masks[t] | masks[t + 1], np.concatenate([
+            edges[masks[t][edges[:, 0]] & masks[t][edges[:, 1]]],
+            edges[masks[t + 1][edges[:, 0]] & masks[t + 1][edges[:, 1]]]]))
+        nxt = {}
+        for C in np.unique(lu[lu >= 0]):
+            inC = lu == C
+            As = [int(a) for a in np.unique(A[inC & (A >= 0)])]
+            Bs = [int(b) for b in np.unique(B[inC & (B >= 0)])]
+            surv = None
+            if As:
+                ids = [alive[a] for a in As]
+                order = sorted(ids, key=lambda i: (bars[i]["birth"], bars[i]["depth"]))
+                surv = order[0]
+                for i in order[1:]:
+                    bars[i]["death"], bars[i]["end"] = t, "merge"
+                if not Bs:
+                    bars[surv]["death"], bars[surv]["end"] = t, "death"
+                    surv = None
+            if not Bs:
+                continue
+            if surv is None:
+                for b in Bs:
+                    nxt[b] = new_bar(t + 1, b, B, "birth")
+                continue
+            regA = np.isin(A, As)
+            ov = [((B == b) & regA).sum() for b in Bs]
+            dp = [F[t + 1, B == b].min() for b in Bs]
+            keep = sorted(range(len(Bs)), key=lambda k: (-ov[k], dp[k]))[0]
+            for k, b in enumerate(Bs):
+                nxt[b] = surv if k == keep else new_bar(t + 1, b, B, "split")
+        alive = nxt
+    return bars
