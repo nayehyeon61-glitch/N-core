@@ -30,7 +30,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ncore.manifold.persistence import zigzag_h0  # noqa: E402
+from ncore.manifold.persistence import diagram, zigzag_h0  # noqa: E402
 from ncore.stochastic.creation_map import hat_weights  # noqa: E402
 from cmap_calib import BANDS, grid_conditions  # noqa: E402
 
@@ -72,6 +72,7 @@ def measure(a):
         nbirth = np.zeros_like(births)
         splits = np.zeros_like(births)
         nsplit = np.zeros_like(births)
+        mass = np.zeros_like(births)  # topological mass: persistence of the band structures above c·σ (§65.12)
         for i in range(N):
             for m in range(M):
                 F = np.asarray(X[i, m], dtype=np.float64)  # [D, K, H, W]
@@ -87,6 +88,12 @@ def measure(a):
                     for bi, mk in enumerate(masks):
                         xb = ((c * mk) @ inv).numpy()
                         for sgn in (1.0, -1.0):
+                            for d in range(a.t0, D):
+                                Dg, pr = diagram(torch.as_tensor(xb[d]), E, sgn)
+                                pp = (Dg[:, 1] - Dg[:, 0]).numpy()
+                                keep = pp > a.c * sig[FIELDS[fi][0]][bi]
+                                if keep.any():
+                                    mass[bi, fi] += np.einsum("lrsk,k->lrs", W[d][..., pr[keep, 0]], pp[keep])
                             for bar in zigzag_h0(sgn * xb, E, -a.level * sig[FIELDS[fi][0]][bi]):
                                 if bar["how"] in ("birth", "split") and bar["birth"] >= a.t0:
                                     w = W[bar["birth"], :, :, :, bar["vertex"]]
@@ -98,7 +105,8 @@ def measure(a):
                                         nsplit[bi, fi] += w > 0.25
         res[v] = {"births": (births / (N * M)).tolist(), "occ": (occ / (N * M)).tolist(),
                   "n": (nbirth / (N * M) * N).tolist(), "members": M,
-                  "splits": (splits / (N * M)).tolist(), "n_split": (nsplit / (N * M) * N).tolist()}
+                  "splits": (splits / (N * M)).tolist(), "n_split": (nsplit / (N * M) * N).tolist(),
+                  "mass": (mass / (N * M)).tolist()}
         rate = births / (N * M) / np.maximum(occ / (N * M), 1e-9)
         print(v, "births/day per unit occupancy, lat-node means:",
               {f"{FIELDS[f][0]} n{BANDS[b][0]}-{BANDS[b][1]}": np.round(rate[b, f].mean((1, 2)), 1).tolist()
@@ -156,6 +164,8 @@ def solve2(a):
     r = json.load(open(os.path.join(a.run, "zigzag_measure.json")))
     meta = r["_meta"]
     ev = ("births", "splits")
+    if a.mass_weight > 0:
+        ev = ev + ("mass",)
 
     def rate(v, e, collapse=False):
         b, o = np.array(r[v][e]), np.array(r[v]["occ"])
@@ -167,6 +177,8 @@ def solve2(a):
     S = np.linspace(0.0, a.s_max, 151)
 
     def count(e, collapse=False):
+        if e == "mass":  # as many as there are births
+            e = "births"
         c = np.array(r["truth"]["n" if e == "births" else "n_split"])
         return c.sum((-1, -2), keepdims=True) if collapse else c
 
@@ -176,7 +188,7 @@ def solve2(a):
         Ss = S.reshape((1, -1) + (1,) * 5)
         res = a.ridge * (Ug ** 2 + Ss ** 2)  # with no information: stay at g = 1, s = 0
         K = {}
-        tot = sum(rate("truth", e, collapse) for e in ev)
+        tot = sum(rate("truth", e, collapse) for e in ("births", "splits"))
         for e in ev:
             t, b0 = rate("truth", e, collapse), rate(a.base, e, collapse)
             kg = (lg(rate(a.probe, e, collapse)) - lg(b0)) / np.log(a.g0)
@@ -185,7 +197,8 @@ def solve2(a):
             n = count(e, collapse)
             # each event type counts by its share of ERA5's new structures in the node (a relative miss of the rare
             # type matters less) and by how many ERA5 events the node has
-            w = t / np.maximum(tot, 1e-12) * n / (n + a.n_target)
+            share = a.mass_weight if e == "mass" else t / np.maximum(tot, 1e-12)
+            w = share * n / (n + a.n_target)
             res = res + w * (lg(b0) + kg * Ug + ks * Ss - lg(t)) ** 2
         res = np.broadcast_to(res, (len(U), len(S)) + res.shape[2:])
         iu, js = np.unravel_index(res.reshape(len(U) * len(S), -1).argmin(0), (len(U), len(S)))
@@ -202,14 +215,15 @@ def solve2(a):
     for bi in range(len(BANDS)):
         for fi in range(len(FIELDS)):
             print(f"{FIELDS[fi][0]} n{BANDS[bi][0]}-{BANDS[bi][1]}: lat-only g {np.round(g_lat[bi, fi, :, 0, 0], 2).tolist()}"
-                  f" s {np.round(s_lat[bi, fi, :, 0, 0], 2).tolist()}; K_g(births, splits) "
+                  f" s {np.round(s_lat[bi, fi, :, 0, 0], 2).tolist()}; K_g{ev} "
                   f"{[np.round(K[e][0][bi, fi].mean((1, 2)), 2).tolist() for e in ev]} K_s "
                   f"{[np.round(K[e][1][bi, fi].mean((1, 2)), 2).tolist() for e in ev]}")
     spec = {"cover": "state", "bands": BANDS, "fields": [f for _, f in FIELDS], "lat_nodes": meta["lat_nodes"],
             "ro_nodes": meta["ro_nodes"], "stab_nodes": meta["stab_nodes"], "env_n": 12, "gains": g.tolist(),
             "stim": st.tolist(),
             "calibrated_on": {"run": a.run, "base": a.base, "probe": a.probe, "g0": a.g0, "probe_s": a.probe_s,
-                              "s0": a.s0, "target": "zigzag births + splits", "names": names}}
+                              "s0": a.s0, "target": "zigzag " + " + ".join(ev), "mass_weight": a.mass_weight,
+                              "names": names}}
     json.dump(spec, open(a.out, "w"), indent=1)
     print("wrote", a.out)
 
@@ -222,6 +236,7 @@ def main():
     m.add_argument("--variants", nargs="+", required=True)
     m.add_argument("--level", type=float, default=1.0)
     m.add_argument("--t0", type=int, default=2, help="first day index whose births count")
+    m.add_argument("--c", type=float, default=0.5, help="topological mass: persistence threshold in band std")
     m.add_argument("--law", default="runs/topo/law.arg")
     m.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
     s = sub.add_parser("solve")
@@ -246,6 +261,7 @@ def main():
     s2.add_argument("--n0", type=float, default=20.0)
     s2.add_argument("--n-target", type=float, default=5.0, help="ERA5 events in a node at which its target gets half weight")
     s2.add_argument("--ridge", type=float, default=0.02)
+    s2.add_argument("--mass-weight", type=float, default=0.0, help="weight of the topological-mass target (0: off)")
     s2.add_argument("--out", required=True)
     a = ap.parse_args()
     {"measure": measure, "solve": solve, "solve2": solve2}[a.cmd](a)
