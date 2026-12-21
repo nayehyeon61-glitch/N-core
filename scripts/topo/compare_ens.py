@@ -2,15 +2,21 @@
 lead and channel, and the paired difference of the per-date z500 CRPS / mean MSE with a bootstrap 90 % interval.
 
     python -I scripts/topo/compare_ens.py runs/topo/e12/result.json ip8 seed
+    python -I scripts/topo/compare_ens.py runs/topo/e12/result.json:ip8 runs/topo/e12cmap/result.json:cmap   (two runs)
 """
 import json
 import sys
 
 import numpy as np
 
-r = json.load(open(sys.argv[1]))
-a, b = sys.argv[2], sys.argv[3]
-leads = (0, 2, 4, 6, 9)
+if ":" in sys.argv[1]:  # path:variant path:variant (the same dates, from two runs)
+    (pa, a), (pb, b) = (x.rsplit(":", 1) for x in sys.argv[1:3])
+    r = {a: json.load(open(pa))[a], b: json.load(open(pb))[b]}
+else:
+    r = json.load(open(sys.argv[1]))
+    a, b = sys.argv[2], sys.argv[3]
+D = len(r[a]["z500_crps_ic"][0])
+leads = tuple(d for d in (0, 2, 4, 6, 9) if d < D)
 for c in ("z500", "t850", "u250"):
     for k in ("rmse_mean", "spread", "crps"):
         if c in r[a][k]:

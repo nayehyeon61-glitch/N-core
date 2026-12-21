@@ -45,6 +45,7 @@ Wiener increments of the Itô exchange (§21.4).
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 
@@ -228,8 +229,11 @@ class PiField(nn.Module):
                  metric_bounds: list | tuple = (0.5, 2.0), law_parts: list | tuple | None = None,
                  noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = (),
                  noise_gain: str | dict | None = None,
-                 transfer: str | dict | None = None, topo_gate: str | dict | None = None):
-        """``topo_gate`` (design.md §65.4, "flow" only): the PH gate of the law's forcing, the file or dict of
+                 transfer: str | dict | None = None, topo_gate: str | dict | None = None,
+                 creation_map: str | dict | None = None):
+        """``creation_map`` (design.md §65.12, "flow" only): the PH creation map of the random force in the small-scale
+        bands, the file or dict of ``CreationMap.export`` (``{"gain": g}`` alone: the same gain at every node).
+        ``topo_gate`` (design.md §65.4, "flow" only): the PH gate of the law's forcing, the file or dict of
         ``TopoGate.export`` (``{"feats": …}`` alone: a new gate that starts at 1).
         ``tables``: the fitted law (a dict or the path of one saved by scripts/pi_field_fit.py) with ``xbar``,
         ``src`` [3, P, V] (seasonal mean state and source), ``n_max`` and, per form (``tables["day"]``,
@@ -439,6 +443,8 @@ class PiField(nn.Module):
         # the law meant it, its modulus makes up for what the core damps or radiates away
         self.topo_gate = None
         self._topo_gate_spec = topo_gate  # built at the end of __init__ (it needs fwd, inv, deg)
+        self.creation_map = None
+        self._creation_map_spec = creation_map
         self.transfer = None
         if transfer is not None:
             if evolution != "flow":
@@ -537,6 +543,10 @@ class PiField(nn.Module):
             if evolution != "flow":
                 raise ValueError("topo_gate is implemented for evolution='flow'")
             self.set_topo_gate(core, self._topo_gate_spec)
+        if self._creation_map_spec is not None:
+            if evolution != "flow":
+                raise ValueError("creation_map is implemented for evolution='flow'")
+            self.set_creation_map(core, self._creation_map_spec)
         self.to(core.ops.mass.device)  # built beside a world already on a GPU (design.md §64): follow its device
 
     # ------------------------------------------------------------------ the state as the fit sees it
@@ -553,6 +563,18 @@ class PiField(nn.Module):
                                   noise_seed=float(spec.get("noise_seed", 0.0)),
                                   seed_max=float(spec.get("seed_max", 0.3)))
         return self.topo_gate
+
+    def set_creation_map(self, core, spec):
+        """Attach (or with None remove) the PH creation map (``ncore.stochastic.creation_map.CreationMap``)."""
+        if spec is None:
+            self.creation_map = None
+            return None
+        from ncore.stochastic.creation_map import CreationMap
+        if isinstance(spec, str):
+            spec = torch.load(spec, map_location="cpu", weights_only=False) if spec.endswith(".pt") else \
+                json.load(open(spec))
+        self.creation_map = CreationMap(core, self, spec)
+        return self.creation_map
 
     @staticmethod
     def pack(s, fields=FIELDS) -> torch.Tensor:
@@ -879,6 +901,7 @@ class PiForcing:
 
     def __init__(self, pi: PiField, core, s, doy, seconds: float, n_steps: int, extra=None):
         self.pi, self.seconds, self.n_steps, self.extra = pi, float(seconds), int(n_steps), extra
+        self.doy = doy
         self.cls = type(s)
         self.xbar = pi.seasonal(pi.xbar, doy)
         self.src = pi.source * pi.seasonal(pi.src, doy)
@@ -936,6 +959,8 @@ class PiForcing:
                     self.rand = pi.noise * (y @ pi.inv)
                 if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
+            if self.rand is not None and getattr(pi, "creation_map", None) is not None:  # PH creation map (§65.12)
+                self.rand = pi.creation_map.apply(self.rand, self.doy)
             if self.rand is not None and getattr(pi, "topo_gate", None) is not None:  # creation moved to seeds (§65.7)
                 self.rand = pi.topo_gate.apply_noise(core, xa + self.xbar, self.rand)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;

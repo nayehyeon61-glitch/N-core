@@ -1,0 +1,96 @@
+"""The PH creation map of the Π random force (design.md §65.12)."""
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from ncore.dynamics.primitive import R_DRY
+from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
+from ncore.manifold import ManifoldOperators, SphereMesh
+from ncore.stochastic.creation_map import CreationMap, hat_weights
+from ncore.stochastic.pifield import PiField
+
+F64 = torch.float64
+N_MAX = 6
+BANDS = [[3, 4], [5, 6]]
+
+
+@pytest.fixture(scope="module")
+def setup():
+    mesh = SphereMesh.icosahedral(3)
+    ops = ManifoldOperators(mesh, dtype=F64)
+    ops.coboundary_form = True
+    core = SigmaPrimitiveEquations(ops, torch.zeros(ops.mass.shape[0], dtype=F64))
+    core.flux_continuity = core.exact_harmonic = True
+    L, V = len(core.sigma), ops.mass.shape[0]
+    P = 2 * L + 1
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(N_MAX + 1, P, P, generator=g, dtype=F64)
+    tb = {"n_max": N_MAX, "xbar": torch.zeros(3, P, V, dtype=F64), "src": torch.zeros(3, P, V, dtype=F64),
+          "B": 0.05 * torch.randn(N_MAX + 1, P, P, generator=g, dtype=F64),
+          "Q": A @ A.transpose(1, 2) / P + 0.1 * torch.eye(P, dtype=F64),
+          "sx": torch.ones(P, dtype=F64), "sd": torch.ones(P, dtype=F64)}
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0)
+    y = torch.randn(3, P, V, generator=g, dtype=F64)
+    y = (y @ pi.fwd) @ pi.inv  # a random force inside the law's modes
+    return core, tb, pi, y
+
+
+def test_hats_are_a_partition_of_unity():
+    x = torch.linspace(-5, 95, 201, dtype=F64)
+    w = hat_weights(x, [0, 30, 60, 90])
+    assert torch.allclose(w.sum(0), torch.ones_like(x))
+    assert (w >= 0).all()
+    assert torch.allclose(w[:, 100], torch.tensor([0, 1 - 15 / 30, 15 / 30, 0], dtype=F64))  # x = 45
+
+
+def test_gain_one_is_the_identity(setup):
+    core, tb, pi, y = setup
+    cm = CreationMap(core, pi, {"bands": BANDS, "gain": 1.0})
+    assert torch.allclose(cm.apply(y, [10, 100, 200]), y, atol=1e-12)
+
+
+def test_uniform_gain_scales_only_its_bands_and_fields(setup):
+    core, tb, pi, y = setup
+    cm = CreationMap(core, pi, {"bands": BANDS, "fields": ["temp"], "gain": 2.0})
+    out = cm.apply(y, 100)
+    c, c0 = out @ pi.fwd, y @ pi.fwd
+    inb = (pi.deg >= 3) & (pi.deg <= 6)
+    T = pi.rows["temp"]
+    assert torch.allclose(c[:, T][..., inb], 2 * c0[:, T][..., inb], atol=1e-10)
+    assert torch.allclose(c[:, T][..., ~inb], c0[:, T][..., ~inb], atol=1e-10)
+    for f in ("zeta", "lnps"):
+        assert torch.allclose(out[:, pi.rows[f]], y[:, pi.rows[f]], atol=1e-12)
+
+
+def test_amplitude_follows_latitude_and_season(setup):
+    core, tb, pi, y = setup
+    th = torch.zeros(2, 2, 4, 2, dtype=F64)
+    th[:, :, 2, 1] = math.log(3.0)  # 60° in winter only
+    cm = CreationMap(core, pi, {"bands": BANDS, "theta": th.tolist()})
+    lat = torch.rad2deg(torch.asin(core.ops.unit_xyz[:, 2]))
+    a_jan = cm.amplitude([14], 1)[0, 0, 0]  # 14 January: winter in the north
+    north, south = (lat - 60).abs() < 3, (lat + 60).abs() < 3
+    assert a_jan[north].mean() > 2.5 and (a_jan[south] - 1).abs().max() < 0.2
+    a_jul = cm.amplitude([196], 1)[0, 0, 0]
+    assert a_jul[south].mean() > 2.5 and (a_jul[north] - 1).abs().max() < 0.2
+    eq = lat.abs() < 5
+    assert torch.allclose(a_jan[eq], torch.ones_like(a_jan[eq]))
+
+
+def test_forcing_uses_the_map_and_members_share_the_day(setup):
+    core, tb, pi, y = setup
+    pi2 = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2,
+                  creation_map={"bands": BANDS, "fields": ["temp"], "gain": 0.0})
+    pi2.generator = torch.Generator().manual_seed(5)
+    L, V = len(core.sigma), core.ops.mass.shape[0]
+    z = torch.zeros(4, L, V, dtype=F64)
+    s = SigmaState(z, z.clone(), core.t_ref[:, None].expand(4, L, V).clone(), z.clone(),
+                   torch.full((4, V), float(np.log(1e5)), dtype=F64))
+    f = pi2.forcing(core, s, torch.tensor([10, 10, 200, 200]), 86400.0, 16)
+    c = f.rand @ pi2.fwd
+    inb = (pi2.deg >= 3) & (pi2.deg <= 6)
+    assert c[:, pi2.rows["temp"]][..., inb].abs().max() < 1e-12  # gain 0: no temperature creation there
+    assert c[:, pi2.rows["temp"]][..., (pi2.deg > 0) & ~inb].abs().max() > 0
+    assert c[:, pi2.rows["zeta"]][..., inb].abs().max() > 0
