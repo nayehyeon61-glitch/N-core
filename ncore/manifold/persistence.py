@@ -235,3 +235,32 @@ class TopoMeasure:
             out[f"{name} pers"] = round(pF / max(pT, 1e-30), 4)
             out[f"{name} sw"] = round(sw / (2 * B * K), 4)
         return out
+
+
+def diagram_matching(P: np.ndarray, Q: np.ndarray, power: float = 2.0):
+    """Optimal partial matching of two diagrams [n, 2], [m, 2] (birth, death) with the diagonal (the Wasserstein-p
+    matching of persistence diagrams). Returns (pairs [(i, j)], died [i of P matched to the diagonal], born [j of Q
+    matched to the diagonal], cost = W_p^p). Cost of two points: L∞ distance; of a point to the diagonal: half its
+    persistence. This is the topological distance relation of design.md §65.9: a feature of P that goes to the
+    diagonal is annihilated, a feature of Q that comes from it is created; a feature that only moved on the sphere
+    keeps its (birth, death) and is not an event."""
+    from scipy.optimize import linear_sum_assignment
+    P, Q = np.asarray(P, float).reshape(-1, 2), np.asarray(Q, float).reshape(-1, 2)
+    n, m = len(P), len(Q)
+    big = 1e300
+    C = np.full((n + m, m + n), big)
+    if n and m:
+        C[:n, :m] = np.abs(P[:, None, :] - Q[None, :, :]).max(-1) ** power
+    C[np.arange(n), m + np.arange(n)] = ((P[:, 1] - P[:, 0]) / 2) ** power
+    C[n + np.arange(m), np.arange(m)] = ((Q[:, 1] - Q[:, 0]) / 2) ** power
+    C[n:, m:] = 0.0
+    r, c = linear_sum_assignment(C)
+    pairs, died, born = [], [], []
+    for i, j in zip(r.tolist(), c.tolist()):
+        if i < n and j < m:
+            pairs.append((i, j))
+        elif i < n:
+            died.append(i)
+        elif j < m:
+            born.append(j)
+    return pairs, died, born, float(C[r, c].sum())

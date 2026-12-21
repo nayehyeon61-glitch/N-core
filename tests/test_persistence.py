@@ -100,3 +100,12 @@ def test_topo_measure_loss_falls_toward_the_truth():
     assert float(l1) < float(l0)
     st = topo.stats(T, T)
     assert st["psi n"] == 1.0 and st["temp pers"] == 1.0 and st["psi sw"] == 0.0
+
+
+def test_diagram_matching_events():
+    from ncore.manifold.persistence import diagram_matching
+    P = np.array([[0.0, 5.0], [1.0, 1.2]])
+    Q = np.array([[0.1, 5.1], [2.0, 6.0]])
+    pairs, died, born, cost = diagram_matching(P, Q)
+    assert pairs == [(0, 0)] and died == [1] and born == [1]
+    assert abs(cost - (0.1**2 + 0.1**2 + 2.0**2)) < 1e-9
