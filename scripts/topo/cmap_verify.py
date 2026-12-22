@@ -41,10 +41,12 @@ def boot(diff, rng, n=2000):
 
 
 def main():
+    global LEADS
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", required=True, help="run_dir:variant")
     ap.add_argument("--worlds", nargs="+", required=True, help="run_dir:variant ...")
     ap.add_argument("--out", default="runs/topo/cmap_verify.json")
+    ap.add_argument("--leads", type=int, nargs="+", default=[d + 1 for d in LEADS], help="days shown (those every run has)")
     a = ap.parse_args()
     lat = None
     res = {}
@@ -58,8 +60,7 @@ def main():
         S[v] = {f: scores(np.asarray(X[:, :, :, k], dtype=np.float64), np.asarray(T[:, :, k], dtype=np.float64), lat)
                 for k, f in enumerate(("z500", "t850"))}
     ref = a.ref.rsplit(":", 1)[1]
-    global LEADS
-    LEADS = tuple(d for d in LEADS if d < S[ref]["z500"]["all"]["mse"].shape[1])
+    LEADS = tuple(d - 1 for d in a.leads if d <= min(s["z500"]["all"]["mse"].shape[1] for s in S.values()))
     rng = np.random.default_rng(0)
     for f in ("z500", "t850"):
         for v, s in S.items():
@@ -78,6 +79,13 @@ def main():
                     line += f" d{d + 1} {m:+.3f} [{lo:+.3f}, {hi:+.3f}]"
                     res[v][f][b].setdefault("fair_diff", {})[f"d{d + 1}"] = [m, lo, hi]
                 print(line)
+            line = f"{f} all   {v} − {ref} mse(mean) / {ref}'s:"
+            for d in LEADS:
+                m, lo, hi = boot(S[v][f]["all"]["mse"][:, d] - S[ref][f]["all"]["mse"][:, d], rng)
+                base = float(S[ref][f]["all"]["mse"][:, d].mean())
+                line += f" d{d + 1} {m / base:+.3f} [{lo / base:+.3f}, {hi / base:+.3f}]"
+                res[v][f]["all"].setdefault("mse_diff_rel", {})[f"d{d + 1}"] = [m / base, lo / base, hi / base]
+            print(line)
     json.dump(res, open(a.out, "w"), indent=1)
 
 
