@@ -221,3 +221,23 @@ def test_displacement_moves_structures_and_keeps_their_topology(setup):
 
     eps = 0.03 * float(f.abs().max() / mv.abs().max())
     assert w2(f, f + eps * mv) < 0.2 * w2(f, f + eps * noise)
+
+
+def test_coherent_creation_scales_the_structures_with_one_smooth_pattern(setup):
+    core, tb, pi, y = setup
+    g = torch.Generator().manual_seed(2)
+    xa = (torch.randn(y.shape, generator=g, dtype=F64) @ pi.fwd) @ pi.inv
+    spec = {"bands": BANDS, "fields": ["zeta", "temp"], "gain": 1.0}
+    cm = CreationMap(core, pi, {**spec, "coherent": {"s": [0.4, 0.0], "src": [1, 2]}})
+    with pytest.raises(ValueError):
+        cm.apply(y, 100)
+    assert torch.allclose(cm.apply(y, 100, anom=torch.zeros_like(xa)), y, atol=1e-10)  # nothing there, nothing made
+    d = cm.apply(y, 100, anom=xa) - y
+    pat = ((y[:, pi.rows["zeta"]].mean(1) @ pi.fwd) * ((pi.deg >= 1) & (pi.deg <= 2)).to(F64)) @ pi.inv
+    pat = pat / pat.pow(2).mean(-1, keepdim=True).sqrt()
+    m = ((pi.deg >= BANDS[0][0]) & (pi.deg <= BANDS[0][1])).to(F64)
+    want = 0.4 * (((xa @ pi.fwd * m) @ pi.inv * pat[:, None]) @ pi.fwd * m) @ pi.inv
+    for f in ("zeta", "temp"):
+        assert torch.allclose(d[:, pi.rows[f]], want[:, pi.rows[f]], atol=1e-8)
+    assert d[:, pi.rows["lnps"]].abs().max() < 1e-8 * d.abs().max()
+    assert cm.export()["coherent"] == {"s": [0.4, 0.0], "src": [1, 2]}

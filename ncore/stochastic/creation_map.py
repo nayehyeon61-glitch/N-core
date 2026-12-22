@@ -29,6 +29,13 @@ tropospheric convective stability S = θe₅₀₀ − θe₈₅₀ (θe ≈ θ 
 convective; the dry θ difference does not see tropical convection). Both are taken from the state on the σ
 levels (interpolated in ln p, p = σ pₛ) and kept to n ≤ ``env_n`` (the environment of the small structures, not the
 small structures themselves). The diurnal cycle is not represented (the data are daily means).
+
+Coherent creation (``coherent``; design.md §65.15, 감자 12-22 09:35 KST). In ERA5 the phase of the environment waves
+(n ≤ 12) says where a low and where a high of n 13–20 is born; the Π law keeps that relation, the additive force does
+not know it and weakens it. The coherent part y_b += s · x′_b · ξ, with one smooth unit-variance pattern ξ (degrees
+``src``) for all fields and levels (as the patterns of SPPT, Palmer et al. 2009, here on the state of a band and not
+on a tendency), makes the structures that are there grow or decay together: their places, signs and vertical
+structure, and with them their phase in the wave, stay.
 """
 from __future__ import annotations
 
@@ -137,6 +144,16 @@ class CreationMap(nn.Module):
             self.move_km = km
             self.ops = core.ops
             self.zrows = pi.rows["zeta"]
+        co = spec.get("coherent")
+        self.coh = None
+        if co:
+            c = torch.as_tensor(co["s"], dtype=torch.float64).reshape(-1).expand(nb).clone()
+            if (c < 0).any():
+                raise ValueError("coherent s must be ≥ 0")
+            self.coh, self.coh_src = c, tuple(int(v) for v in co.get("src", [1, 8]))
+            self.zrows = pi.rows["zeta"]
+            self.register_buffer("coh_mask", ((pi.deg >= self.coh_src[0]) & (pi.deg <= self.coh_src[1])).to(dt),
+                                 persistent=False)
         sinlat = core.ops.unit_xyz[:, 2].double()
         self.register_buffer("sign", torch.sign(sinlat).to(dt), persistent=False)
         self.register_buffer("w_lat", hat_weights(torch.rad2deg(torch.asin(sinlat.clamp(-1, 1))).abs(),
@@ -244,16 +261,19 @@ class CreationMap(nn.Module):
         B = y.shape[0]
         W = self._cover(doy, B, state, q)
         a = self._field(self.gains, W).to(y)  # [B, nb, nf, V]
-        st = ca = psi = None
-        if self.stim is not None or self.move_km is not None:
+        st = ca = psi = xc = None
+        if self.stim is not None or self.move_km is not None or self.coh is not None:
             if anom is None:
-                raise ValueError("the stimulated creation and the displacement need the state anomaly")
+                raise ValueError("the stimulated and coherent creation and the displacement need the state anomaly")
             ca = anom.to(y) @ self.fwd
         if self.stim is not None:
             st = self._field(self.stim, W).to(y)
         if self.move_km is not None:
             psi = self.displacement_stream(y)
             rows_f = self.rowsel[[self.fields.index(f) for f in self.move_fields]].sum(0).clamp(max=1).to(y)  # [P]
+        if self.coh is not None:  # one smooth pattern for all fields and levels, from the barotropic random force
+            xc = ((y[:, self.zrows].mean(1) @ self.fwd) * self.coh_mask) @ self.inv  # [B, V]
+            xc = xc / xc.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-30)
         out = y
         cy = y @ self.fwd  # [B, P, M]
         for i in range(len(self.bands)):
@@ -264,6 +284,8 @@ class CreationMap(nn.Module):
             if st is not None:  # stimulated: a random fraction of the structures that are there
                 xi = yb / yb.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-30)  # unit variance, same pattern
                 new = new + torch.einsum("fp,bfv->bpv", self.rowsel, st[:, i]) * xb * xi
+            if xc is not None and float(self.coh[i]) > 0:  # the structures that are there grow or decay together
+                new = new + float(self.coh[i]) * xb * xc[:, None] * self.rowsel.sum(0).clamp(max=1).to(y)[None, :, None]
             if psi is not None and float(self.move_km[i]) > 0:  # moved, not made: −δ·∇x′_b, δ = D km per day
                 xd = xb.to(psi)
                 adv = self.ops.jacobian(psi[:, None, :].expand_as(xd), xd).to(y)  # = (k × ∇ψ̂)·∇x′_b / a
@@ -278,6 +300,8 @@ class CreationMap(nn.Module):
             out.update(ro_nodes=self.ro_nodes, stab_nodes=self.stab_nodes, env_n=self.env_n)
         if self.stim is not None:
             out["stim"] = self.stim.tolist()
+        if self.coh is not None:
+            out["coherent"] = {"s": self.coh.tolist(), "src": list(self.coh_src)}
         if self.move_km is not None:
             out["move"] = {"km": self.move_km.tolist(), "src": list(self.move_src), "fields": self.move_fields}
         return out
