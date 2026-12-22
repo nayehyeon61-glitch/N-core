@@ -56,14 +56,18 @@ def main():
                 N, M = x.shape[:2]
                 cx = to_c(x.reshape(N * M, *x.shape[-2:])).reshape(N, M, -1)
                 ct = to_c(np.asarray(T[:, ld - 1, fi]))
-                r = []
+                r, e2 = [], []
                 for mk in masks:
                     xb, tb = (cx * mk) @ inv, (ct * mk) @ inv
                     err = ((xb.mean(1) - tb) ** 2 * area).sum(-1).mean()
                     spr = (xb.var(1, unbiased=True) * area).sum(-1).mean()
                     r.append(float((spr * (M + 1) / M / err).sqrt()))  # (M+1)/M: finite-ensemble correction
+                    e2.append(float(err))
+                sh = [e / sum(e2) for e in e2]  # share of each band in the error variance of the ensemble mean
                 res.setdefault(v, {}).setdefault(fn, {})[f"d{ld}"] = r
-                print(f"{v:8s} {fn} d{ld} spread/error n1-5, 6-12, 13-20, 21-30:", [round(t, 2) for t in r], flush=True)
+                res[v].setdefault(f"{fn} error share", {})[f"d{ld}"] = sh
+                print(f"{v:8s} {fn} d{ld} spread/error n1-5, 6-12, 13-20, 21-30:", [round(t, 2) for t in r],
+                      "| error share %", [round(100 * t) for t in sh], flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
 
