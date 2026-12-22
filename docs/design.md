@@ -10949,6 +10949,19 @@ MSE의 변화(기준 세계의 MSE에 대한 %, 2016년 안에서; 지금의 원
   경로(`runs/topo/memory_all/…`)라서 새 컨테이너에서는 표를 그 자리에 두거나 경로를 고친다.
 - 앞으로 견줄 짝: 2019년은 `y19e_cmap2JMq`(스레드 2), 2018년은 `e12cmap2JMq`(스레드 4). 난수는 스레드 수에 따라 달라지므로 같은 날짜, 씨앗,
   스레드 수로 돌려야 쌍이 된다.
+- 다시 돌리는 명령(저장소 뿌리에서; 다른 큰 실행과 함께 돌리지 않는다):
+
+```sh
+# 2019년, 스레드 2 (약 64분)
+OMP_NUM_THREADS=2 NCORE_THREADS=2 python -u scripts/ito_exchange.py --year 2019 --out runs/topo/y19e_cmap2JMq --n-ics 48 --ic-stride 4 \
+  --days 10 --members 4 --save-fields z500 t850 u250 q700 sp --no-save-mean --verbose --variants "$(cat runs/topo/cmap2JMq.arg)"
+# 2018년, 스레드 4 (약 47분)
+NCORE_THREADS=4 python -u scripts/ito_exchange.py --out runs/topo/e12cmap2JMq --n-ics 48 --ic-stride 4 \
+  --days 10 --members 4 --save-fields z500 t850 u250 q700 sp --verbose --variants "$(cat runs/topo/cmap2JMq.arg)"
+# 두 세계의 짝 비교 (다섯 변수, 여섯 리드)
+python scripts/topo/compare_all.py NEW/result.json:세계 runs/topo/y19e_cmap2JMq/result.json:cmap2JMq --json out.json
+```
+
 - 기준에 남아 있는 손해: 더한 원천이 없는 `cmap2`보다 u250의 fair CRPS가 5–10일에 1.2–3.3 % 나쁘고, 열대의 지면 가까운 바람과 온도, 극지
   z500의 낮은 편향이 수증기의 원천을 넣기 전보다 나쁘다((13)).
 
