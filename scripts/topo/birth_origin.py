@@ -36,7 +36,7 @@ def check(seqs, name):
     lat_b = np.array(lat_b)
     print(f'{name}: births {nb}, from a sub-threshold seed within 1000 km on the day before: {ns/max(nb,1):.2f}; '
           f'|lat| of births: <30 {np.mean(np.abs(lat_b)<30):.2f} 30-60 {np.mean((np.abs(lat_b)>=30)&(np.abs(lat_b)<60)):.2f} >=60 {np.mean(np.abs(lat_b)>=60):.2f}; seeds per day {seeds_all/(len(seqs)*(D-1)):.1f}')
-check([np.asarray(T[i, :, 0]) for i in range(N)], 'era5')
+check([np.asarray(T[i, :, 0]) for i in range(N)], "era5")
 for w in WORLDS:
     F = np.load(f'{run}/{w}.fields.npy', mmap_mode='r')
     check([np.asarray(F[i, m, :, 0]) for i in range(N) for m in range(F.shape[1])], w)
