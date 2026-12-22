@@ -43,6 +43,7 @@ def main():
     ap.add_argument("--shift", required=True, help="run of the same worlds from the dates d + 1 (data shifted by one day)")
     ap.add_argument("--variants", nargs="+", required=True)
     ap.add_argument("--year", type=int, default=2018)
+    ap.add_argument("--every", type=int, default=1, help="use every k-th start date of the two runs (to match a run on fewer dates)")
     ap.add_argument("--out", default=os.path.join(ROOT, "runs/topo/error_split.json"))
     a = ap.parse_args()
     lat = np.load(os.path.join(a.data, "static.npz"))["lat"]
@@ -69,7 +70,7 @@ def main():
         S, s1 = load(a.shift, vs or vb)
         assert (s0 == s1).all(), "the two runs must use the same start indices"
         J = min(S.shape[1], B.shape[1] - 1)
-        keep = s0 + 1 + J < len(era)
+        keep = (s0 + 1 + J < len(era)) & (np.arange(len(s0)) % a.every == 0)
         B, S, s0 = B[keep], S[keep], s0[keep]
         res = {"dates": int(keep.sum()), "days": J}
         print(f"{v}: {res['dates']} dates | band: r of e1, its correlation with the one-day error of the next start day | then for "
