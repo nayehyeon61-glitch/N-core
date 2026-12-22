@@ -729,3 +729,49 @@ def test_latitude_part_reads_the_anomaly_times_sin_latitude(setup):
         PiField(core, dict(tb, lat={"kinds": ["mx"], "B": tb["lat"]["B"]}), noise=0.0)
     with pytest.raises(ValueError):
         PiField(core, dict(tables(core, rotation=False), lat={"kinds": ["mdx"], "B": eye.clone()}), noise=0.0)
+
+
+def test_standing_moisture_source_adds_water_beside_the_law_and_dries_no_layer_below_zero(setup):
+    """Design.md §65.22 (13): ``src_q`` [3, L, V] (kg/kg per day) is a seasonal source of water vapour beside a law
+    that holds no moisture. The forcing's water tendency is its value at the day of year per second, scaled by
+    ``source_q`` (0 = off); the law's other tendencies stay as they are; a layer is dried only as far as the water it
+    holds within a sub-step; and the ledger books the water it adds as latent energy."""
+    mesh, ops, core, state, lat, lon = setup
+    L, V = len(core.sigma), ops.mass.shape[0]
+    tb = tables(core, rotation=True, seed=5)
+    g = torch.Generator().manual_seed(1)
+    src_q = torch.zeros(3, L, V, dtype=F64)
+    src_q[0] = 1e-4 * torch.randn(L, V, generator=g, dtype=F64)  # the annual mean: moistens here, dries there
+    src_q[1] = 5e-5 * torch.cos(lat)[None]  # and an annual cycle
+    doy = torch.tensor([0, 120])
+    s = state(2)
+    q = 1e-3 * torch.rand(2, L, V, generator=g, dtype=F64)
+    q[:, :, : V // 2] = 2e-7  # nearly dry cells: a drying source may take no more than this within a sub-step
+    s = SigmaState(s.zeta, s.div, s.temp, q, s.lnps)
+    kw = dict(noise=0.0, evolution="flow", ledger_every=0)
+    t0 = PiField(core, tb, **kw).forcing(core, s, doy, 86400.0, 16)(s)
+    assert float(t0.q.abs().max()) == 0.0
+    want = torch.einsum("ns,slv->nlv", season_basis(doy).to(F64), src_q) / 86400.0
+    floor = -q * (16 / 86400.0)
+    for scale in (1.0, 0.5):
+        t = PiField(core, {**tb, "src_q": src_q}, source_q=scale, **kw).forcing(core, s, doy, 86400.0, 16)(s)
+        assert torch.allclose(t.q, torch.maximum(scale * want, floor), rtol=1e-12, atol=1e-30)
+        for name in ("zeta", "div", "temp", "lnps"):
+            assert torch.equal(getattr(t, name), getattr(t0, name))
+    hit = want < floor
+    assert bool(hit.any()) and bool((~hit).any())  # the floor is met in the dry cells and not elsewhere
+    off = PiField(core, {**tb, "src_q": src_q}, source_q=0.0, **kw)
+    assert off.src_q is None and float(off.forcing(core, s, doy, 86400.0, 16)(s).q.abs().max()) == 0.0
+    # the ledger: the latent energy of the water added over a sub-step, per unit mass of the atmosphere
+    pi = PiField(core, {**tb, "src_q": src_q}, noise=0.0, evolution="flow", ledger_every=1)
+    pi.reset()
+    f = pi.forcing(core, s, doy, 86400.0, 16)
+    f.begin_step(core, s, 5400.0)
+    f0 = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=1)
+    f0.reset()
+    g0 = f0.forcing(core, s, doy, 86400.0, 16)
+    g0.begin_step(core, s, 5400.0)
+    assert float((pi.book["latent"] - f0.book["latent"]).abs().max()) > 0.0
+    assert torch.allclose(pi.book["kinetic"], f0.book["kinetic"], rtol=1e-12, atol=1e-30)
+    with pytest.raises(ValueError):
+        PiField(core, {**tb, "src_q": src_q[:, :-1]}, **kw)

@@ -15,6 +15,9 @@ decays with one day-to-day correlation per degree n, pooled over all components 
             with them
   compare   the residual of that world against the first one on their common days: how much of the standing part was
             realised
+  moisture  tables with a standing source of water vapour (``src_q``), fitted like ``source`` to the one-day residual
+            of q on the model's layers (``collect --moisture``): the law's tables hold no moisture component, and the
+            world's largest standing error is its moisture's (§65.22 (13)); with ``--other`` what is left of it
 
 The residual is kept as mode coefficients together with the modes themselves (``inv``): the modes of one degree span a
 degenerate eigenspace, and a process with another number of threads computes another basis of it.
@@ -62,11 +65,17 @@ def collect(a):
     first = dt.date.fromisoformat(a.start)
     days = [(first + dt.timedelta(days=i * a.stride)).isoformat() for i in range(a.days)]
     kinds = [i for i, k in enumerate(pi.kinds) if k in ("x", "dx")]
-    Y, X = [], []
+    Y, X, Q = [], [], []
+    m = fc.models["w"]
+    view = lambda s: pi.view(s) if pi.view is not None and not hasattr(s, "zeta") else s  # noqa: E731
     for i0 in range(0, len(days), a.batch):
         x0, t0 = fc.initial_state(days[i0:i0 + a.batch])
         assert fc.pi_warm_start(x0, t0, members=1), "the world needs a Π field with a random force"
         Y.append(pi._warm.float().cpu().numpy())  # [B, P, M]: yesterday's residual in mode space
+        if a.moisture:  # the water vapour of the same forecast on the model's layers and cells [B, L, V] (kg/kg): the
+            # tables hold no moisture component, so the warm start does not read it (design.md §65.22 (13))
+            assert getattr(m, "continuous_mesh", False) and m._last is not None, "needs a continuous-mesh world"
+            Q.append((view(m.encode(x0)).q - view(m._last[1]).q).float().cpu().numpy())
         pi._warm = None
         pi.reset()
         if a.state:  # what the law's linear part read at the start of that day: x′ and ∂_λx′ in the same mode basis
@@ -77,6 +86,9 @@ def collect(a):
             X.append(r.view(r.shape[0], len(pi.kinds), pi.P, -1)[:, kinds].float().cpu().numpy())  # [B, 2, P, M]
         print(f"{i0 + len(Y[-1])}/{len(days)} days", flush=True)
     os.makedirs(a.out, exist_ok=True)
+    if a.moisture:
+        np.save(os.path.join(a.out, "q_res.npy"), np.concatenate(Q))
+        np.save(os.path.join(a.out, "fwd.npy"), pi.fwd.float().cpu().numpy())  # [V, M]: cells → the modes of ``inv``
     if a.state:
         np.save(os.path.join(a.out, "state_reg.npy"), np.concatenate(X))
         json.dump({"kinds": [pi.kinds[i] for i in kinds]}, open(os.path.join(a.out, "state_reg.json"), "w"))
@@ -238,6 +250,73 @@ def source(a):
     print(f"tables → {a.tables_out}\nworld → {a.spec_out}")
 
 
+def moisture(a):
+    """Tables with a standing source of water vapour, ``src_q`` [3, L, V] (kg/kg per day; ``PiField``): the mean and
+    annual cycle of the one-day residual of q on the model's layers (``collect --moisture``), in the modes of the
+    collection. The area mean (degree 0) counts: most of the residual is a vertical exchange the world lacks. Each
+    coefficient of a layer and degree is shrunk by its sampling noise as in ``source``. ``--other``: the collection
+    of a world that already has the source, to see what is left of the standing part."""
+    import torch
+    z = np.load(os.path.join(a.out, "residual.npz"), allow_pickle=True)
+    q = np.load(os.path.join(a.out, "q_res.npy")).astype(np.float64)  # [T, L, V]
+    fwd, inv, deg = np.load(os.path.join(a.out, "fwd.npy")).astype(np.float64), z["inv"].astype(np.float64), z["deg"]
+    doy = np.array([dt.date.fromisoformat(str(d)).timetuple().tm_yday - 1 for d in z["dates"]])
+    T, L, V = q.shape
+    y = q @ fwd  # [T, L, M]
+    S = season(doy)
+    C = standing_fit(y, doy, np.arange(T))  # [3, L, M]
+    u = y - np.tensordot(S, C, 1)
+    lev = np.diag(np.linalg.inv(S.T @ S))
+    keep = np.zeros((3, L, int(deg.max()) + 1))
+    for n in range(int(deg.max()) + 1):
+        s = deg == n
+        var = (u[:, :, s] ** 2).mean(0)  # [L, m]
+        rho = ((u[1:, :, s] * u[:-1, :, s]).sum((0, 2)) / (u[:, :, s] ** 2).sum((0, 2)).clip(1e-300)).clip(0, 0.95)  # [L]
+        se2 = lev[:, None, None] * (var * ((1 + rho) / (1 - rho))[:, None])[None]  # [3, L, m]
+        keep[:, :, n] = (1 - se2.sum(-1) / (C[:, :, s] ** 2).sum(-1).clip(1e-300)).clip(0, 1)
+    Cs = C * keep[:, :, deg]
+    if a.mean_only:
+        Cs[1:] = 0
+    d = Cs @ inv  # [3, L, V]
+    fit = np.tensordot(S, Cs, 1)  # [T, L, M]
+    print(f"{T} days, {L} layers (0 = top) | one-day residual of q, g/kg per day\n"
+          f"layer | rms of the residual (cells) | in the modes | standing share of the modes' variance, as fitted / kept | "
+          f"mean source (cell mean) | its rms over the cells")
+    out = {"days": int(T), "layers": []}
+    for k in range(L):
+        tot_cells = (q[:, k] ** 2).mean()
+        full = (np.tensordot(S, C[:, k], 1) ** 2).sum(-1).mean() / (y[:, k] ** 2).sum(-1).mean()
+        kept = (fit[:, k] ** 2).sum(-1).mean() / (y[:, k] ** 2).sum(-1).mean()
+        in_modes = ((y[:, k] @ inv) ** 2).mean() / tot_cells
+        row = {"layer": k, "rms": float(1e3 * np.sqrt(tot_cells)), "in_modes": float(in_modes), "standing": float(full),
+               "kept": float(kept), "mean_source": float(1e3 * d[0, k].mean()), "source_rms": float(1e3 * np.sqrt((d[0, k] ** 2).mean()))}
+        out["layers"].append(row)
+        print(f"  {k:2d}  | {row['rms']:.4f} | {in_modes:.3f} | {full:.3f} / {kept:.3f} | {row['mean_source']:+.4f} | {row['source_rms']:.4f}")
+    if a.other:  # what a world with the source still misses: the standing part of its residual against this one's
+        q2 = np.load(os.path.join(a.other, "q_res.npy")).astype(np.float64)
+        z2 = np.load(os.path.join(a.other, "residual.npz"), allow_pickle=True)
+        doy2 = np.array([dt.date.fromisoformat(str(x)).timetuple().tm_yday - 1 for x in z2["dates"]])
+        common = [(i, list(z2["dates"]).index(x)) for i, x in enumerate(z["dates"]) if x in set(z2["dates"])]
+        i1, i2 = np.array([c[0] for c in common]), np.array([c[1] for c in common])
+        print(f"{len(common)} common days | mean residual over them (cell rms, g/kg per day): without | with the source | "
+              f"rms of the daily residual: without | with")
+        for k in range(L):
+            m1, m2 = q[i1, k].mean(0), q2[i2, k].mean(0)
+            print(f"  {k:2d}  | {1e3 * np.sqrt((m1 ** 2).mean()):.4f} | {1e3 * np.sqrt((m2 ** 2).mean()):.4f} | "
+                  f"{1e3 * np.sqrt((q[i1, k] ** 2).mean()):.4f} | {1e3 * np.sqrt((q2[i2, k] ** 2).mean()):.4f}")
+        return
+    js = json.loads(open(a.world).read().partition("=")[2])
+    tables = torch.load(js["pi_field"]["tables"], map_location="cpu", weights_only=False)
+    tables["src_q"] = torch.tensor(d, dtype=tables["src"].dtype)
+    tables["src_q_fit"] = {"residual": os.path.join(a.out, "q_res.npy"), "days": int(T), "mean_only": bool(a.mean_only)}
+    torch.save(tables, a.tables_out)
+    js["pi_field"]["tables"] = a.tables_out
+    name = os.path.splitext(os.path.basename(a.spec_out))[0]
+    open(a.spec_out, "w").write(f"{name}={json.dumps(js)}")
+    json.dump(out, open(os.path.splitext(a.tables_out)[0] + "_fit.json", "w"), indent=1)
+    print(f"tables → {a.tables_out}\nworld → {a.spec_out}")
+
+
 def compare(a):
     """What a changed source did: the residual of the world of ``--other`` against that of ``--out`` on their common
     days. Per field and band, in each component's own variance: the realised fraction of the standing part (the change
@@ -270,7 +349,7 @@ def compare(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["collect", "analyse", "source", "compare"])
+    ap.add_argument("mode", choices=["collect", "analyse", "source", "moisture", "compare"])
     ap.add_argument("--out", default=os.path.join(ROOT, "runs/topo/memory"))
     ap.add_argument("--data", default=os.environ.get("NCORE_DATA", os.path.join(ROOT, "data/era5_5p625_daily")))
     ap.add_argument("--world", default=os.path.join(ROOT, "runs/topo/ip8.arg"))
@@ -280,6 +359,8 @@ def main():
     ap.add_argument("--batch", type=int, default=12)
     ap.add_argument("--state", action="store_true", help="collect: also save the start state's regressors x′, ∂_λx′ "
                     "(state_reg.npy, for column_probe.py)")
+    ap.add_argument("--moisture", action="store_true", help="collect: also save the one-day residual of the water "
+                    "vapour on the model's layers and cells (q_res.npy [days, L, V], kg/kg) and the cells → modes map")
     ap.add_argument("--ridge", type=float, default=0.01)
     ap.add_argument("--block", type=int, default=20, help="days per block of the out-of-sample split (alternating)")
     ap.add_argument("--show", nargs="*", default=["zeta500", "zeta850", "temp500", "temp850", "temp1000"])
@@ -288,9 +369,9 @@ def main():
     ap.add_argument("--mean-only", action="store_true", help="source: add the mean of the residual only, not its annual cycle")
     ap.add_argument("--after", action="store_true", help="source: add it after the transfer (src_after), not to the source "
                     "the transfer acts on")
-    ap.add_argument("--other", help="compare: the directory of the residual of the changed world")
+    ap.add_argument("--other", help="compare, moisture: the directory of the residual of the changed world")
     a = ap.parse_args()
-    {"collect": collect, "analyse": analyse, "source": source, "compare": compare}[a.mode](a)
+    {"collect": collect, "analyse": analyse, "source": source, "moisture": moisture, "compare": compare}[a.mode](a)
 
 
 if __name__ == "__main__":

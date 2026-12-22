@@ -209,8 +209,8 @@ def rotate_vertex_tables(tables: dict, xyz: np.ndarray) -> dict:
     if base.n_vertices != V:
         raise ValueError(f"the Π tables need an icosahedral mesh (got {V} vertices)")
     out = dict(tables)
-    for k in ("xbar", "src", "src_after", "drift"):
-        if k in tables:
+    for k in ("xbar", "src", "src_after", "src_q", "drift"):
+        if tables.get(k) is not None:
             v = torch.as_tensor(tables[k])
             r = interpolate_vertex_field(base.xyz, base.faces, v.double().numpy(), xyz)
             out[k] = torch.as_tensor(r, dtype=v.dtype)
@@ -231,8 +231,14 @@ class PiField(nn.Module):
                  noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = (),
                  noise_gain: str | dict | None = None,
                  transfer: str | dict | None = None, topo_gate: str | dict | None = None,
-                 creation_map: str | dict | None = None, latitude: float = 1.0):
-        """``latitude`` scales the law's latitude part (design.md §65.22 (12); 0 = off), which the tables' law may
+                 creation_map: str | dict | None = None, latitude: float = 1.0, source_q: float = 1.0):
+        """``source_q`` scales the standing source of water vapour (design.md §65.22 (13); 0 = off), which the tables
+        may hold as ``src_q`` [3, L, V] (mean, cos, sin of the annual cycle; kg/kg per day on the model's layers). It
+        is a source alone: the law of these tables neither reads nor writes moisture, so it is added to the water
+        vapour tendency beside the law, whatever ``write`` says, and a layer is dried only as far as the water it
+        holds (``PiForcing.__call__``). Water is added or taken away as it is (no latent heat: ``latent`` is about
+        the law's own water tendency).
+        ``latitude`` scales the law's latitude part (design.md §65.22 (12); 0 = off), which the tables' law may
         hold as ``lat`` = {"kinds": some of "mx", "mdx", "mmx", "mmdx", "B": [N+1, P, len(kinds) · P]} (per day, in
         the units of the state): B_n(μ) = B_n + μ B_n⁽¹⁾ + μ² B_n⁽²⁾ with μ = sin φ, as matrices on the anomaly
         ("mx", "mmx") and its rotation ("mdx", "mmdx") multiplied by μ, μ² and projected on the modes of the degree.
@@ -331,6 +337,15 @@ class PiField(nn.Module):
             reg("src_after", tables["src_after"])
         else:
             self.src_after = None
+        # the standing source of water vapour [3, L, V]: the world's largest standing error is its moisture's, and the
+        # law holds no moisture component (design.md §65.22 (13))
+        self.source_q = float(source_q)
+        if tables.get("src_q") is not None and self.source_q != 0.0:
+            reg("src_q", tables["src_q"])
+            if self.src_q.shape[1:] != (self.L, self.fwd.shape[0]):
+                raise ValueError(f"src_q must be [3, {self.L}, {self.fwd.shape[0]}], got {tuple(self.src_q.shape)}")
+        else:
+            self.src_q = None
         B = torch.as_tensor(law["B"]).double()
         # what the law is regressed on, in the order of its columns: the anomaly x′, its rotations ∂_λx′, ∂_λ²x′
         # (the law as a polynomial of the generator of the planet's rotation) and the conjugate momentum Π with its
@@ -959,6 +974,8 @@ class PiForcing:
         self.xbar = pi.seasonal(pi.xbar, doy)
         self.src = pi.source * pi.seasonal(pi.src, doy)
         self.src_after = None if pi.src_after is None else pi.source * pi.seasonal(pi.src_after, doy)
+        # water vapour's standing source as a rate [B, L, V] (kg/kg per second)
+        self.src_q = None if pi.src_q is None else pi.source_q * pi.seasonal(pi.src_q, doy) / self.seconds
         self.k = 0
         self.fresh = True
         self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
@@ -1037,6 +1054,8 @@ class PiForcing:
                 if pi.momentum:
                     pi._d_last = d
         self.f = self._rates(core, s, self.det if self.rand is None else self.det + self.rand)
+        if self.src_q is not None:
+            self.f["q"] = self.src_q + self.f["q"] if "q" in self.f else self.src_q
         self.f_rand = None if self.rand is None else self._rates(core, s, self.rand)
         self.zero = torch.zeros_like(s.zeta)
 
@@ -1141,11 +1160,11 @@ class PiForcing:
     def __call__(self, x):
         f = self.f
         fq = f.get("q")
-        if fq is not None:  # the law may dry a layer only as far as the water it holds (within a sub-step)
-            fq = torch.maximum(fq, -x.q.clamp_min(0) * (self.n_steps / self.seconds))
+        if fq is not None:  # the law and the standing source dry a layer only as far as the water it holds (within
+            fq = torch.maximum(fq, -x.q.clamp_min(0) * (self.n_steps / self.seconds))  # a sub-step)
         ft = self._get(f, "temp", self.zero)
-        if self.pi.latent == "convert":  # the law's water change condenses / evaporates: c_p δT + L δq = 0
-            ft = ft - (LATENT / CP_DRY) * fq
+        if self.pi.latent == "convert":  # the law's water change condenses / evaporates: c_p δT + L δq = 0 (the
+            ft = ft - (LATENT / CP_DRY) * (fq if self.src_q is None else fq - self.src_q)  # standing source's does not)
         t = self.cls(self._get(f, "zeta", self.zero), self._get(f, "div", self.zero), ft,
                      self.zero if fq is None else fq, f["ps"] / torch.exp(x.lnps))
         return t if self.extra is None else t + self.extra
