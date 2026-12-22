@@ -130,6 +130,10 @@ class CreationMap(nn.Module):
                 raise ValueError("move km must be ≥ 0")
             lo, hi = (mv.get("src", [6, 20]) if isinstance(mv, dict) else [6, 20])
             self.move_src = (int(lo), int(hi))
+            self.move_fields = list(mv.get("fields", self.fields)) if isinstance(mv, dict) else list(self.fields)
+            for f in self.move_fields:
+                if f not in self.fields:
+                    raise ValueError(f"move field {f!r} is not one of the map's fields {self.fields}")
             self.move_km = km
             self.ops = core.ops
             self.zrows = pi.rows["zeta"]
@@ -249,7 +253,7 @@ class CreationMap(nn.Module):
             st = self._field(self.stim, W).to(y)
         if self.move_km is not None:
             psi = self.displacement_stream(y)
-            rows_f = self.rowsel.sum(0).clamp(max=1).to(y)  # [P]
+            rows_f = self.rowsel[[self.fields.index(f) for f in self.move_fields]].sum(0).clamp(max=1).to(y)  # [P]
         out = y
         cy = y @ self.fwd  # [B, P, M]
         for i in range(len(self.bands)):
@@ -275,5 +279,5 @@ class CreationMap(nn.Module):
         if self.stim is not None:
             out["stim"] = self.stim.tolist()
         if self.move_km is not None:
-            out["move"] = {"km": self.move_km.tolist(), "src": list(self.move_src)}
+            out["move"] = {"km": self.move_km.tolist(), "src": list(self.move_src), "fields": self.move_fields}
         return out
