@@ -22,6 +22,8 @@ degenerate eigenspace, and a process with another number of threads computes ano
     python scripts/topo/residual_memory.py collect --world runs/topo/ip8.arg --start 2017-01-02 --days 363 --out runs/topo/memory
     python -I scripts/topo/residual_memory.py analyse --out runs/topo/memory
     python scripts/topo/residual_memory.py source --world runs/topo/law.arg --out runs/topo/memory --spec-out runs/topo/lawJ.arg
+    python scripts/topo/residual_memory.py source --after --world runs/topo/law.arg --out runs/topo/memory \
+        --tables-out runs/topo/memory/pi_standing_after.pt --spec-out runs/topo/lawA.arg
     python scripts/topo/residual_memory.py collect --world runs/topo/ip8J.arg --days 60 --stride 6 --out runs/topo/memory_J
     python -I scripts/topo/residual_memory.py compare --out runs/topo/memory --other runs/topo/memory_J
 """
@@ -212,8 +214,12 @@ def source(a):
             print(f"  {f:5s} {bname:7s} {full:.3f} | {kept:.3f}")
         old = tables["src"][:, r0:r1].double()
         print(f"  {f:5s} added source rms / present source rms: {float(d[:, r0:r1].double().pow(2).mean().sqrt() / old.pow(2).mean().sqrt()):.3f}")
-    tables["src"] = tables["src"] + d.to(tables["src"].dtype)
-    tables["src_standing"] = {"residual": os.path.join(a.out, "residual.npz"), "days": T, "mean_only": bool(a.mean_only)}
+    if a.after:  # as a source of its own, added after the transfer (PiField ``src_after``)
+        tables["src_after"] = d.to(tables["src"].dtype) + (tables["src_after"] if tables.get("src_after") is not None else 0)
+    else:
+        tables["src"] = tables["src"] + d.to(tables["src"].dtype)
+    tables["src_standing"] = {"residual": os.path.join(a.out, "residual.npz"), "days": T, "mean_only": bool(a.mean_only),
+                              "after": bool(a.after)}
     torch.save(tables, a.tables_out)
     js["pi_field"]["tables"] = a.tables_out
     name = os.path.splitext(os.path.basename(a.spec_out))[0]
@@ -267,6 +273,8 @@ def main():
     ap.add_argument("--tables-out", default=os.path.join(ROOT, "runs/topo/memory/pi_standing.pt"))
     ap.add_argument("--spec-out", default=os.path.join(ROOT, "runs/topo/lawJ.arg"), help="the world of --world with the new tables")
     ap.add_argument("--mean-only", action="store_true", help="source: add the mean of the residual only, not its annual cycle")
+    ap.add_argument("--after", action="store_true", help="source: add it after the transfer (src_after), not to the source "
+                    "the transfer acts on")
     ap.add_argument("--other", help="compare: the directory of the residual of the changed world")
     a = ap.parse_args()
     {"collect": collect, "analyse": analyse, "source": source, "compare": compare}[a.mode](a)

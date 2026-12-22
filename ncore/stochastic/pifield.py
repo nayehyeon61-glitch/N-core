@@ -208,7 +208,7 @@ def rotate_vertex_tables(tables: dict, xyz: np.ndarray) -> dict:
     if base.n_vertices != V:
         raise ValueError(f"the Π tables need an icosahedral mesh (got {V} vertices)")
     out = dict(tables)
-    for k in ("xbar", "src", "drift"):
+    for k in ("xbar", "src", "src_after", "drift"):
         if k in tables:
             v = torch.as_tensor(tables[k])
             r = interpolate_vertex_field(base.xyz, base.faces, v.double().numpy(), xyz)
@@ -317,6 +317,12 @@ class PiField(nn.Module):
         reg("inv", core.hm_inv[sel])  # [M, V]
         reg("xbar", tables["xbar"])
         reg("src", tables["src"])
+        # a second seasonal source, added after the transfer (design.md §65.22): the standing part of what the world
+        # still misses after a day, measured through the core, so the transfer's factors are not applied to it
+        if tables.get("src_after") is not None:
+            reg("src_after", tables["src_after"])
+        else:
+            self.src_after = None
         B = torch.as_tensor(law["B"]).double()
         # what the law is regressed on, in the order of its columns: the anomaly x′, its rotations ∂_λx′, ∂_λ²x′
         # (the law as a polynomial of the generator of the planet's rotation) and the conjugate momentum Π with its
@@ -745,7 +751,8 @@ class PiField(nn.Module):
     def drift(self, core, s, doy) -> torch.Tensor:
         """One-day increment [B, P, V] of the state-dependent part and the source: J + B_n[x′, ∂_λx′]."""
         xa = self.pack_state(s) - self.seasonal(self.xbar, doy)
-        return self.gain * self.law(core, xa) + self.source * self.seasonal(self.src, doy)
+        d = self.gain * self.law(core, xa) + self.source * self.seasonal(self.src, doy)
+        return d if self.src_after is None else d + self.source * self.seasonal(self.src_after, doy)
 
     def _z(self, batch: int) -> torch.Tensor:
         """Standard normal mode coefficients [batch, P, M], centred over the members of an initial state."""
@@ -905,6 +912,7 @@ class PiForcing:
         self.cls = type(s)
         self.xbar = pi.seasonal(pi.xbar, doy)
         self.src = pi.source * pi.seasonal(pi.src, doy)
+        self.src_after = None if pi.src_after is None else pi.source * pi.seasonal(pi.src_after, doy)
         self.k = 0
         self.fresh = True
         self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
@@ -914,6 +922,8 @@ class PiForcing:
         self.drift_m = (pi.seasonal(pi.cdrift, doy) @ pi.fwd) if pi.metric else None
         if pi.evolution == "day":  # the transition law of the day: from its first state, one draw
             self.det = pi.gain * pi.law(core, pi.pack_state(s) - self.xbar) + self.src
+            if self.src_after is not None:
+                self.det = self.det + self.src_after
             if pi.noise > 0:
                 self.rand = pi.noise * pi.sample(self.det.shape[0])
         self._refresh(core, s)
@@ -934,7 +944,8 @@ class PiForcing:
             xa = pi.pack_state(s) - self.xbar
             cx = xa @ pi.fwd
             if (pi.momentum or pi.metric) and self.xbar_m is None:
-                self.xbar_m, self.src_m = self.xbar @ pi.fwd, self.src @ pi.fwd
+                self.xbar_m = self.xbar @ pi.fwd
+                self.src_m = (self.src if self.src_after is None else self.src + self.src_after) @ pi.fwd
             if pi.momentum:
                 pi.advance_momentum(cx + self.xbar_m, self.n_steps)
             self.reg = pi.regressors(core, xa, cx)
@@ -945,6 +956,8 @@ class PiForcing:
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
                 self.det = pi.apply_transfer(self.det)
+            if self.src_after is not None:
+                self.det = self.det + self.src_after
             if getattr(pi, "topo_gate", None) is not None:  # the PH gate (§65.4)
                 self.det = pi.topo_gate.apply(core, xa + self.xbar, self.det)
             y = None

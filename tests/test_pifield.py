@@ -651,3 +651,33 @@ def test_transfer_balance_term(setup):
     ref = d * (1 + mu / (mu**2 + math.sin(math.radians(15.0)) ** 2))
     out = pi.apply_transfer(d)
     assert float((out - ref).abs().max()) < 0.05 * float(ref.abs().max())
+
+
+def test_source_after_the_transfer_is_added_as_it_is(setup):
+    """§65.22: ``src_after`` is a seasonal source the transfer does not touch. With a transfer that moves every forcing
+    east, a pattern given as ``src`` comes out moved, the same pattern given as ``src_after`` comes out as it is."""
+    from scipy.special import sph_harm_y
+
+    mesh, ops, core, state, lat, lon = setup
+    tb = tables(core, rotation=True, b_scale=0.0, seed=5)
+    P = PiField(core, tb, evolution="flow").P
+    nm = np.array([(n, m) for n in range(7) for m in range(n + 1)])
+    transfer = {"nm": nm, "h": torch.as_tensor(np.exp(-1j * nm[:, 1] * 0.4))[:, None].repeat(1, P)}
+    xyz = np.asarray(core.ops.mesh.xyz, dtype=np.float64)
+    xyz = xyz / np.linalg.norm(xyz, axis=-1, keepdims=True)
+    f = torch.as_tensor(np.real(sph_harm_y(4, 3, np.arccos(np.clip(xyz[:, 2], -1, 1)), np.arctan2(xyz[:, 1], xyz[:, 0]))))
+    pattern = torch.zeros(3, P, f.shape[0], dtype=F64)
+    pattern[0] = f  # the annual mean; no annual cycle
+    s, doy = state(1), torch.tensor([100])
+    det = {}
+    for where in ("none", "src", "src_after"):
+        t = dict(tb)
+        if where != "none":
+            t[where] = pattern
+        pi = PiField(core, t, noise=0.0, evolution="flow", ledger_every=0, transfer=transfer)
+        det[where] = pi.forcing(core, s, doy, 86400.0, 16).det
+    assert torch.allclose(det["src_after"] - det["none"], f[None, None].expand_as(det["none"]), atol=1e-12)
+    moved = det["src"] - det["none"]
+    assert float((moved - f).abs().max()) > 0.3 * float(f.abs().max())  # the transfer turned it
+    assert torch.allclose(PiField(core, tb, evolution="flow").drift(core, s, doy) + f, PiField(core, {**tb, "src_after": pattern},
+                          evolution="flow").drift(core, s, doy), atol=1e-12)
