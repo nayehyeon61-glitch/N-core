@@ -57,18 +57,29 @@ def world(a):
 
 def collect(a):
     import torch
+    from ncore.forecast import day_of_year
     fc, pi, _ = world(a)
     first = dt.date.fromisoformat(a.start)
     days = [(first + dt.timedelta(days=i * a.stride)).isoformat() for i in range(a.days)]
-    Y = []
+    kinds = [i for i, k in enumerate(pi.kinds) if k in ("x", "dx")]
+    Y, X = [], []
     for i0 in range(0, len(days), a.batch):
         x0, t0 = fc.initial_state(days[i0:i0 + a.batch])
         assert fc.pi_warm_start(x0, t0, members=1), "the world needs a Π field with a random force"
         Y.append(pi._warm.float().cpu().numpy())  # [B, P, M]: yesterday's residual in mode space
         pi._warm = None
         pi.reset()
+        if a.state:  # what the law's linear part read at the start of that day: x′ and ∂_λx′ in the same mode basis
+            start = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in days[i0:i0 + a.batch]]
+            xs, ts = fc.initial_state(start)
+            doy = torch.tensor([day_of_year(t) for t in ts.tolist()])
+            r = pi.regressors(fc.models["w"], pi.pack_state(fc.models["w"].encode(xs)) - pi.seasonal(pi.xbar, doy))
+            X.append(r.view(r.shape[0], len(pi.kinds), pi.P, -1)[:, kinds].float().cpu().numpy())  # [B, 2, P, M]
         print(f"{i0 + len(Y[-1])}/{len(days)} days", flush=True)
     os.makedirs(a.out, exist_ok=True)
+    if a.state:
+        np.save(os.path.join(a.out, "state_reg.npy"), np.concatenate(X))
+        json.dump({"kinds": [pi.kinds[i] for i in kinds]}, open(os.path.join(a.out, "state_reg.json"), "w"))
     # the modes of a degree are a basis of a degenerate eigenspace: another process (another number of threads) may
     # compute another basis, so the coefficients are kept with the basis that made them
     np.savez(os.path.join(a.out, "residual.npz"), y=np.concatenate(Y), dates=np.array(days), deg=pi.deg.cpu().numpy(),
@@ -267,6 +278,8 @@ def main():
     ap.add_argument("--days", type=int, default=240)
     ap.add_argument("--stride", type=int, default=1, help="collect: days between the collected days (1 for analyse)")
     ap.add_argument("--batch", type=int, default=12)
+    ap.add_argument("--state", action="store_true", help="collect: also save the start state's regressors x′, ∂_λx′ "
+                    "(state_reg.npy, for column_probe.py)")
     ap.add_argument("--ridge", type=float, default=0.01)
     ap.add_argument("--block", type=int, default=20, help="days per block of the out-of-sample split (alternating)")
     ap.add_argument("--show", nargs="*", default=["zeta500", "zeta850", "temp500", "temp850", "temp1000"])
