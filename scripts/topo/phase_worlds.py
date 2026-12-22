@@ -41,6 +41,31 @@ def fit_ab(eta, y, base):
     return a, b
 
 
+def fit_era5(a, M, meta, lev, seven, keys):
+    """The ERA5 laws (latitude only; latitude + phase) of the signed births, saved to ``a.coef``."""
+    V = len(M.lat)
+    parts = [seven(*(np.asarray(np.load(os.path.join(a.data, str(y), f"{v}.npy"), mmap_mode="r")[:, lev[p]], np.float64)
+                     for v, p in (("z", 500), ("t", 850)))) for y in a.train]
+    F = np.concatenate(parts)
+    doy = np.concatenate([np.arange(len(p)) for p in parts])
+    G, clim, scale = features(M, F, doy)
+    ev = events(M, F, meta["sigma"], meta["level"])
+    dd = np.arange(WINDOW - 1, len(F) - 1)
+    off = np.tile(M.area, len(dd)).astype(np.float32)
+    lat_x = design(M, G, (), dd)
+    X = np.concatenate([lat_x, design(M, G, PHASE, dd)], 1)
+    out = {"clim0": clim[0], "clim1": clim[1], **{f"scale_{n}{b}": s for (n, b), s in scale.items()}}
+    for key in keys:
+        for sgn in (1, -1):
+            r = ev[key]["birth"]
+            r = r[np.isin(r[:, 0], dd) & (r[:, 2] == sgn)]
+            y = np.zeros((len(dd), V), np.float32)
+            np.add.at(y, (np.searchsorted(dd, r[:, 0]), r[:, 1]), 1)
+            (bl, l0), (bp, p0) = (newton(x, y.ravel(), off, "poisson", a.ridge) for x in (lat_x, X))
+            out.update({f"{key}{sgn}lat": bl, f"{key}{sgn}lat0": l0, f"{key}{sgn}ph": bp, f"{key}{sgn}ph0": p0})
+    np.savez(a.coef, **out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
@@ -49,6 +74,7 @@ def main():
     ap.add_argument("--train", type=int, nargs="+", default=[2015, 2016, 2017])
     ap.add_argument("--worlds", nargs="+", required=True)
     ap.add_argument("--leads", nargs="+", default=["1-4", "5-9"], help="ranges of the lead day t (births on t+1)")
+    ap.add_argument("--coef", default="runs/topo/phase_worlds_era5.npz", help="the fitted ERA5 laws (made if missing)")
     ap.add_argument("--ridge", type=float, default=3.0)
     ap.add_argument("--out", default="runs/topo/phase_worlds.json")
     a = ap.parse_args()
@@ -62,26 +88,12 @@ def main():
         o = np.zeros_like(z)
         return np.stack([z, t, o, o, np.full_like(z, 250.0), o, o], 1)
 
-    parts = [seven(*(np.asarray(np.load(os.path.join(a.data, str(y), f"{v}.npy"), mmap_mode="r")[:, lev[p]], np.float64)
-                     for v, p in (("z", 500), ("t", 850)))) for y in a.train]
-    F = np.concatenate(parts)
-    doy = np.concatenate([np.arange(len(p)) for p in parts])
-    G, clim, scale = features(M, F, doy)
-    ev = events(M, F, meta["sigma"], meta["level"])
-    dd = np.arange(WINDOW - 1, len(F) - 1)
     keys = [f"{n} n{BANDS[0][0]}-{BANDS[0][1]}" for n in ("z500", "t850")]
-    off = np.tile(M.area, len(dd)).astype(np.float32)
-    lat_x = design(M, G, (), dd)
-    X = np.concatenate([lat_x, design(M, G, PHASE, dd)], 1)
-    coef = {}
-    for key in keys:
-        for sgn in (1, -1):
-            r = ev[key]["birth"]
-            r = r[np.isin(r[:, 0], dd) & (r[:, 2] == sgn)]
-            y = np.zeros((len(dd), V), np.float32)
-            np.add.at(y, (np.searchsorted(dd, r[:, 0]), r[:, 1]), 1)
-            coef[key, sgn] = (newton(lat_x, y.ravel(), off, "poisson", a.ridge), newton(X, y.ravel(), off, "poisson", a.ridge))
-    del X, lat_x, G, F
+    if not os.path.exists(a.coef):
+        fit_era5(a, M, meta, lev, seven, keys)
+    c = np.load(a.coef)
+    clim, scale = [c["clim0"], c["clim1"]], {(n, b): c[f"scale_{n}{b}"] for n in "zt" for b in (0, 1)}
+    coef = {(k, s): ((c[f"{k}{s}lat"], float(c[f"{k}{s}lat0"])), (c[f"{k}{s}ph"], float(c[f"{k}{s}ph0"]))) for k in keys for s in (1, -1)}
     rng = np.random.default_rng(0)
     out = {}
     for spec in a.worlds:
