@@ -32,6 +32,7 @@ def main():
                     help="ensemble-mean arrays [dates, days, channels, H, W] saved by scripts/ito_exchange.py")
     ap.add_argument("--year", type=int, default=2018)
     ap.add_argument("--n-ics", type=int, default=48)
+    ap.add_argument("--ic-stride", type=int, default=1, help="every k-th of those dates (as scripts/ito_exchange.py)")
     ap.add_argument("--channels", nargs="+", default=["z500", "t850"])
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -45,7 +46,7 @@ def main():
     ch = {c: order.index(c[0]) * fc.L + fc.levels.index(int(c[1:])) for c in a.channels}
     arrs = {k: np.load(v, mmap_mode="r") for k, v in (s.split("=", 1) for s in a.runs)}
     D = next(iter(arrs.values())).shape[1]
-    ics = np.linspace(0, 354, a.n_ics).astype(int)
+    ics = np.linspace(0, 354, a.n_ics).astype(int)[::a.ic_stride]
     dates = [(dt.date(a.year, 1, 1) + dt.timedelta(days=int(i))).isoformat() for i in ics]
 
     def coef(x):  # [n, D, H, W] → [n, D, modes]

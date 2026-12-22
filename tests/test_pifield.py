@@ -681,3 +681,51 @@ def test_source_after_the_transfer_is_added_as_it_is(setup):
     assert float((moved - f).abs().max()) > 0.3 * float(f.abs().max())  # the transfer turned it
     assert torch.allclose(PiField(core, tb, evolution="flow").drift(core, s, doy) + f, PiField(core, {**tb, "src_after": pattern},
                           evolution="flow").drift(core, s, doy), atol=1e-12)
+
+
+def test_latitude_part_reads_the_anomaly_times_sin_latitude(setup):
+    """The law's latitude part (design.md §65.22 (12)): a block c 1 on "mx" adds c times the part in degrees 1 … N of
+    μ × (the anomaly as the modes hold it), μ = sin φ; on "mmdx" the same of μ² × its rotation. It is added to the
+    law as it is, scaled by ``latitude`` (0 = off), and acts on the current state in the flow form."""
+    mesh, ops, core, state, lat, lon = setup
+    L = len(core.sigma)
+    P = 2 * L + 1
+    s = state(2)
+    doy = torch.tensor([10, 200])
+    tb = tables(core, rotation=True)
+    tb["sx"], tb["sd"] = torch.ones(2 * P, dtype=F64), torch.ones(P, dtype=F64)
+    eye = torch.eye(P, dtype=F64).expand(N_MAX + 1, P, P)
+    zero = torch.zeros(N_MAX + 1, P, P, dtype=F64)
+    base = PiField(core, tb, noise=0.0)
+    x = PiField.pack(s)
+    low = lambda f: (f @ base.fwd) @ base.inv - ops.mean((f @ base.fwd) @ base.inv)[..., None]  # noqa: E731
+    xm = (x @ base.fwd) @ base.inv
+    dxm = (base.rotate(core, x) @ base.fwd) @ base.inv
+    mu = torch.sin(lat)
+    tb["lat"] = {"kinds": ["mx", "mmdx"], "B": torch.cat([0.2 * eye, -0.1 * eye], -1)}
+    tb0 = dict(tb, B=torch.cat([zero, zero], -1))  # the latitude part alone
+    want = 0.2 * low(xm * mu) - 0.1 * low(dxm * mu**2)
+    got = PiField(core, tb0, noise=0.0).drift(core, s, doy)
+    assert ((got - want).abs().amax(-1) < 1e-9 * want.abs().amax(-1)).all()
+    half = PiField(core, tb0, noise=0.0, latitude=0.5).drift(core, s, doy)
+    assert torch.allclose(half, 0.5 * got, rtol=1e-12, atol=1e-30)
+    # it is added to the law as it is, and latitude = 0 leaves the law alone
+    d0 = base.drift(core, s, doy)
+    assert ((PiField(core, tb, noise=0.0).drift(core, s, doy) - d0 - want).abs().amax(-1) < 1e-12 * d0.abs().amax(-1)).all()
+    assert torch.equal(PiField(core, tb, noise=0.0, latitude=0.0).drift(core, s, doy), d0)
+    # the flow form: the forcing of the moved state
+    f = PiField(core, tb0, noise=0.0, evolution="flow", ledger_every=0).forcing(core, state(1, seed=3), doy[:1], 86400.0, 16)
+    s_b = state(1, seed=9)
+    f.begin_step(core, s_b, 5400.0)
+    f.begin_step(core, s_b, 5400.0)
+    xb = PiField.pack(s_b)
+    xbm, dxbm = (xb @ base.fwd) @ base.inv, (base.rotate(core, xb) @ base.fwd) @ base.inv
+    wantb = (0.2 * low(xbm * mu) - 0.1 * low(dxbm * mu**2))[:, :L] / 86400.0
+    assert torch.allclose(f(s_b).zeta, wantb, rtol=1e-9, atol=1e-25)
+    # tables that do not fit are refused
+    with pytest.raises(ValueError):
+        PiField(core, dict(tb, lat={"kinds": ["mx", "y"], "B": tb["lat"]["B"]}), noise=0.0)
+    with pytest.raises(ValueError):
+        PiField(core, dict(tb, lat={"kinds": ["mx"], "B": tb["lat"]["B"]}), noise=0.0)
+    with pytest.raises(ValueError):
+        PiField(core, dict(tables(core, rotation=False), lat={"kinds": ["mdx"], "B": eye.clone()}), noise=0.0)

@@ -84,6 +84,7 @@ def season_basis(doy) -> torch.Tensor:
 
 
 LEDGER_BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13+": (13, 10**6)}  # the scales of the Kähler ledger (§28)
+LAT_KINDS = ("mx", "mdx", "mmx", "mmdx")  # the law's latitude part reads μ x′, μ ∂_λx′, μ² x′, μ² ∂_λx′ (μ = sin φ)
 
 
 def past_momentum(hist, xbar: torch.Tensor, doy, tau_p: float) -> torch.Tensor:
@@ -230,8 +231,15 @@ class PiField(nn.Module):
                  noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = (),
                  noise_gain: str | dict | None = None,
                  transfer: str | dict | None = None, topo_gate: str | dict | None = None,
-                 creation_map: str | dict | None = None):
-        """``creation_map`` (design.md §65.12, "flow" only): the PH creation map of the random force in the small-scale
+                 creation_map: str | dict | None = None, latitude: float = 1.0):
+        """``latitude`` scales the law's latitude part (design.md §65.22 (12); 0 = off), which the tables' law may
+        hold as ``lat`` = {"kinds": some of "mx", "mdx", "mmx", "mmdx", "B": [N+1, P, len(kinds) · P]} (per day, in
+        the units of the state): B_n(μ) = B_n + μ B_n⁽¹⁾ + μ² B_n⁽²⁾ with μ = sin φ, as matrices on the anomaly
+        ("mx", "mmx") and its rotation ("mdx", "mmdx") multiplied by μ, μ² and projected on the modes of the degree.
+        μ Y_nm is a sum of Y_{n±1,m}: these blocks couple the neighbouring degrees of a zonal wavenumber, and the odd
+        ones change sign with the hemisphere as the Coriolis parameter does. They are outside the Kähler split
+        (``law_parts`` leaves them as they are) and the reservoir closure does not pay them.
+        ``creation_map`` (design.md §65.12, "flow" only): the PH creation map of the random force in the small-scale
         bands, the file or dict of ``CreationMap.export`` (``{"gain": g}`` alone: the same gain at every node).
         ``topo_gate`` (design.md §65.4, "flow" only): the PH gate of the law's forcing, the file or dict of
         ``TopoGate.export`` (``{"feats": …}`` alone: a new gate that starts at 1).
@@ -432,6 +440,24 @@ class PiField(nn.Module):
             self.noise_gain = {kk: v for kk, v in ng.items() if kk != "gain"} if isinstance(ng, dict) else {}
         reg("Cm", (gain[:, :, None] * sd[None, :, None] * chol)[self.deg])  # [M, P, P]
         reg("lam", (float(core.ops.mesh.radius) ** 2) * core.ops.unit_xyz[:, 2])  # a² sin φ
+        # the law's latitude part (design.md §65.22 (12)): what the planet's rotation couples has the sign of f = 2Ω μ
+        self.lat_kinds: tuple = ()
+        lat = law.get("lat")
+        if lat is not None and latitude != 0:
+            lk = tuple(lat["kinds"])
+            if not lk or not set(lk) <= set(LAT_KINDS) or len(set(lk)) != len(lk):
+                raise ValueError(f"the law's latitude blocks are some of {LAT_KINDS}, got {lk}")
+            if any(k.endswith("dx") for k in lk) and not self.rotation:
+                raise ValueError("latitude blocks on the rotation need a law with the regressor dx")
+            Bl = torch.as_tensor(lat["B"]).double()
+            if Bl.dim() != 3 or Bl.shape[0] <= self.n_max or Bl.shape[1] != self.P or Bl.shape[2] != len(lk) * self.P:
+                raise ValueError(f"the latitude blocks have shape {tuple(Bl.shape)}, expected "
+                                 f"{(self.n_max + 1, self.P, len(lk) * self.P)}")
+            Bl = Bl[: self.n_max + 1].clone()
+            Bl[0] = 0
+            self.lat_kinds = lk
+            reg("Lm", float(latitude) * Bl[self.deg])  # [M, P, R_l]
+            reg("mu", core.ops.unit_xyz[:, 2])  # sin φ
         lag1 = torch.as_tensor(law["lag1"]).double() if "lag1" in law else torch.zeros(self.n_max + 1, dtype=torch.float64)
         self.register_buffer("lag1", lag1.clamp(0.0, 0.95), persistent=False)
         # projection of the random force onto the manifold of the conservation laws (design.md §56.6, after Valente et
@@ -534,6 +560,8 @@ class PiField(nn.Module):
             if closure == "full":  # design.md §55: the law's non-conservative parts also go through the reservoir
                 if self.law_parts is not None:
                     raise ValueError("noise_drive closure 'full' needs the whole law (law_parts=None)")
+                if self.lat_kinds:
+                    raise ValueError("noise_drive closure 'full' does not pay the law's latitude part (latitude=0)")
                 self.drive["closure"] = "full"
         self.generator: torch.Generator | None = None
         self.book: dict = {}
@@ -618,6 +646,19 @@ class PiField(nn.Module):
             else:  # "c", "dc": the metric part acts on the core's change after the sub-step (PiForcing.end_step)
                 out[k] = torch.zeros_like(out["x"])
         return torch.cat([out[k] for k in self.kinds], -2)
+
+    def lat_regressors(self, reg: torch.Tensor) -> torch.Tensor:
+        """Mode coefficients [B, R_l, M] of what the law's latitude part reads (``self.lat_kinds``), from the law's
+        regressors ``reg`` [B, R, M]: the anomaly and its rotation as the modes hold them, multiplied on the mesh by
+        μ = sin φ ("mx", "mdx") or μ² ("mmx", "mmdx") and projected on the modes again."""
+        P = self.P
+        x = reg[:, :P] @ self.inv
+        dx = None
+        if any(k.endswith("dx") for k in self.lat_kinds):
+            i0 = self.kinds.index("dx") * P
+            dx = reg[:, i0:i0 + P] @ self.inv
+        w = (self.mu, self.mu * self.mu)
+        return torch.cat([((dx if k.endswith("dx") else x) * w[k.count("m") - 1]) @ self.fwd for k in self.lat_kinds], -2)
 
     # ------------------------------------------------------------------ the conjugate momentum
     def _has_mom(self, like: torch.Tensor) -> bool:
@@ -745,8 +786,13 @@ class PiField(nn.Module):
         return det
 
     def law(self, core, xa: torch.Tensor) -> torch.Tensor:
-        """B_n[x′, ∂_λx′] as a field [B, P, V]: annihilation where it damps, stimulated creation where it amplifies."""
-        return torch.einsum("mpr,brm->bpm", self.Bm, self.regressors(core, xa)) @ self.inv
+        """B_n[x′, ∂_λx′] as a field [B, P, V]: annihilation where it damps, stimulated creation where it amplifies;
+        with the latitude part, if the tables hold one."""
+        reg = self.regressors(core, xa)
+        d = torch.einsum("mpr,brm->bpm", self.Bm, reg)
+        if self.lat_kinds:
+            d = d + torch.einsum("mpr,brm->bpm", self.Lm, self.lat_regressors(reg))
+        return d @ self.inv
 
     def drift(self, core, s, doy) -> torch.Tensor:
         """One-day increment [B, P, V] of the state-dependent part and the source: J + B_n[x′, ∂_λx′]."""
@@ -918,6 +964,7 @@ class PiForcing:
         self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
         self.rand = None
         self.reg = None  # the regressors of the law in mode space [B, R, M] (flow form)
+        self.lat = None  # those of its latitude part [B, R_l, M]
         self.xbar_m = self.src_m = self.d_m = None
         self.drift_m = (pi.seasonal(pi.cdrift, doy) @ pi.fwd) if pi.metric else None
         if pi.evolution == "day":  # the transition law of the day: from its first state, one draw
@@ -953,6 +1000,9 @@ class PiForcing:
                 det_m = pi.pay_law(cx, self.reg, self._dt, self.seconds)
             else:
                 det_m = pi.gain * torch.einsum("mpr,brm->bpm", pi.Bm, self.reg)
+            if pi.lat_kinds:
+                self.lat = pi.lat_regressors(self.reg)
+                det_m = det_m + pi.gain * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
                 self.det = pi.apply_transfer(self.det)
@@ -1071,6 +1121,10 @@ class PiForcing:
                 pm = (xt * pi.hm * d).sum(-2) @ bw  # [B, bands]
                 for j, b in enumerate(LEDGER_BANDS):
                     acc(f"law_{name}_{b}", scale * pm[:, j])
+            if self.lat is not None:  # the work of the law's latitude part, outside the Kähler split
+                pm = (xt * pi.hm * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)).sum(-2) @ bw
+                for j, b in enumerate(LEDGER_BANDS):
+                    acc(f"law_latitude_{b}", scale * pm[:, j])
             # time-weighted energies (J/m² × s; the mean follows on division by the seconds): the anomaly's and
             # the momentum's, ½|x̃|² and ½|Π̃|², per band
             ew = pi.ledger_every * dt / pi.area
