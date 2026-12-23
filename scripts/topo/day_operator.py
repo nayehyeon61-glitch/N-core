@@ -222,7 +222,8 @@ def fit(a):
     weight = torch.tensor([1.0] * len(STAGES) + [a.board_weight])
     t0 = time.time()
     print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); 1 = nothing known", flush=True)
-    best, state = 1e9, None
+    best, state, step = 1e9, None, 0
+    kept = {k: q.detach().clone() for k, q in flow.net.state_dict().items()}  # the running mean of the weights: what is scored and kept
     flow.net.to(memory_format=torch.channels_last)
     flow.net.half = True  # half precision, 2.5 × faster; the scores too, all in the same one
     for ep in range(a.epochs):
@@ -235,12 +236,18 @@ def fit(a):
             torch.nn.utils.clip_grad_norm_(flow.net.parameters(), 1.0)
             opt.step()
             sched.step()
+            step += 1
+            for k, q in flow.net.state_dict().items():
+                kept[k].lerp_(q, 1 - min(a.ema, step / (step + 9)))
             seen += e.detach().sum(0).numpy()
         if ep % a.say == a.say - 1 or ep == a.epochs - 1:
+            own = {k: q.clone() for k, q in flow.net.state_dict().items()}
+            flow.net.load_state_dict(kept)
             v = as_drawn(held)
             m = float(v @ weight.numpy())
             if m < best:
                 best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
+            flow.net.load_state_dict(own)
             print(f"  epoch {ep + 1}: fitted {say(seen / len(tr) / (5 / 6))} | held out, one after the other: {say(v)} ({time.time() - t0:.0f} s)", flush=True)
     flow.load_state_dict(state)
     torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
@@ -407,6 +414,7 @@ def main():
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--board-weight", type=float, default=0.5)
+    ap.add_argument("--ema", type=float, default=0.999, help="memory of the running mean of the weights, in steps: 1 / (1 − ema)")
     ap.add_argument("--forget", type=float, default=0.15, help="fit: share of the days from which each set of conditions is withheld")
     ap.add_argument("--no-mirror", dest="mirror", action="store_false", help="do not fit in the world with exchanged hemispheres too")
     ap.add_argument("--steps", type=int, default=4, help="of the flow, for every part")

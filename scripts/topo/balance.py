@@ -143,7 +143,7 @@ def main():
     sets = {}
     if a.worlds:
         dates = [dt.date.fromisoformat(d) for d in json.load(open(os.path.join(a.truth, "result.json")))["meta"]["dates"]]
-        sets["ERA5 dates"] = (np.load(os.path.join(a.truth, "truth.fields.npy"), mmap_mode="r")[:, None], dates)
+        sets["ERA5 dates"] = (np.load(os.path.join(a.truth, "truth.fields.npy"), mmap_mode="r")[:, None, :, :2], dates)
         for spec in a.worlds:
             run, v = spec.rsplit(":", 1)
             sets[v] = (np.load(os.path.join(run, f"{v}.fields.npy"), mmap_mode="r")[:, :, :, :2], dates)
