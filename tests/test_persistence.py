@@ -207,3 +207,33 @@ def test_the_tendency_changes_every_pair_at_its_own_rate():
     th = forest.lows(-f)
     cut = -th.tendency(-torch.ones(len(th), dtype=torch.float64))
     assert (cut <= 0).all() and (cut < 0).any()
+
+
+def test_saddles_and_ownership_of_the_pairs():
+    from ncore.manifold.persistence import MergeForest
+    mesh = SphereMesh.icosahedral(3)
+    V = mesh.n_vertices
+    forest = MergeForest(mesh.edges, V)
+    f = torch.as_tensor(_fields(mesh, 5))
+    t = forest.lows(f)
+    fin = ~t.alive
+    s = t.saddles()
+    assert (s[~fin] == -1).all() and (s[fin] >= 0).all()
+    assert torch.equal(f[t.field[fin], s[fin]], t.death[fin])  # the saddle holds the value at which the pair dies
+    # a small change δ moves a pair's persistence by δ(saddle) − δ(minimum)
+    d = 1e-7 * torch.randn(f.shape, generator=torch.Generator().manual_seed(3), dtype=torch.float64)
+    t2 = forest.lows(f + d)
+    assert torch.equal(t2.vertex, t.vertex)
+    want = d[t.field[fin], s[fin]] - d[t.field[fin], t.vertex[fin]]
+    assert torch.allclose((t2.pers - t.pers)[fin], want, atol=1e-12)
+    # the ownership is what the tendency is made of
+    rate = torch.rand(len(t), generator=torch.Generator().manual_seed(4), dtype=torch.float64) - 0.5
+    a, v, depth = t.ownership()
+    assert (depth > 0).all() and fin[a].all()
+    out = torch.zeros(f.numel(), dtype=torch.float64).index_add_(0, v, -rate[a] * depth)
+    assert torch.allclose(out.view(f.shape), t.tendency(rate), atol=1e-12)
+    # every pair owns its own minimum to the full persistence
+    own_min = torch.zeros(len(t), dtype=torch.float64)
+    at_min = v == t.field[a] * V + t.vertex[a]
+    own_min[a[at_min]] = depth[at_min]
+    assert torch.allclose(own_min[fin], t.pers[fin])

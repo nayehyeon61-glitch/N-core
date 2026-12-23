@@ -276,6 +276,43 @@ class Triplets:
         out[self._mins] = values
         return out.view(self.f.shape)
 
+    def saddles(self) -> torch.Tensor:
+        """The vertex of every pair's saddle: the higher end of the mesh edge at which its component merges into
+        the older one (−1 for the oldest minimum of a field). A pair's persistence is f(saddle) − f(minimum), so
+        under a small change δ of the field it changes by δ(saddle) − δ(minimum). The saddle is found by its value:
+        another vertex of the field with exactly that value may be returned instead."""
+        F, V = self.f.shape
+        top = self.f.abs().amax(1, keepdim=True).clamp_min(1e-300)
+        block = 4.0 * torch.arange(F, dtype=self.f.dtype, device=self.f.device)
+        key, order = (self.f / top + block.unsqueeze(1)).reshape(-1).sort()
+        fin = ~self.alive
+        want = torch.where(fin, self.death, self.birth) / top[self.field, 0] + block[self.field]
+        at = order[torch.searchsorted(key, want).clamp_max(F * V - 1)]
+        return torch.where(fin, at - self.field * V, torch.full_like(at, -1))
+
+    def ownership(self):
+        """(entry, vertex of the flattened fields, depth): the D_a(v) > 0 of ``tendency``, which is
+        −Σ_a rate_a D_a(v). One line per pair a and vertex v of a's component: what a owns of v's depth."""
+        fl = self.f.reshape(-1)
+        cur = self.node.clone()
+        idx = torch.nonzero(self.death[cur] <= fl).squeeze(-1)
+        while idx.numel():
+            cur[idx] = self.parent[cur[idx]]
+            idx = idx[self.death[cur[idx]] <= fl[idx]]
+        ok = torch.isfinite(self.death[cur])
+        vtx = torch.nonzero(ok).squeeze(-1)
+        own = cur[vtx]
+        rows, cols, vals = [own], [vtx], [self.death[own] - fl[vtx]]
+        while own.numel():  # the parents own the step from one saddle to the next, all over the child's component
+            par = self.parent[own]
+            keep = (par != own) & torch.isfinite(self.death[par])
+            par, own, vtx = par[keep], own[keep], vtx[keep]
+            rows.append(par)
+            cols.append(vtx)
+            vals.append(self.death[par] - self.death[own])
+            own = par
+        return torch.cat(rows), torch.cat(cols), torch.cat(vals)
+
     def tendency(self, rate: torch.Tensor) -> torch.Tensor:
         """[F, V]: the tendency of the field under which every pair's persistence changes at its own ``rate`` (one
         per entry, per unit time; positive deepens the low, negative fills it towards its saddle):
