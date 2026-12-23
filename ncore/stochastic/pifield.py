@@ -350,6 +350,11 @@ class PiField(nn.Module):
             self.src_after = None
         # nature's state less the core's own, [3, P, V] over the year: read off, never put in (``RiemannianGCM.day_means``)
         self.offset = None if tables.get("offset") is None else torch.as_tensor(tables["offset"]).to(dtype)
+        # what of the state a day arrives at goes with its error (design.md §65.32)
+        self.annihilation = None
+        if tables.get("annihilation") is not None:
+            from ncore.stochastic.annihilation import Annihilation
+            self.annihilation = Annihilation(tables["annihilation"], self, dtype)
         # what turns a day's errors into the force that made them (design.md §65.30), for ``Forecaster.pi_warm_start``
         self.response = None
         if tables.get("response") is not None:

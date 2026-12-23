@@ -1,0 +1,145 @@
+"""The annihilation of the day's end (ncore/stochastic/annihilation.py, scripts/topo/day_annihilation.py, design.md §65.32)."""
+import os
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from test_day_parts import FORCE, model, rows, state  # noqa: F401 (rows: a fixture)
+
+from ncore.stochastic.annihilation import Annihilation, Blocks, slices
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
+
+
+def field(rows_, P=3):
+    pi = model(rows_[0]).pi
+    deg = np.asarray(pi.deg)
+    return SimpleNamespace(deg=pi.deg, inv=pi.inv, fwd=pi.fwd, P=P, seasonal=lambda c, doy: c[0].expand(len(doy), -1, -1)), deg
+
+
+def test_blocks_are_products_with_sin_latitude_and_the_eastward_derivative(rows):  # noqa: F811
+    from ncore.manifold import ManifoldOperators, SphereMesh
+    pi, deg = field(rows)
+    x, y, mu = np.asarray(ManifoldOperators(SphereMesh.icosahedral(2)).unit_xyz, np.float64).T
+    f = np.stack([x, y, x * mu])  # ∂_λ x = −y, ∂_λ y = x
+    b = Blocks(pi.inv, pi.fwd, deg)(torch.tensor(f, dtype=torch.float32)[None] @ pi.fwd.float())[0] @ pi.inv.float()
+    want = np.concatenate([f, [-y, x, -y * mu], f * mu, np.array([-y, x, -y * mu]) * mu, f * mu**2, np.array([-y, x, -y * mu]) * mu**2])
+    assert np.abs(b.numpy() - want).max() < 0.08
+
+
+def test_what_goes_with_the_state_is_taken_off_and_the_rest_keeps_the_variance(rows):  # noqa: F811
+    import day_annihilation as da
+    pi, deg = field(rows)
+    rng, P, at, T = np.random.default_rng(0), pi.P, slices(deg), 400
+    blocks = Blocks(pi.inv, pi.fwd, deg)
+    f, x = (rng.normal(size=(T, P, len(deg))).astype(np.float32) for _ in range(2))
+    c = torch.cat([blocks(torch.tensor(f)), blocks(torch.tensor(x))], 1).numpy()
+    D = 0.05 * rng.normal(size=(len(at), P, c.shape[1]))
+    D[:, range(P), range(P)] -= 0.5
+    r = 0.7 * rng.normal(size=f.shape)
+    e = np.zeros(f.shape)
+    for n, m in enumerate(at):
+        e[..., m] = np.einsum("pq,tqm->tpm", D[n], c[..., m]) + r[..., m]
+    for n in range(1, len(at)):
+        u, v, g = (z[..., at[n]].transpose(1, 0, 2).reshape(z.shape[1], -1).astype(np.float64) for z in (c, e, f))
+        G, H, E = u @ u.T, v @ u.T, (v**2).sum(1)
+        d = da.solve(G, H, 1e-6)
+        assert np.abs(da.left(d, G, H, E) / v.shape[1] - 0.49).max() < 0.12
+        o, out = ((g + v) ** 2).sum(1), ((g + d @ u) ** 2).sum(1)
+        assert np.abs((out + da.left(d, G, H, E)) / o - 1).max() < 1e-3
+    tables = {"D": torch.tensor(D).expand(4, -1, -1, -1), "forecast": torch.zeros(4, 3, P, pi.inv.shape[1]), "start": torch.zeros(3, P, pi.inv.shape[1])}
+    got = Annihilation(tables, pi)([torch.tensor(f[:2]) @ pi.inv.float()] * 4, torch.tensor(x[:2]) @ pi.inv.float(), torch.tensor([0, 0]))
+    assert np.abs((got[3] @ pi.fwd.float()).numpy() - (e - r)[:2]).max() < 0.02
+
+
+def test_the_next_day_sets_out_from_what_is_left(rows, tmp_path):  # noqa: F811
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    V = t["xbar"].shape[-1]
+    D = torch.zeros(4, t["n_max"] + 1, P, 12 * P)
+    D[3, 1:, range(L, 2 * L), range(L, 2 * L)] = -1.0  # the day's end loses its temperature waves …
+    D[3, 1:, range(L, 2 * L), range(6 * P + L, 6 * P + 2 * L)] = 0.5  # … and has half of the start's instead
+    torch.save({**t, "annihilation": {"D": D, "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    m, m0 = model(str(tmp_path / "a.pt")), model(plain)
+    waves = lambda m, s: (m.pi.pack_state(s) @ m.pi.fwd)[:, L:2 * L, 1:]  # noqa: E731
+    with torch.no_grad():
+        y, y0 = m(state(), FORCE), m0(state(), FORCE)
+        start, end = waves(m, m.began[0]), waves(m, m._last[3])
+        assert float(waves(m0, m0.passed[-1]).abs().max()) > 10 * float((end - 0.5 * start).abs().max())
+        assert torch.equal(m.passed[0].temp, m0.passed[0].temp) and not torch.equal(y["t"], y0["t"])
+        m(y, FORCE)  # goes on from there
+        assert float((waves(m, m._last[3]) - 0.5 * end).abs().max()) < 0.02 * float(start.abs().max())
+
+
+def test_every_day_is_a_first_day(rows, tmp_path):  # noqa: F811
+    """With a balance at the start: what it takes is in what is handed out, and the second day is the forecast that a start
+    from the first day's end gives."""
+    plain, _, P, _ = rows
+    t = torch.load(plain, weights_only=False)
+    V = t["xbar"].shape[-1]
+    D = torch.zeros(4, t["n_max"] + 1, P, 12 * P)
+    D[:, 1:, range(P), range(P)] = -0.1
+    torch.save({**t, "annihilation": {"D": D, "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    m = model(str(tmp_path / "a.pt"), initialization="nnmi")
+    rows_ = lambda s: m.pi.pack_state(s)  # noqa: E731
+    with torch.no_grad():
+        y = m(state(), FORCE)
+        e0, s0 = m.began
+        held = rows_(e0) - rows_(s0)
+        assert float(held.abs().max()) > 0
+        _, _, grid, mesh = m._last
+        assert torch.allclose(rows_(mesh), rows_(m.passed[-1]) + held, atol=1e-6 * float(rows_(mesh).abs().max()))
+        z = m(y, FORCE)
+        other = model(str(tmp_path / "a.pt"), initialization="nnmi")
+        other.encode = lambda x: mesh  # an analysis that is this state
+        w = other(grid, FORCE)
+    assert all(torch.allclose(z[k], w[k]) for k in ("t", "u", "q", "sp"))
+
+
+def end_network(path, P, L, unit):
+    from test_day_parts import LAT, LON
+
+    from ncore.manifold import ManifoldOperators, SphereMesh
+    from ncore.stochastic.panel import FULL, UNet, grid_to_cells, start_signs
+    torch.manual_seed(1)
+    n, sg = len(start_signs()), np.where(np.arange(P) < L, -1.0, 1.0)
+    net = UNet(n + P + 6, 4 * P, 8)
+    torch.nn.init.normal_(net.last.weight, std=0.3)
+    xyz = np.asarray(ManifoldOperators(SphereMesh.icosahedral(2)).unit_xyz, np.float64)
+    W = grid_to_cells(LAT, LON, xyz)
+    keep = {v: {"clim": np.zeros((3, 1 if v == "sp" else 13, 32, 64), np.float32), "sd": np.full(1 if v == "sp" else 13, 1e5 if v in ("z", "sp") else 300.0),
+                "full_mean": np.zeros(len(FULL)), "full_sd": np.full(len(FULL), 300.0)} for v in ("u", "v", "t", "q", "z", "sp")}
+    torch.save({"state": net.state_dict(), "cin": n + P + 6, "cout": 4 * P, "width": 8, "blocks": 1, "keep": {"start": keep, "arrival": np.full(P, 300.0)}, "xyz": xyz,
+                "unit": torch.full((2 * P,), unit), "cells_to_grid": (W / W.sum(0).clip(1e-9)).T, "sign": np.concatenate([start_signs(), sg]),
+                "out_signs": np.concatenate([sg, sg, np.ones(2 * P)]), "lat": LAT, "lon": LON, "land": np.zeros((32, 64)), "height": np.zeros((32, 64))}, path)
+    return str(path)
+
+
+def test_panel_and_creation_act_on_the_end_and_the_mean_of_the_day(rows, tmp_path):  # noqa: F811
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 12 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    a = str(tmp_path / "a.pt")
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * P, 2 * P))
+    S[1:, range(L, 2 * L), range(L, 2 * L)] = 0.01 * 4 * np.pi * 6.371e6**2 / len(pi.deg)  # a tenth of a degree at the day's end …
+    S[1:, range(P + L, P + 2 * L), range(P + L, P + 2 * L)] = 4 * S[1, L, L]  # … and twice that in the mean of the day
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / "op.pt")
+    net = end_network(tmp_path / "net.pt", P, L, 5.0)
+    m0, m1, m2, m3 = model(a), model(a, end_panel={"file": net}), model(a, operator={"file": str(tmp_path / "op.pt")}), \
+        model(a, end_panel={"file": net}, operator={"file": str(tmp_path / "op.pt")})
+    with torch.no_grad():
+        y = [m(state(), FORCE) for m in (m0, m1, m2, m3)]
+        end = [m._last[3].temp for m in (m0, m1, m2, m3)]
+        mean, size = m1.end_panel(state(), torch.tensor([0, 0]), m1.pi.pack_state(m1.passed[-1]))
+        assert torch.allclose(end[1] - end[0], mean[:, L:2 * L].to(end[0]), atol=2e-3) and float(mean.abs().max()) > 0.01
+        w = end[2] - end[0]  # two members: the same field with the other sign
+        assert torch.allclose(w[0], -w[1], atol=1e-3) and 0.05 < float(w.std()) < 0.2
+        assert 0.08 < float((y[2]["t"] - y[0]["t"])[:, 2:11].std()) < 0.4 and float((y[2]["t"] - y[0]["t"]).mean(0).abs().max()) < 1e-2
+        both = end[3] - end[1]
+        assert float(both.std()) > 0 and torch.allclose(both[0], -both[1], atol=0.05) and float(size.min()) > 0
+        # what goes on is the end, not the mean of the day
+        z = [m(q, FORCE) for m, q in zip((m0, m2), (y[0], y[2]))]
+        assert torch.isfinite(z[1]["t"]).all() and not torch.equal(z[0]["t"], z[1]["t"])

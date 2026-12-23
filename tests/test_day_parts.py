@@ -10,9 +10,9 @@ LEVELS = [50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000]
 LAT, LON = np.linspace(-87.1875, 87.1875, 32), np.arange(64) * 5.625
 
 
-def model(tables, **kw):
+def model(tables, initialization=None, **kw):
     from ncore.model.riemann_gcm import RiemannianGCM
-    return RiemannianGCM(LEVELS, LAT, LON, mesh_level=2, vertical="sigma", orography=np.zeros((32, 64)), initialization=None, structure_preserving=True,
+    return RiemannianGCM(LEVELS, LAT, LON, mesh_level=2, vertical="sigma", orography=np.zeros((32, 64)), initialization=initialization, structure_preserving=True,
                          continuous_mesh=True, step_hours=24.0, n_substeps=16, day_means=4, pi_field={"tables": tables, "evolution": "flow", "noise": 0.0, "members": 2}, **kw).eval()
 
 

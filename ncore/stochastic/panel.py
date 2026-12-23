@@ -192,3 +192,51 @@ class DayPanel(nn.Module):
         o = (f * (o @ self.to_cells) * self.unit[None, :, None]).to(self.dtype)
         f, b, q = o.split([self.P, self.P, self.L], 1)
         return f, self.vapour * q, b
+
+
+class EndPanel(nn.Module):
+    """Panel 1 at the day's end: ``forward(x, doy, arrival)`` → (mean, size) [B, 2P, V] of what the annihilation leaves of the
+    rows at the day's end and of the mean of the day, as functions of the state ``x`` on the grid that the day set out from and of
+    the rows ``arrival`` [B, P, V] it arrived at (anomalies from their yearly cycle, the annihilation done). The mean is to be
+    added; the size, in units of the row's rms on the sphere, is the precision with which the rest is to be drawn.
+
+    ``file``: what ``scripts/topo/day_end.py fit`` keeps. ``scale``: a factor on the mean; ``precision``: False, the same
+    size everywhere."""
+
+    def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True):
+        super().__init__()
+        ck = torch.load(file, map_location="cpu", weights_only=False)
+        self.keep, self.levels = ck["keep"]["start"], [int(x) for x in levels_hpa]
+        self.scale, self.precision, self.P, self.dtype = float(scale), bool(precision), pi.P, pi.inv.dtype
+        if ck["cout"] != 4 * self.P:
+            raise ValueError(f"a network of {ck['cout'] // 4} rows for a field of {self.P}")
+        self.net = UNet(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
+        self.net.load_state_dict(ck["state"])
+        self.net.eval()
+        for q in self.net.parameters():
+            q.requires_grad_(False)
+        self.mirror = Mirror(ck["sign"], ck["out_signs"])
+        lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
+        self.shape = (len(lat), len(lon))
+        reg = lambda k, v: self.register_buffer(k, torch.as_tensor(v).float(), persistent=False)  # noqa: E731
+        reg("fixed", fixed_channels(ck["land"], ck["height"], lat, len(lon))[None])
+        modes = (pi.fwd.double() * (pi.deg >= 1).double()) @ pi.inv.double()  # [V, V]: what the modes hold of a field
+        W = torch.tensor(grid_to_cells(lat, lon, np.asarray(ck["xyz"], float)))
+        reg("to_cells", W.T @ modes)  # [H · W, V]
+        reg("size_to_cells", W.T)
+        reg("to_grid", modes @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)  # [V, H · W]
+        reg("unit", torch.as_tensor(ck["unit"])[None, :, None])
+        reg("arrival", torch.as_tensor(np.asarray(ck["keep"]["arrival"]))[None, :, None])
+
+    @torch.no_grad()
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor):
+        S = season(doy.cpu().numpy())
+        ch = torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels))
+        B, (H, W) = len(S), self.shape
+        ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
+        end = ((arrival.float() @ self.to_grid) / self.arrival).view(B, self.P, H, W)
+        c = torch.cat([ch, end, self.fixed.expand(B, -1, -1, -1), ang], 1)
+        o = 0.5 * (self.net(c) + self.mirror.back(self.net(self.mirror.into(c))))
+        m, s = o.flatten(2).split([2 * self.P, 2 * self.P], 1)
+        size = (0.5 * (s @ self.size_to_cells)).exp() if self.precision else torch.ones(B, 2 * self.P, self.size_to_cells.shape[1])
+        return (self.scale * (m @ self.to_cells) * self.unit).to(self.dtype), size.to(self.dtype)

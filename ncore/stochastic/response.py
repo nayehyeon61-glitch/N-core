@@ -29,9 +29,9 @@ import torch
 BLOCKS = ("f", "df", "mf", "mdf", "mmf", "mmdf")
 
 
-def mode_operators(inv: np.ndarray):
+def mode_operators(inv: np.ndarray, fwd: np.ndarray | None = None):
     """The multiplications by sin φ and sin² φ and the rotation ∂_λ = J(·, a² sin φ) of the mesh in the mode basis
-    ``inv`` [M, V], as matrices on coefficient rows (c ↦ c @ op)."""
+    ``inv`` [M, V], as matrices on coefficient rows (c ↦ c @ op). ``fwd`` [V, M]: the projection (default the pseudo-inverse)."""
     from ncore.manifold import ManifoldOperators, SphereMesh
     inv = np.asarray(inv, np.float64)
     V = inv.shape[1]
@@ -39,7 +39,7 @@ def mode_operators(inv: np.ndarray):
     if mesh.n_vertices != V:
         raise ValueError(f"no icosahedral mesh has {V} vertices")
     ops = ManifoldOperators(mesh)
-    fwd = np.linalg.pinv(inv)
+    fwd = np.linalg.pinv(inv) if fwd is None else np.asarray(fwd, np.float64)
     mu = np.asarray(ops.unit_xyz[:, 2], dtype=np.float64)
     rot = ops.jacobian(torch.tensor(inv), float(mesh.radius) ** 2 * ops.unit_xyz[:, 2].double()).numpy() @ fwd
     return (inv * mu) @ fwd, (inv * mu**2) @ fwd, rot
@@ -355,13 +355,14 @@ class PastForce:
 
 
 def cholesky(S: np.ndarray, eps: float = 1e-6) -> torch.Tensor:
-    """Lower factors [n, p, p] of covariances whose rows have different units (0 where a degree holds nothing)."""
+    """Lower factors [n, p, p] of covariances whose rows have different units (0 for the rows that hold nothing)."""
     out = np.zeros_like(S)
     for n, s in enumerate(S):
         sd = np.sqrt(np.clip(np.diag(s), 0, None))
-        if sd.min() > 0:
-            c = s / (sd[:, None] * sd[None, :])
-            out[n] = sd[:, None] * np.linalg.cholesky((c + eps * np.eye(len(c))) / (1 + eps))
+        k = np.where(sd > 0)[0]
+        if len(k):
+            c = s[np.ix_(k, k)] / (sd[k, None] * sd[None, k])
+            out[n][np.ix_(k, k)] = sd[k, None] * np.linalg.cholesky((c + eps * np.eye(len(c))) / (1 + eps))
     return torch.tensor(out, dtype=torch.float32)
 
 

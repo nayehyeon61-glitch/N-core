@@ -94,6 +94,7 @@ class RiemannianGCM(nn.Module):
         condensation: dict | None = None,
         inferred_heating: dict | None = None,
         panel: dict | None = None,
+        end_panel: dict | None = None,
         operator: dict | None = None,
         partition: str | None = None,
         partition_nu: str = "physical",
@@ -422,10 +423,11 @@ class RiemannianGCM(nn.Module):
         # from, as the day's own sources of the Π field and of the vapour (kwargs of ncore.stochastic.panel.DayPanel)
         # and the operator of the day (§65.32): the flow-matching draw of the rest of that error, for every member, from
         # the state and the topology of the refined field, which it carries on (kwargs of ncore.stochastic.day_operator)
-        self.panel = self.operator = None
-        if panel is not None or operator is not None:
+        # ``end_panel``: panel 1 at the day's end instead (kwargs of ncore.stochastic.panel.EndPanel), what the annihilation leaves
+        self.panel = self.end_panel = self.operator = None
+        if panel is not None or end_panel is not None or operator is not None:
             from ncore.stochastic.day_operator import DayOperator
-            from ncore.stochastic.panel import DayPanel
+            from ncore.stochastic.panel import DayPanel, EndPanel
             pi = getattr(self.core, "pi", None)
             if pi is None or pi.evolution != "flow":
                 raise ValueError("panel and operator give sources to a Π field of the flow form")
@@ -439,8 +441,17 @@ class RiemannianGCM(nn.Module):
 
             if panel is not None:
                 self.panel = DayPanel(pi, levels_hpa=levels_hpa, **rooted(panel))
+            if end_panel is not None:
+                if pi.annihilation is None:
+                    raise ValueError("end_panel reads what the annihilation leaves: the tables of the Π field have none")
+                self.end_panel = EndPanel(pi, levels_hpa=levels_hpa, **rooted(end_panel))
             if operator is not None:
                 self.operator = DayOperator(pi, levels_hpa=levels_hpa, **rooted(operator))
+                if self.operator.at_end and pi.annihilation is None:
+                    raise ValueError("what the operator draws belongs to the day's end, after an annihilation: the tables have none")
+        self.restarts = getattr(getattr(self.core, "pi", None), "annihilation", None) is not None  # every day like the first
+        if self.restarts and not self.day_means:
+            raise ValueError("the annihilation of the day's end belongs to a core that hands out the mean of the day (day_means)")
         self.dual_variables = bool(dual_variables)
         if dual_variables:
             bad = {"transport_correction": transport_correction, "poisson_correction": poisson_correction,
@@ -671,7 +682,7 @@ class RiemannianGCM(nn.Module):
 
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
         x, forcings = self.on_device(x), self.on_device(forcings)
-        self.offset = None  # the day's own, from panel 1's network
+        self.offset = drawn = None  # the day's own: from panel 1's network, and the operator's random part
         bc = None
         if self.column is not None:
             if "t2m" not in x or forcings is None or "time" not in forcings:
@@ -681,21 +692,26 @@ class RiemannianGCM(nn.Module):
             if self.t_clim_mesh is not None:
                 bc["t_ref_p"] = self.t_clim_mesh[day_of_year(forcings["time"]).to(self.t_clim_mesh.device)]
                 bc["ln_p"] = self.ln_p_levels
-        if self.continuous_mesh and self._last is not None and x is self._last[0]:
+        follows = self.continuous_mesh and self._last is not None and x is self._last[0]
+        if follows and not self.restarts:
             s0 = seen = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
             if self.day_means:  # what was handed out is the mean of the day: that end on the grid, and what of the
                 x, seen = self._last[2:]  # mesh it was read off (the state with its offset)
         else:
-            e0 = self.encode(x)
-            if hasattr(self.core, "reset_partner"):
-                self.core.reset_partner()  # a new forecast: the partners start empty
-            if self.inferred is not None:
-                self.inferred.reset()
-            for part in (self.panel, self.operator):
-                if part is not None:
-                    part.reset()
+            if follows:  # the day's end as it was handed out, on the grid and on the mesh: a start like an analysis
+                x, e0 = self._last[2:]
+            else:
+                e0 = self.encode(x)
+                if hasattr(self.core, "reset_partner"):
+                    self.core.reset_partner()  # a new forecast: the partners start empty
+                if self.inferred is not None:
+                    self.inferred.reset()
+                for part in (self.panel, self.operator):
+                    if part is not None:
+                        part.reset()
             s0 = seen = self.balance(e0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
-            self.began = (e0, s0)  # the forecast's analysis on the mesh and what the balance made of it
+            if not follows:
+                self.began = (e0, s0)  # the forecast's analysis on the mesh and what the balance made of it
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
@@ -711,11 +727,10 @@ class RiemannianGCM(nn.Module):
             doy = day_of_year(forcings["time"])
             if self.panel is not None:
                 self.pi.push, self.pi.push_q, self.offset = self.panel(x, doy)
-            if self.operator is not None:
-                g, b = (None, None) if self.operator.silent else self.operator(x, doy)
+            if self.operator is not None and not self.operator.at_end:
+                g, drawn = (None, None) if self.operator.silent else self.operator(x, doy)
                 plus = lambda p, q: q if p is None else p if q is None else p + q  # noqa: E731
                 self.pi.push = plus(self.pi.push if self.panel is not None else None, g)
-                self.offset = plus(self.offset, b)
         noise = None
         if self.noise is not None and self.physics is not None:
             tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
@@ -770,11 +785,48 @@ class RiemannianGCM(nn.Module):
             off = c if off is None else off + c
         if off is not None:
             passed = [self.shifted(s, off) for s in passed]
-        self.passed = passed  # the states of the day on the mesh
+        if drawn is not None:
+            passed = [self.shifted(s, drawn) for s in passed]
+        if not self.restarts:
+            self.passed = passed  # the states of the day on the mesh
+            states = [on_grid(s) for s in passed]
+            y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
+            self._last = (y, s1, states[-1], passed[-1])
+            return y
+        # Annihilation, what panel 1 knows of the rest, and creation (design.md §65.32) act on what is handed out: the
+        # core's own state with what the balance took from the start put back. The next day starts from that state as from
+        # an analysis, balance and all: every day of a forecast is the day that they were fitted on.
+        P, start = self.pi.P, self.pi.pack_state(e0)
+        held = start - self.pi.pack_state(s0)
+        gone = self.pi.annihilation([self.pi.pack_state(s) + held for s in passed], start, doy)
+        passed = self.passed = [self.shifted(s, g) for s, g in zip(passed, gone)]
+        made = self._made(x, doy, self.pi.pack_state(passed[-1]) + held)
+        end = passed[-1]
+        if made is not None:
+            end = self.shifted(end, made[:, :P])
+            passed = [self.shifted(s, made[:, P:]) for s in passed]
         states = [on_grid(s) for s in passed]
         y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
-        self._last = (y, s1, states[-1], passed[-1])
+        self._last = (y, s1, states[-1] if made is None else on_grid(end), self.shifted(end, held))
         return y
+
+    def _made(self, x, doy, end):
+        """What the day's end is given beside the annihilation [B, 2P, V], for the rows of the state the next day sets out
+        from and of the mean of the day: what panel 1 knows of the rest and the operator's draw of what nobody knows, with
+        the size panel 1 gives it (design.md §65.32)."""
+        op = self.operator if self.operator is not None and self.operator.at_end and not self.operator.silent else None
+        if self.end_panel is None and op is None:
+            return None
+        made = size = None
+        arrival = end - self.pi.seasonal(self.pi.annihilation.forecast[-1].to(end), doy)
+        if self.end_panel is not None:
+            made, size = self.end_panel(x, doy, arrival)
+        if op is not None:
+            w = torch.cat(op(x, doy), 1)
+            if size is not None:
+                w = ((w * size) @ self.pi.fwd) @ self.pi.inv
+            made = w if made is None else made + w
+        return made
 
 
 def day_of_year(t) -> torch.Tensor:

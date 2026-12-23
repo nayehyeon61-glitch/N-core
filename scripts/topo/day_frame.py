@@ -149,11 +149,11 @@ def parts(out):
             if p.startswith("p") and os.path.exists(os.path.join(d, p, "basis.npz"))]
 
 
-def load(out, names=("err",), dtype=np.float32, handed=False):
+def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
     """The collection ``out`` (all its parts in order): {name: array, "dates", "deg", "inv", "fwd", "rows", "levels"};
     mode coefficients in the basis of the first part. "err" is the error of the core's own state; with ``handed`` that of
     the state the core hands out (the analysis plus the change of its own state), which does not hold what the balance
-    took from the start."""
+    took from the start. ``take``: what of an array is wanted, e.g. one hour."""
     ps = parts(out)
     bs = [np.load(os.path.join(p, "basis.npz"), allow_pickle=True) for p in ps]
     done = [json.load(open(os.path.join(p, "state.json")))["done"] for p in ps]
@@ -161,14 +161,15 @@ def load(out, names=("err",), dtype=np.float32, handed=False):
     got = {}
     for n in names:
         for k, (p, b) in enumerate(zip(ps, bs)):
-            f = np.load(os.path.join(p, f"{n}.npy"), mmap_mode="r")
+            f = take(np.load(os.path.join(p, f"{n}.npy"), mmap_mode="r"))
             if k == 0:
                 got[n] = np.empty((at[-1], *f.shape[1:]), dtype)
             x = got[n][at[k]:at[k + 1]]
             x[:] = f[:done[k]]
             if n == "err" and handed:
-                x -= np.load(os.path.join(p, "balance.npy"), mmap_mode="r")[:done[k], None]
-            if n in ("err", "start", "push") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
+                taken = np.load(os.path.join(p, "balance.npy"), mmap_mode="r")[:done[k]]
+                x -= taken if x.ndim == taken.ndim else taken[:, None]
+            if n in ("err", "start", "push", "truth") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
                 turn = (b["inv"] @ b0["fwd"]).astype(dtype)
                 for i in range(0, len(x), 32):
                     x[i:i + 32] = x[i:i + 32] @ turn
@@ -311,6 +312,35 @@ def balance(a):
         print(f"{p}: {len(dates)} days ({time.time() - t0:.0f} s)", flush=True)
 
 
+def truth(a):
+    """The analyses that the forecasts of the collection ``--out`` are held against after 6, 12, 18 and 24 h, as anomalies
+    from the Π field's climate on the modes → truth.npy [days, 4, P, M] in every part (with ``err`` it gives the forecasts)."""
+    import torch
+    import hourly as hr
+    from ncore.forecast import day_of_year
+    fc, pi, m = world(a)
+    tides, six = standing_hours(a), os.path.join(ROOT, a.six)
+    k, n = (int(v) for v in a.part.split("/"))
+    t_run = time.time()
+    for p in parts(a.out)[k::n]:
+        b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
+        days = [dt.datetime.fromisoformat(str(d)) for d in b["dates"]]
+        there = (pi.inv.numpy() @ b["fwd"]).astype(np.float32) if np.abs(b["inv"] - pi.inv.numpy()).max() > 1e-6 * np.abs(b["inv"]).max() else None
+        out = np.lib.format.open_memmap(os.path.join(p, "truth.npy"), "w+", np.float32, (len(days), 4, pi.P, pi.inv.shape[0]))
+        with torch.no_grad():
+            for i in range(0, len(days), a.batch):
+                ds = days[i:i + a.batch]
+                _, t0 = fc.initial_state([d.date().isoformat() for d in ds])
+                mean = pi.seasonal(pi.xbar, torch.tensor([day_of_year(t) for t in t0.tolist()]))
+                for j, h in enumerate(HOURS):
+                    times = [d + dt.timedelta(hours=18 + h) for d in ds]
+                    x = m.encode(calm(hr.snapshots(six, times), times, tides[times[0].hour]))
+                    c = ((pi.pack_state(x) - mean) @ pi.fwd).float().numpy()
+                    out[i:i + len(ds), j] = c if there is None else c @ there
+        out.flush()
+        print(f"{p}: {len(days)} days ({time.time() - t_run:.0f} s)", flush=True)
+
+
 def shrunk(C, S, u, deg):
     """The coefficients C [3, K, M] of the seasonal fit S [T, 3], each (coefficient, row, degree) reduced by its
     sampling noise 1 − Σ se² / Σ c², se from the rest u [T, K, M] and its day-to-day correlation."""
@@ -371,9 +401,41 @@ def compare(a):
         print(f"  {f:5s} " + " | ".join(cells))
 
 
+def level(a):
+    """Does a day of the core keep the variance the atmosphere has? With the forecast f and the analysis o a day later
+    (anomalies from their yearly part, e = o − f), var o = var f + var e + 2 cov(f, e). A member is f plus what is created
+    at random, whose variance is at most var e: the level holds if annihilation and creation balance, i.e. if e does not
+    go with f any more. Prints var f / var o, var e / var o and their sum by row and degree."""
+    from ncore.stochastic.panel import season
+    z = load(a.out, (), handed=True)
+    dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+    at = {d: i for i, d in enumerate(dates)}
+    i = np.array([k for k, d in enumerate(dates) if d + dt.timedelta(days=1) in at])
+    j = np.array([at[dates[k] + dt.timedelta(days=1)] for k in i])
+    e = load(a.out, ("err",), handed=True, take=lambda x: x[:, 3])["err"][i]
+    o = load(a.out, ("start",), take=lambda x: x[:, 0])["start"][j]
+    S = season([dates[k].timetuple().tm_yday - 1 for k in i]).astype(np.float64)
+    for x in (e, o):
+        yearly(x, S)
+    bands = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30)}
+    power = lambda x, y: np.stack([(x[:, r[0]:r[1]][..., s].astype(np.float64) * y[:, r[0]:r[1]][..., s]).sum((0, 2)) for s in sel], 1)  # noqa: E731
+    sel = [(z["deg"] >= lo) & (z["deg"] <= hi) for lo, hi in bands.values()]
+    print(f"{len(i)} days; variance of the core's one-day forecast | of its error | sum, over ERA5's " + "  ".join(bands))
+    out = {}
+    for f, r in z["rows"].items():
+        oo, ee, oe = power(o, o), power(e, e), power(o, e)
+        ff = oo + ee - 2 * oe
+        n = r[1] - r[0]
+        for part, q in ([("", slice(0, 1))] if n == 1 else [(" top", slice(0, n // 3)), (" mid", slice(n // 3, 2 * n // 3)), (" low", slice(2 * n // 3, n))]):
+            v = np.stack([(ff[q] / oo[q]).mean(0), (ee[q] / oo[q]).mean(0)])
+            out[f + part] = v.tolist()
+            print(f"  {f + part:9s} " + "   ".join(f"{x:.2f} | {y:.2f} | {x + y:.2f}" for x, y in v.T))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["collect", "balance", "score", "response", "compare"])
+    ap.add_argument("mode", choices=["collect", "balance", "score", "response", "compare", "level", "truth"])
     ap.add_argument("--pushed", default="runs/topo/frame/push", help="response: the collection with --push")
     ap.add_argument("--ridge", type=float, default=0.01)
     ap.add_argument("--other", help="compare: the collection of the changed world")
@@ -392,7 +454,7 @@ def main():
     ap.add_argument("--push-size", default="runs/topo/memory_all/residual.npz", help="the residual that gives the pushes their size")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare}[a.mode](a)
+    {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare, "level": level, "truth": truth}[a.mode](a)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,300 @@
+"""Panel 1 at the day's end: what the annihilation leaves, its mean and its precision as functions of the state (design.md §65.32).
+
+What the errors leave when the part linear in the forecast and its start is taken off (``day_annihilation.py --keep``) is what
+the coarse grid cannot say linearly. This network reads the state the day starts from and the one it arrives at and gives,
+for the 27 rows of the day's end (what the next day sets out from) and of the mean of the day (what is handed out),
+
+    m(state): the mean of what is left, which is added, and
+    σ(state): its size in every cell, the precision of the measure from which the operator draws the rest.
+
+    python scripts/topo/day_end.py fit --left f4 --name e1        # fitted on 2013–2016, read on 2017
+    python scripts/topo/day_end.py predict --left f4 --name e1    # m and σ for all days, for the operator's fit
+    python scripts/topo/day_end.py creation --left f4 --panel e1 --world runs/topo/f4.arg --name c1    # the Gaussian creation
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import day_frame as df  # noqa: E402
+import day_net as dn  # noqa: E402
+from day_annihilation import BANDS, groups  # noqa: E402
+from ncore.stochastic.panel import Mirror, UNet, fixed_channels, grid_to_cells, season, start_signs  # noqa: E402
+
+ROOT = df.ROOT
+WHAT = ("day's end", "mean of the day")
+
+
+class Days:
+    """The days of a collection with what is left of them: ``w`` [T, 2P, M] (day's end, mean of the day) and the state the
+    day arrives at once the annihilation has acted, ``arrival`` [T, P, M], an anomaly from its yearly cycle."""
+
+    def __init__(self, a):
+        self.z = z = df.load(a.collection, ())
+        self.dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+        self.doy = np.array([d.timetuple().tm_yday - 1 for d in self.dates])
+        self.train = np.array([d.year in a.train for d in self.dates])
+        left = np.load(os.path.join(ROOT, a.collection, f"left_{a.left}.npy"), mmap_mode="r")
+        T, _, P, M = left.shape
+        self.w = np.empty((T, 2 * P, M), np.float32)
+        for i in np.array_split(np.arange(T), -(-T // 64)):
+            x = np.asarray(left[i])
+            self.w[i, :P], self.w[i, P:] = x[:, 3], x.mean(1)
+        o = df.load(a.collection, ("truth",), take=lambda v: v[:, 3])["truth"]
+        df.yearly(o, season(self.doy).astype(np.float64), self.train)
+        self.arrival = np.subtract(o, self.w[:, :P], out=o)
+        self.P, self.M, self.deg, self.rows = P, M, z["deg"], z["rows"]
+        st = np.load(os.path.join(ROOT, a.starts, "static.npz"))
+        self.st, self.lat, self.lon = st, st["lat"].astype(float), st["lon"].astype(float)
+        xyz, faces = dn.sphere(z["inv"].shape[1])
+        self.xyz = xyz
+        self.cells_to_grid = dn.cells_to_grid(xyz, faces, self.lat, self.lon)
+        self.to_grid = (z["inv"] @ self.cells_to_grid.T).astype(np.float32)  # [M, H · W]
+        self.to_modes = (grid_to_cells(self.lat, self.lon, xyz).T @ z["fwd"]).astype(np.float32)  # [H · W, M]
+        self.area = float((z["fwd"].sum(0, dtype=np.float64) ** 2).sum())
+        self.size = np.sqrt(np.einsum("tpm,tpm->tp", self.w, self.w)[self.train].astype(np.float64).mean(0))  # [2P], norm in the modes
+
+
+def channels(a, D):
+    """[T, C, H, W] (half precision): the start's channels and the arrival's rows in units of their size."""
+    x, keep = dn.start_set(a, D.dates, D.train, D.st)
+    H, W = len(D.lat), len(D.lon)
+    s = np.sqrt((D.arrival[D.train].astype(np.float64) ** 2).sum(-1).mean(0) / D.area).astype(np.float32)
+    g = np.empty((len(D.dates), D.P, H, W), np.float16)
+    for i in np.array_split(np.arange(len(g)), -(-len(g) // 64)):
+        g[i] = ((D.arrival[i] @ D.to_grid) / s[None, :, None]).reshape(len(i), D.P, H, W)
+    return np.concatenate([x, g], 1), {"start": keep, "arrival": s}
+
+
+def signs(rows, P):
+    return np.where(np.arange(P) < rows["zeta"][1], -1.0, 1.0)
+
+
+class Net:
+    """The network with its inputs and units; ``ask`` gives m [B, 2P, M] in the modes and ln σ² [B, 2P, H · W] in units of
+    the rows' size on the sphere."""
+
+    def __init__(self, D, X, width, blocks, drop, mirror=True, state=None):
+        import torch
+        self.t, self.D, self.X = torch, D, X
+        P = D.P
+        self.net = UNet(X.shape[1] + 6, 4 * P, width, blocks, drop)
+        if state is not None:
+            self.net.load_state_dict(state)
+        g = fixed_channels(D.st["land_sea_mask"], D.st["geopotential_at_surface"] / 9.81e3, D.st["lat"], len(D.lon))
+        self.fixed, self.ang = torch.tensor(g)[None], season(D.doy)[:, 1:]
+        self.sign = np.concatenate([start_signs(), signs(D.rows, P)])
+        self.out = np.concatenate([np.tile(signs(D.rows, P), 2), np.ones(2 * P)])
+        self.mirror = Mirror(self.sign, self.out) if mirror else None
+        self.unit = torch.tensor(D.size / D.area**0.5, dtype=torch.float32)[None, :, None]  # a row's rms on the sphere
+        self.on = torch.tensor(D.deg > 0, dtype=torch.float32)
+        self.to_modes = torch.tensor(D.to_modes)
+
+    def ask(self, i, turned=None):
+        t, (H, W), n = self.t, (len(self.D.lat), len(self.D.lon)), len(i)
+        x = t.cat([t.from_numpy(self.X[i].astype(np.float32)), self.fixed.expand(n, -1, -1, -1), t.tensor(self.ang[i])[:, :, None, None].expand(n, 2, H, W)], 1)
+        if self.mirror is None or turned is False:
+            o = self.net(x)
+        else:
+            o = self.mirror.back(self.net(self.mirror.into(x)))
+            o = o if turned else 0.5 * (o + self.net(x))
+        m, s = o.flatten(2).split([2 * self.D.P, 2 * self.D.P], 1)
+        return (m @ self.to_modes) * self.on * self.unit, s
+
+
+def fit(a):
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    out = os.path.join(ROOT, a.out_dir)
+    os.makedirs(out, exist_ok=True)
+    D = Days(a)
+    X, keep = channels(a, D)
+    P, year = D.P, np.array([d.year for d in D.dates])
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    N = Net(D, X, a.width, a.blocks, a.drop)
+    W = torch.from_numpy(D.w)
+    norm = torch.tensor(1.0 / D.size, dtype=torch.float32)[None, :, None]
+    to_grid = torch.tensor(D.to_grid)
+    cosw = np.cos(np.deg2rad(D.lat))
+    aw = torch.tensor(np.repeat(cosw / cosw.sum() / len(D.lon), len(D.lon)), dtype=torch.float32)  # [H · W], sums to 1
+
+    def loss(i, turned=None):
+        m, s = N.ask(i, turned)
+        r = W[i] - m
+        share = (r * norm).square().sum(-1).mean()  # 1: nothing known
+        q = ((r.detach() @ to_grid) / N.unit).square()
+        nll = 0.5 * ((s + q * (-s).exp()) * aw).sum(-1).mean()  # 0.5: every cell and day the same size
+        return share, nll
+
+    block = (np.arange(len(year)) // 12) % 8 == 7
+    tr, held, te = np.where(D.train & ~block)[0], np.where(D.train & block)[0], np.where(year == a.year)[0]
+    opt = torch.optim.AdamW(N.net.parameters(), a.lr, weight_decay=a.decay)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
+    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels", flush=True)
+
+    def mean(ix):
+        with torch.no_grad():
+            s = [[float(v) * len(j) for v in loss(j)] for j in np.array_split(ix, -(-len(ix) // 32))]
+        return np.sum(s, 0) / len(ix)
+
+    best, state, t0 = 1e9, None, time.time()
+    for ep in range(a.epochs):
+        N.net.train()
+        perm, seen = rng.permutation(tr), np.zeros(2)
+        for j in range(0, len(perm), a.batch):
+            i = perm[j:j + a.batch]
+            opt.zero_grad()
+            share, nll = loss(i, bool(rng.integers(2)))
+            (share + a.precision * nll).backward()
+            torch.nn.utils.clip_grad_norm_(N.net.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            seen += np.array([float(share), float(nll)]) * len(i)
+        N.net.eval()
+        val = mean(held)
+        if val[0] + a.precision * val[1] < best:
+            best, state = val[0] + a.precision * val[1], {n: q.clone() for n, q in N.net.state_dict().items()}
+        if ep % 3 == 2 or ep == 0:
+            print(f"  epoch {ep + 1}: mean, share left: fitted {seen[0] / len(tr):.4f}, held out {val[0]:.4f} (1 = nothing known); precision, −ln p: "
+                  f"{seen[1] / len(tr):.4f}, {val[1]:.4f} (0.5 = the same everywhere) ({time.time() - t0:.0f} s)", flush=True)
+    N.net.load_state_dict(state)
+    N.net.eval()
+    torch.save({"state": state, "cin": X.shape[1] + 6, "cout": 4 * P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
+                "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
+                "left": a.left, "collection": a.collection, "train": a.train}, os.path.join(out, f"{a.name}.pt"))
+    # on the unseen year
+    with torch.no_grad():
+        got = [N.ask(j) for j in np.array_split(te, -(-len(te) // 32))]
+    m, s = np.concatenate([g[0].numpy() for g in got]), np.concatenate([g[1].numpy() for g in got])
+    v, r = D.w[te], D.w[te] - m
+    res = {"held": best, "share": {}}
+    print(f"{a.year}: share of what is left that stays after m, " + " | ".join(WHAT) + "   " + "   ".join(BANDS))
+    for g, q in groups(D.rows):
+        c = []
+        for lo, hi in BANDS.values():
+            sel = (D.deg >= lo) & (D.deg <= hi)
+            pw = lambda x, q: (x[:, q][..., sel].astype(np.float64) ** 2).sum((0, 2))  # noqa: E731
+            c.append([float((pw(r, k) / pw(v, k)).mean()) for k in (np.asarray(q), P + np.asarray(q))])
+        res["share"][g] = c
+        print(f"  {g:9s} " + "   ".join(f"{x:.3f} | {y:.3f}" for x, y in c))
+    q = ((r @ D.to_grid) / N.unit.numpy()) ** 2
+    aw = aw.numpy()
+    # the precision against the size that a place has in its season (a fit on the training years' q would do; here: of the row alone)
+    print("precision: E[r² / σ²] over the days of a fifth of the cells, from the smallest σ to the largest, and σ² there in units of the row's")
+    for g, k in groups(D.rows):
+        for off, what in ((0, WHAT[0]),):
+            k_ = off + np.asarray(k)
+            sv, qv, av = np.exp(s[:, k_]).ravel(), q[:, k_].ravel(), np.broadcast_to(aw, q[:, k_].shape).ravel()
+            order = np.argsort(sv)
+            cut = np.searchsorted(np.cumsum(av[order]) / av.sum(), np.linspace(0, 1, 6)[1:-1])
+            fifth = [np.average(np.stack([sv[o], qv[o], qv[o] / sv[o]]), axis=1, weights=av[o]) for o in np.split(order, cut)]
+            print(f"  {g:9s} " + "  ".join(f"{f[0]:.2f} {f[1]:.2f}" for f in fifth) + f"  | all: r²/σ² {np.average(qv / sv, weights=av):.2f}")
+    json.dump(res, open(os.path.join(out, f"{a.name}_{a.year}.json"), "w"), indent=1)
+
+
+def predict(a):
+    """m [T, 2P, M] and ln σ² [T, 2P, H, W] of every day of the collection → <name>_all.npz."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    out = os.path.join(ROOT, a.out_dir)
+    ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
+    D = Days(a)
+    X, _ = channels(a, D)
+    N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
+    N.net.eval()
+    T, H, W = len(D.dates), len(D.lat), len(D.lon)
+    m = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_mean.npy"), "w+", np.float32, (T, 2 * D.P, D.M))
+    s = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
+    with torch.no_grad():
+        for i in np.array_split(np.arange(T), -(-T // 32)):
+            x, y = N.ask(i)
+            m[i], s[i] = x.numpy(), y.view(len(i), -1, H, W).numpy()
+    m.flush()
+    s.flush()
+
+
+def creation(a):
+    """What is created at random: ŵ = (w − m) / σ, a Gaussian with one covariance S(n) for every degree over the rows of the
+    day's end and of the mean of the day and with its memory from one day to the next. Without ``--panel`` m = 0 and σ = 1. Writes
+    the operator's file and the world ``--name``: what a learned operator has to beat."""
+    import torch
+    from day_noise import tables_of
+    from ncore.stochastic.annihilation import slices
+    out = os.path.join(ROOT, a.out_dir)
+    D = Days(a)
+    z, at, P, w = D.z, slices(D.deg), D.P, D.w
+    if a.panel:
+        m, s = (np.load(os.path.join(out, f"{a.panel}_{k}.npy"), mmap_mode="r") for k in ("mean", "lnvar"))
+        W = grid_to_cells(D.lat, D.lon, D.xyz).astype(np.float32)
+        inv, fwd = z["inv"].astype(np.float32), z["fwd"].astype(np.float32)
+        for i in np.array_split(np.arange(len(w)), -(-len(w) // 32)):
+            size = np.exp(0.5 * (s[i].astype(np.float32).reshape(len(i), 2 * P, -1) @ W.T))
+            w[i] = (((w[i] - m[i]) @ inv) / size) @ fwd
+    year = np.array([d.year for d in D.dates])
+    on = np.isin(year, a.on or a.train)
+    pos = {d: i for i, d in enumerate(D.dates)}
+    pair = np.array([(pos[d - dt.timedelta(days=1)], i) for i, d in enumerate(D.dates) if on[i] and d - dt.timedelta(days=1) in pos])
+    S, lag, per = np.zeros((len(at), 2 * P, 2 * P)), np.zeros((2, len(at))), np.zeros((2, 2 * P, len(at)))
+    for n in range(1, len(at)):
+        x = w[..., at[n]].astype(np.float64)
+        v = x[on].transpose(1, 0, 2).reshape(2 * P, -1)
+        S[n] = v @ v.T / v.shape[1]
+        d = np.diag(S[n])
+        for k, h in enumerate((slice(0, P), slice(P, 2 * P))):
+            lag[k, n] = ((x[pair[:, 0]][:, h] * x[pair[:, 1]][:, h]).mean((0, 2)) / d[h]).mean()
+        per[0, :, n], per[1, :, n] = d, (x[~on] ** 2).mean((0, 2)) if (~on).any() else np.nan
+    print(f"fitted on {sorted(set(year[on].tolist()))}; variance on the other years over it: " + "; ".join(
+        f"{g} " + " ".join(f"{np.mean([(per[1][q][:, lo:hi + 1] / per[0][q][:, lo:hi + 1]).mean() for q in [np.asarray(q)]]):.2f}" for lo, hi in BANDS.values())
+        for g, q in groups(D.rows)))
+    for k, h in enumerate(WHAT):
+        print(f"correlation from one day to the next, {h}, degree 1 …: " + " ".join(f"{v:.2f}" for v in lag[k, 1:]))
+    file = f"runs/topo/day_operator/{a.name}.pt"
+    os.makedirs(os.path.join(ROOT, "runs/topo/day_operator"), exist_ok=True)
+    torch.save({"S": S, "lag1": lag.clip(0, 0.95), "inv": z["inv"], "deg": D.deg, "when": "end"}, os.path.join(ROOT, file))
+    _, js = tables_of(a.world)
+    js["pi_field"]["noise"] = 0.0
+    js["pi_field"].pop("creation_map", None)
+    js.pop("energy_exchange", None)
+    js["operator"] = {"file": file}
+    if a.panel:
+        js["end_panel"] = {"file": f"{a.out_dir}/{a.panel}.pt"}
+    open(os.path.join(ROOT, f"runs/topo/{a.name}.arg"), "w").write(f"{a.name}={json.dumps(js)}")
+    print(f"world → runs/topo/{a.name}.arg")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["fit", "predict", "creation"])
+    ap.add_argument("--collection", default="runs/topo/frame/it0")
+    ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
+    ap.add_argument("--left", default="f4")
+    ap.add_argument("--name", default="e1")
+    ap.add_argument("--out-dir", default="runs/topo/day_end")
+    ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--width", type=int, default=64)
+    ap.add_argument("--blocks", type=int, default=1)
+    ap.add_argument("--drop", type=float, default=0.05)
+    ap.add_argument("--epochs", type=int, default=24)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
+    ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
+    ap.add_argument("--world", default="runs/topo/f4.arg", help="creation: the world that takes it")
+    ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    {"fit": fit, "predict": predict, "creation": creation}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()

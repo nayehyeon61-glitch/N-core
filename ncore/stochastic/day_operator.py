@@ -123,6 +123,7 @@ class DayOperator(nn.Module):
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
         self.scale, self.mean, self.together, self.silent = float(scale), float(mean), bool(together), False
+        self.at_end = ck.get("when") == "end"  # what it draws belongs to the day's end and mean, not to its force and offset
         self.deg = np.asarray(ck["deg"])
         at = [np.where(self.deg == n)[0] for n in range(int(self.deg.max()) + 1)]
         self.modes = [slice(i[0], i[-1] + 1) for i in at]
