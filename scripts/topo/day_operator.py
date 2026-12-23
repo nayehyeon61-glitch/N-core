@@ -87,7 +87,7 @@ def conditions(a, sets, f, dates, ok, train, st):
 
 def prepare(a):
     import torch
-    from ncore.stochastic.response import cholesky
+    from ncore.stochastic.day_operator import Creation
     st = np.load(os.path.join(ROOT, a.starts, "static.npz"))
     lat, lon = st["lat"].astype(float), st["lon"].astype(float)
     f = np.load(os.path.join(ROOT, a.force.replace(".npy", ".npz")), allow_pickle=True)
@@ -119,7 +119,7 @@ def prepare(a):
     fixed = fixed_channels(st["land_sea_mask"], st["geopotential_at_surface"] / 9.81e3, lat, len(lon))
     return {"dates": dates, "g": g[ok], "before": g[[order[d - dt.timedelta(days=1)] for d in dates]] if "force" in sets else None,
             "z": z1 / zsd[None, :, None, None], "zsd": zsd, "zclim": clim, "C": C, "at": at, "keep": keep, "ang": season(doy)[:, 1:], "fixed": t(fixed)[None],
-            "size": t(size), "train": train, "test": test, "deg": deg, "L": cholesky(S), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
+            "size": t(size), "train": train, "test": test, "deg": deg, "creation": Creation.of(f), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
             "cond sets": "+".join(s for s in sets if s != "force"), "f": f, "days": np.array(ok), "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
 
 
@@ -133,8 +133,6 @@ def fit(a):
     P, M = D["g"].shape[1:]
     K, H, W = D["z"].shape[1:]
     deg = torch.tensor(D["deg"])
-    N = int(deg.max())
-    modes = [torch.where(deg == n)[0] for n in range(N + 1)]
     n_c = D["C"].shape[1] + 6 + (P if D["before"] is not None else 0)
     torch.manual_seed(a.seed)
     flow = DayFlow(D["to_grid"], D["to_modes"], deg, D["row_rms"], K, n_c, (H, W), a.width, a.blocks, a.drop)
@@ -165,11 +163,7 @@ def fit(a):
         return torch.cat(x, 1)
 
     def base(n, gen=None):
-        h = torch.randn(n, P, M, generator=gen)
-        g = torch.zeros(n, P, M)
-        for k in range(1, N + 1):
-            g[..., modes[k]] = torch.matmul(D["L"][k], h[..., modes[k]])
-        return g, torch.randn(n, K, H, W, generator=gen)
+        return D["creation"](torch.randn(n, P, M, generator=gen)), torch.randn(n, K, H, W, generator=gen)
 
     on = (deg > 0).float()
 
@@ -252,6 +246,7 @@ def fit(a):
     torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
                 "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"], "when": "end",
+                **({k: D["f"][k] for k in ("tie", "lead")} if "tie" in D["f"] else {}),
                 "steps": a.steps}, os.path.join(out, f"{a.name}.pt"))
     v = as_drawn(te)
     result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "order": ORDER, "test loss": v.tolist(), "given": {}}
@@ -284,7 +279,6 @@ def test(a):
     P = Q // 2
     deg = torch.tensor(D["deg"])
     M, N = len(deg), int(deg.max())
-    modes = [torch.where(deg == n)[0] for n in range(N + 1)]
     flow = DayFlow(D["to_grid"], D["to_modes"], deg, ck["row_rms"], K, ck["n_c"], (H, W), ck["width"], ck["blocks"])
     flow.load_state_dict(ck["state"], strict=False)
     flow.eval()
@@ -310,9 +304,7 @@ def test(a):
     t0 = time.time()
     centred = lambda h: (h - h.mean(0)) * math.sqrt(m / (m - 1))  # noqa: E731
     for i in te:
-        h, g0 = centred(torch.randn(m, Q, M, generator=gen)), torch.zeros(m, Q, M)
-        for n in range(1, N + 1):
-            g0[..., modes[n]] = torch.matmul(D["L"][n], h[..., modes[n]])
+        g0 = D["creation"](centred(torch.randn(m, Q, M, generator=gen)))
         g1 = torch.tensor(np.array(before[D["days"][i] - 1]))  # yesterday's (the days follow one another)
         c = [torch.from_numpy(D["C"][i].astype(np.float32))[None], D["fixed"], torch.tensor(D["ang"][i])[None, :, None, None].expand(1, 2, H, W)]
         if D["before"] is not None:

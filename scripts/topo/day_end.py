@@ -277,6 +277,44 @@ def gain(a, D, m):
     m.flush()
 
 
+def balanced(w, on, at, rows, z, S, ridge=1e-4):
+    """(S, tie, lead): the covariance per degree of the vorticity's rows and that of what the other rows have beside what goes
+    with the vorticity, ``tie`` [N + 1, 2P, 6 · 2L] (``day_operator.Creation``), by least squares per degree over the days
+    ``on``; and what share of their variance goes with it, there and on the other days."""
+    import torch
+    from ncore.stochastic.annihilation import Blocks
+    P = w.shape[1] // 2
+    lead = [k + h for h in (0, P) for k in range(*rows["zeta"])]
+    rest = [k for k in range(2 * P) if k not in lead]
+    blocks, tie, S = Blocks(z["inv"], z["fwd"], z["deg"]), np.zeros((len(at), 2 * P, 6 * len(lead))), S.copy()
+    sums = []
+    for days in (np.where(on)[0], np.where(~on)[0]):
+        G, H, E = np.zeros((len(at), 6 * len(lead), 6 * len(lead))), np.zeros((len(at), len(rest), 6 * len(lead))), np.zeros((len(at), len(rest), len(rest)))
+        for i in np.array_split(days, -(-len(days) // 32)) if len(days) else []:
+            b, y = blocks(torch.from_numpy(w[i][:, lead])).numpy(), w[i][:, rest]
+            for n in range(1, len(at)):
+                u, v = (q[..., at[n]].transpose(1, 0, 2).reshape(q.shape[1], -1).astype(np.float64) for q in (b, y))
+                G[n], H[n], E[n] = G[n] + u @ u.T, H[n] + v @ u.T, E[n] + v @ v.T
+        sums.append((G, H, E))
+    (G, H, E), other = sums
+    left = np.zeros((2, len(at), len(rest)))
+    for n in range(1, len(at)):
+        d = np.sqrt(np.diag(G[n])) + 1e-30
+        B = np.linalg.solve(G[n] / np.outer(d, d) + ridge * np.eye(len(d)), (H[n] / d).T).T / d
+        tie[n][rest] = B
+        rem = lambda g, h, e: e - B @ h.T - h @ B.T + B @ g @ B.T  # noqa: E731, B023
+        S[n][np.ix_(rest, lead)] = S[n][np.ix_(lead, rest)] = 0
+        S[n][np.ix_(rest, rest)] = rem(G[n], H[n], E[n]) / (on.sum() * (at[n].stop - at[n].start))
+        left[0, n], left[1, n] = np.diag(rem(G[n], H[n], E[n])), np.diag(rem(*(q[n] for q in other)))
+    for k, name in enumerate(("the days of the fit", "the other days")):
+        e = np.stack([np.diag(q) for q in (E, other[2])[k]])
+        s = {g: [1 - left[k][lo:hi + 1][:, q].sum() / e[lo:hi + 1][:, q].sum() for lo, hi in BANDS.values()] for g, q in
+             (("temp, end", slice(0, len(rest) // 2 - 1)), ("ln p_s, end", slice(len(rest) // 2 - 1, len(rest) // 2)), ("temp, mean", slice(len(rest) // 2, len(rest) - 1)),
+              ("ln p_s, mean", slice(len(rest) - 1, len(rest))))}
+        print(f"share of the variance that goes with the created vorticity, {name}: " + "; ".join(f"{g} " + " ".join(f"{v:.2f}" for v in q) for g, q in s.items()), flush=True)
+    return S, tie, lead
+
+
 def creation(a):
     """What is created at random: ŵ = (w − m) / σ, a Gaussian with one covariance S(n) for every degree over the rows of the
     day's end and of the mean of the day and with its memory from one day to the next. Without ``--panel`` m = 0 and σ = 1. What
@@ -319,6 +357,9 @@ def creation(a):
         for k, h in enumerate((slice(0, P), slice(P, 2 * P))):
             lag[k, n] = ((x[pair[:, 0]][:, h] * x[pair[:, 1]][:, h]).mean((0, 2)) / d[h]).mean()
         per[0, :, n], per[1, :, n] = d, (x[~on] ** 2).mean((0, 2)) if (~on).any() else np.nan
+    tie, lead = None, []
+    if a.balanced:
+        S, tie, lead = balanced(w, on, at, D.rows, z, S)
     print(f"fitted on {sorted(set(year[on].tolist()))}; variance on the other years over it: " + "; ".join(
         f"{g} " + " ".join(f"{np.mean([(per[1][q][:, lo:hi + 1] / per[0][q][:, lo:hi + 1]).mean() for q in [np.asarray(q)]]):.2f}" for lo, hi in BANDS.values())
         for g, q in groups(D.rows)))
@@ -326,11 +367,12 @@ def creation(a):
         print(f"correlation from one day to the next, {h}, degree 1 …: " + " ".join(f"{v:.2f}" for v in lag[k, 1:]))
     file = f"runs/topo/day_operator/{a.name}.pt"
     os.makedirs(os.path.join(ROOT, "runs/topo/day_operator"), exist_ok=True)
-    torch.save({"S": S, "lag1": lag.clip(0, 0.95), "inv": z["inv"], "deg": D.deg, "when": "end"}, os.path.join(ROOT, file))
+    keep = {"S": S, "lag1": lag.clip(0, 0.95), "inv": z["inv"], "deg": D.deg, "when": "end", **({} if tie is None else {"tie": tie, "lead": lead})}
+    torch.save(keep, os.path.join(ROOT, file))
     if a.keep:  # for the operator's fit (day_operator.py --force)
         f = os.path.join(ROOT, a.collection, f"force_{a.name}")
         np.save(f + ".npy", w)
-        np.savez(f + ".npz", S=S, lag1=lag.clip(0, 0.95), inv=z["inv"], deg=D.deg, P=P, train=a.train, when="end", left=a.left, panel=a.panel or "")
+        np.savez(f + ".npz", **keep, P=P, train=a.train, left=a.left, panel=a.panel or "")
     _, js = tables_of(a.world)
     js["pi_field"]["noise"] = 0.0
     js["pi_field"].pop("creation_map", None)
@@ -356,6 +398,7 @@ def main():
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)
     ap.add_argument("--epochs", type=int, default=24)
+    ap.add_argument("--balanced", action="store_true", help="creation: the temperature and pressure that go with the created vorticity are drawn with it")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--decay", type=float, default=0.02)
