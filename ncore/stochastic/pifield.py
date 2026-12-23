@@ -1252,7 +1252,15 @@ class PiField(nn.Module):
     def forcing(self, core, s, doy, seconds: float, n_steps: int = 16, extra=None) -> "PiForcing":
         """The creation–annihilation forcing of the core over ``seconds`` in ``n_steps`` sub-steps: an object the
         core calls at every stage (x ↦ tendency state) and tells every sub-step (``begin_step``). ``extra``: a
-        tendency state added to it (learned physics)."""
+        tendency state added to it (learned physics).
+
+        The tables hold a day's increments. A step shorter than a day (design.md §65.30) is a part of that day: the
+        forcing is built for the whole day, so its rates do not depend on the step's length, and the random force's
+        process (``ar``) goes on from step to step."""
+        if seconds < 86400.0 - 1.0:
+            if getattr(self, "flow_op", None) is not None and self.flow_op.active:
+                raise ValueError("the operator's statistics are a day's: its forcing must span one day")
+            n_steps, seconds = max(1, round(n_steps * 86400.0 / seconds)), 86400.0
         return PiForcing(self, core, s, doy, seconds, n_steps, extra)
 
     def reset(self):
