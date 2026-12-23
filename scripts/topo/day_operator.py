@@ -233,18 +233,22 @@ def fit(a):
             opt.zero_grad()
             e = loss(i, mirrored=a.mirror and bool(rng.integers(2)))
             (e * weight).sum(1).mean().backward()
-            torch.nn.utils.clip_grad_norm_(flow.net.parameters(), 1.0)
-            opt.step()
+            if torch.isfinite(torch.nn.utils.clip_grad_norm_(flow.net.parameters(), 1.0)):
+                opt.step()
+                step += 1
+                for k, q in flow.net.state_dict().items():
+                    kept[k].lerp_(q, 1 - min(a.ema, step / (step + 9)))
+                seen += e.detach().sum(0).numpy()
+            else:  # taken, this step would make every weight NaN
+                print(f"  epoch {ep + 1}, step {j // a.batch}: a gradient that is not finite, left out", flush=True)
             sched.step()
-            step += 1
-            for k, q in flow.net.state_dict().items():
-                kept[k].lerp_(q, 1 - min(a.ema, step / (step + 9)))
-            seen += e.detach().sum(0).numpy()
         if ep % a.say == a.say - 1 or ep == a.epochs - 1:
             own = {k: q.clone() for k, q in flow.net.state_dict().items()}
             flow.net.load_state_dict(kept)
             v = as_drawn(held)
             m = float(v @ weight.numpy())
+            if not math.isfinite(m):
+                raise FloatingPointError(f"the fit is lost in epoch {ep + 1}")
             if m < best:
                 best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
             flow.net.load_state_dict(own)
