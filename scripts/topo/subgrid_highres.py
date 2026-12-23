@@ -17,6 +17,8 @@ network is asked to make that inference, this script measures what there is to i
     explain  the one-day tendency the sub-grid transport makes, in the core's own coordinates (through its encoder),
              against the one-day residual of the law (a collection of scripts/topo/residual_memory.py)
     heating  the column's latent and sensible heating of the data against the temperature residual of the law
+    inject   that heating put into the core: one-day forecasts of the law with and without it (an upper bound of
+             what an inferred heating can give)
 
     python scripts/topo/subgrid_highres.py prep --year 2017
 """
@@ -459,9 +461,123 @@ def heating(a):
              sensible=sen_heat.astype(np.float32), lat=lat_c, lon=lon_c)
 
 
+def seasonal_anomaly(x, doy):
+    """x [days, ...] less its own mean and first annual harmonic (least squares over the days that are finite)."""
+    ang = 2 * np.pi * np.asarray(doy, float) / 365.25
+    S = np.stack([np.ones_like(ang), np.cos(ang), np.sin(ang)], 1)
+    ok = np.isfinite(x.reshape(len(x), -1)).all(1)
+    coef = np.linalg.lstsq(S[ok], x[ok].reshape(int(ok.sum()), -1), rcond=None)[0]
+    return x - (S @ coef).reshape(x.shape)
+
+
+def inject(a):
+    """The data's heating put INTO the core (the upper bound of what an inferred heating can give): one-day forecasts
+    of the law without the random force, started from the day before every ``--every``-th day of the year, with the
+    heating anomaly of the forecast's window (``heating`` must have run) held as a temperature rate, against the same
+    forecasts without it. The anomaly is the heating less its mean and annual cycle at the place: the core's
+    relaxation to the climate and the law's standing source stand for those. Latent heat goes into a deep profile
+    (a half sine between σ = 0.15 and the ground), the ground's sensible heat into the lowest tenth of the mass.
+    Printed per variant: the residual's energy in the Π field's rows and bands and the grid's errors, as ratios to
+    the run without heating."""
+    import torch
+    sys.path.insert(0, os.path.join(ROOT, "scripts", "topo"))
+    import residual_memory as rm
+    from ncore.dynamics.sigma_dual import SigmaDualState
+
+    h = np.load(os.path.join(a.out, f"heating_{a.year}.npz"))
+    days = h["latent"].shape[0]
+    first = dt.date(a.year, 1, 1)
+    doy = np.arange(days)
+    heat = {"latent": seasonal_anomaly(h["latent"].astype(float), doy), "sensible": seasonal_anomaly(h["sensible"].astype(float), doy)}
+    fc, pi, _ = rm.world(argparse.Namespace(world=os.path.join(ROOT, a.world), data=a.coarse))
+    m = fc.models["w"]
+    core = m.core
+    assert m.physics is None and getattr(m, "noise", None) is None, "the world has learned physics of its own"
+    mesh = core.ops.mesh
+    lat_v, lon_v = np.rad2deg(np.asarray(mesh.lat, float)), np.rad2deg(np.asarray(mesh.lon, float)) % 360.0
+    lat_c, lon_c = h["lat"].astype(float), h["lon"].astype(float)
+    sig, ds = core.sigma.double().cpu(), core.dsigma.double().cpu()
+    deep = torch.where(sig > 0.15, torch.sin(math.pi * (sig - 0.15) / 0.85), torch.zeros_like(sig)).clamp_min(0)
+    deep = deep / (deep * ds).sum()
+    shallow = torch.exp(-(1 - sig) / 0.1)
+    shallow = shallow / (shallow * ds).sum()
+    variants = {"none": (0.0, 0.0), "latent": (1.0, 0.0), "latent x 0.5": (0.5, 0.0), "latent + sensible": (1.0, 1.0)}
+    valid = [(first + dt.timedelta(days=i)).isoformat() for i in range(2, days, a.every)]
+    fwd, deg = pi.fwd.double(), pi.deg.cpu()
+    lev = [int(x) for x in fc.levels]
+    grid = {"z500": ("z", lev.index(500)), "t850": ("t", lev.index(850)), "t500": ("t", lev.index(500)),
+            "u250": ("u", lev.index(250)), "u850": ("u", lev.index(850)), "q700": ("q", lev.index(700)), "sp": ("sp", None)}
+    wlat = torch.cos(torch.deg2rad(torch.as_tensor(np.asarray(fc.lat, float))))
+    belt = {"globe": torch.ones_like(wlat), "tropics": (torch.as_tensor(np.abs(np.asarray(fc.lat, float))) < 20).double(),
+            "extratropics": (torch.as_tensor(np.abs(np.asarray(fc.lat, float))) >= 20).double()}
+    R = {v: [] for v in variants}
+    G = {v: {g: {b: 0.0 for b in belt} for g in grid} for v in variants}
+    keep = (pi.noise, pi.ledger_every, m.exchange)
+    t0 = time.time()
+    try:
+        pi.noise, pi.ledger_every, m.exchange = 0.0, 0, None  # the law alone, as the warm start runs it
+        for i0 in range(0, len(valid), a.batch):
+            ds_valid = valid[i0:i0 + a.batch]
+            start = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in ds_valid]
+            x_now, _ = fc.initial_state(ds_valid)
+            xp, tp = fc.initial_state(start)
+            now = pi.pack_state(m.encode(x_now)).double()
+            idx = [(dt.date.fromisoformat(d) - first).days for d in ds_valid]
+            q_lat = torch.as_tensor(to_cells(heat["latent"][idx], lat_c, lon_c, lat_v, lon_v))  # W/m² [B, V]
+            q_sen = torch.as_tensor(to_cells(heat["sensible"][idx], lat_c, lon_c, lat_v, lon_v))
+            for v, (c_lat, c_sen) in variants.items():
+                def physics(s0, model, forcings, c_lat=c_lat, c_sen=c_sen):
+                    z = s0.map(torch.zeros_like)
+                    rate = 9.81 / (1004.0 * torch.exp(s0.lnps.double()))  # K/s per W/m² of a layer of unit Δσ weight
+                    col = c_lat * q_lat.to(rate) [:, None] * deep[None, :, None] + c_sen * q_sen.to(rate)[:, None] * shallow[None, :, None]
+                    return SigmaDualState(z.u, (rate[:, None] * col).to(s0.temp), z.q, z.lnps)
+
+                m.physics = None if v == "none" else physics
+                pi.reset()
+                yp = m(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
+                fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
+                R[v].append(((now - pi.pack_state(fy).double()) @ fwd).float())
+                for g, (f, k) in grid.items():
+                    e = (yp[f] - x_now[f].to(yp[f])).double().cpu()
+                    e = (e if k is None else e[:, k]) ** 2  # [B, lat, lon]
+                    for b, on in belt.items():
+                        G[v][g][b] += float((e.mean(-1) * (wlat * on)).sum() / (wlat * on).sum())
+            print(f"{min(i0 + a.batch, len(valid))}/{len(valid)} days ({time.time() - t0:.0f} s)", flush=True)
+    finally:
+        pi.noise, pi.ledger_every, m.exchange = keep
+        m.physics = None
+    R = {v: torch.cat(x).double() for v, x in R.items()}
+    out = {"days": len(valid), "variants": {}}
+    base = R["none"] - R["none"].mean(0, keepdim=True)
+    for v in variants:
+        if v == "none":
+            continue
+        rows = {}
+        ra = R[v] - R[v].mean(0, keepdim=True)
+        for f, rr in pi.rows.items():
+            ix = torch.arange(pi.P)[rr]
+            groups = [("all", ix)] if len(ix) == 1 else list(zip(("top", "mid", "low"), torch.tensor_split(ix, 3)))
+            for g, gi in groups:
+                for b, (lo, hi) in BANDS.items():
+                    on = (deg >= lo) & (deg <= hi)
+                    rows[f"{f} {g} {b}"] = {"total": float((R[v][:, gi][..., on] ** 2).sum() / (R["none"][:, gi][..., on] ** 2).sum()),
+                                            "anomaly": float((ra[:, gi][..., on] ** 2).sum() / (base[:, gi][..., on] ** 2).sum())}
+        gridr = {g: {b: math.sqrt(G[v][g][b] / G["none"][g][b]) for b in belt} for g in grid}
+        out["variants"][v] = {"rows": rows, "grid_rmse_ratio": gridr}
+        print(f"== {v}: residual energy / the run without heating (anomaly from the sample's mean)")
+        for k, r in rows.items():
+            if k.endswith("n1-5"):
+                name = k[:-5]
+                print(f"   {name:10s} " + "  ".join(f"{b} {rows[f'{name} {b}']['anomaly']:.3f}" for b in BANDS))
+        print("   grid rmse ratio (globe / tropics / extratropics): " + "  ".join(
+            f"{g} {gridr[g]['globe']:.3f}/{gridr[g]['tropics']:.3f}/{gridr[g]['extratropics']:.3f}" for g in grid))
+    out["grid_rmse_none"] = {g: {b: math.sqrt(G["none"][g][b] / math.ceil(len(valid) / a.batch)) for b in belt} for g in grid}
+    json.dump(out, open(os.path.join(a.out, f"inject_{a.year}.json"), "w"), indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["prep", "hours", "check", "infer", "explain", "heating"])
+    ap.add_argument("mode", choices=["prep", "hours", "check", "infer", "explain", "heating", "inject"])
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--fine", default=os.path.join(ROOT, "data/era5_1p5_6h"))
     ap.add_argument("--coarse", default=os.path.join(ROOT, "data/era5_5p625_daily"))
@@ -477,7 +593,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--batch", type=int, default=12)
     a = ap.parse_args()
-    {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heating": heating}[a.mode](a)
+    {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heating": heating, "inject": inject}[a.mode](a)
 
 
 if __name__ == "__main__":
