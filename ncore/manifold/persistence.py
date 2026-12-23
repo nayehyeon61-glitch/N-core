@@ -15,6 +15,15 @@ integers, the values are gathered with autograd.
     pairs = lower_star_pairs(f_numpy, edges)          # [(birth vertex, death vertex)], the global minimum left out
     D = diagram(f_torch, edges)                       # [k, 2] (birth, death), differentiable
     sliced_wasserstein(D1, D2)                        # distance of two diagrams (Carrière et al. 2017), no matching
+
+Many fields at once, and the field that moves a pair (design.md §65.24): ``MergeForest`` finds the pairs of a batch
+of fields [F, V] with tensor operations alone and keeps the merge tree in its triplet form (minimum, saddle value,
+the minimum it merges into; Smirnov & Morozov 2020, "Triplet merge trees"), so that a rate per pair can be turned
+into the tendency of the field that changes every pair's persistence at its own rate and nothing else:
+
+    forest = MergeForest(mesh.edges, mesh.n_vertices)
+    t = forest.lows(f)            # t.pers, t.birth, t.death, t.field, t.vertex, t.parent: one entry per minimum
+    df = t.tendency(rate)         # [F, V]: d(death − birth)/dt = rate · (death − birth) for every pair
 """
 from __future__ import annotations
 
@@ -235,6 +244,160 @@ class TopoMeasure:
             out[f"{name} pers"] = round(pF / max(pT, 1e-30), 4)
             out[f"{name} sw"] = round(sw / (2 * B * K), 4)
         return out
+
+
+class Triplets:
+    """The merge trees of a batch of fields [F, V] in triplet form: one entry per local minimum of every field (all
+    fields in one list, field after field, the minima of a field by rising vertex).
+
+    ``field``, ``vertex``: where the minimum sits; ``birth``: its value; ``death``: the value at which its component
+    merges into an older one (the saddle; +inf for the oldest minimum of a field, which never dies); ``pers`` =
+    death − birth (0 for the oldest); ``parent``: the entry of the minimum that leads the component it merges into,
+    i.e. the pair whose own basin holds this one (the oldest is its own parent). Along the parents both the deaths
+    and the persistences rise. ``node`` [F·V]: the entry of the minimum every vertex drains to by steepest descent.
+    """
+
+    def __init__(self, f, node, mins, death, parent):
+        self.f, self.node, self.death, self.parent = f, node, death, parent
+        F, V = f.shape
+        self.field = torch.div(mins, V, rounding_mode="floor")
+        self.vertex = mins - self.field * V
+        self._mins = mins
+        self.birth = f.reshape(-1)[mins]
+        self.alive = ~torch.isfinite(death)  # the oldest minimum of every field
+        self.pers = torch.where(self.alive, torch.zeros_like(self.birth), death - self.birth)
+
+    def __len__(self):
+        return self.birth.numel()
+
+    def at_births(self, values: torch.Tensor) -> torch.Tensor:
+        """[F, V]: ``values`` (one per entry) at the vertices of the minima, 0 elsewhere."""
+        out = torch.zeros(self.f.numel(), dtype=values.dtype, device=values.device)
+        out[self._mins] = values
+        return out.view(self.f.shape)
+
+    def tendency(self, rate: torch.Tensor) -> torch.Tensor:
+        """[F, V]: the tendency of the field under which every pair's persistence changes at its own ``rate`` (one
+        per entry, per unit time; positive deepens the low, negative fills it towards its saddle):
+        d(death − birth)/dt = rate · (death − birth), exactly, as long as the pairing stays.
+
+        A vertex v below the saddle of a pair a lies in a's component. The pairs that hold v are nested (they are
+        the parents of the first one), and the depth of v below the outermost saddle is the sum of what each of
+        them owns: D_a(v) = death_a − max(f(v), death of the pair below a on v's chain). The tendency is
+        −Σ_a rate_a D_a(v): inside a nested pair's component the owner's share is constant, so the nested pair is
+        moved as a whole and keeps its own persistence. The oldest minimum of a field owns nothing."""
+        fin = ~self.alive
+        dp = self.death[self.parent]
+        zero = torch.zeros_like(self.birth)
+        acc = torch.where(fin & torch.isfinite(dp), rate[self.parent] * (dp - self.death), zero)  # owed to the parent
+        jump = self.parent
+        while True:  # the sums along the chains of parents, by doubling
+            nxt = jump[jump]
+            if torch.equal(nxt, jump):
+                break
+            acc, jump = acc + acc[jump], nxt
+        fl = self.f.reshape(-1)
+        cur = self.node.clone()
+        idx = torch.nonzero(self.death[cur] <= fl).squeeze(-1)  # vertices above the saddle of their own basin
+        while idx.numel():
+            cur[idx] = self.parent[cur[idx]]
+            idx = idx[self.death[cur[idx]] <= fl[idx]]
+        d = self.death[cur]
+        ok = torch.isfinite(d)
+        own = rate[cur] * (torch.where(ok, d, fl) - fl)
+        return (-torch.where(ok, own + acc[cur], torch.zeros_like(own))).view(self.f.shape)
+
+
+class MergeForest:
+    """The 0-dimensional lower-star persistence of many fields on one mesh at once, without a loop over vertices.
+
+    A vertex is a minimum if no neighbour is lower (ties are broken by the vertex number, so a flat field is
+    harmless); every other vertex points to its lowest neighbour and pointer jumping gives the minimum it drains to:
+    the basins. The persistence of the full graph is that of the graph of the basins, where two basins are joined at
+    the lowest mesh edge between them (its height = its higher end). On that graph the elder rule is applied in
+    rounds (after Borůvka): in a round every component takes its lowest outgoing edge and dies there if the
+    component on the other side has an older minimum. Such a death is exact (the true component of the other side at
+    that height holds that older minimum or an even older one), and of two components that share their lowest edge
+    the younger always dies, so every round ends some component. A minimum's parent is the first component along
+    its merges that outlives it.
+
+    ``lows(f)`` → ``Triplets``; the highs of f are the lows of −f (and a tendency for −f is minus one for f)."""
+
+    def __init__(self, edges: np.ndarray, n_vertices: int):
+        e = np.asarray(edges, dtype=np.int64)
+        nb = neighbours(e, n_vertices)
+        width = max(len(x) for x in nb) + 1
+        tab = np.empty((n_vertices, width), dtype=np.int64)
+        for v, x in enumerate(nb):
+            row = sorted(set(x) | {v})
+            tab[v] = row + [v] * (width - len(row))  # the vertex again: never the first of equal values
+        self.V = int(n_vertices)
+        self.nb = torch.as_tensor(tab)
+        self.ea, self.eb = torch.as_tensor(e[:, 0].copy()), torch.as_tensor(e[:, 1].copy())
+
+    @torch.no_grad()
+    def lows(self, f: torch.Tensor) -> Triplets:
+        if f.dim() != 2 or f.shape[1] != self.V:
+            raise ValueError(f"fields of shape {tuple(f.shape)}, expected [F, {self.V}]")
+        if not bool(torch.isfinite(f).all()):
+            raise ValueError("the fields hold values that are not finite")
+        F, V, dev = f.shape[0], self.V, f.device
+        nbt, ea, eb = self.nb.to(dev), self.ea.to(dev), self.eb.to(dev)
+        first = torch.argmin(f[:, nbt], -1, keepdim=True)  # the first of equal values: the lowest vertex number
+        ptr = nbt.unsqueeze(0).expand(F, -1, -1).gather(2, first).squeeze(-1)
+        while True:
+            nxt = ptr.gather(1, ptr)
+            if torch.equal(nxt, ptr):
+                break
+            ptr = nxt
+        mins = torch.nonzero((ptr == torch.arange(V, device=dev)).reshape(-1)).squeeze(-1)
+        n = mins.numel()
+        entry = torch.zeros(F * V, dtype=torch.long, device=dev)
+        entry[mins] = torch.arange(n, device=dev)
+        node = entry[(ptr + torch.arange(F, device=dev).unsqueeze(1) * V).reshape(-1)]
+        birth = f.reshape(-1)[mins]
+        nv = node.view(F, V)
+        ca, cb, h = nv[:, ea], nv[:, eb], torch.maximum(f[:, ea], f[:, eb])
+        out = ca != cb
+        ca, cb, h = ca[out], cb[out], h[out]
+        inf = float("inf")
+        death = torch.full((n,), inf, dtype=f.dtype, device=dev)
+        target = torch.arange(n, device=dev)
+        me = torch.arange(n, device=dev)
+        rounds = 0
+        while ca.numel():
+            rounds += 1
+            if rounds > n + 1:
+                raise RuntimeError("the merge rounds do not end")
+            best = torch.full((n,), inf, dtype=f.dtype, device=dev)
+            best = best.scatter_reduce(0, ca, h, "amin").scatter_reduce(0, cb, h, "amin")
+            sa, sb = h == best[ca], h == best[cb]  # the edge is a lowest outgoing edge of ca, of cb
+            src, dst = torch.cat([ca[sa], cb[sb]]), torch.cat([cb[sa], ca[sb]])
+            bd = birth[dst]
+            oldest = torch.full((n,), inf, dtype=f.dtype, device=dev).scatter_reduce(0, src, bd, "amin")
+            tie = bd == oldest[src]
+            who = torch.full((n,), n, dtype=torch.long, device=dev).scatter_reduce(0, src[tie], dst[tie], "amin")
+            die = (who < n) & ((oldest < birth) | ((oldest == birth) & (who < me)))
+            death = torch.where(die, best, death)
+            target = torch.where(die, who, target)
+            new = torch.where(die, who, me)
+            while True:  # several components may die into one another in a round
+                nxt = new[new]
+                if torch.equal(nxt, new):
+                    break
+                new = nxt
+            ca, cb = new[ca], new[cb]
+            out = ca != cb
+            ca, cb, h = ca[out], cb[out], h[out]
+        self.rounds = rounds
+        parent = target.clone()
+        fin = torch.isfinite(death)
+        while True:  # the first component along the merges that outlives the minimum
+            move = fin & (death[parent] <= death)
+            if not bool(move.any()):
+                break
+            parent = torch.where(move, target[parent], parent)
+        return Triplets(f, node, mins, death, parent)
 
 
 def diagram_matching(P: np.ndarray, Q: np.ndarray, power: float = 2.0):

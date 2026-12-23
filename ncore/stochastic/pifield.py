@@ -644,11 +644,17 @@ class PiField(nn.Module):
         if spec is None:
             self.attractor = None
             return None
-        from ncore.stochastic.attractor import AttractorControl
         if isinstance(spec, str):
             spec = torch.load(spec, map_location="cpu", weights_only=False) if spec.endswith(".pt") else \
                 json.load(open(spec))
-        self.attractor = AttractorControl(core, self, spec)
+        measure = spec.get("measure", "energy")
+        if measure == "persistence":  # the pairs of the persistence diagrams (design.md §65.24)
+            from ncore.stochastic.persistence_control import PersistenceControl as Control
+        elif measure == "energy":  # the energy of the bands (§65.23)
+            from ncore.stochastic.attractor import AttractorControl as Control
+        else:
+            raise ValueError(f"attractor measure {measure!r}: 'energy' or 'persistence'")
+        self.attractor = Control(core, self, spec)
         return self.attractor
 
     @staticmethod
@@ -1059,10 +1065,10 @@ class PiForcing:
                 self.det = self.det + (self.seconds / 86400.0) * pi.attractor.refresh(cx, self.doy, self._dt)
                 if pi.ledger_every:  # time integrals per band and field: the log ratio to the mean level, the
                     e, r = pi.attractor.last  # standard score against the reference (and its square), the rate
-                    for i, (lo, hi) in enumerate(pi.attractor.bands):
+                    for i, grp in enumerate(pi.attractor.group_names):
                         for f in pi.attractor.fields:
                             for nm, v in (("log", pi.attractor._dev), ("score", e), ("score2", e.square()), ("rate", r)):
-                                key = f"attractor_{nm}_{f}_n{lo}-{hi}"
+                                key = f"attractor_{nm}_{f}_{grp}"
                                 pi.book[key] = pi.book.get(key, 0.0) + self._dt * v[:, i, pi.rows[f]].mean((-2, -1)).double()
             y = None
             if pi.noise > 0:

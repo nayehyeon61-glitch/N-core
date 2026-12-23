@@ -192,8 +192,9 @@ class AttractorControl(nn.Module):
     {field: number}), ``dead`` and ``creation`` (None, or {"rho0": ρ₀, "max": G_max, "fields": […]}: the gate of the
     random force by the ratio to the mean level).
     For the learned law: ``learned`` = the keywords of ``RuleController`` and ``weights`` (what ``export`` gave, or
-    its file), ``save`` (a file the weights are written to once a forecast day), ``pair`` (κ in days) and
-    ``pair_range`` (the bounds of exp(κ U)).
+    its file), ``save`` (a file the weights are written to once a forecast day), ``pair`` (κ in days),
+    ``pair_range`` (the bounds of exp(κ U)) and ``per_class`` (True: every class of the cover owns its weights and
+    its population is the members; what is learned is then a field over the cover: the control field).
     ``kicks``: True lets the model give ``kick_gate`` to the Itô exchange too (the release of the reservoir follows
     the creation factor of the vorticity rows)."""
 
@@ -202,12 +203,7 @@ class AttractorControl(nn.Module):
         t = spec["tables"]
         if isinstance(t, str):
             t = torch.load(t, map_location="cpu", weights_only=False)
-        table_bands = [tuple(int(v) for v in b) for b in t["bands"]]
-        self.bands = [tuple(int(v) for v in b) for b in spec.get("bands", table_bands)]
-        for b in self.bands:
-            if b not in table_bands:
-                raise ValueError(f"band {b} is not in the level table ({table_bands})")
-        pick = [table_bands.index(b) for b in self.bands]
+        pick = self._groups(t, spec)  # the table's groups of structures that are controlled; sets ``group_names``
         level = torch.as_tensor(t["level"]).double()[:, pick]
         V = pi.inv.shape[1]
         if level.shape[2] != pi.P or level.shape[3] != V:
@@ -271,9 +267,9 @@ class AttractorControl(nn.Module):
         self.register_buffer("W", W.to(dt), persistent=False)
         self.register_buffer("Wm", (W * area).to(dt), persistent=False)
         self.register_buffer("levK", torch.einsum("kv,sbpv->sbpk", W * area, level).to(dt), persistent=False)  # [3, nb, P, K]
-        self.register_buffer("mask", torch.stack([((pi.deg >= lo) & (pi.deg <= hi)) for lo, hi in self.bands]).to(dt),
-                             persistent=False)  # [nb, M]
-        shape = (len(self.bands), pi.P, K)
+        self.fwd, self.inv = pi.fwd, pi.inv
+        self._measure_setup(core, pi, t, spec)
+        shape = (len(self.group_names), pi.P, K)
 
         def ref(key, default):
             if key not in t:
@@ -285,8 +281,8 @@ class AttractorControl(nn.Module):
         self.register_buffer("m", ref("mean_log", 0.0), persistent=False)
         self.register_buffer("sd", ref("sd_log", 1.0).clamp_min(1e-3), persistent=False)
         self.register_buffer("a", ref("ar1", 0.0).clamp(0.0, 0.999), persistent=False)
-        self.fwd, self.inv = pi.fwd, pi.inv
         self.ctrl = self.save = None
+        self.per_class = False
         self.kappa, self.pair_range = 0.0, (0.25, 2.0)
         if self.law == "learned":
             kw = dict(spec.get("learned") or {})
@@ -295,10 +291,30 @@ class AttractorControl(nn.Module):
             self.pair_range = tuple(float(v) for v in kw.pop("pair_range", self.pair_range))
             if self.kappa < 0 or not 0 < self.pair_range[0] <= 1 <= self.pair_range[1]:
                 raise ValueError("pair must be ≥ 0 and pair_range must hold 1")
-            self.ctrl = RuleController(len(self.bands) * len(self.row_idx), rate_max=self.rate_max, **kw)
+            self.per_class = bool(kw.pop("per_class", False))
+            n = len(self.group_names) * len(self.row_idx) * (K if self.per_class else 1)
+            self.ctrl = RuleController(n, rate_max=self.rate_max, **kw)
             if weights is not None:
                 self.ctrl.load(torch.load(weights, weights_only=False) if isinstance(weights, str) else weights)
         self.reset()
+
+    def _groups(self, t: dict, spec: dict) -> list:
+        """The groups of structures of the table that the spec keeps (their positions in the table); sets their
+        names. Here: the bands of degrees."""
+        if "bands" not in t:
+            raise ValueError("the level table holds no bands (a table of pairs needs measure 'persistence')")
+        table_bands = [tuple(int(v) for v in b) for b in t["bands"]]
+        self.bands = [tuple(int(v) for v in b) for b in spec.get("bands", table_bands)]
+        for b in self.bands:
+            if b not in table_bands:
+                raise ValueError(f"band {b} is not in the level table ({table_bands})")
+        self.group_names = [f"n{lo}-{hi}" for lo, hi in self.bands]
+        return [table_bands.index(b) for b in self.bands]
+
+    def _measure_setup(self, core, pi, t: dict, spec: dict):
+        """What the measurement needs beyond the level. Here: the modes of every band."""
+        self.register_buffer("mask", torch.stack([((pi.deg >= lo) & (pi.deg <= hi)) for lo, hi in self.bands])
+                             .to(pi.inv.dtype), persistent=False)  # [nb, M]
 
     def reset(self):
         """Forget the forecast: the ratio it started with, its age, the controller's memory and the diagnostics
@@ -328,8 +344,21 @@ class AttractorControl(nn.Module):
 
     def ratio(self, xb: torch.Tensor, doy) -> torch.Tensor:
         """u [B, nb, P, K]: the logarithm of the member's energy over the attractor's level, class by class."""
-        num = torch.einsum("kv,nbpv->nbpk", self.Wm, xb.square())
-        return torch.log(num.clamp_min(1e-300) / self.level(doy, xb.shape[0]))
+        return self.log_ratio(torch.einsum("kv,nbpv->nbpk", self.Wm, xb.square()), doy)
+
+    def log_ratio(self, num: torch.Tensor, doy) -> torch.Tensor:
+        """u from the class sums of what a member holds [B, G, P, K]."""
+        return torch.log(num.clamp_min(1e-300) / self.level(doy, num.shape[0]))
+
+    def measure(self, cx: torch.Tensor):
+        """The state's mode coefficients [B, P, M] → (the class sums [B, G, P, K] that are compared with the level,
+        what ``act`` needs to turn rates into a tendency). Here: the energy of the bands, and the bands."""
+        xb = self.bands_of(cx)
+        return torch.einsum("kv,nbpv->nbpk", self.Wm, xb.square()), xb
+
+    def act(self, r: torch.Tensor, state) -> torch.Tensor:
+        """Rates per day [B, G, P, K] → the tendency [B, P, V] per day. Here: every band grows at its rate."""
+        return torch.einsum("nbpk,kv,nbpv->npv", r, self.W, state)
 
     def score(self, u: torch.Tensor) -> torch.Tensor:
         """e [B, nb, P, K]: the standard score of u against the reference at the forecast's age."""
@@ -348,7 +377,8 @@ class AttractorControl(nn.Module):
             return (s * (-e - self.dead).clamp_min(0) - f * (e - self.dead).clamp_min(0)).clamp(-self.rate_max, self.rate_max)
         B, nb, P, K = e.shape
         R = len(self.row_idx)
-        x = e[:, :, self.row_idx].reshape(B, nb * R, K)  # groups = band × row, samples = the classes of all members
+        x = e[:, :, self.row_idx]  # groups = band × row (× class with ``per_class``), samples = the classes of all
+        x = x.reshape(B, nb * R * K, 1) if self.per_class else x.reshape(B, nb * R, K)  # members (or the members)
         U = self.ctrl.step(x, dt_days).reshape(B, nb, R, K).to(e)
         r = torch.zeros_like(e)
         r[:, :, self.row_idx] = U
@@ -361,14 +391,31 @@ class AttractorControl(nn.Module):
     def refresh(self, cx: torch.Tensor, doy, dt_seconds: float = 0.0) -> torch.Tensor:
         """The state's mode coefficients [B, P, M] → the controller's tendency [B, P, V] per day; keeps (e, r) for
         the gates and the diagnostics. ``dt_seconds``: the time this refresh stands for."""
-        xb = self.bands_of(cx)
-        u = self.ratio(xb, doy)
+        num, state = self.measure(cx)
+        u = self.log_ratio(num, doy)
         e = self.score(u)
-        r = self.rate(e, dt_seconds / 86400.0) * self.acts[None, None, :, None]
+        r = self.rate(e, self._rate_dt(dt_seconds) / 86400.0) * self.acts[None, None, :, None]
         self.last, self._dev = (e.detach(), r.detach()), (u - self.m).detach()
+        self._book(dt_seconds)
+        return self.act(r, state)
+
+    def _rate_dt(self, dt_seconds: float) -> float:
+        """The time since the last measurement (what the controller's memory counts)."""
+        return dt_seconds
+
+    def _extras(self) -> list:
+        """More fields [G, P] for the history, with their names in ``extra_names``."""
+        return []
+
+    extra_names: list = []
+
+    def _book(self, dt_seconds: float):
+        """A refresh has passed: the forecast's age, the day's means for the history, the weights' file."""
+        e, r = self.last
         self._age += dt_seconds / 86400.0
         if self.history_file and dt_seconds > 0:
-            now = torch.stack([e.mean((0, 3)), e.var((0, 3), correction=0), self._dev.mean((0, 3)), r.mean((0, 3))]).detach()
+            now = torch.stack([e.mean((0, 3)), e.var((0, 3), correction=0), self._dev.mean((0, 3)), r.mean((0, 3))]
+                              + self._extras()).detach()
             self._sums = dt_seconds * now if self._sums is None else self._sums + dt_seconds * now
             self._time += dt_seconds
         if int(self._age + 1e-9) > self._saved_day:  # a forecast day is full
@@ -378,13 +425,13 @@ class AttractorControl(nn.Module):
                 torch.save(self.ctrl.export(), self.save)
             if self.history_file and self._sums is not None:
                 self.history.append({"day": self._saved_day, "members": e.shape[0],
-                                     "stats": (self._sums / self._time).float()})  # [4, nb, P]
+                                     "stats": (self._sums / self._time).float()})  # [4 + extras, G, P]
                 self._sums, self._time = None, 0.0
                 os.makedirs(os.path.dirname(os.path.abspath(self.history_file)), exist_ok=True)
-                torch.save({"bands": self.bands, "rows": {f: (r_.start, r_.stop) for f, r_ in self.rows.items()},
-                            "names": ["score_mean", "score_var", "log_ratio", "rate"], "days": self.history},
-                           self.history_file)
-        return torch.einsum("nbpk,kv,nbpv->npv", r, self.W, xb)
+                torch.save({"groups": self.group_names, "bands": getattr(self, "bands", None),
+                            "rows": {f: (r_.start, r_.stop) for f, r_ in self.rows.items()},
+                            "names": ["score_mean", "score_var", "log_ratio", "rate"] + list(self.extra_names),
+                            "days": self.history}, self.history_file)
 
     def creation_factor(self) -> torch.Tensor | None:
         """[B, nb, P, K]: the factor on the variance of spontaneous creation after the last refresh (None: 1)."""
@@ -417,12 +464,14 @@ class AttractorControl(nn.Module):
 
     def export(self) -> dict:
         row = lambda v: {f: float(v[self.rows[f]].reshape(-1)[0]) for f in self.fields}  # noqa: E731
-        out = {"bands": [list(b) for b in self.bands], "fields": self.fields, "reference": self.reference,
+        out = {"groups": list(self.group_names), "bands": [list(b) for b in getattr(self, "bands", [])],
+               "fields": self.fields, "reference": self.reference,
                "eps": self.eps, "law": self.law, "rate_max": self.rate_max}
         if self.law == "pair":
             out.update(fold=row(self.fold), stretch=row(self.stretch), dead=self.dead)
             if self.rho0 is not None:
                 out["creation"] = {"rho0": self.rho0, "max": self.gate_max}
         else:
-            out["learned"] = {"weights": self.ctrl.export(), "pair": self.kappa, "pair_range": list(self.pair_range)}
+            out["learned"] = {"weights": self.ctrl.export(), "pair": self.kappa, "pair_range": list(self.pair_range),
+                              "per_class": self.per_class}
         return out

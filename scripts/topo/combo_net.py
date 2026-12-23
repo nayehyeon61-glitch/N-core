@@ -34,90 +34,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts/topo"))
 import turnover_probe as tp  # noqa: E402
+from ncore.stochastic.combination import ComboNet, tables  # noqa: E402
 
 KEYS = [(f, b) for f in tp.FIELDS for b in tp.BANDS]
-
-
-def tables(g):
-    """The neighbourhoods of the complex as padded index tables: a vertex and its neighbours [V, 7], a triangle and
-    its neighbours [F, 4], the vertices of a triangle [F, 3], the triangles at a vertex [V, 6] (masks for the twelve
-    five-fold vertices)."""
-    V, F = len(g["xyz"]), g["faces"]
-    nb = [[v] for v in range(V)]
-    for i, j in g["edges"].tolist():
-        nb[i].append(j)
-        nb[j].append(i)
-    vf = [[] for _ in range(V)]
-    edge_faces = {}
-    for f, tri in enumerate(F.tolist()):
-        for k in range(3):
-            vf[tri[k]].append(f)
-            edge_faces.setdefault(tuple(sorted((tri[k], tri[(k + 1) % 3]))), []).append(f)
-    fn = [[f] for f in range(len(F))]
-    for fs in edge_faces.values():
-        if len(fs) == 2:
-            fn[fs[0]].append(fs[1])
-            fn[fs[1]].append(fs[0])
-
-    def pad(rows, k):
-        idx = np.array([r + [r[0]] * (k - len(r)) for r in rows])
-        mask = np.array([[True] * len(r) + [False] * (k - len(r)) for r in rows])
-        return torch.as_tensor(idx), torch.as_tensor(mask)
-    return {"vnb": pad(nb, 7), "fnb": pad(fn, 4), "fv": torch.as_tensor(F), "vf": pad(vf, 6)}
-
-
-class CellAttention(nn.Module):
-    """An attention step and a feed-forward step among the cells of one rank (eqs. 3.20–3.21 of the paper)."""
-
-    def __init__(self, d: int):
-        super().__init__()
-        self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
-        self.q, self.k, self.v = nn.Linear(d, d), nn.Linear(d, d), nn.Linear(d, d)
-        self.ff = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
-        self.scale = d ** -0.5
-
-    def forward(self, x, nb, mask):  # x [B, N, d]; nb, mask [N, k] (first column: the cell itself)
-        h = self.n1(x)
-        hn = h[:, nb]  # [B, N, k, d]
-        att = (self.q(h).unsqueeze(2) * self.k(hn)).sum(-1) * self.scale
-        att = att.masked_fill(~mask, float("-inf")).softmax(-1)
-        x = x + (att.unsqueeze(-1) * self.v(hn)).sum(2)
-        return x + self.ff(self.n2(x))
-
-
-class ComboNet(nn.Module):
-    """Channels on the vertices [B, V, C] → the membership of every vertex in K combinations [B, V, K] and the log
-    factor on the variance of every target [B, V, n_out]."""
-
-    def __init__(self, n_in: int, n_out: int, tab: dict, d: int = 32, blocks: int = 2, combos: int = 8):
-        super().__init__()
-        for k, v in tab.items():
-            if isinstance(v, tuple):
-                self.register_buffer(k, v[0], persistent=False)
-                self.register_buffer(k + "_mask", v[1], persistent=False)
-            else:
-                self.register_buffer(k, v, persistent=False)
-        self.embed = nn.Linear(n_in, d)
-        self.b0 = nn.ModuleList([CellAttention(d) for _ in range(blocks)])
-        self.push = nn.Linear(2 * d, d)
-        self.b2 = nn.ModuleList([CellAttention(d) for _ in range(blocks)])
-        self.gate = nn.Linear(2 * d, d)
-        self.code = nn.Linear(d, combos)
-        self.level = nn.Parameter(0.1 * torch.randn(combos, n_out))
-
-    def forward(self, x):
-        h = self.embed(x)
-        for b in self.b0:
-            h = b(h, self.vnb, self.vnb_mask)
-        hv = h[:, self.fv]  # the three vertices of every triangle [B, F, 3, d]
-        g = self.push(torch.cat([hv.mean(2), hv.amax(2)], -1))
-        for b in self.b2:
-            g = b(g, self.fnb, self.fnb_mask)
-        gf = g[:, self.vf] * self.vf_mask[..., None]  # the triangles at every vertex [B, V, 6, d]
-        gv = gf.sum(2) / self.vf_mask.sum(-1, keepdim=True)
-        a = torch.sigmoid(self.gate(torch.cat([h, gv], -1)))
-        z = self.code(a * h + (1 - a) * gv).softmax(-1)
-        return z, torch.log(z @ torch.exp(self.level))
 
 
 def build(a):
@@ -190,7 +109,7 @@ def fit(a):
         R.append(rs)
         L.append([np.log(floor(M.smooth(r * r))) for r in rs])
     own = [n for n in C[0]["names"].tolist() if "n13-20" in n or "n21-30" in n]
-    use = [i for i, n in enumerate(C[0]["names"].tolist()) if a.own or n not in own]
+    use = [i for i, n in enumerate(C[0]["names"].tolist()) if (a.own or n not in own) and n not in a.drop]
     X = [np.concatenate([c["channels"][:-1, use].transpose(0, 2, 1), cv.astype(np.float32)], -1) for c, cv in zip(C, cov)]
     mu = np.concatenate([X[i].reshape(-1, X[i].shape[-1]) for i in tr_i]).mean(0)
     sd = np.concatenate([X[i].reshape(-1, X[i].shape[-1]) for i in tr_i]).std(0) + 1e-6
@@ -251,9 +170,10 @@ def fit(a):
     print(json.dumps(res["keys"], indent=1))
     print("occupancy", np.round(res["occupancy"], 3).tolist())
     print("variance factor of every combination and target\\n", np.round(np.exp(net.level.detach().numpy()), 2))
-    json.dump(res, open(os.path.join(a.out, f"combo_net_{names[k]}{'_own' if a.own else ''}.json"), "w"), indent=1)
+    tag = f"combo_net_{names[k]}{'_own' if a.own else ''}{a.tag}"
+    json.dump(res, open(os.path.join(a.out, tag + ".json"), "w"), indent=1)
     torch.save({"state": net.state_dict(), "mu": mu, "sd": sd, "channels": res["channels"], "args": vars(a)},
-               os.path.join(a.out, f"combo_net_{names[k]}{'_own' if a.own else ''}.pt"))
+               os.path.join(a.out, tag + ".pt"))
 
 
 def main():
@@ -273,6 +193,9 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--drop", nargs="*", default=[], help="fit: channels to leave out (q85: the core's state holds no "
+                    "moisture on pressure levels)")
+    ap.add_argument("--tag", default="", help="fit: appended to the names of the result files")
     a = ap.parse_args()
     {"build": build, "fit": fit}[a.mode](a)
 

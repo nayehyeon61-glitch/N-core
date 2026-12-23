@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 
 from ncore.manifold.mesh import SphereMesh
@@ -137,3 +138,72 @@ def test_zigzag_follows_a_moving_blob_and_sees_birth_merge_split_death():
     assert len(born) == 1 and born[0]["birth"] == 2 and born[0]["end"] == "merge" and born[0]["death"] == 2
     split = [b for b in bars if b["how"] == "split"]
     assert len(split) == 1 and split[0]["birth"] == 4 and split[0]["death"] is None
+
+
+def _fields(mesh, seed, n=4):
+    """Random fields on the mesh: white noise and sums of Gaussian bumps (few deep and many shallow structures)."""
+    rng = np.random.default_rng(seed)
+    x = mesh.xyz / mesh.radius
+    out = [rng.standard_normal(mesh.n_vertices) for _ in range(n)]
+    for _ in range(n):
+        c = rng.standard_normal((40, 3))
+        c /= np.linalg.norm(c, axis=1, keepdims=True)
+        out.append((rng.standard_normal(40)[None] * np.exp(-((x[:, None] - c[None]) ** 2).sum(-1) / 0.08)).sum(1))
+    return np.stack(out)
+
+
+def test_the_merge_forest_finds_the_pairs_of_many_fields_at_once():
+    from ncore.manifold.persistence import MergeForest
+    for level in (2, 3):
+        mesh = SphereMesh.icosahedral(level)
+        f = _fields(mesh, level)
+        t = MergeForest(mesh.edges, mesh.n_vertices).lows(torch.as_tensor(f))
+        assert int(t.alive.sum()) == len(f)  # one oldest minimum per field
+        for i in range(len(f)):
+            ref = lower_star_pairs(f[i], mesh.edges)
+            sel = (t.field == i) & ~t.alive & (t.pers > 0)
+            assert sorted(ref[:, 0].tolist()) == sorted(t.vertex[sel].tolist())
+            assert np.allclose(np.sort(f[i][ref[:, 1]] - f[i][ref[:, 0]]), np.sort(t.pers[sel].numpy()))
+        # along the parents both the deaths and the persistences rise
+        kid = ~t.alive & ~t.alive[t.parent]
+        assert (t.death[t.parent][kid] >= t.death[kid]).all() and (t.pers[t.parent][kid] >= t.pers[kid]).all()
+
+
+def test_flat_and_tied_fields_are_harmless():
+    from ncore.manifold.persistence import MergeForest
+    mesh = SphereMesh.icosahedral(3)
+    forest = MergeForest(mesh.edges, mesh.n_vertices)
+    g = torch.Generator().manual_seed(0)
+    z = torch.zeros(3, mesh.n_vertices, dtype=torch.float64)
+    z[1:] = torch.round(2 * torch.randn(2, mesh.n_vertices, generator=g, dtype=torch.float64))
+    t = forest.lows(z)
+    assert float(t.pers[t.field == 0].max()) == 0 and t.tendency(torch.ones(len(t), dtype=torch.float64))[0].abs().max() == 0
+    for i in (1, 2):
+        ref = lower_star_pairs(z[i].numpy(), mesh.edges)
+        want = np.sort(z[i].numpy()[ref[:, 1]] - z[i].numpy()[ref[:, 0]])
+        got = np.sort(t.pers[t.field == i].numpy())
+        assert np.allclose(want[want > 0], got[got > 0])
+    with pytest.raises(ValueError):
+        forest.lows(torch.full((1, mesh.n_vertices), float("nan"), dtype=torch.float64))
+
+
+def test_the_tendency_changes_every_pair_at_its_own_rate():
+    from ncore.manifold.persistence import MergeForest
+    mesh = SphereMesh.icosahedral(3)
+    forest = MergeForest(mesh.edges, mesh.n_vertices)
+    f = torch.as_tensor(_fields(mesh, 7))
+    t = forest.lows(f)
+    rate = torch.rand(len(t), generator=torch.Generator().manual_seed(1), dtype=torch.float64) - 0.5
+    eps = 1e-6
+    d = t.tendency(rate)
+    t2 = forest.lows(f + eps * d)
+    assert torch.equal(t2.vertex, t.vertex)
+    fin = ~t.alive
+    assert ((t2.pers - t.pers) / eps - rate * t.pers)[fin].abs().max() < 1e-6 * t.pers.max()
+    # only vertices below some saddle of their chain move; with rate −1 everywhere a low is filled towards its saddle
+    fill = t.tendency(-torch.ones(len(t), dtype=torch.float64))
+    assert (fill >= 0).all() and (fill > 0).any()
+    # the highs: the lows of −f, and minus the tendency
+    th = forest.lows(-f)
+    cut = -th.tendency(-torch.ones(len(th), dtype=torch.float64))
+    assert (cut <= 0).all() and (cut < 0).any()
