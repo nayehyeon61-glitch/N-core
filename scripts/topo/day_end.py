@@ -218,7 +218,10 @@ def fit(a):
 
 
 def predict(a):
-    """m [T, 2P, M] and ln σ² [T, 2P, H, W] of every day of the collection → <name>_all.npz."""
+    """m [T, 2P, M] and ln σ² [T, 2P, H, W] of every day of the collection → <name>_mean.npy, <name>_lnvar.npy. The mean of a
+    row is fitted as a whole, so where a row has little (its largest scales) it may hold more of the network's noise than
+    of what is there: every row and degree gets the factor that suits it best on the days of the fitting years that were
+    held out ("gain", kept with the network)."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
@@ -234,14 +237,46 @@ def predict(a):
         for i in np.array_split(np.arange(T), -(-T // 32)):
             x, y = N.ask(i)
             m[i], s[i] = x.numpy(), y.view(len(i), -1, H, W).numpy()
-    m.flush()
     s.flush()
+    gain(a, D, m)
+
+
+def gain(a, D, m):
+    import torch
+    file = os.path.join(ROOT, a.out_dir, f"{a.name}.pt")
+    ck = torch.load(file, map_location="cpu", weights_only=False)
+    held = np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
+    N = int(D.deg.max())
+    by = lambda x: np.stack([x[..., D.deg == n].astype(np.float64).sum((0, 2)) for n in range(N + 1)], 1)  # noqa: E731
+    x, w = np.asarray(m[held]), D.w[held]
+    top, low = by(x * w), by(x * x)
+    near = lambda v: v + np.pad(v[:, 1:], ((0, 0), (0, 1))) + np.pad(v[:, :-1], ((0, 0), (1, 0)))  # noqa: E731
+    g = (near(top) / np.maximum(near(low), 1e-30)).clip(0, 1.25)
+    ck["gain"] = g
+    torch.save(ck, file)
+    te = np.where(~D.train)[0]
+    v = D.w[te]
+    print(f"factor on the mean by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days without it → with it   " + "   ".join(BANDS))
+    f = g[:, D.deg].astype(np.float32)
+    for k, q in groups(D.rows):
+        c = []
+        for lo, hi in BANDS.values():
+            sel = np.where((D.deg >= lo) & (D.deg <= hi))[0]
+            y, u = v[:, q][..., sel], np.asarray(m[te][:, q][..., sel])
+            pw = lambda z: (z.astype(np.float64) ** 2).sum((0, 2))  # noqa: E731
+            c.append(f"{g[q][:, lo:hi + 1].mean():.2f} | {(pw(y - u) / pw(y)).mean():.3f} → {(pw(y - u * f[q][:, sel]) / pw(y)).mean():.3f}")
+        print(f"  {k:9s} " + "   ".join(c), flush=True)
+    for i in np.array_split(np.arange(len(m)), -(-len(m) // 64)):
+        m[i] = m[i] * f
+    m.flush()
 
 
 def creation(a):
     """What is created at random: ŵ = (w − m) / σ, a Gaussian with one covariance S(n) for every degree over the rows of the
-    day's end and of the mean of the day and with its memory from one day to the next. Without ``--panel`` m = 0 and σ = 1. Writes
-    the operator's file and the world ``--name``: what a learned operator has to beat."""
+    day's end and of the mean of the day and with its memory from one day to the next. Without ``--panel`` m = 0 and σ = 1. What
+    is left on the days that D and the panel were fitted on is less than on any other day, so those days are brought to the
+    variance that the year ``--year`` has, row by row and degree by degree. Writes the operator's file and the world
+    ``--name``: what a learned operator has to beat."""
     import torch
     from day_noise import tables_of
     from ncore.stochastic.annihilation import slices
@@ -257,6 +292,16 @@ def creation(a):
             w[i] = (((w[i] - m[i]) @ inv) / size) @ fwd
     year = np.array([d.year for d in D.dates])
     on = np.isin(year, a.on or a.train)
+    if not a.on:
+        size = lambda sel: np.stack([(w[sel][..., s].astype(np.float64) ** 2).mean((0, 2)) for s in at], 1)  # noqa: E731  [2P, N + 1]
+        more = size(year == a.year)[:, 1:] / size(on)[:, 1:]
+        k = np.ones(5) / 5  # five neighbouring degrees together
+        more = np.stack([np.convolve(np.pad(v, 2, mode="edge"), k, "valid") for v in more])
+        print(f"variance of {a.year} over that of the fitting years: " + "; ".join(
+            f"{g} " + " ".join(f"{more[q][:, lo - 1:hi].mean():.2f}" for lo, hi in BANDS.values()) for g, q in groups(D.rows)))
+        f = np.concatenate([np.ones((2 * P, 1)), more**0.5], 1)[:, D.deg].astype(np.float32)
+        for i in np.array_split(np.where(on)[0], -(-int(on.sum()) // 64)):
+            w[i] *= f
     pos = {d: i for i, d in enumerate(D.dates)}
     pair = np.array([(pos[d - dt.timedelta(days=1)], i) for i, d in enumerate(D.dates) if on[i] and d - dt.timedelta(days=1) in pos])
     S, lag, per = np.zeros((len(at), 2 * P, 2 * P)), np.zeros((2, len(at))), np.zeros((2, 2 * P, len(at)))
