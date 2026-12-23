@@ -102,8 +102,14 @@ class FlowOperator(nn.Module):
     ``steps``     steps of the flow per draw (the exported value)
     ``strength``  factor on the drawn innovation ε (1)
     ``tie``       factor on the share β taken back of the forecast's own small scales (1)
-    ``lnps``      ln pₛ follows the drawn rows by the random force's covariance (True); False leaves the Π field's
-                  own random force of ln pₛ as it is in those degrees
+    ``lnps``      ln pₛ follows the drawn rows by the random force's covariance: True (or "innovation") follows the
+                  innovation ε alone, "increment" the rows' whole increment −β f + ε (the residual's ln pₛ goes with
+                  the residual's ζ and T, of which the tie is a part); False leaves the Π field's own random force
+                  of ln pₛ as it is in those degrees
+    ``memory``    the Π field's random force keeps, in the operator's degrees, what the members of an initial
+                  state share of it: its past (the warm start's residual of yesterday, decaying), which is a forecast
+                  of the day's residual and no noise. Only the members' deviations are replaced by the draw (False:
+                  the whole random force is off there)
     ``mean_draws``  draws per member. 1: the member's one draw is its innovation. More: the innovation is split
                   into what the state fixes (the mean of the member's draws) and the member's random part (its first
                   draw's deviation from that mean, at the conditional variance)
@@ -138,6 +144,10 @@ class FlowOperator(nn.Module):
         self.steps = int(spec.get("steps", ck.get("steps", 8)))
         self.strength, self.tie = float(spec.get("strength", 1.0)), float(spec.get("tie", 1.0))
         self.lnps = bool(spec.get("lnps", True))
+        if spec.get("lnps", True) not in (True, False, "innovation", "increment"):
+            raise ValueError('lnps must be True, False, "innovation" or "increment"')
+        self.lnps_whole = spec.get("lnps", True) == "increment"
+        self.memory = bool(spec.get("memory", False))
         self.mean_draws = int(spec.get("mean_draws", 1))
         self.antithetic = bool(spec.get("antithetic", False))
         self.centre = bool(spec.get("centre", self.mean_draws > 1))
@@ -228,8 +238,9 @@ class FlowOperator(nn.Module):
         tie = -self.beta * f
         out = torch.zeros_like(cx)
         out[:, self.rows] = tie + eps
-        if self.lrow is not None:  # ln pₛ given the rows' innovation: C_lR C_RR⁻¹ ε + C_ll z_l, per mode
-            zr = torch.linalg.solve_triangular(self.c_rr, eps[..., self.sel].permute(2, 1, 0), upper=False)  # [m, R, B]
+        if self.lrow is not None:  # ln pₛ given the rows' innovation (or increment): C_lR C_RR⁻¹ ε + C_ll z_l, per mode
+            led = out[:, self.rows] if self.lnps_whole else eps
+            zr = torch.linalg.solve_triangular(self.c_rr, led[..., self.sel].permute(2, 1, 0), upper=False)  # [m, R, B]
             out[:, self.lrow, self.sel] = (torch.einsum("mr,mrb->bm", self.c_lr, zr)
                                            + self.strength * self.c_ll * z[:, self.lrow][:, self.sel])
         self.last = {"f": f, "base": e0, "innovation": eps, "tie": tie, "mean": mean, "random": rand}

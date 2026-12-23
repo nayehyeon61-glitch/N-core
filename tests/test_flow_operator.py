@@ -195,3 +195,48 @@ def test_split_into_what_the_state_fixes_and_a_centred_random_part(setup):
         assert ((inc.view(2, 2, R, -1).mean(1) - last["mean"].view(2, 2, R, -1).mean(1)).abs().amax((0, 2)) < 1e-9 * size).all()
     with pytest.raises(ValueError, match="mean_draws"):
         field(mean_draws=3, antithetic=True)
+
+
+def test_memory_keeps_what_the_members_share_of_the_random_force(setup):
+    core, state, tb, file, L, P, R = setup
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2, tau_h=48.0,  # a force with a past
+                 flow_op={"file": file, "memory": True})
+    part = (pi.deg >= CUT) & (pi.deg <= TOP)
+    s = state(4)
+    past = torch.randn(2, P, pi.inv.shape[1], generator=torch.Generator().manual_seed(3), dtype=F64)
+    for memory in (True, False):
+        pi.flow_op.memory = memory
+        pi.reset()
+        pi.generator = torch.Generator().manual_seed(5)
+        pi.warm_start(past.repeat_interleave(2, 0))  # yesterday's residual: the same for the members of a state
+        f = pi.forcing(core, s, [10.0], 86400.0, n_steps=8)
+        f.begin_step(core, s, 10800.0)
+        rand, ar = f.rand @ pi.fwd, pi.ar
+        shared = ar.view(2, 2, P, -1).mean(1, keepdim=True).expand(-1, 2, -1, -1).reshape(ar.shape)
+        size = ar.abs().amax((0, 2), keepdim=True)
+        assert float(((rand - ar)[..., ~part].abs() / size).max()) < 1e-9  # elsewhere the random force as it is
+        own = rand[:, :R][..., part]
+        if memory:  # in the operator's degrees: the members' mean, their deviations gone
+            assert float(((own - shared[:, :R][..., part]).abs() / size[:, :R]).max()) < 1e-9
+            assert float((own.abs() / size[:, :R]).max()) > 1e-3
+        else:
+            assert float((own.abs() / size[:, :R]).max()) < 1e-9
+
+
+def test_lnps_can_follow_the_rows_whole_increment(setup):
+    core, state, tb, file, L, P, R = setup
+    doy = [10.0]
+    out = {}
+    for mode in (True, "increment"):
+        pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, flow_op={"file": file, "lnps": mode})
+        op = pi.flow_op
+        cx = (pi.pack_state(state(2)) - pi.seasonal(pi.xbar, doy)) @ pi.fwd
+        z = torch.randn(2, P, pi.deg.shape[0], generator=torch.Generator().manual_seed(7), dtype=F64)
+        out[mode] = op.draw(pi, cx, doy, z=z)
+    assert torch.allclose(out[True][:, :R], out["increment"][:, :R])
+    tie = op.last["tie"][..., op.sel]  # [B, R, m]: ln pₛ of the tie by the random force's own regression, per mode
+    want = torch.einsum("mr,mrb->bm", op.c_lr, torch.linalg.solve_triangular(op.c_rr, tie.permute(2, 1, 0), upper=False))
+    got = (out["increment"] - out[True])[:, R][:, op.sel]
+    assert float(want.abs().max()) > 0 and torch.allclose(got, want, rtol=1e-8, atol=1e-12 * float(want.abs().max()))
+    with pytest.raises(ValueError, match="lnps"):
+        PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, flow_op={"file": file, "lnps": "all"})

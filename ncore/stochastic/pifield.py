@@ -1298,7 +1298,14 @@ class PiForcing:
                     y = pi.project_noise(cx, y)
                 op = pi.flow_op
                 if op is not None:  # the operator draws those degrees at the day's end (§65.27)
-                    y = y * op.keep
+                    K = pi.members
+                    if op.memory and K > 1 and y.shape[0] % K == 0:
+                        # what the members of an initial state share of the random force is its past (the warm
+                        # start: yesterday's residual, decaying): it stays. Their deviations are the operator's
+                        g = y.view(-1, K, *y.shape[1:]).mean(1, keepdim=True).expand(-1, K, -1, -1).reshape(y.shape)
+                        y = y * op.keep + g * (1 - op.keep)
+                    else:
+                        y = y * op.keep
                 if (pi.drive is not None or pi.noise_project or pi.tie_left is not None or create is not None
                         or op is not None):
                     self.rand = pi.noise * (y @ pi.inv)
