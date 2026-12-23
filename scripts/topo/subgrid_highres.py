@@ -17,6 +17,7 @@ network is asked to make that inference, this script measures what there is to i
     explain  the one-day tendency the sub-grid transport makes, in the core's own coordinates (through its encoder),
              against the one-day residual of the law (a collection of scripts/topo/residual_memory.py)
     heating  the column's latent and sensible heating of the data against the temperature residual of the law
+    amplitude  whether the fine grid's precision (sub-grid variance) tells where the law's residual is LARGE
     inject   that heating put into the core: one-day forecasts of the law with and without it (an upper bound of
              what an inferred heating can give)
 
@@ -42,6 +43,7 @@ BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30
 RADIUS, KAPPA = 6.371e6, 0.2857
 # the window of a one-day forecast of daily means: mean(day d) − mean(day d − 1) is the integral of the tendency
 # with the weight 1/4 … 4/4 … 1/4 over the seven 6-hour intervals of the two days (trapezoid weights of the snapshots)
+LV = 2.5e6  # J/kg: the latent heat that turns the precipitation into a heating
 WINDOW = np.array([0.125, 0.375, 0.625, 0.875, 0.875, 0.625, 0.375, 0.125]) / 4.0
 
 
@@ -383,6 +385,36 @@ def to_cells(field, lat_c, lon_c, lat_v, lon_v):
             + wi * (1 - wj) * field[..., i0 + 1, j0] + wi * wj * field[..., i0 + 1, j1])
 
 
+def window_heating(a, year):
+    """The heating the fine data give for the window of every one-day forecast of a year, box means on the coarse
+    grid in W/m² [days, lat, lon] (day 0 has no day before it in the file: NaN): the latent heat of the precipitation
+    (the seven 6-hour sums that end at 06 of the day before … 18 of the day, weighted by how many of the four pairs
+    of snapshots of the two daily means span them) and the sensible heat from the ground (upward)."""
+    f, c, w_lat, w_lon = grids(a)
+    P = lambda x: np.einsum("jf,...fg,kg->...jk", w_lat, x, w_lon, optimize=True)  # noqa: E731
+    src = {v: np.load(os.path.join(a.fine, str(year), f"{v}.npy"), mmap_mode="r") for v in ("tp6", "sshf")}
+    tp, sh = P(np.asarray(src["tp6"], np.float64)), P(np.asarray(src["sshf"], np.float64))  # [steps, lat, lon]
+    days = tp.shape[0] // 4
+    ramp = np.array([1, 2, 3, 4, 3, 2, 1]) / 16.0
+    lat_heat = np.full((days, *tp.shape[1:]), np.nan)
+    sen_heat = np.full_like(lat_heat, np.nan)
+    for i in range(1, days):
+        lat_heat[i] = LV * 1000.0 / 21600.0 * np.tensordot(ramp, tp[4 * i - 3:4 * i + 4], 1)  # W/m²
+        sen_heat[i] = -np.tensordot(WINDOW, sh[4 * i - 4:4 * i + 4], 1)  # upward: the store counts downward
+    return lat_heat, sen_heat, c
+
+
+def heatfields(a):
+    """``window_heating`` of a year kept as a file (what the heating network learns and what ``inject`` reads)."""
+    lat_heat, sen_heat, c = window_heating(a, a.year)
+    area = np.cos(np.deg2rad(c["lat"].astype(float)))[:, None] + 0 * lat_heat[1]
+    n = lat_heat.shape[0] - 1
+    print(f"{a.year}: {n + 1} days, mean heating (W/m²): latent {np.nansum(lat_heat[1:] * area) / (area.sum() * n):.1f}, "
+          f"sensible {np.nansum(sen_heat[1:] * area) / (area.sum() * n):.1f}")
+    np.savez(os.path.join(a.out, f"heating_{a.year}.npz"), latent=lat_heat.astype(np.float32),
+             sensible=sen_heat.astype(np.float32), lat=c["lat"].astype(float), lon=c["lon"].astype(float))
+
+
 def heating(a):
     """The column's diabatic heating that the data give (the latent heat of the precipitation and the sensible heat
     from the ground, over the window of the one-day forecast; the store's radiation fluxes are empty), box means on
@@ -394,19 +426,10 @@ def heating(a):
     sys.path.insert(0, os.path.join(ROOT, "scripts", "topo"))
     import residual_memory as rm
 
-    f, c, w_lat, w_lon = grids(a)
-    P = lambda x: np.einsum("jf,...fg,kg->...jk", w_lat, x, w_lon, optimize=True)  # noqa: E731
-    src = {v: np.load(os.path.join(a.fine, str(a.year), f"{v}.npy"), mmap_mode="r") for v in ("tp6", "sshf")}
-    tp, sh = P(np.asarray(src["tp6"], np.float64)), P(np.asarray(src["sshf"], np.float64))  # [steps, lat, lon]
-    days = tp.shape[0] // 4
+    lat_heat, sen_heat, c = window_heating(a, a.year)
+    days = lat_heat.shape[0]
     first = dt.date(a.year, 1, 1)
     day_index = {(first + dt.timedelta(days=i)).isoformat(): i for i in range(days)}
-    ramp = np.array([1, 2, 3, 4, 3, 2, 1]) / 16.0  # the seven 6-hour sums that end at 06 of the day before … 18
-    lat_heat = np.full((days, *tp.shape[1:]), np.nan)
-    sen_heat = np.full_like(lat_heat, np.nan)
-    for i in range(1, days):
-        lat_heat[i] = 2.5e6 * 1000.0 / 21600.0 * np.tensordot(ramp, tp[4 * i - 3:4 * i + 4], 1)  # W/m²
-        sen_heat[i] = -np.tensordot(WINDOW, sh[4 * i - 4:4 * i + 4], 1)  # upward: the store counts downward
     col = np.load(os.path.join(ROOT, a.collection, "residual.npz"), allow_pickle=True)
     keep = [i for i, d in enumerate(col["dates"]) if str(d) in day_index and day_index[str(d)] >= 1]
     idx = [day_index[str(col["dates"][i])] for i in keep]
@@ -461,22 +484,162 @@ def heating(a):
              sensible=sen_heat.astype(np.float32), lat=lat_c, lon=lon_c)
 
 
-def seasonal_anomaly(x, doy):
-    """x [days, ...] less its own mean and first annual harmonic (least squares over the days that are finite)."""
+def amplitude(a):
+    """Does the PRECISION of the fine grid tell where the law's residual is large? The residual's local energy (a band
+    of degrees, the rows of a field's third of the layers, each row in units of its own rms, smoothed to degrees
+    ≤ ``--smooth``) against the sub-grid variances of the same forecast's window at the same place, in the logarithm:
+    the correlation over days and places, the same with each place's mean of the year removed (what depends on the
+    day's state), and the share of the logarithm's variance that a linear fit explains on the even months after a
+    fit on the odd ones, for (o) the cover of the creation map (latitude hats × season), (i) the place alone, (ii) the place and what the coarse state at the forecast's start
+    gives (the gradient model), (iii) the place and the true sub-grid variances of the start day (a perfect
+    inference from the present state), (iv) the place and the true sub-grid variances and heating of the window."""
+    import torch
+    sys.path.insert(0, os.path.join(ROOT, "scripts", "topo"))
+    import residual_memory as rm
+
+    z = np.load(os.path.join(a.out, f"moments_{a.year}.npz"))
+    h = np.load(os.path.join(a.out, f"heating_{a.year}.npz"))
+    col = np.load(os.path.join(ROOT, a.collection, "residual.npz"), allow_pickle=True)
+    day_index = {str(d): i for i, d in enumerate(z["dates"])}
+    keep = [i for i, d in enumerate(col["dates"]) if str(d) in day_index and day_index[str(d)] >= 1]
+    idx = np.array([day_index[str(col["dates"][i])] for i in keep])
+    months = np.array([int(str(col["dates"][i])[5:7]) for i in keep])
+    fc, pi, _ = rm.world(argparse.Namespace(world=os.path.join(ROOT, a.world), data=a.coarse))
+    mesh = fc.models["w"].core.ops.mesh
+    lat_v, lon_v = np.rad2deg(np.asarray(mesh.lat, float)), np.rad2deg(np.asarray(mesh.lon, float)) % 360.0
+    lat_c, lon_c = z["lat"].astype(float), z["lon"].astype(float)
+    inv = torch.as_tensor(col["inv"]).double()  # [M, V]: the modes of the collection → the cells
+    fwd = torch.linalg.pinv(inv)  # [V, M]
+    deg = torch.as_tensor(col["deg"])
+    low = (deg <= a.smooth).double()
+    smooth = lambda x: ((x @ fwd) * low) @ inv  # noqa: E731
+
+    def log_field(x):  # [D, V] positive → the logarithm of its smoothed field
+        x = smooth(torch.as_tensor(x).double())
+        return torch.log(x.clamp_min(0.05 * float(x.mean())))
+
+    cells = lambda x: to_cells(np.asarray(x, float), lat_c, lon_c, lat_v, lon_v)  # noqa: E731
+    lev = list(z["levels"])
+    k = {p: lev.index(p) for p in (250, 500, 700, 850)}
+    true = {"T 850": z["win_tt"][idx, k[850]], "T 500": z["win_tt"][idx, k[500]],
+            "wind 250": z["win_uu"][idx, k[250]].astype(float) + z["win_vv"][idx, k[250]],
+            "wind 500": z["win_uu"][idx, k[500]].astype(float) + z["win_vv"][idx, k[500]],
+            "wind 850": z["win_uu"][idx, k[850]].astype(float) + z["win_vv"][idx, k[850]],
+            "omega 500": z["win_ww"][idx, k[500]], "q 700": z["win_qq"][idx, k[700]],
+            "latent heating": np.abs(h["latent"][idx])}
+    start = idx - 1  # the daily-mean state the forecast starts from
+    gm = lambda v, p: gradient_model(z[f"mean_{v}"][start, k[p]].astype(float), z[f"mean_{v}"][start, k[p]].astype(float))  # noqa: E731
+    given = {"T 850": gm("t", 850), "T 500": gm("t", 500), "wind 250": gm("u", 250) + gm("v", 250),
+             "wind 500": gm("u", 500) + gm("v", 500), "wind 850": gm("u", 850) + gm("v", 850), "q 700": gm("q", 700)}
+    # the true sub-grid variances of the start day alone: what a perfect inference from the present state would give
+    now = {"T 850": z["day_tt"][start, k[850]], "T 500": z["day_tt"][start, k[500]],
+           "wind 250": z["day_uu"][start, k[250]].astype(float) + z["day_vv"][start, k[250]],
+           "wind 500": z["day_uu"][start, k[500]].astype(float) + z["day_vv"][start, k[500]],
+           "wind 850": z["day_uu"][start, k[850]].astype(float) + z["day_vv"][start, k[850]],
+           "omega 500": z["day_ww"][start, k[500]], "q 700": z["day_qq"][start, k[700]]}
+    true = {n: log_field(cells(x)) for n, x in true.items()}
+    given = {n: log_field(cells(x)) for n, x in given.items()}
+    now = {n: log_field(cells(x)) for n, x in now.items()}
+    y = torch.as_tensor(col["y"][keep]).double()  # [D, P, M]
+    train = torch.as_tensor(months % 2 == 1)
+    out = {}
+    # what the creation map's cover can hold (§65.12): hats of |latitude| at 0, 30, 60, 90° × summer / winter
+    doy = np.array([dt.date.fromisoformat(str(col["dates"][i])).timetuple().tm_yday - 1 for i in keep])
+    winter = torch.as_tensor(np.cos(2 * np.pi * (doy - 14) / 365.25))[:, None] * torch.as_tensor(np.sign(lat_v))[None]
+    hats = [torch.as_tensor(np.clip(1 - np.abs(np.abs(lat_v) - n) / 30.0, 0, None)) for n in (0.0, 30.0, 60.0, 90.0)]
+    cover = [hh[None] * ss for hh in hats for ss in (0.5 * (1 - winter), 0.5 * (1 + winter))]  # 8 × [D, V]
+
+    def corr(x, yy):
+        x, yy = x - x.mean(), yy - yy.mean()
+        return float((x * yy).sum() / torch.sqrt((x * x).sum() * (yy * yy).sum()))
+
+    def share(X, t):  # fit on the odd months, the explained share of the variance on the even ones
+        Xt, Xe = torch.stack([torch.ones_like(t[train]), *[c[train] for c in X]], -1).flatten(0, 1), \
+            torch.stack([torch.ones_like(t[~train]), *[c[~train] for c in X]], -1).flatten(0, 1)
+        c = torch.linalg.lstsq(Xt, t[train].flatten()[:, None]).solution[:, 0]
+        te = t[~train].flatten()
+        return float(1 - ((te - Xe @ c) ** 2).sum() / ((te - te.mean()) ** 2).sum())
+
+    for bname, (lo, hi) in {"n6-12": (6, 12), "n13-30": (13, 30)}.items():
+        yb = (y * ((deg >= lo) & (deg <= hi)).double()) @ inv  # [D, P, V]
+        yb = yb / yb.pow(2).mean((0, 2), keepdim=True).sqrt()
+        for f, rr in pi.rows.items():
+            ix = torch.arange(pi.P)[rr]
+            if len(ix) == 1:
+                continue
+            for g, gi in zip(("top", "mid", "low"), torch.tensor_split(ix, 3)):
+                e = log_field(yb[:, gi].pow(2).mean(1))
+                place = e[train].mean(0, keepdim=True).expand_as(e)
+                an = lambda x: x - x.mean(0, keepdim=True)  # noqa: E731
+                row = {"corr true": {n: corr(e, x) for n, x in true.items()},
+                       "corr true, the place's mean removed": {n: corr(an(e), an(x)) for n, x in true.items()},
+                       "corr given, the place's mean removed": {n: corr(an(e), an(x)) for n, x in given.items()},
+                       "corr start day's true, the place's mean removed": {n: corr(an(e), an(x)) for n, x in now.items()},
+                       "share: cover": share(cover[1:], e), "share: place + cover": share([place, *cover[1:]], e),
+                       "share: place": share([place], e), "share: place + given": share([place, *given.values()], e),
+                       "share: place + start day's true": share([place, *now.values()], e),
+                       "share: place + true": share([place, *true.values()], e)}
+                out[f"{f} {g} {bname}"] = row
+                best = max(row["corr true, the place's mean removed"].items(), key=lambda kv: abs(kv[1]))
+                bg = max(row["corr given, the place's mean removed"].items(), key=lambda kv: abs(kv[1]))
+                bn = max(row["corr start day's true, the place's mean removed"].items(), key=lambda kv: abs(kv[1]))
+                print(f"{f} {g} {bname}: share cover {row['share: cover']:.3f}  place + cover {row['share: place + cover']:.3f}  "
+                      f"place {row['share: place']:.3f}  + given {row['share: place + given']:.3f}  "
+                      f"+ start day's true {row['share: place + start day' + chr(39) + 's true']:.3f}  + true {row['share: place + true']:.3f}   "
+                      f"strongest (place's mean removed): true {best[0]} {best[1]:+.2f}, start day's true {bn[0]} {bn[1]:+.2f}, "
+                      f"given {bg[0]} {bg[1]:+.2f}", flush=True)
+    json.dump(out, open(os.path.join(a.out, f"amplitude_{a.year}.json"), "w"), indent=1)
+
+
+def seasonal_fit(x, doy):
+    """The mean and first annual harmonic of x [days, ...] by least squares over the days that are finite:
+    coefficients [3, ...] of 1, cos, sin of 2π doy / 365.25."""
     ang = 2 * np.pi * np.asarray(doy, float) / 365.25
     S = np.stack([np.ones_like(ang), np.cos(ang), np.sin(ang)], 1)
     ok = np.isfinite(x.reshape(len(x), -1)).all(1)
     coef = np.linalg.lstsq(S[ok], x[ok].reshape(int(ok.sum()), -1), rcond=None)[0]
-    return x - (S @ coef).reshape(x.shape)
+    return coef.reshape(3, *x.shape[1:])
+
+
+def seasonal_eval(coef, doy):
+    ang = 2 * np.pi * np.asarray(doy, float) / 365.25
+    S = np.stack([np.ones_like(ang), np.cos(ang), np.sin(ang)], 1)
+    return np.tensordot(S, coef, 1)
+
+
+def seasonal_anomaly(x, doy):
+    """x [days, ...] less its own mean and first annual harmonic."""
+    return x - seasonal_eval(seasonal_fit(x, doy), doy)
+
+
+def _HEAT(heat, latent=1.0, sensible=1.0, sink=None):
+    return {"heat": heat, "latent": latent, "sensible": sensible, "sink": sink}
+
+
+VARIANTS = {"none": None,
+            "latent": _HEAT("own", sensible=0.0), "latent x 0.5": _HEAT("own", 0.5, 0.0), "latent + sensible": _HEAT("own"),
+            "true + sink q": _HEAT("own", sink="q"), "true + sink q deep": _HEAT("own", sink="q deep"),
+            "true (clim)": _HEAT("clim"), "true (clim) + sink q": _HEAT("clim", sink="q"),
+            "true (clim) + sink q deep": _HEAT("clim", sink="q deep"),
+            "net": _HEAT("net"), "net + sink q": _HEAT("net", sink="q"), "net + sink q deep": _HEAT("net", sink="q deep")}
 
 
 def inject(a):
-    """The data's heating put INTO the core (the upper bound of what an inferred heating can give): one-day forecasts
-    of the law without the random force, started from the day before every ``--every``-th day of the year, with the
-    heating anomaly of the forecast's window (``heating`` must have run) held as a temperature rate, against the same
-    forecasts without it. The anomaly is the heating less its mean and annual cycle at the place: the core's
-    relaxation to the climate and the law's standing source stand for those. Latent heat goes into a deep profile
-    (a half sine between σ = 0.15 and the ground), the ground's sensible heat into the lowest tenth of the mass.
+    """A heating put INTO the core: one-day forecasts of the law without the random force, started from the day
+    before every ``--every``-th day of the year, with the heating anomaly of the forecast's window held as a
+    temperature rate, against the same forecasts without it. Latent heat goes into a deep profile (a half sine
+    between σ = 0.15 and the ground), the ground's sensible heat into the lowest tenth of the mass. The core's
+    relaxation to the climate and the law's standing source stand for the mean heating, so only an anomaly goes in.
+
+    ``--variants`` picks from VARIANTS; a variant names where the heating comes from and what goes with it:
+      heat "own"   the data's heating less its mean and annual cycle of this very year (the upper bound of what an
+                   inferred heating can give; ``heatfields`` must have run)
+           "clim"  the data's heating less the mean and annual cycle of other years (``--clim``, as a network
+                   that never saw this year must count it)
+           "net"   the anomaly a network infers from the start state (``--net-pred``, ``precision_net.py heat``)
+      sink         the vapour the rain takes: −Q′/L_v out of the column, shared over the layers in proportion to
+                   their vapour ("q") or to vapour × the heating's profile ("q deep"); a layer gives at most nine
+                   tenths of its vapour in the day
     Printed per variant: the residual's energy in the Π field's rows and bands and the grid's errors, as ratios to
     the run without heating."""
     import torch
@@ -488,7 +651,19 @@ def inject(a):
     days = h["latent"].shape[0]
     first = dt.date(a.year, 1, 1)
     doy = np.arange(days)
-    heat = {"latent": seasonal_anomaly(h["latent"].astype(float), doy), "sensible": seasonal_anomaly(h["sensible"].astype(float), doy)}
+    variants = {v.strip(): VARIANTS[v.strip()] for v in a.variants.split(",")}
+    assert "none" in variants, "the run without heating is what every ratio is taken to"
+    need = {spec["heat"] for spec in variants.values() if spec}
+    heat = {}
+    if "own" in need:
+        heat["own"] = {k: seasonal_anomaly(h[k].astype(float), doy) for k in ("latent", "sensible")}
+    if "clim" in need:
+        cl = np.load(a.clim)
+        heat["clim"] = {k: h[k].astype(float) - seasonal_eval(cl[k].astype(float), doy) for k in ("latent", "sensible")}
+    if "net" in need:
+        nt = np.load(a.net_pred)
+        assert nt["latent"].shape == h["latent"].shape, "the network's file is of another year or grid"
+        heat["net"] = {k: nt[k].astype(float) for k in ("latent", "sensible")}
     fc, pi, _ = rm.world(argparse.Namespace(world=os.path.join(ROOT, a.world), data=a.coarse))
     m = fc.models["w"]
     core = m.core
@@ -501,7 +676,6 @@ def inject(a):
     deep = deep / (deep * ds).sum()
     shallow = torch.exp(-(1 - sig) / 0.1)
     shallow = shallow / (shallow * ds).sum()
-    variants = {"none": (0.0, 0.0), "latent": (1.0, 0.0), "latent x 0.5": (0.5, 0.0), "latent + sensible": (1.0, 1.0)}
     valid = [(first + dt.timedelta(days=i)).isoformat() for i in range(2, days, a.every)]
     fwd, deg = pi.fwd.double(), pi.deg.cpu()
     lev = [int(x) for x in fc.levels]
@@ -523,16 +697,26 @@ def inject(a):
             xp, tp = fc.initial_state(start)
             now = pi.pack_state(m.encode(x_now)).double()
             idx = [(dt.date.fromisoformat(d) - first).days for d in ds_valid]
-            q_lat = torch.as_tensor(to_cells(heat["latent"][idx], lat_c, lon_c, lat_v, lon_v))  # W/m² [B, V]
-            q_sen = torch.as_tensor(to_cells(heat["sensible"][idx], lat_c, lon_c, lat_v, lon_v))
-            for v, (c_lat, c_sen) in variants.items():
-                def physics(s0, model, forcings, c_lat=c_lat, c_sen=c_sen):
+            on_mesh = {s: {k: torch.as_tensor(to_cells(x[idx], lat_c, lon_c, lat_v, lon_v)) for k, x in d.items()}
+                       for s, d in heat.items()}  # W/m² [B, V]
+            for v, spec in variants.items():
+                def physics(s0, model, forcings, spec=spec):
                     z = s0.map(torch.zeros_like)
-                    rate = 9.81 / (1004.0 * torch.exp(s0.lnps.double()))  # K/s per W/m² of a layer of unit Δσ weight
-                    col = c_lat * q_lat.to(rate) [:, None] * deep[None, :, None] + c_sen * q_sen.to(rate)[:, None] * shallow[None, :, None]
-                    return SigmaDualState(z.u, (rate[:, None] * col).to(s0.temp), z.q, z.lnps)
+                    ps = torch.exp(s0.lnps.double())
+                    rate = 9.81 / (1004.0 * ps)  # K/s per W/m² of a layer of unit Δσ weight
+                    q_lat = spec["latent"] * on_mesh[spec["heat"]]["latent"].to(rate)
+                    q_sen = spec["sensible"] * on_mesh[spec["heat"]]["sensible"].to(rate)
+                    col = q_lat[:, None] * deep[None, :, None] + q_sen[:, None] * shallow[None, :, None]
+                    dq = z.q
+                    if spec.get("sink"):
+                        vap = s0.q.double().clamp_min(0)
+                        share = vap * deep[None, :, None] if spec["sink"] == "q deep" else vap
+                        column = (share * ds[None, :, None]).sum(1).clamp_min(1e-12)
+                        dq = -(q_lat / LV * 9.81 / (ps * column))[:, None] * share  # kg/kg per second
+                        dq = torch.maximum(dq, -0.9 * vap / 86400.0).to(s0.q)
+                    return SigmaDualState(z.u, (rate[:, None] * col).to(s0.temp), dq, z.lnps)
 
-                m.physics = None if v == "none" else physics
+                m.physics = None if spec is None else physics
                 pi.reset()
                 yp = m(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
                 fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
@@ -571,13 +755,15 @@ def inject(a):
                 print(f"   {name:10s} " + "  ".join(f"{b} {rows[f'{name} {b}']['anomaly']:.3f}" for b in BANDS))
         print("   grid rmse ratio (globe / tropics / extratropics): " + "  ".join(
             f"{g} {gridr[g]['globe']:.3f}/{gridr[g]['tropics']:.3f}/{gridr[g]['extratropics']:.3f}" for g in grid))
-    out["grid_rmse_none"] = {g: {b: math.sqrt(G["none"][g][b] / math.ceil(len(valid) / a.batch)) for b in belt} for g in grid}
-    json.dump(out, open(os.path.join(a.out, f"inject_{a.year}.json"), "w"), indent=1)
+    out["grid_rmse_none"] = {g: {b: math.sqrt(G["none"][g][b] / len(valid)) for b in belt} for g in grid}
+    tag = f"_{a.tag}" if a.tag else ""
+    json.dump(out, open(os.path.join(a.out, f"inject_{a.year}{tag}.json"), "w"), indent=1)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["prep", "hours", "check", "infer", "explain", "heating", "inject"])
+    ap.add_argument("mode", choices=["prep", "hours", "check", "infer", "explain", "heatfields", "heating", "inject",
+                                     "amplitude"])
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--fine", default=os.path.join(ROOT, "data/era5_1p5_6h"))
     ap.add_argument("--coarse", default=os.path.join(ROOT, "data/era5_5p625_daily"))
@@ -591,9 +777,16 @@ def main():
     ap.add_argument("--world", default="runs/topo/subgrid/world.arg", help="explain: the world whose encoder and "
                     "modes are used")
     ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--smooth", type=int, default=10, help="amplitude: the degrees the local energy is smoothed to")
     ap.add_argument("--batch", type=int, default=12)
+    ap.add_argument("--variants", default="none,latent,latent x 0.5,latent + sensible", help="inject: names of VARIANTS")
+    ap.add_argument("--clim", default=os.path.join(ROOT, "runs/topo/subgrid/heating_clim.npz"), help="inject: the "
+                    "heating's mean and annual cycle of other years (precision_net.py heat writes it)")
+    ap.add_argument("--net-pred", default=None, help="inject: the heating a network infers for the year")
+    ap.add_argument("--tag", default="", help="inject: a name for the result file")
     a = ap.parse_args()
-    {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heating": heating, "inject": inject}[a.mode](a)
+    {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heatfields": heatfields, "heating": heating,
+     "inject": inject, "amplitude": amplitude}[a.mode](a)
 
 
 if __name__ == "__main__":
