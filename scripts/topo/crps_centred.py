@@ -17,6 +17,9 @@ members have lost the centring at long leads, where the fair one is the lower bo
 groups of members (sqrt((M − 1)/M) while centred, 1 once independent); adds the estimate "measured CRPS" =
 mean_k |x_k − y| − c pair, the one to go by.
 
+Several runs a side, joined by "+" (pairs that differ in the same thing, NEW1+NEW2 against REF1+REF2): every date counts once,
+with the mean over its runs.
+
 Reads ``<world>.fields.npy`` [dates, members, days, variables, lat, lon] and ``truth.fields.npy`` (``ito_exchange.py
 --save-fields``; the variables in the order they were saved). Prints the relative change per variable and lead with a
 paired bootstrap over the dates (90 %), the rule's sum and the cells that are significantly worse by more than 1 %,
@@ -70,13 +73,15 @@ def main() -> None:
     ap.add_argument("--vars", nargs="+", default=["z500", "t850", "u250", "q700", "sp"])
     ap.add_argument("--centring", default=None, help="json of member_centring.py: the measured pair factor")
     a = ap.parse_args()
-    (fn, tn, wn), (fr, tr, wr) = load(a.new), load(a.ref)
-    if tn.shape != tr.shape or not np.allclose(tn, tr):
-        raise SystemExit("the two runs are not on the same dates")
-    n, r = terms(fn, tn), terms(fr, tr)
-    m = n["m"]
-    if r["m"] != m:
-        raise SystemExit("the two runs have different numbers of members")
+    runs = [[load(s) for s in specs.split("+")] for specs in (a.new, a.ref)]
+    tn = runs[0][0][1]
+    if any(t.shape != tn.shape or not np.allclose(t, tn) for side in runs for _, t, _ in side):
+        raise SystemExit("the runs are not on the same dates")
+    if len({f.shape[1] for side in runs for f, _, _ in side}) != 1:
+        raise SystemExit("the runs have different numbers of members")
+    m = runs[0][0][0].shape[1]
+    n, r = ({k: np.mean([q[k] for q in side], 0) for k in ("abs", "pair", "err2", "var")} for side in ([terms(f, t) for f, t, _ in side] for side in runs))
+    wn, wr = (" and ".join(w for _, _, w in side) for side in runs)
     leads = [L for L in a.leads if L <= tn.shape[1]]
     c = np.sqrt((m - 1) / m)
     score = {"fair CRPS": lambda s: s["abs"] - s["pair"], "centred CRPS": lambda s: s["abs"] - c * s["pair"]}
