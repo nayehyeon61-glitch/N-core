@@ -160,8 +160,10 @@ def fit(a):
         return np.sum(s, 0) / len(ix)
 
     best, state, t0 = 1e9, None, time.time()
+    N.net.to(memory_format=torch.channels_last)
     for ep in range(a.epochs):
         N.net.train()
+        N.net.half = not a.full
         perm, seen = rng.permutation(tr), np.zeros(2)
         for j in range(0, len(perm), a.batch):
             i = perm[j:j + a.batch]
@@ -173,6 +175,7 @@ def fit(a):
             sched.step()
             seen += np.array([float(share), float(nll)]) * len(i)
         N.net.eval()
+        N.net.half = False
         val = mean(held)
         if val[0] + a.precision * val[1] < best:
             best, state = val[0] + a.precision * val[1], {n: q.clone() for n, q in N.net.state_dict().items()}
@@ -305,6 +308,7 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--full", action="store_true", help="fit: single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
     ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")

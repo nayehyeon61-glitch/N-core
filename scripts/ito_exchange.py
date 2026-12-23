@@ -99,7 +99,7 @@ def main():
         ex = None if js in ("none", "") else json.loads(js)
         if ex is not None and any(k in ex for k in MODEL_KEYS):  # model kwargs (Π field, commutator, physics)
             pk = ex.get("pi_field")
-            if pk is not None and float(pk.get("noise", 1.0)) > 0:
+            if pk is not None and (float(pk.get("noise", 1.0)) > 0 or ex.get("operator") is not None):
                 pk.setdefault("members", a.members)  # the members of an initial state get centred random forces
             kw.update({k: v for k, v in ex.items() if k not in ("warm_start", "equation")})
         elif ex is not None:
@@ -161,7 +161,7 @@ def main():
             continue
         model = fc.models[name]
         xk = None if model.exchange is None else (ex.get("energy_exchange", ex) if "pi_field" in ex else ex)
-        noisy = (xk is not None and float(xk.get("coherent", 0.0)) < 1.0) or (model.pi is not None and model.pi.noise > 0)
+        noisy = (xk is not None and float(xk.get("coherent", 0.0)) < 1.0) or (model.pi is not None and model.pi.noise > 0) or model.operator is not None
         M = a.members if noisy else 1
         fc_one = Forecaster.__new__(Forecaster)
         fc_one.__dict__.update(fc.__dict__)
@@ -233,11 +233,12 @@ def main():
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             if model.pi is not None:
                 model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
-            if model.pi is not None and (ex.get("warm_start") or model.pi.momentum):
+            if model.pi is not None and (ex.get("warm_start") or model.pi.momentum or model.restarts):
                 # the Π field's past (``Forecaster.pi_warm_start``): the random force starts from what the
                 # deterministic part of the law left unexplained of yesterday's one-day forecast ("warm_start"), the
-                # conjugate momentum of a phase-space law (design.md §28) from the analyses of the days before. A
-                # date whose days before are not in the data directory starts cold.
+                # conjugate momentum of a phase-space law (design.md §28) from the analyses of the days before, an
+                # annihilation at the day's end (§65.32) from what the day before needed. A date whose days before are
+                # not in the data directory starts cold.
                 if att is not None:  # yesterday's deterministic forecast runs on the dates that have a day before
                     past = [dt.datetime.fromtimestamp(t - 86400.0, dt.timezone.utc).strftime("%Y") for t in t0.tolist()]
                     sel = [k for k, y in enumerate(past) if os.path.exists(os.path.join(a.data, y, "t.npy"))]

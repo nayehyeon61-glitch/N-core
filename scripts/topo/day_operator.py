@@ -217,7 +217,9 @@ def fit(a):
     t0 = time.time()
     print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); 1 = nothing known", flush=True)
     best, state = 1e9, None
+    flow.net.to(memory_format=torch.channels_last)
     for ep in range(a.epochs):
+        flow.net.half = True
         perm, seen = rng.permutation(tr), np.zeros(parts)
         for j in range(0, len(perm), a.batch):
             i = perm[j:j + a.batch]
@@ -228,6 +230,7 @@ def fit(a):
             opt.step()
             sched.step()
             seen += e.detach().sum(0).numpy()
+        flow.net.half = False
         if ep % a.say == a.say - 1 or ep == a.epochs - 1:
             v = score(held)
             m = float(v @ weight.numpy())
