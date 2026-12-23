@@ -262,3 +262,72 @@ def test_lnps_can_follow_the_rows_whole_increment(setup):
     assert float(want.abs().max()) > 0 and torch.allclose(got, want, rtol=1e-8, atol=1e-12 * float(want.abs().max()))
     with pytest.raises(ValueError, match="lnps"):
         PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, flow_op={"file": file, "lnps": "all"})
+
+
+def test_silent_operator_is_the_tie_alone_and_draws_no_random_number(setup):
+    core, state, tb, file, L, P, R = setup
+    doy = [10.0]
+    for mode in (True, "increment"):
+        pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2,
+                     flow_op={"file": file, "lnps": mode})
+        op = pi.flow_op
+        cx = (pi.pack_state(state(4)) - pi.seasonal(pi.xbar, doy)) @ pi.fwd
+        pi.generator = torch.Generator().manual_seed(11)
+        full = op.draw(pi, cx, doy)
+        assert float(op.last["innovation"].abs().max()) > 0
+        pi.generator = torch.Generator().manual_seed(11)
+        op.silent = True
+        out = op.draw(pi, cx, doy)
+        op.silent = False
+        tie = op.last["tie"]
+        assert torch.equal(out[:, :R], tie) and float(tie.abs().max()) > 0 and not torch.allclose(out, full)
+        assert float(op.last["innovation"].abs().max()) == 0
+        if mode is True:  # ln pₛ goes with the innovation: none
+            assert float(out[:, R].abs().max()) == 0
+        else:  # ln pₛ of the tie by the random force's own regression
+            zr = torch.linalg.solve_triangular(op.c_rr, tie[..., op.sel].permute(2, 1, 0), upper=False)
+            assert torch.allclose(out[:, R][:, op.sel], torch.einsum("mr,mrb->bm", op.c_lr, zr), rtol=1e-10, atol=0)
+        # the generator is where it was: the next numbers are the seed's first
+        fresh = torch.randn(3, generator=torch.Generator().manual_seed(11), dtype=F64)
+        assert torch.equal(torch.randn(3, generator=pi.generator, dtype=F64), fresh)
+
+
+def test_warm_start_makes_yesterdays_forecast_with_the_operator_silent(setup):
+    """The warm start is what yesterday's DETERMINISTIC forecast left of the analysis. With the operator's draw in
+    it the residual holds a random innovation, which every member of the date then shares through the day."""
+    from ncore.forecast import Forecaster
+    core, state, tb, file, L, P, R = setup
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2, flow_op={"file": file})
+    seen = {}
+
+    class World:
+        exchange = None
+
+        def __init__(self):
+            self.pi, self._last = pi, None
+
+        def encode(self, x):
+            return x
+
+        def __call__(self, x, f):
+            seen.update(silent=pi.flow_op.silent, noise=pi.noise)
+            return x
+
+    fc = Forecaster.__new__(Forecaster)
+    fc.models, fc.cosz = {"w": World()}, None
+    today, yesterday = state(2, seed=3), state(2, seed=4)
+    fc._packed_past = lambda m, t0, b: (pi.pack_state(yesterday), [True, True], yesterday, t0 - 86400.0)
+    assert fc.pi_warm_start(today, torch.zeros(2), members=2) == ["w"]
+    assert seen == {"silent": True, "noise": 0.0}
+    assert pi.flow_op.silent is False and pi.noise == 1.0
+    want = (pi.pack_state(today) - pi.pack_state(yesterday)).repeat_interleave(2, 0) @ pi.fwd
+    assert torch.allclose(pi._warm, want * (pi.deg > 0))
+
+    class Failing(World):
+        def __call__(self, x, f):
+            raise RuntimeError("blown up")
+
+    fc.models = {"w": Failing()}
+    with pytest.raises(RuntimeError, match="blown up"):
+        fc.pi_warm_start(today, torch.zeros(2), members=2)
+    assert pi.flow_op.silent is False and pi.noise == 1.0  # restored whatever happens

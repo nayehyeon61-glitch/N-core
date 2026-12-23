@@ -207,6 +207,7 @@ class FlowOperator(nn.Module):
             self.lrow = lrow
             keep[lrow] = 1 - part.to(dt)
         self.register_buffer("keep", keep, persistent=False)
+        self.silent = False  # the tie alone and no draw: yesterday's deterministic forecast of the warm start
         self.last: dict = {}  # of the latest draw: the parts of the increment in the modes (for the ledger, tests)
 
     def condition(self, pi, cx: torch.Tensor, doy):
@@ -229,6 +230,16 @@ class FlowOperator(nn.Module):
         the members of an initial state)."""
         B, R = cx.shape[0], len(self.rows)
         f, c = self.condition(pi, cx, doy)
+        tie = -self.beta * f
+        if self.silent:  # the deterministic part alone; no random number is drawn (``Forecaster.pi_warm_start``)
+            out = torch.zeros_like(cx)
+            out[:, self.rows] = tie
+            if self.lrow is not None and self.lnps_whole:
+                zr = torch.linalg.solve_triangular(self.c_rr, tie[..., self.sel].permute(2, 1, 0), upper=False)
+                out[:, self.lrow, self.sel] = torch.einsum("mr,mrb->bm", self.c_lr, zr)
+            zero = torch.zeros_like(tie)
+            self.last = {"f": f, "base": zero, "innovation": zero, "tie": tie, "mean": None, "random": None}
+            return out
         z = pi._z(B) if z is None else z
 
         def carry(zb):  # base coefficients [B, R, m] → (the base draw, the innovation) in the modes [B, R, M]
@@ -255,7 +266,6 @@ class FlowOperator(nn.Module):
             g = first.view(B // K, K, *first.shape[1:])  # and of full variance already: no factor)
             first = (g - g.mean(1, keepdim=True)).reshape(first.shape)
         eps = self.strength * first
-        tie = -self.beta * f
         out = torch.zeros_like(cx)
         out[:, self.rows] = tie + eps
         if self.lrow is not None:  # ln pₛ given the rows' innovation (or increment): C_lR C_RR⁻¹ ε + C_ll z_l, per mode

@@ -645,12 +645,19 @@ class Forecaster:
                 xp, tp = past[1][2], past[1][3]
                 keep = (pi.noise, pi.ledger_every, m.exchange)
                 pi.noise, pi.ledger_every, m.exchange = 0.0, 0, None  # yesterday's deterministic one-day forecast
+                op = getattr(pi, "flow_op", None)
+                if op is not None:  # the operator's innovation is the random force of its degrees: off as well, or
+                    op.silent = True  # the residual would hold a random draw that every member then shares (§65.27)
                 pi.reset()
                 if pi.momentum:
                     v1, _ = momentum_at(1, list(range(len(t0))))
                     pi.momentum_start(v1[sel])
-                yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
-                pi.noise, pi.ledger_every, m.exchange = keep
+                try:
+                    yp = m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
+                finally:
+                    pi.noise, pi.ledger_every, m.exchange = keep
+                    if op is not None:
+                        op.silent = False
                 y = torch.zeros_like(x_now)
                 # continuous_mesh worlds read yesterday's forecast on the mesh itself (as the next day would)
                 fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
