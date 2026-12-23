@@ -93,6 +93,62 @@ def signs(rows, P):
     return np.where(np.arange(P) < rows["zeta"][1], -1.0, 1.0)
 
 
+def height(a, D, lev=500.0, days=120):
+    """[P]: the weights of the temperature's rows and of ln p_s in the height of ``lev`` hPa (hydrostatic, so one set for the
+    sphere), read off the collected errors of the mean of the day by least squares, and the share of them it explains."""
+    z = df.load(a.collection, ())
+    take = lambda v: np.asarray(v[:: max(1, len(v) // max(1, days // 8))], np.float32)  # noqa: E731
+    x, y = [], []
+    for p in df.parts(a.collection):
+        done = json.load(open(os.path.join(p, "state.json")))["done"]
+        e, g = (np.load(os.path.join(p, f"{k}.npy"), mmap_mode="r")[:done] for k in ("err", "err_grid"))
+        b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
+        x.append(take(e).mean(1) @ (b["inv"] @ D.cells_to_grid.T).astype(np.float32))
+        y.append(take(g[:, list(df.FIELDS).index(f"z{lev:.0f}")]))
+    x, y = np.concatenate(x), np.concatenate(y)
+    k = [i for f in ("temp", "lnps") for i in range(*z["rows"][f])]
+    w = np.repeat(np.cos(np.deg2rad(D.lat)), len(D.lon))
+    u, v = x[:, k].transpose(1, 0, 2).astype(np.float64), y.reshape(len(y), -1).astype(np.float64)
+    c = np.linalg.solve(np.einsum("itg,jtg,g->ij", u, u, w, optimize=True), np.einsum("itg,tg,g->i", u, v, w, optimize=True))
+    left = v - np.tensordot(c, u, 1)
+    out = np.zeros(D.P)
+    out[k] = c
+    return out, 1 - float((left**2 * w).sum() / (v**2 * w).sum())
+
+
+COUNTS = {"rows": {"rows": 1.0}, "scores": {"rows": 0.5, "wind": 0.2, "z500": 0.15, "sp": 0.15}}
+
+
+class Counted:
+    """What of the rows [B, 2P, M] the mean's loss is counted in, every quantity in units of what is left of it: "rows",
+    each row as it is; "wind", the rotational wind, vorticity / √(n(n + 1)), which is made by the large scales where the
+    vorticity is made by the small ones; "z500", the height of 500 hPa, to which the errors of all layers below add up; "sp".
+    The network has finite years to learn from: what it is asked for in is what it learns first."""
+
+    def __init__(self, a, D, share):
+        import torch
+        P, n, eye = D.P, D.deg.astype(np.float64), np.eye(2 * D.P)
+        one, wind = np.ones(len(n)), np.where(n > 0, 1 / np.sqrt(np.maximum(n * (n + 1), 1)), 0)
+        c, known = height(a, D)
+        print(f"height of 500 hPa from the rows: {known:.3f} of its error's square", flush=True)
+        both = np.zeros((2, 2 * P))
+        both[0, :P] = both[1, P:] = c
+        of = lambda f: eye[[h + k for h in (0, P) for k in range(*D.rows[f])]]  # noqa: E731
+        self.what = {"rows": (eye, one), "wind": (of("zeta"), wind), "z500": (both, one), "sp": (of("lnps"), one)}
+        self.what = {k: tuple(torch.tensor(v, dtype=torch.float32) for v in q) for k, q in self.what.items()}
+        on, self.size, self.share = np.where(D.train)[0], {}, share
+        for k, (C, f) in self.what.items():
+            self.size[k] = sum(((C @ torch.from_numpy(D.w[i])) * f).double().square().sum(-1).sum(0) for i in np.array_split(on, -(-len(on) // 64))).float() / len(on)
+
+    def left(self, r, names=None):
+        """{quantity: its share that ``r`` leaves, the mean over days, rows and the day's end and mean}"""
+        return {k: ((((self.what[k][0] @ r) * self.what[k][1]).square().sum(-1)) / self.size[k]).mean() for k in names or self.what}
+
+    def __call__(self, r):
+        q = self.left(r, self.share)
+        return sum(w * q[k] for k, w in self.share.items())
+
+
 class Net:
     """The network with its inputs and units; ``ask`` gives m [B, 2P, M] in the modes and ln σ² [B, 2P, H · W] in units of
     the rows' size on the sphere."""
@@ -137,7 +193,7 @@ def fit(a):
     rng = np.random.default_rng(a.seed)
     N = Net(D, X, a.width, a.blocks, a.drop)
     W = torch.from_numpy(D.w)
-    norm = torch.tensor(1.0 / D.size, dtype=torch.float32)[None, :, None]
+    count = Counted(a, D, COUNTS[a.counts])
     to_grid = torch.tensor(D.to_grid)
     cosw = np.cos(np.deg2rad(D.lat))
     aw = torch.tensor(np.repeat(cosw / cosw.sum() / len(D.lon), len(D.lon)), dtype=torch.float32)  # [H · W], sums to 1
@@ -145,7 +201,7 @@ def fit(a):
     def loss(i, turned=None):
         m, s = N.ask(i, turned)
         r = W[i] - m
-        share = (r * norm).square().sum(-1).mean()  # 1: nothing known
+        share = count(r)  # 1: nothing known
         q = ((r.detach() @ to_grid) / N.unit).square()
         nll = 0.5 * ((s + q * (-s).exp()) * aw).sum(-1).mean()  # 0.5: every cell and day the same size
         return share, nll
@@ -194,7 +250,7 @@ def fit(a):
         got = [N.ask(j) for j in np.array_split(te, -(-len(te) // 32))]
     m, s = np.concatenate([g[0].numpy() for g in got]), np.concatenate([g[1].numpy() for g in got])
     v, r = D.w[te], D.w[te] - m
-    res = {"held": best, "share": {}}
+    res = {"held": best, "share": {}, "counted": tell(a, D, N, count, {"held-out days": held, str(a.year): te})}
     print(f"{a.year}: share of what is left that stays after m, " + " | ".join(WHAT) + "   " + "   ".join(BANDS))
     for g, q in groups(D.rows):
         c = []
@@ -217,6 +273,32 @@ def fit(a):
             fifth = [np.average(np.stack([sv[o], qv[o], qv[o] / sv[o]]), axis=1, weights=av[o]) for o in np.split(order, cut)]
             print(f"  {g:9s} " + "  ".join(f"{f[0]:.2f} {f[1]:.2f}" for f in fifth) + f"  | all: r²/σ² {np.average(qv / sv, weights=av):.2f}")
     json.dump(res, open(os.path.join(out, f"{a.name}_{a.year}.json"), "w"), indent=1)
+
+
+def tell(a, D, N, count, days):
+    """The share that the network's mean leaves of every counted quantity, {name of the days: {quantity: share}}, printed."""
+    import torch
+    got = {}
+    for name, ix in days.items():
+        with torch.no_grad():
+            q = [{k: float(v) * len(j) for k, v in count.left(torch.from_numpy(D.w[j]) - N.ask(j)[0]).items()} for j in np.array_split(ix, -(-len(ix) // 32))]
+            one = [{k: float(v) * len(j) for k, v in count.left(torch.from_numpy(D.w[j])).items()} for j in np.array_split(ix, -(-len(ix) // 32))]
+        got[name] = {k: sum(x[k] for x in q) / sum(x[k] for x in one) for k in q[0]}
+        print(f"share left by the mean, {name}: " + "  ".join(f"{k} {v:.4f}" for k, v in got[name].items()), flush=True)
+    return got
+
+
+def score(a):
+    """The counted quantities' shares for a network that is there already (``--name``)."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.name}.pt"), map_location="cpu", weights_only=False)
+    D = Days(a)
+    X, _ = channels(a, D)
+    N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
+    N.net.eval()
+    held = np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
+    tell(a, D, N, Counted(a, D, COUNTS[a.counts]), {"held-out days": held, str(a.year): np.where(np.array([d.year for d in D.dates]) == a.year)[0]})
 
 
 def predict(a):
@@ -386,7 +468,7 @@ def creation(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["fit", "predict", "creation"])
+    ap.add_argument("mode", choices=["fit", "score", "predict", "creation"])
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f5")
@@ -404,13 +486,14 @@ def main():
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--full", action="store_true", help="fit: single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
+    ap.add_argument("--counts", choices=sorted(COUNTS), default="rows", help="fit: what the mean's loss is counted in (``Counted``)")
     ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
     ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
     ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"fit": fit, "predict": predict, "creation": creation}[a.mode](a)
+    {"fit": fit, "score": score, "predict": predict, "creation": creation}[a.mode](a)
 
 
 if __name__ == "__main__":

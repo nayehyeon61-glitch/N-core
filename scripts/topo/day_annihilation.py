@@ -113,12 +113,12 @@ def main():
         # the ridge of a degree: the best for it and its two neighbours, the rows by their share
         share = np.zeros((len(RIDGES), N + 1))
         for j, lam in enumerate(RIDGES):
-            r = sum(np.stack([left(solve(G[o].sum(0)[n], H[o].sum(0)[n], lam), G[k, n], H[k, n], E[k, n]) for n in m])
+            r = sum(np.stack([left(solve(G[o, n].sum(0), H[o, n].sum(0), lam), G[k, n], H[k, n], E[k, n]) for n in m])
                     for k in range(t) for o in [[j_ for j_ in range(t) if j_ != k]])
             share[j, 1:] = (r / E[:t].sum(0)[1:]).mean(1)
         near = np.stack([share[:, [n for n in (q - 1, q, q + 1) if 1 <= n <= N]].mean(1) for q in m], 1)
         lam = np.concatenate([[1.0], np.array(RIDGES)[near.argmin(0)]])
-        d = np.stack([np.zeros((P, Q))] + [solve(G[:t].sum(0)[n], H[:t].sum(0)[n], lam[n]) for n in m])
+        d = np.stack([np.zeros((P, Q))] + [solve(G[:t, n].sum(0), H[:t, n].sum(0), lam[n]) for n in m])
         D[h] = d * sx[0] / unit[None, None]
         print(f"after {df.HOURS[h]} h: ridge by degree {' '.join(f'{v:g}' for v in lam[1:])}; {len(parts[-1])} unseen days: share of the error's square left | "
               f"variance of what is handed out + of what is left, over ERA5's   {'   '.join(BANDS)} ({time.time() - t0:.0f} s)")
