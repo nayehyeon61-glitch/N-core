@@ -110,6 +110,10 @@ class FlowOperator(nn.Module):
                   state share of it: its past (the warm start's residual of yesterday, decaying), which is a forecast
                   of the day's residual and no noise. Only the members' deviations are replaced by the draw (False:
                   the whole random force is off there)
+    ``own``       amplitude left of the Π field's own random force (with ``memory``: of the members' deviations) in
+                  the operator's degrees through the day (0). What the day-end increment adds reaches the fields
+                  the operator does not draw (moisture) only on the next day; a share of the day-long force keeps
+                  their spread. ``strength`` is then the innovation's share
     ``mean_draws``  draws per member. 1: the member's one draw is its innovation. More: the innovation is split
                   into what the state fixes (the mean of the member's draws) and the member's random part (its first
                   draw's deviation from that mean, at the conditional variance)
@@ -148,6 +152,7 @@ class FlowOperator(nn.Module):
             raise ValueError('lnps must be True, False, "innovation" or "increment"')
         self.lnps_whole = spec.get("lnps", True) == "increment"
         self.memory = bool(spec.get("memory", False))
+        self.own = float(spec.get("own", 0.0))
         self.mean_draws = int(spec.get("mean_draws", 1))
         self.antithetic = bool(spec.get("antithetic", False))
         self.centre = bool(spec.get("centre", self.mean_draws > 1))

@@ -221,6 +221,17 @@ def test_memory_keeps_what_the_members_share_of_the_random_force(setup):
             assert float((own.abs() / size[:, :R]).max()) > 1e-3
         else:
             assert float((own.abs() / size[:, :R]).max()) < 1e-9
+    # a share of the members' deviations left through the day: the shared past whole, the deviations at that amplitude
+    pi.flow_op.memory, pi.flow_op.own = True, 0.5
+    pi.reset()
+    pi.generator = torch.Generator().manual_seed(5)
+    pi.warm_start(past.repeat_interleave(2, 0))
+    f = pi.forcing(core, s, [10.0], 86400.0, n_steps=8)
+    f.begin_step(core, s, 10800.0)
+    rand, ar = f.rand @ pi.fwd, pi.ar
+    shared = ar.view(2, 2, P, -1).mean(1, keepdim=True).expand(-1, 2, -1, -1).reshape(ar.shape)
+    want = (shared + 0.5 * (ar - shared))[:, :R][..., part]
+    assert float(((rand[:, :R][..., part] - want).abs() / size[:, :R]).max()) < 1e-9
 
 
 def test_lnps_can_follow_the_rows_whole_increment(setup):

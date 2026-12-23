@@ -1301,11 +1301,12 @@ class PiForcing:
                     K = pi.members
                     if op.memory and K > 1 and y.shape[0] % K == 0:
                         # what the members of an initial state share of the random force is its past (the warm
-                        # start: yesterday's residual, decaying): it stays. Their deviations are the operator's
+                        # start: yesterday's residual, decaying): it stays. Their deviations are the operator's,
+                        # but for the share ``own`` of them that goes on through the day
                         g = y.view(-1, K, *y.shape[1:]).mean(1, keepdim=True).expand(-1, K, -1, -1).reshape(y.shape)
-                        y = y * op.keep + g * (1 - op.keep)
+                        y = y * op.keep + (g + op.own * (y - g)) * (1 - op.keep)
                     else:
-                        y = y * op.keep
+                        y = y * (op.keep + op.own * (1 - op.keep))
                 if (pi.drive is not None or pi.noise_project or pi.tie_left is not None or create is not None
                         or op is not None):
                     self.rand = pi.noise * (y @ pi.inv)
