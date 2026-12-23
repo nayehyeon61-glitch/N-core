@@ -31,6 +31,8 @@ Gravity waves are implicit as in the vertex core, with the Helmholtz problem on 
 
 from __future__ import annotations
 
+import os
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -56,7 +58,13 @@ class SigmaDualState(StateOps):
 
 
 class Stencil(nn.Module):
-    """A sparse matrix [N_out, N_in] applied to the last dimension by gathers (padded rows)."""
+    """A sparse matrix [N_out, N_in] applied to the last dimension by gathers (padded rows).
+
+    ``NCORE_STENCIL=csr`` in the environment applies it on the CPU as a compressed-row matrix product instead (MKL):
+    4 to 20 times faster on the core's stencils, the same sums in another order, so results agree to round-off and a
+    chaotic run is another realisation. Pairs of runs must therefore use the same setting (as with the number of
+    threads); the default keeps the realisations of the runs recorded in docs/design.md. Gradients and other devices
+    take the gathers."""
 
     def __init__(self, M: sp.spmatrix, dtype=torch.float32):
         super().__init__()
@@ -73,11 +81,20 @@ class Stencil(nn.Module):
         self.shape = M.shape
         self.register_buffer("idx", torch.as_tensor(idx), persistent=False)
         self.register_buffer("w", torch.as_tensor(w, dtype=dtype), persistent=False)
+        self._csr = None
+        if os.environ.get("NCORE_STENCIL", "gather") == "csr":
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta")
+                self._csr = torch.sparse_csr_tensor(torch.as_tensor(M.indptr, dtype=torch.int64), torch.as_tensor(M.indices, dtype=torch.int64),
+                                                    torch.as_tensor(M.data, dtype=dtype), size=M.shape, check_invariants=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        A = self._csr
+        if A is not None and x.device.type == "cpu" and x.dtype == A.dtype and not x.requires_grad:
+            y = A @ x.reshape(-1, self.shape[1]).T.contiguous()
+            return y.T.reshape(*x.shape[:-1], self.shape[0]).contiguous()
         g = x.index_select(-1, self.idx.reshape(-1)).unflatten(-1, tuple(self.idx.shape))
         return (g * self.w).sum(-1)
-
 
 
 class BlowUp(RuntimeError):
@@ -986,7 +1003,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         return du
 
     def integrate(self, s: SigmaDualState, duration: float, n_steps: int, forcing=None, scheme: str = "imex",
-                  noise=None, column=None, exchange=None, doy=None) -> SigmaDualState:
+                  noise=None, column=None, exchange=None, doy=None, tap=None) -> SigmaDualState:
         """``SigmaPrimitiveEquations.integrate`` on the rhombus wind. The Π field (``self.pi``) reads and writes the
         vertex view (``vertex_view``); its ζ, δ tendencies become a wind tendency through ``wind_increment``
         (``DualPiForcing``). The Itô exchange must be a ``DualItoExchange`` (losses and kicks on the rhombi)."""
@@ -1000,7 +1017,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             pf = self.pi.forcing(self, self.vertex_view(s), doy, duration, n_steps)
             forcing = DualPiForcing(self, pf, extra=forcing)
         return super().integrate(s, duration, n_steps, forcing=forcing, scheme=scheme, column=column,
-                                 exchange=exchange, doy=None)
+                                 exchange=exchange, doy=None, tap=tap)
 
     # ------------------------------------------------------------- initialisation (NNMI on A's cell modes)
     def nnmi(self, s: SigmaDualState, n_iter: int = 3, period_cutoff_h: float | None = None, relax: float = 1.0,

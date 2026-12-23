@@ -340,10 +340,15 @@ def day_of_year(t: float) -> int:
 class Forecaster:
     """Builds the worlds once and runs them free from daily-mean initial states (one step = one day)."""
 
-    def __init__(self, data: str, worlds: dict[str, str], clim_years=None, substeps: int = 16, device=None):
+    def __init__(self, data: str, worlds: dict[str, str], clim_years=None, substeps: int = 16, device=None,
+                 starts: str | None = None):
+        """``data``: the daily means (climate, truth and, by default, the initial states). ``starts`` (or NCORE_STARTS
+        in the environment): another daily data set for the initial states and the days before them, e.g. the last
+        analysis of every day (data/era5_5p625_18utc, for worlds with ``day_means``; design.md §65.30)."""
         if clim_years is None:  # 2015–2017 unless NCORE_CLIM_YEARS names a longer record (the + version)
             clim_years = [int(y) for y in os.environ.get("NCORE_CLIM_YEARS", "2015 2016 2017").replace(",", " ").split()]
         self.data, self.clim_years = data, list(clim_years)
+        self.starts = starts or os.environ.get("NCORE_STARTS") or data
         st = np.load(os.path.join(data, "static.npz"))
         self.lat, self.lon, self.levels = st["lat"], st["lon"], [int(p) for p in st["levels"]]
         self.orog, self.lsm = st["geopotential_at_surface"], st["land_sea_mask"]
@@ -532,12 +537,13 @@ class Forecaster:
 
     # ------------------------------------------------------------------ states
     def initial_state(self, dates) -> tuple[dict, torch.Tensor]:
-        """Daily-mean ERA5 states of the given dates ('YYYY-MM-DD', one or a list) from the data directory."""
+        """ERA5 states of the given dates ('YYYY-MM-DD', one or a list) from the directory of the starts (daily means
+        unless ``starts`` names another)."""
         dates = [dates] if isinstance(dates, str) else list(dates)
         xs, ts = [], []
         for d in dates:
             day = dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
-            ds = ERA5Pairs(self.data, [day.year], horizon=0, extra=("sp", "t2m"))
+            ds = ERA5Pairs(self.starts, [day.year], horizon=0, extra=("sp", "t2m"))
             i = (day - dt.datetime(day.year, 1, 1, tzinfo=dt.timezone.utc)).days
             s = ds[i]
             xs.append({v: s[v][0] for v in (*VARS, "sp", "t2m")})
@@ -577,7 +583,7 @@ class Forecaster:
         """The packed analyses of the day ``back`` days before every start [N, P, V] (as the Π law of ``m`` reads
         them) and which of them exist in the data directory."""
         dates = [dt.datetime.fromtimestamp(t - 86400.0 * back, dt.timezone.utc).strftime("%Y-%m-%d") for t in t0.tolist()]
-        ok = [os.path.exists(os.path.join(self.data, d[:4], "t.npy")) for d in dates]
+        ok = [os.path.exists(os.path.join(self.starts, d[:4], "t.npy")) for d in dates]
         sel = [k for k, h in enumerate(ok) if h]
         if not sel:
             return None, ok, None, None

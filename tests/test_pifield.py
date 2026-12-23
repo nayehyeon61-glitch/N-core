@@ -683,6 +683,34 @@ def test_source_after_the_transfer_is_added_as_it_is(setup):
                           evolution="flow").drift(core, s, doy), atol=1e-12)
 
 
+def test_law_after_the_transfer_is_added_as_it_is(setup):
+    """§65.30: ``after`` is a second law, in physical units per day, that the transfer does not touch: blocks on the
+    anomaly, its rotation and both times μ, μ². A push is a source of every sample's own, added the same way."""
+    mesh, ops, core, state, lat, lon = setup
+    P = 2 * len(core.sigma) + 1
+    tb = tables(core, rotation=True)
+    nm = np.array([(n, m) for n in range(7) for m in range(n + 1)])
+    transfer = {"nm": nm, "h": torch.as_tensor(0.5 * np.exp(-1j * nm[:, 1] * 0.4))[:, None].repeat(1, P)}
+    eye = torch.eye(P, dtype=F64).expand(N_MAX + 1, P, P)
+    after = {"kinds": ["x", "dx", "mx", "mmdx"], "B": torch.cat([-0.3 * eye, 0.05 * eye, 0.2 * eye, -0.1 * eye], -1)}
+    kw = dict(noise=0.0, evolution="flow", ledger_every=0, transfer=transfer)
+    s, doy = state(2), torch.tensor([10, 200])
+    base, pi = PiField(core, tb, **kw), PiField(core, {**tb, "after": after}, **kw)
+    xa = PiField.pack(s) - base.seasonal(base.xbar, doy)
+    modes = lambda f: (f @ base.fwd) @ base.inv  # noqa: E731
+    low = lambda f: modes(f) - ops.mean(modes(f))[..., None]  # noqa: E731
+    x, dx, mu = modes(xa), modes(base.rotate(core, xa)), torch.sin(lat)
+    want = -0.3 * low(x) + 0.05 * low(dx) + 0.2 * low(x * mu) - 0.1 * low(dx * mu**2)
+    d0, d1 = base.forcing(core, s, doy, 86400.0, 16).det, pi.forcing(core, s, doy, 86400.0, 16).det
+    assert ((d1 - d0 - want).abs().amax(-1) < 1e-8 * want.abs().amax(-1)).all()
+    assert ((pi.drift(core, s, doy) - base.drift(core, s, doy) - want).abs().amax(-1) < 1e-8 * want.abs().amax(-1)).all()
+    pi.push = torch.randn(2, P, ops.mass.shape[0], generator=torch.Generator().manual_seed(0), dtype=F64) * want.abs().amax(-1, keepdim=True)
+    d2 = pi.forcing(core, s, doy, 86400.0, 16).det
+    assert torch.allclose(d2 - d1, pi.push, atol=0, rtol=1e-6)
+    with pytest.raises(ValueError):
+        PiField(core, {**tb, "after": {"kinds": ["x", "v"], "B": after["B"][..., :2 * P]}}, **kw)
+
+
 def test_latitude_part_reads_the_anomaly_times_sin_latitude(setup):
     """The law's latitude part (design.md §65.22 (12)): a block c 1 on "mx" adds c times the part in degrees 1 … N of
     μ × (the anomaly as the modes hold it), μ = sin φ; on "mmdx" the same of μ² × its rotation. It is added to the

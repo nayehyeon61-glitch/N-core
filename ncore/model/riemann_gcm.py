@@ -107,13 +107,22 @@ class RiemannianGCM(nn.Module):
         cover_dissipation: float = 0.0,
         cover_eta: bool = False,
         dual_variables: bool | dict = False,
+        day_means: int = 0,
     ):
         super().__init__()
+        # day_means = k (design.md §65.30): the output of a step is the mean of the k equally spaced states it passes
+        # through, the last one its end; the next step goes on from that end (kept beside the output in ``_last``).
+        # With starts at 18 UTC and k = 4 the outputs are the means of 00, 06, 12, 18 UTC: the daily means of the data.
+        # 0: the output is the end of the step
+        self.day_means = int(day_means)
+        if self.day_means and (not continuous_mesh or n_substeps % self.day_means):
+            raise ValueError("day_means needs continuous_mesh and must divide the sub-steps of a step")
         # continuous_mesh (design.md §32): a forecast keeps its state on the mesh from day to day; only the output
         # goes to the grid (y_k = x_0 + R[diagnose(s_k) − diagnose(s_0)], the increments telescope). Default: every
         # day starts from the grid state again (encode, balance), so the grid ↔ mesh maps act on every increment.
         self.continuous_mesh = bool(continuous_mesh)
         self._last = None
+        self.passed = []
         # output_remap="face" (design.md §32): the mesh increments go to the grid through a cubic inside every face
         # (in the face's own plane) and the winds as ζ, δ (2-forms) through the grid's spherical harmonics, instead of
         # the P1 (barycentric) map and vertex wind vectors. Static fields and the encoding keep the bilinear map.
@@ -639,6 +648,8 @@ class RiemannianGCM(nn.Module):
                 bc["ln_p"] = self.ln_p_levels
         if self.continuous_mesh and self._last is not None and x is self._last[0]:
             s0 = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
+            if self.day_means:
+                x = self._last[2]  # and that end on the grid: what was handed out is the mean of the day
         else:
             s0 = self.encode(x)
             if hasattr(self.core, "reset_partner"):
@@ -681,17 +692,33 @@ class RiemannianGCM(nn.Module):
             base3 = column
             column = lambda s, dt: self.condensation(self.core, base3(s, dt) if base3 is not None else s, dt)  # noqa: E731
         kw = {} if self.exchange is None else {"exchange": self.exchange}
+        passed = []
+        if self.day_means:
+            every = self.n_substeps // self.day_means
+            kw["tap"] = lambda k, s: passed.append(s) if k % every == 0 else None
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
                                  scheme=self.time_scheme, doy=doy, **kw)
-        inc = self.to_grid_increment(self.diagnose(s0), self.diagnose(s1))
-        y = {k: x[k] + inc[k] for k in self.variables}
-        if "t2m" in x:  # boundary condition, persisted
-            y["t2m"] = x["t2m"]
-        y["q"] = y["q"].clamp_min(0)
-        if self.saturation_adjustment:
-            y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
-        if self.continuous_mesh:
-            self._last = (y, s1)
+        d0 = self.diagnose(s0)
+
+        def on_grid(s):
+            inc = self.to_grid_increment(d0, self.diagnose(s))
+            y = {k: x[k] + inc[k] for k in self.variables}
+            if "t2m" in x:  # boundary condition, persisted
+                y["t2m"] = x["t2m"]
+            y["q"] = y["q"].clamp_min(0)
+            if self.saturation_adjustment:
+                y["q"], y["t"] = saturation_adjustment(y["q"], y["t"], self.p_levels, q_max=self.q_max)
+            return y
+
+        if not self.day_means:
+            y = on_grid(s1)
+            if self.continuous_mesh:
+                self._last = (y, s1)
+            return y
+        self.passed = passed  # the states of the day on the mesh
+        states = [on_grid(s) for s in passed]
+        y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
+        self._last = (y, s1, states[-1])
         return y
 
 

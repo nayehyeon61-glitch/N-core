@@ -11,7 +11,14 @@ step of 24 h (16 sub-steps of 90 min) and is compared with the daily mean of day
 states the forecast passes through at 00, 06, 12, 18 UTC of day d + 1.
 
 modes
+  starts write the snapshots of one UTC hour of every day (``--hour``, 18: the last analysis of a day) as a daily data
+         set, the starts of the worlds that average the states a day passes through (``day_means`` of the model)
   grow   errors of forecasts by 6-hour steps from snapshots and of the daily mean they give, beside the daily-mean start
+  shock  how the error grows hour by hour from an analysis, split into the part every start repeats (the core moving to
+         its own balance) and the rest, for the initialisations of ``--inits``
+  cycle  an assimilation run over the hours before the start: the core is pulled to the 6-hourly analyses (nudging), so
+         it arrives in its own balance and shows how much it had to be corrected (the model error q of eq. 12.21);
+         the forecast starts from there and keeps q as a forcing
   steps  the core's error of every single 6-hour step of a year from the analyses (what an assimilation cycle calls the
          innovation), in the Π field's modes: residual and start state [step, row, mode], grid errors of the scored fields
   memory what fixes those errors: the hour of the day and the season, the errors of the steps before (the augmented
@@ -20,6 +27,7 @@ modes
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import json
 import os
@@ -90,18 +98,172 @@ class Steps:
         self.m.step_seconds, self.m.n_substeps, self.m.core.pi = self.old
 
 
-def run_hours(m, pi, fc, x, start: list[dt.datetime], n: int, hours: float = 6.0):
-    """``n`` steps of ``hours`` from the state ``x`` at the times ``start``: the list of the grid states."""
+def run_hours(m, pi, fc, x, start: list[dt.datetime], n: int, hours: float = 6.0, mesh=None):
+    """``n`` steps of ``hours`` from the state ``x`` at the times ``start``: the list of the grid states. ``mesh``: the
+    model's own state at the start; the forecast is then x + (the change of the model from ``mesh``)."""
     import torch
     t0 = torch.tensor([t.replace(tzinfo=dt.timezone.utc).timestamp() for t in start], dtype=torch.float64)
     pi.reset()
-    m._last = None
+    m._last = None if mesh is None else (x, mesh)
     out, state = [], x
     for j in range(n):
         # the season of a daily record is read at its middle (``day_of_year`` adds 12 h): the step's middle here
         state = m(state, {"time": t0 + 3600.0 * hours * (j + 0.5) - 43200.0, "cosz_offsets_h": fc.cosz})
         out.append(state)
     return out
+
+
+class Nudge:
+    """``RiemannianGCM.physics`` of an assimilation run: the state is pulled to the analyses, interpolated in time
+    between the 6-hourly ones, at the rate 1/``tau`` (hours). What it adds per second, averaged from ``keep_from``
+    hours on, is the model's error as a tendency."""
+
+    def __init__(self, goals, step: float, tau: float, keep_from: float):
+        self.goals, self.step, self.tau, self.keep_from = goals, step, tau, keep_from
+        self.t, self.sum, self.n = 0.0, None, 0
+
+    def __call__(self, s, model, forcings):
+        mid = self.t + 0.5 * self.step
+        i = min(int(mid // 6), len(self.goals) - 2)
+        w = mid / 6 - i
+        add = s.map(lambda a, g0, g1: ((1 - w) * g0 + w * g1 - a) / (3600.0 * self.tau), self.goals[i], self.goals[i + 1])
+        if self.t >= self.keep_from - 1e-6:
+            self.sum = add if self.sum is None else self.sum + add
+            self.n += 1
+        self.t += self.step
+        return add
+
+    def error(self):
+        return self.sum.map(lambda a: a / self.n)
+
+
+class Keep:
+    """``RiemannianGCM.physics`` of a forecast that keeps the assimilation's model error: q e^{−t/τ} (``tau`` hours; 0:
+    no decay), held over every step."""
+
+    def __init__(self, q, step: float, tau: float, gain: float = 1.0, wind: float = 1.0):
+        self.q, self.step, self.tau, self.gain, self.t = q, step, tau, gain, 0.0
+        if wind != 1.0:
+            self.q = type(q)(wind * q.u, q.temp, q.q, q.lnps)
+
+    def __call__(self, s, model, forcings):
+        f = self.gain * (1.0 if self.tau <= 0 else float(np.exp(-(self.t + 0.5 * self.step) / self.tau)))
+        self.t += self.step
+        return self.q.map(lambda a: f * a)
+
+
+def cycle(a):
+    """Forecasts of the daily means of day d + 1 … d + ``--days`` from 18 UTC of every ``--every``-th day d, for the
+    ``--starts`` (start:forcing:law|pure). start "cold[hours]": the analysis, balanced (hours: the longest period of the
+    gravity waves the balance takes in, 12 without a number); "calm": the analysis without the standing part of its hour
+    (``starts --calm``); "cycled": where the assimilation run of ``--spin`` hours arrived. forcing "0": none; "q[hours][-u]": the model error the last 24 h of that run asked for, decaying with that
+    time (no number: kept as it is), "-u" without its wind part."""
+    import torch
+    fc, pi, m = setup(a)
+    six, pick = os.path.join(ROOT, a.six), fields(fc)
+    first = dt.datetime(a.year, 1, 1)
+    days = [first + dt.timedelta(days=i) for i in range(3 + a.offset, 364 - a.days, a.every)]
+    runs = [r.split(":") for r in a.starts.split(",")]
+    names = [":".join(r) for r in runs]
+    E = {n: {g: [] for g in pick} for n in names}
+    cutoff = m.init_cutoff_h
+    still = None
+    if any(r[0] == "calm" for r in runs):
+        still = copy.copy(fc)
+        still.starts = os.path.join(ROOT, "data/era5_5p625_18utc_calm")
+    t0 = time.time()
+    with torch.no_grad():
+        for i0 in range(0, len(days), a.batch):
+            ds = days[i0:i0 + a.batch]
+            at = lambda h: [d + dt.timedelta(hours=h) for d in ds]  # noqa: E731, B023
+            goal = [fc.initial_state([(d + dt.timedelta(days=k)).date().isoformat() for d in ds])[0] for k in range(1, a.days + 1)]
+            xs = [snapshots(six, at(18 - a.spin + 6 * j)) for j in range(a.spin // 6 + 1)]
+            enc = [m.encode(x) for x in xs]
+            calm = still.initial_state([d.date().isoformat() for d in ds])[0] if still is not None else None
+            came = {}
+            for law in {r[2] for r in runs if r[0] == "cycled" or r[1] != "0"}:
+                with Steps(m, a.minutes / 60, a.minutes, law == "law"):
+                    m.physics = Nudge(enc, a.minutes / 60, a.tau, a.spin - 24)
+                    run_hours(m, pi, fc, xs[0], at(18 - a.spin), round(a.spin * 60 / a.minutes), a.minutes / 60)
+                    came[law] = (m._last[1], m.physics.error())
+            for (start, force, law), name in zip(runs, names):
+                m.physics = None
+                if force != "0":
+                    m.physics = Keep(came[law][1], 6.0, float(force[1:].replace("-u", "") or 0), a.gain, 0.0 if force.endswith("-u") else 1.0)
+                m.init_cutoff_h = float(start[4:]) if start.startswith("cold") and start[4:] else cutoff
+                with Steps(m, 6.0, a.minutes, law == "law"):
+                    ys = run_hours(m, pi, fc, calm if start == "calm" else xs[-1], at(18), 4 * a.days, mesh=came[law][0] if start == "cycled" else None)
+                m.init_cutoff_h = cutoff
+                for g, p in pick.items():
+                    E[name][g].append(np.stack([square_error({p[0]: torch.stack([y[p[0]] for y in ys[4 * k:4 * k + 4]]).mean(0)}, goal[k], p, fc.lat)
+                                                for k in range(a.days)], 1))
+            m.physics = None
+            print(f"{min(i0 + a.batch, len(days))}/{len(days)} days ({time.time() - t0:.0f} s)", flush=True)
+    os.makedirs(os.path.join(ROOT, a.out), exist_ok=True)
+    np.savez(os.path.join(ROOT, a.out, f"cycle_{a.year}{'_' + a.tag if a.tag else ''}.npz"), dates=np.array([d.date().isoformat() for d in days]),
+             runs=np.array(names), fields=np.array(list(pick)), err=np.array([[np.concatenate(E[n][g]) for g in pick] for n in names]),
+             arg=json.dumps(vars(a)))
+    cycle_score(a)
+
+
+def cycle_score(a):
+    """rmse of the daily means by day for every run of ``--tag T1,T2,…`` (pieces of one experiment read together) with
+    the ratio to the first run and a paired bootstrap over the dates."""
+    zs = [np.load(os.path.join(ROOT, a.out, f"cycle_{a.year}{'_' + t if t else ''}.npz")) for t in a.tag.split(",")]
+    names, flds = list(zs[0]["runs"]), list(zs[0]["fields"])
+    err = np.concatenate([z["err"] for z in zs], 2)  # [run, field, date, day]
+    n = err.shape[2]
+    idx = np.random.default_rng(0).integers(0, n, (2000, n))
+    print(f"{n} dates; rmse of the daily means by day (ratio to {names[0]}; * = the 95 % interval leaves 1)")
+    for j, g in enumerate(flds):
+        for i, nm in enumerate(names):
+            cells = []
+            for k in range(err.shape[3]):
+                x, y = err[i, j, :, k], err[0, j, :, k]
+                lo, hi = np.percentile(np.sqrt(x[idx].mean(1) / y[idx].mean(1)), [2.5, 97.5])
+                cells.append(f"{np.sqrt(x.mean()):9.4g} {np.sqrt(x.mean() / y.mean()):.3f}{'*' if lo > 1 or hi < 1 else ' '}")
+            print(f"  {g:5s} {nm:18s}" + " ".join(cells))
+
+
+def starts(a):
+    """``data/era5_5p625_<hour>utc``: the states of ``--hour`` UTC of every day of ``--years``, one record a day.
+    ``--calm``: without what that hour of the day differs by from the daily mean in every year (mean, annual and
+    half-annual cycle of the difference over ``--tide-years``): the core has no sun that moves, so the tides and the
+    afternoon's warmth of the analysis would run off as waves; the forecasts are verified as means of the day."""
+    out = os.path.join(ROOT, a.out if a.out != "runs/topo/hourly" else f"data/era5_5p625_{a.hour:02d}utc" + ("_calm" if a.calm else ""))
+    six = os.path.join(ROOT, a.six)
+    record = lambda y, v: np.load(os.path.join(six, str(y), f"{v}.npy"), mmap_mode="r")  # noqa: E731
+
+    def season(n):
+        w = 2 * np.pi * np.arange(n) / 365.25
+        return np.stack([np.ones(n), np.cos(w), np.sin(w), np.cos(2 * w), np.sin(2 * w)], 1)
+
+    os.makedirs(out, exist_ok=True)
+    kept = {}  # variable → [4 hours, 5, (levels,) lat, lon]
+    for v in VARS6:
+        if a.calm:
+            xx, xy = 0.0, 0.0
+            for y in a.tide_years:
+                r = record(y, v)
+                n = len(r) // 4
+                d = np.stack([(q := r[4 * i:4 * i + 4].astype(np.float64)) - q.mean(0) for i in range(n)])
+                S = season(n)
+                xx, xy = xx + S.T @ S, xy + np.stack([np.tensordot(S.T, d[:, j], 1) for j in range(4)])
+            kept[v] = np.stack([np.tensordot(np.linalg.inv(xx), q, 1) for q in xy]).astype(np.float32)
+        for y in a.years:
+            os.makedirs(os.path.join(out, str(y)), exist_ok=True)
+            x = np.asarray(record(y, v)[a.hour // 6::4])
+            if a.calm:
+                x = x - np.tensordot(season(len(x)), kept[v][a.hour // 6], 1).astype(np.float32)
+                x = x.clip(0) if v == "q" else x
+            np.save(os.path.join(out, str(y), f"{v}.npy"), x)
+        print(v, "DONE", flush=True)
+    np.savez(os.path.join(out, "static.npz"), **np.load(os.path.join(six, "static.npz")))
+    if a.calm:
+        for j in range(4):
+            np.savez(os.path.join(out, f"tide_{6 * j:02d}.npz"), **{v: c[j] for v, c in kept.items()})
+    json.dump({"step_hours": 24, "definition": f"{a.hour} UTC snapshot" + (" without the standing part of that hour" if a.calm else ""),
+               "source": a.six}, open(os.path.join(out, "meta.json"), "w"))
 
 
 def grow(a):
@@ -173,6 +335,64 @@ def grow_score(a):
             s = np.sqrt(z[f"snap {nm}"].mean(1))
             for j, g in enumerate(flds):
                 print(f"  {nm:14s} {g:5s} " + " ".join(f"{x:8.4g}" for x in s[j]))
+
+
+#: initialisation of a start: (the model's ``initialization``, its ``init_diabatic``)
+INITS = {"nnmi": ("nnmi", None), "none": ("none", None), "diabatic": ("nnmi", "column")}
+
+
+def shock(a):
+    """Forecasts of ``--hours`` from the analyses of every ``--every``-th day, the start hour going round 00, 06, 12,
+    18 UTC (so what the hours of the day do differently averages out of the mean over the starts), for every
+    init[:law] of ``--inits``. Written: the error fields [start, lead, field, lat, lon] of every variant."""
+    import torch
+    fc, pi, m = setup(a)
+    six, pick = os.path.join(ROOT, a.six), fields(fc)
+    first = dt.datetime(a.year, 1, 1)
+    start = [first + dt.timedelta(days=int(d), hours=6 * (i % 4)) for i, d in enumerate(range(1 + a.offset, 362, a.every))]
+    n = int(a.hours // 6)
+    names = a.inits.split(",")
+    out = {v: np.zeros((len(start), n, len(pick), len(fc.lat), len(fc.lon)), np.float32) for v in names}
+    keep = (m.initialization, m.init_diabatic)
+    t0 = time.time()
+    with torch.no_grad():
+        for i0 in range(0, len(start), a.batch):
+            t = start[i0:i0 + a.batch]
+            x = snapshots(six, t)
+            truth = [snapshots(six, [q + dt.timedelta(hours=6 * (j + 1)) for q in t]) for j in range(n)]
+            for v in names:
+                init, _, law = v.partition(":")
+                m.initialization, m.init_diabatic = INITS[init]
+                with Steps(m, 6.0, a.minutes, law == "law"):
+                    ys = run_hours(m, pi, fc, x, t, n)
+                for j in range(n):
+                    for k, (f, lev) in enumerate(pick.values()):
+                        e = truth[j][f] - ys[j][f].to(truth[j][f])
+                        out[v][i0:i0 + len(t), j, k] = (e if lev is None else e[:, lev]).float().numpy()
+            print(f"{min(i0 + a.batch, len(start))}/{len(start)} starts ({time.time() - t0:.0f} s)", flush=True)
+    m.initialization, m.init_diabatic = keep
+    os.makedirs(os.path.join(ROOT, a.out), exist_ok=True)
+    np.savez(os.path.join(ROOT, a.out, f"shock_{a.year}{'_' + a.tag if a.tag else ''}.npz"), start=np.array([s.isoformat() for s in start]),
+             fields=np.array(list(pick)), lat=np.asarray(fc.lat, float), **out)
+    shock_score(a)
+
+
+def shock_score(a):
+    """Per field and lead: rmse, and the rms of what every start repeats (the product of the means of two halves of
+    the starts, so chance does not count as repeated)."""
+    z = np.load(os.path.join(ROOT, a.out, f"shock_{a.year}{'_' + a.tag if a.tag else ''}.npz"))
+    w = np.cos(np.deg2rad(z["lat"]))[:, None]
+    w = w / w.mean()
+    names = [k for k in z.files if k not in ("start", "fields", "lat")]
+    n = len(z["start"])
+    half = (np.arange(n) // 4) % 2  # whole rounds of the four start hours in either half
+    print(f"{n} starts; leads 6, 12, … h: rmse | rms of the part every start repeats")
+    for j, g in enumerate(z["fields"]):
+        for v in names:
+            e = z[v][:, :, j].astype(float)
+            total = np.sqrt((e**2 * w).mean((0, 2, 3)))
+            both = (e[half == 0].mean(0) * e[half == 1].mean(0) * w).mean((1, 2))
+            print(f"  {g:5s} {v:13s} " + " ".join(f"{q:8.4g}" for q in total) + " | " + " ".join(f"{q:8.4g}" for q in np.sign(both) * np.sqrt(np.abs(both))))
 
 
 def steps(a):
@@ -332,8 +552,12 @@ def memory(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["grow", "grow-score", "steps", "memory"])
+    ap.add_argument("mode", choices=["starts", "grow", "grow-score", "shock", "shock-score", "cycle", "cycle-score", "steps", "memory"])
     ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--years", type=int, nargs="+", default=[2013, 2014, 2015, 2016, 2017, 2018, 2019], help="starts")
+    ap.add_argument("--hour", type=int, default=18, choices=[0, 6, 12, 18], help="starts: the UTC hour")
+    ap.add_argument("--calm", action="store_true", help="starts: take out what that hour differs by from the daily mean in every year")
+    ap.add_argument("--tide-years", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--daily", default="data/era5_5p625_daily")
     ap.add_argument("--six", default="data/era5_5p625_6h")
     ap.add_argument("--world", default="runs/topo/subgrid/world.arg")
@@ -344,13 +568,21 @@ def main():
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--hours", type=float, default=48.0, help="shock: the length of the forecasts")
+    ap.add_argument("--inits", default="nnmi,none,diabatic,nnmi:law", help="shock: init[:law] (INITS)")
+    ap.add_argument("--starts", default="cold:0:pure,cold:q:pure,cycled:0:pure,cycled:q:pure", help="cycle: start:forcing:law")
+    ap.add_argument("--spin", type=int, default=36, help="cycle: hours of the assimilation run (its last 24 give q)")
+    ap.add_argument("--tau", type=float, default=6.0, help="cycle: hours of the pull to the analyses")
+    ap.add_argument("--gain", type=float, default=1.0, help="cycle: factor of the kept model error")
+    ap.add_argument("--days", type=int, default=2, help="cycle: days of the forecasts")
     ap.add_argument("--part", default="0/1", help="steps: piece i of n of the year")
     ap.add_argument("--limit", type=int, default=0, help="steps: at most this many (a trial)")
     ap.add_argument("--minutes", type=float, default=90.0, help="steps: the core's sub-step")
     ap.add_argument("--lags", type=int, default=4, help="memory: how many steps back")
     ap.add_argument("--law", action="store_true", help="steps: with the daily Π law instead of the pure core")
     a = ap.parse_args()
-    {"grow": grow, "grow-score": grow_score, "steps": steps, "memory": memory}[a.mode](a)
+    {"starts": starts, "grow": grow, "grow-score": grow_score,
+     "cycle": cycle, "cycle-score": cycle_score, "shock": shock, "shock-score": shock_score, "steps": steps, "memory": memory}[a.mode](a)
 
 
 if __name__ == "__main__":

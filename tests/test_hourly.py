@@ -64,3 +64,50 @@ def test_square_error_is_the_area_mean():
     y = {"t": x["t"] + 2.0, "sp": x["sp"] - 3.0}
     assert h.square_error(y, x, ("t", 4), lat) == pytest.approx([4.0, 4.0])
     assert h.square_error(y, x, ("sp", None), lat) == pytest.approx([9.0, 9.0])
+
+
+def small_model(**kw):
+    from ncore.model.riemann_gcm import RiemannianGCM
+    lat, lon = np.linspace(-87.1875, 87.1875, 32), np.arange(64) * 5.625
+    return RiemannianGCM([250, 500, 850], lat, lon, mesh_level=2, vertical="sigma", orography=np.zeros((32, 64)), initialization=None,
+                         structure_preserving=True, continuous_mesh=True, **kw).eval(), lat, lon
+
+
+def test_a_day_hands_out_the_mean_of_the_states_it_passes_through():
+    """day_means = 2: one step of 6 h gives the mean of the states at 3 and 6 h, and the next goes on from its end."""
+    whole, lat, lon = small_model(step_hours=6.0, n_substeps=4, day_means=2)
+    half, _, _ = small_model(step_hours=3.0, n_substeps=2)
+    la, lo = torch.deg2rad(torch.tensor(lat, dtype=torch.float32))[:, None], torch.deg2rad(torch.tensor(lon, dtype=torch.float32))[None]
+    wave = torch.cos(la) ** 2 * torch.sin(3 * lo)
+    x = {"u": (20 * torch.cos(la) + 2 * wave)[None, None].repeat(1, 3, 1, 1), "v": (2 * wave)[None, None].repeat(1, 3, 1, 1),
+         "t": (torch.tensor([220.0, 255.0, 280.0])[:, None, None] + 3 * wave)[None], "q": torch.full((1, 3, 32, 64), 1e-3),
+         "z": (torch.tensor([1.0e5, 5.5e4, 1.4e4])[:, None, None] + 200 * wave)[None], "sp": 1.0e5 + 100 * wave[None]}
+    f = {"time": torch.tensor([1514764800.0], dtype=torch.float64)}
+    with torch.no_grad():
+        y1 = whole(x, f)
+        y2 = whole(y1, f)
+        z = [x]
+        for _ in range(4):
+            z.append(half(z[-1], f))
+    for k in ("u", "v", "t", "z", "sp"):
+        for y, (a, b) in ((y1, z[1:3]), (y2, z[3:5])):
+            assert torch.allclose(y[k], (a[k] + b[k]) / 2, atol=2e-5 * float(a[k].abs().max())), k
+    assert not torch.allclose(y1["u"], z[2]["u"], atol=1e-4 * 20)  # the mean of the states is not the end of the step
+    with pytest.raises(ValueError):
+        small_model(step_hours=6.0, n_substeps=4, day_means=3)
+
+
+def test_the_two_kernels_of_a_stencil_give_the_same_sums(monkeypatch):
+    import scipy.sparse as sp
+    from ncore.dynamics.sigma_dual import Stencil
+    M = sp.random(50, 40, density=0.12, random_state=0, format="csr") + sp.eye(50, 40)
+    x = torch.randn(3, 2, 40, generator=torch.Generator().manual_seed(1), dtype=F64)
+    gather = Stencil(M, dtype=F64)
+    monkeypatch.setenv("NCORE_STENCIL", "csr")
+    csr = Stencil(M, dtype=F64)
+    assert gather._csr is None and csr._csr is not None
+    assert torch.allclose(csr(x), gather(x), rtol=1e-12, atol=1e-12) and csr(x).shape == (3, 2, 50)
+    assert torch.allclose(gather(x), torch.tensor((M @ x.reshape(-1, 40).numpy().T).T).reshape(3, 2, 50), rtol=1e-12, atol=1e-12)
+    y = x.clone().requires_grad_(True)  # gradients take the gathers
+    csr(y).sum().backward()
+    assert torch.allclose(y.grad, torch.tensor(np.asarray(M.sum(0)).ravel()).expand_as(x))

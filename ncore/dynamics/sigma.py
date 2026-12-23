@@ -773,7 +773,7 @@ class SigmaPrimitiveEquations(nn.Module):
         return self.ops.integrate(col)
 
     def integrate(self, s: SigmaState, duration: float, n_steps: int, forcing: SigmaState | None = None,
-                  scheme: str = "imex", noise=None, column=None, exchange=None, doy=None) -> SigmaState:
+                  scheme: str = "imex", noise=None, column=None, exchange=None, doy=None, tap=None) -> SigmaState:
         """Integrate dS = [Dyn(S) + forcing] dt (+ noise), as the isobaric core, with optional fixers. ``forcing`` is a
         tendency state held over the call or a callable x ↦ tendency state evaluated at every stage (the Π field's
         pressure tendency is given as ∂pₛ/∂t, so its ln pₛ tendency depends on the stage's pₛ: design.md §22).
@@ -791,7 +791,8 @@ class SigmaPrimitiveEquations(nn.Module):
         energy the ∇⁴ terms are about to remove is booked into its sub-grid reservoir; after it the reservoir is
         released as a random rotational kick whose Itô correction is the mean kinetic-energy generation.
         ``doy``: day of year [B] of the start; with ``self.pi`` set the core integrates its full equation
-        dx = [Dyn(x) + Π(x, t) + forcing] dt, the Π field's creation and annihilation included (design.md §22.7)."""
+        dx = [Dyn(x) + Π(x, t) + forcing] dt, the Π field's creation and annihilation included (design.md §22.7).
+        ``tap(k, s)``: called with the state after the k-th sub-step (k = 1 … n_steps)."""
         if self.pi is not None and doy is not None:
             forcing = self.pi.forcing(self, s, doy, duration, n_steps, extra=forcing)
         dt = duration / n_steps
@@ -801,7 +802,7 @@ class SigmaPrimitiveEquations(nn.Module):
             stepper = self.step_midpoint
         else:
             stepper = self.step
-        for _ in range(n_steps):
+        for k in range(n_steps):
             dw = noise(s, dt) if noise is not None else None
             if hasattr(forcing, "begin_step"):  # a forcing with its own time evolution and ledger (Π field, §22)
                 forcing.begin_step(self, s, dt)
@@ -832,4 +833,6 @@ class SigmaPrimitiveEquations(nn.Module):
                 s = s + dw
             if exchange is not None:
                 s = exchange.release(self, s, dt)
+            if tap is not None:
+                tap(k + 1, s)
         return s

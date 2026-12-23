@@ -348,6 +348,7 @@ class PiField(nn.Module):
             reg("src_after", tables["src_after"])
         else:
             self.src_after = None
+        self.push = None  # [B, P, V]: added to the day's source of every sample (scripts/topo/day_frame.py)
         # the standing source of water vapour [3, L, V]: the world's largest standing error is its moisture's, and the
         # law holds no moisture component (design.md §65.22 (13))
         self.source_q = float(source_q)
@@ -484,6 +485,26 @@ class PiField(nn.Module):
             self.lat_kinds = lk
             reg("Lm", float(latitude) * Bl[self.deg])  # [M, P, R_l]
             reg("mu", core.ops.unit_xyz[:, 2])  # sin φ
+        # a second law, applied after the transfer (design.md §65.30): fitted through the core's measured response to a
+        # constant force, so the transfer's factors are not applied to it. Blocks on x′, ∂_λx′ and on both times μ, μ²
+        self.after_kinds: tuple = ()
+        after = tables.get("after")
+        if after is not None:
+            ak = tuple(after["kinds"])
+            if not ak or not set(ak) <= {"x", "dx", *LAT_KINDS} or len(set(ak)) != len(ak):
+                raise ValueError(f"the blocks of the law after the transfer are some of x, dx, {LAT_KINDS}, got {ak}")
+            if any(k.endswith("dx") for k in ak) and not self.rotation:
+                raise ValueError("blocks on the rotation need a law with the regressor dx")
+            Ba = torch.as_tensor(after["B"]).double()
+            if Ba.dim() != 3 or Ba.shape[0] <= self.n_max or Ba.shape[1] != self.P or Ba.shape[2] != len(ak) * self.P:
+                raise ValueError(f"the law after the transfer has shape {tuple(Ba.shape)}, expected "
+                                 f"{(self.n_max + 1, self.P, len(ak) * self.P)}")
+            Ba = Ba[: self.n_max + 1].clone()
+            Ba[0] = 0
+            self.after_kinds = ak
+            reg("Am", Ba[self.deg])  # [M, P, R_a]
+            if not self.lat_kinds:
+                reg("mu", core.ops.unit_xyz[:, 2])  # sin φ
         lag1 = torch.as_tensor(law["lag1"]).double() if "lag1" in law else torch.zeros(self.n_max + 1, dtype=torch.float64)
         self.register_buffer("lag1", lag1.clamp(0.0, 0.95), persistent=False)
         # projection of the random force onto the manifold of the conservation laws (design.md §56.6, after Valente et
@@ -975,18 +996,19 @@ class PiField(nn.Module):
                 out[k] = torch.zeros_like(out["x"])
         return torch.cat([out[k] for k in self.kinds], -2)
 
-    def lat_regressors(self, reg: torch.Tensor) -> torch.Tensor:
-        """Mode coefficients [B, R_l, M] of what the law's latitude part reads (``self.lat_kinds``), from the law's
-        regressors ``reg`` [B, R, M]: the anomaly and its rotation as the modes hold them, multiplied on the mesh by
-        μ = sin φ ("mx", "mdx") or μ² ("mmx", "mmdx") and projected on the modes again."""
-        P = self.P
-        x = reg[:, :P] @ self.inv
-        dx = None
-        if any(k.endswith("dx") for k in self.lat_kinds):
+    def lat_regressors(self, reg: torch.Tensor, kinds: tuple | None = None) -> torch.Tensor:
+        """Mode coefficients [B, R_l, M] of what the law's latitude part reads (``kinds``, default ``self.lat_kinds``),
+        from the law's regressors ``reg`` [B, R, M]: the anomaly and its rotation as the modes hold them ("x", "dx"),
+        or multiplied on the mesh by μ = sin φ ("mx", "mdx") or μ² ("mmx", "mmdx") and projected on the modes again."""
+        P, kinds = self.P, self.lat_kinds if kinds is None else kinds
+        modes = {"x": reg[:, :P]}
+        if any(k.endswith("dx") for k in kinds):
             i0 = self.kinds.index("dx") * P
-            dx = reg[:, i0:i0 + P] @ self.inv
+            modes["dx"] = reg[:, i0:i0 + P]
+        base = lambda k: "dx" if k.endswith("dx") else "x"  # noqa: E731
+        mesh = {k: modes[k] @ self.inv for k in {base(k) for k in kinds if k.startswith("m")}}
         w = (self.mu, self.mu * self.mu)
-        return torch.cat([((dx if k.endswith("dx") else x) * w[k.count("m") - 1]) @ self.fwd for k in self.lat_kinds], -2)
+        return torch.cat([(mesh[base(k)] * w[k.count("m") - 1]) @ self.fwd if k.startswith("m") else modes[k] for k in kinds], -2)
 
     # ------------------------------------------------------------------ the conjugate momentum
     def _has_mom(self, like: torch.Tensor) -> bool:
@@ -1120,6 +1142,8 @@ class PiField(nn.Module):
         d = torch.einsum("mpr,brm->bpm", self.Bm, reg)
         if self.lat_kinds:
             d = d + torch.einsum("mpr,brm->bpm", self.Lm, self.lat_regressors(reg))
+        if self.after_kinds:
+            d = d + torch.einsum("mpr,brm->bpm", self.Am, self.lat_regressors(reg, self.after_kinds))
         return d @ self.inv
 
     def drift(self, core, s, doy) -> torch.Tensor:
@@ -1305,6 +1329,8 @@ class PiForcing:
         self.xbar = pi.seasonal(pi.xbar, doy)
         self.src = pi.source * pi.seasonal(pi.src, doy)
         self.src_after = None if pi.src_after is None else pi.source * pi.seasonal(pi.src_after, doy)
+        if pi.push is not None:  # a source of every sample's own [B, P, V] (the response of a day, §65.30)
+            self.src_after = pi.push if self.src_after is None else self.src_after + pi.push
         # water vapour's standing source as a rate [B, L, V] (kg/kg per second)
         self.src_q = None if pi.src_q is None else pi.source_q * pi.seasonal(pi.src_q, doy) / self.seconds
         self.k = 0
@@ -1375,6 +1401,8 @@ class PiForcing:
                 self.det = pi.apply_transfer(self.det)
             if self.src_after is not None:
                 self.det = self.det + self.src_after
+            if pi.after_kinds:  # the law fitted through the core's response (§65.30)
+                self.det = self.det + torch.einsum("mpr,brm->bpm", pi.Am, pi.lat_regressors(self.reg, pi.after_kinds)) @ pi.inv
             if getattr(pi, "topo_gate", None) is not None:  # the PH gate (§65.4)
                 self.det = pi.topo_gate.apply(core, xa + self.xbar, self.det)
             if getattr(pi, "attractor", None) is not None:  # fold and stretch around the attractor's level (§65.23)
