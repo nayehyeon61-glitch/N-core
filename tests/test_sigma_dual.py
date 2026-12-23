@@ -481,3 +481,73 @@ def test_hodge_polynomial_keeps_the_rigid_rotations():
     F = c.C2E(ps).unsqueeze(-2) * s.u
     cor = c.coriolis(s.u, F, ps)
     assert abs(float((c.area_edge * F * cor).sum())) < 1e-12 * float((c.area_edge * F.abs() * cor.abs()).sum())
+
+
+def test_dual_ito_exchange_returns_the_temperatures_loss_in_kind():
+    """``ape_return="temperature"`` (design.md §65.27): the share of the reservoir that the diffusion of T fed goes
+    back as a temperature increment of zero layer mean. The reservoir pays the available energy the increment adds
+    (cross term and quadratic term of Lorenz's form), the layer gets back as uniform heat the enthalpy the feed
+    took, and the wind kick gets the viscous share only. With nothing fed by the temperature it is the wind kick."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s0 = state(c)
+    dt = 1800.0
+    kw = dict(tau_b_h=6.0, band=(2, 8), init="zero", spread_km=0.0)
+    with pytest.raises(ValueError, match="ape_return"):
+        DualItoExchange(c, ape_return="heat", **kw)
+
+    def added(ex, s, s1):
+        """The available energy the zero-mean part of the increment adds, and the layers' uniform part."""
+        w = torch.exp(s.lnps).unsqueeze(-2) * c.area_cell
+        mean = lambda x: (w * x).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)  # noqa: E731
+        d = s1.temp - s.temp
+        warm, th = mean(d), d - mean(d)
+        dtp = c.balanced_temperature(type(s)(s.u, th, s.q, s.lnps))
+        dtp = dtp - mean(dtp)
+        tb = c.balanced_temperature(s)
+        cg = CP * ex.gamma_of(c, s) * ex._dm(c, s)
+        return (cg * ((tb - mean(tb)) * dtp + 0.5 * dtp**2)).sum((-1, -2)), warm, th
+
+    # (a) only the temperature feeds the reservoir: no wind kick at all
+    ex = DualItoExchange(c, c_visc=0.0, c_ape=1.0, ape_return="temperature", **kw)
+    ex.generator = torch.Generator().manual_seed(0)
+    s = ex.feed(c, s0, dt)
+    assert float(ex.book["fed_ape"].sum()) > 0 and torch.allclose(ex._pool_a, ex.energy(), rtol=1e-12)
+    for _ in range(3):
+        e0, a0 = ex.energy(), ex._pool_a.clone()
+        before = ex.book.get("realised_ape", torch.zeros(1, dtype=torch.float64)).clone()
+        s1 = ex.release(c, s, dt)
+        dA = ex.book["realised_ape"] - before
+        assert float((s1.u - s.u).abs().max()) == 0
+        got, warm, th = added(ex, s, s1)
+        assert float(th.abs().max()) > 0 and abs(float(got / dA - 1)) < 1e-9
+        assert abs(float((e0 - ex.energy()) / dA - 1)) < 1e-9 and abs(float((a0 - ex._pool_a) / dA - 1)) < 1e-9
+        # the uniform part is the enthalpy of what was paid, layer by layer summed
+        dm = ex._dm(c, s)
+        assert abs(float((CP * warm * dm).sum() / dA.sum() - 1)) < 1e-9
+        s = s1
+    # (b) nothing fed by the temperature: the wind kick alone, with the same random numbers
+    out = {}
+    for kind in ("wind", "temperature"):
+        ex = DualItoExchange(c, c_visc=1.0, c_ape=0.0, ape_return=kind, **kw)
+        ex.generator = torch.Generator().manual_seed(3)
+        s = ex.feed(c, s0, dt)
+        out[kind] = ex.release(c, ex.release(c, s, dt), dt)
+    assert torch.equal(out["wind"].u, out["temperature"].u) and torch.equal(out["wind"].temp, out["temperature"].temp)
+    # (c) both feed: each share pays for its own return, the reservoir for both
+    ex = DualItoExchange(c, c_visc=1.0, c_ape=1.0, ape_return="temperature", **kw)
+    ex.generator = torch.Generator().manual_seed(1)
+    s = ex.feed(c, s0, dt)
+    share = ex._pool_a / ex.energy()
+    assert 0 < float(share) < 1 and abs(float(share - ex.book["fed_ape"] / (ex.book["fed_ape"] + ex.book["fed_visc"]))) < 1e-12
+    e0, k0 = ex.energy(), c.kinetic_energy_total(s)
+    s1 = ex.release(c, s, dt)
+    dK, dA = ex.book["realised"], ex.book["realised_ape"]
+    assert abs(float((c.kinetic_energy_total(s1) - k0) / dK - 1)) < 1e-9
+    assert abs(float(added(ex, s, s1)[0] / dA - 1)) < 1e-9
+    assert abs(float((e0 - ex.energy()) / (dK + dA) - 1)) < 1e-9
+    if "limited" not in ex.book and "limited_ape" not in ex.book:  # the quadratic parts are the two shares
+        exp = ex.book["expected"]
+        assert abs(float(ex.book["quadratic"] / ((1 - share) * exp) - 1)) < 1e-9
+        assert abs(float(ex.book["quadratic_ape"] / (share * exp) - 1)) < 2e-2  # over terrain the layers mix a little

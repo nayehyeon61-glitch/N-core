@@ -86,7 +86,7 @@ class ItoEnergyExchange(nn.Module):
                  max_disp_km: float = 25.0, members: int = 1, memory_h: float = 0.0, spread_km: float = 1000.0,
                  terrain_km: float = 1.0, stability: str = "reference", release_profile: str = "layer",
                  fixed_specific: float | None = None, route: str = "kick", prefill_wm2: float = 0.0,
-                 ledger: str = "rate"):
+                 ledger: str = "rate", ape_return: str = "wind"):
         """``tau_b_h``: time the reservoir takes to give its energy back (h). ``band``: total wavenumbers of the
         noise; the energy it injects per wavenumber n is ∝ n^(−slope). ``coherent``: fraction of the release that
         amplifies the existing flow instead of kicking it at random. ``vertical_coherence``: share of the noise
@@ -126,7 +126,16 @@ class ItoEnergyExchange(nn.Module):
         the law's energy metric (``debit``), and the reservoir pays exactly that (a negative injection is paid back):
         flow + reservoir is conserved by the noise on every path (stochastic GENERIC, Bᵀ∇E_total = 0). The rate is
         then the content over τ_b (no debit of its own), and ``prefill_wm2`` is real content: the reservoir starts
-        with τ_b × prefill_wm2 (J/m²) spread by mass."""
+        with τ_b × prefill_wm2 (J/m²) spread by mass.
+        ``ape_return`` (dual core, route "kick"; design.md §65.27): what the reservoir gives back for the available
+        potential energy it took from the ∇⁴ diffusion of T. "wind": the rotational kick, as for the viscous loss
+        (the temperature's loss becomes wind: with c_ape = c_visc = 1 two thirds of the kick). "temperature": in
+        kind. The reservoir keeps count of the share of its content that the temperature fed; that share of every
+        release is a band-limited temperature increment of zero layer mean (variance per total wavenumber as the
+        kick's energy), its quadratic form ½ c_p γ δT′² the release; the reservoir pays the available energy the
+        increment actually adds, cross term included, and the layer gets back, as uniform heat, the enthalpy the
+        feed took from it. Kinetic and available energy are then each created from what each lost (WRF's SKEBS
+        perturbs streamfunction and potential temperature with a backscatter rate each, Berner et al. 2011)."""
         super().__init__()
         if route not in ("kick", "pi"):
             raise ValueError(f"route must be 'kick' or 'pi', got {route!r}")
@@ -137,6 +146,15 @@ class ItoEnergyExchange(nn.Module):
         if ledger == "pathwise" and route != "pi":
             raise ValueError("ledger='pathwise' is for route='pi' (the kick already pays its own energy on every path)")
         self.route, self.ledger = route, ledger
+        if ape_return not in ("wind", "temperature"):
+            raise ValueError(f"ape_return must be 'wind' or 'temperature', got {ape_return!r}")
+        if ape_return == "temperature" and (route != "kick" or fixed_specific is not None):
+            raise ValueError("ape_return='temperature' is for route='kick' with a reservoir")
+        self.ape_return = ape_return
+        self._pool_a: torch.Tensor | None = None  # J per batch entry of the reservoir that the temperature fed
+        self._zt: torch.Tensor | None = None  # the red-noise state of the temperature's own increment
+        self._gen_t: torch.Generator | None = None  # its generator, derived from ``generator`` (whose stream is
+        self._gen_t_of = None  # left as it is: the wind kick draws the same numbers with and without it)
         self._pending: torch.Tensor | None = None  # J per batch entry the Π field has injected since the last release
         self.prefill = float(prefill_wm2)
         self._prefill_left = self.prefill  # W/m² of the climatological content still being released (route "pi")
@@ -185,6 +203,8 @@ class ItoEnergyExchange(nn.Module):
         q = q * 2 * float(ops.mass.double().sum()) / (q * mub).sum()
         dtype = core.hm_inv.dtype
         self.register_buffer("sqrt_q", q.sqrt().to(dtype), persistent=False)
+        # a scalar with the kick's energy spectrum: the streamfunction's modes times √μ (``ape_return``)
+        self.register_buffer("sqrt_mu", (mub / mub.mean()).sqrt().to(dtype), persistent=False)
         self.register_buffer("inv_band", core.hm_inv[sel].clone(), persistent=False)  # [modes, V]
         self.register_buffer("fwd_band", core.hm_fwd[:, sel].clone(), persistent=False)  # [V, modes]
         # Lorenz's quadratic available potential energy per unit mass, ½ c_p γ T'², γ = κ/(κT̄ − ∂T̄/∂ln σ)
@@ -208,6 +228,7 @@ class ItoEnergyExchange(nn.Module):
         self.pool = None
         self.book = {}
         self._z = None
+        self._pool_a, self._zt = None, None
         self.rate = None
         self._prefill_left = self.prefill
         self._pending = None
@@ -413,6 +434,8 @@ class ItoEnergyExchange(nn.Module):
             raise ValueError("fixed_specific is implemented for the dual core (DualItoExchange)")
         if self.route != "kick":
             raise ValueError("route='pi' is implemented for the dual core (DualItoExchange)")
+        if self.ape_return != "wind":
+            raise ValueError("ape_return='temperature' is implemented for the dual core (DualItoExchange)")
         if self.pool is None:
             return s
         k = self.specific(core, s)  # J/kg
@@ -763,6 +786,9 @@ class DualItoExchange(ItoEnergyExchange):
         if self.pool is None or self.pool.shape != s.temp.shape:
             self.book = {}
             self.pool = self.tau_b * rate * mpa if self.init == "equilibrium" else torch.zeros_like(rate)
+            fed_a = self.c_ape * eps_a if eps_e is None else self.c_ape * eps_a + self.c_eq * eps_e
+            self._pool_a = ((self.tau_b if self.init == "equilibrium" else 0.0)
+                            * (self._dm(core, s) * fed_a.double()).sum((-1, -2)))
             self.spread_pool(core, self.tau_b)
             if self.ledger == "pathwise" and self.prefill > 0:  # the climatological content, spread by mass
                 w = mpa.double() / (mpa.double() * self._area).sum((-1, -2), keepdim=True)
@@ -771,6 +797,7 @@ class DualItoExchange(ItoEnergyExchange):
         bad = ~torch.isfinite(self.pool).flatten(1).all(1)
         if bad.any():
             self.pool = torch.where(bad[:, None, None], torch.zeros_like(self.pool), self.pool)
+            self._pool_a = torch.where(bad, torch.zeros_like(self._pool_a), self._pool_a)
         dm = self._dm(core, s)
         self.pool = self.pool + rate * dt * mpa
         self._note("fed_visc", (dm * (self.c_visc * eps_k * dt).double()).sum((-1, -2)))
@@ -780,12 +807,14 @@ class DualItoExchange(ItoEnergyExchange):
             cool = (w * dep).sum(-1, keepdim=True) / (CP_DRY * w.sum(-1, keepdim=True))
             s = type(s)(s.u, s.temp - cool, s.q, s.lnps)
             self._note("fed_ape", (dm * dep.double()).sum((-1, -2)))
+            self._pool_a = self._pool_a + (dm * dep.double()).sum((-1, -2))
         if eps_e is not None:  # the equation keeps the layer's enthalpy too (its layer mean is removed): the same
             dep = self.c_eq * eps_e * dt  # booking as the diffusion's loss, a uniform cooling of the layer
             w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell
             cool = (w * dep).sum(-1, keepdim=True) / (CP_DRY * w.sum(-1, keepdim=True))
             s = type(s)(s.u, s.temp - cool, s.q, s.lnps)
             self._note("fed_eq", (dm * dep.double()).sum((-1, -2)))
+            self._pool_a = self._pool_a + (dm * dep.double()).sum((-1, -2))
         self.spread_pool(core, dt)
         return s
 
@@ -835,6 +864,11 @@ class DualItoExchange(ItoEnergyExchange):
             return self.path_step(core, s, dt)
         me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
         u = s.u
+        share = None  # the share of the release that goes back as temperature [B]
+        if self.ape_return == "temperature":
+            e_now = (dm * k.double()).sum((-1, -2))
+            fed = self._pool_a if self._pool_a is not None and self._pool_a.shape == e_now.shape else torch.zeros_like(e_now)
+            share = torch.where(e_now > 0, fed / e_now.clamp_min(1e-300), torch.zeros_like(e_now)).clamp(0.0, 1.0)
         g = self.gate.kick_gate(*self.band) if self.gate is not None else None
         if g is not None:  # creation held at the attractor's level: less is released where a member holds too much
             if g.shape != k.shape:
@@ -846,12 +880,17 @@ class DualItoExchange(ItoEnergyExchange):
         Qw = (me * du.double() ** 2).sum(-1)
         rho_t = self.memory_rho(dt)
         tgt = (1 - rho_t) / (1 + rho_t) * (dm * R.double()).sum(-1)
+        tgt_t = None
+        if share is not None:
+            tgt, tgt_t = tgt * (1 - share)[:, None], tgt * share[:, None]
         scale = torch.nan_to_num(torch.sqrt(tgt / Qw.clamp_min(1e-300)))
         du = scale[..., None].to(u.dtype) * du
         Q = (me * du.double() ** 2).sum((-1, -2))
         Lm = (2 * me * u.double() * du.double()).sum((-1, -2))
         e_pool = (dm * k.double()).sum((-1, -2))
         cap = self.max_draw * e_pool
+        if share is not None:
+            cap = cap * (1 - share)
         over = (Lm + Q) > cap
         if over.any():
             disc = torch.sqrt(Lm**2 + 4 * Q * cap)
@@ -861,13 +900,69 @@ class DualItoExchange(ItoEnergyExchange):
             Q, Lm = a**2 * Q, a * Lm
             self._note("limited", over.double())
         dK = Lm + Q
+        temp, dA = s.temp, torch.zeros_like(dK)
+        if share is not None:
+            temp, dA = self._temperature_kick(core, s, k if g is None else k * g.to(k.dtype), dm, tgt_t,
+                                              self.max_draw * e_pool * share, dt)
         if self.fixed_k is None:
-            r = torch.where(e_pool > 0, 1 - dK / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
+            r = torch.where(e_pool > 0, 1 - (dK + dA) / e_pool.clamp_min(1e-300), torch.ones_like(e_pool))
             self.pool = k_own * self._mpa(core, s) * r[:, None, None].to(k.dtype)
+            if share is not None:  # the temperature's share pays for its own return
+                self._pool_a = (self._pool_a - dA).clamp_min(0.0)
         self._note("expected", (dm * R.double()).sum((-1, -2)))
         self._note("realised", dK)
         self._note("quadratic", Q)
-        return self.path_step(core, type(s)(u + du, s.temp, s.q, s.lnps), dt)
+        return self.path_step(core, type(s)(u + du, temp, s.q, s.lnps), dt)
+
+    def _pattern_t(self, batch: int, layers: int, step: float) -> torch.Tensor:
+        """The temperature's own increment [batch, layers, V] (``ape_return``): as ``pattern``, from a generator of
+        its own (derived from ``generator`` once), with the kick's energy spectrum as its variance spectrum."""
+        if self.generator is not None and (self._gen_t is None or self._gen_t_of is not self.generator):
+            self._gen_t = torch.Generator(device=self.generator.device).manual_seed(self.generator.initial_seed() + 7919)
+            self._gen_t_of = self.generator
+        gen, z = self.generator, self._z
+        self.generator, self._z = (self._gen_t if gen is not None else None), self._zt
+        try:
+            w = self.pattern(batch, layers, 1.0, step=step)
+        finally:
+            self._zt, self._z, self.generator = self._z, z, gen
+        return ((w @ self.fwd_band) * self.sqrt_mu) @ self.inv_band
+
+    def _temperature_kick(self, core, s, k, dm, tgt, cap, dt: float):
+        """The temperature's share of the release (``ape_return`` "temperature"). ``k`` [B, L, V] the reservoir per
+        unit mass that sets where the increment is large, ``tgt`` [B, L] the quadratic available energy due on
+        every layer (J), ``cap`` [B] the most the reservoir may pay. → (the new temperature, the available energy
+        added (J per batch entry, float64): cross term + quadratic term in Lorenz's form with γ as it is now)."""
+        w = torch.exp(s.lnps).unsqueeze(-2) * core.area_cell  # the weights of the layer mean, as in the feed
+        mean = lambda x: (w * x).sum(-1, keepdim=True) / w.sum(-1, keepdim=True)  # noqa: E731
+        th = ((torch.sqrt(k.clamp_min(0)) * self._pattern_t(s.temp.shape[0], s.temp.shape[1], dt)) @ self.fwd_band) \
+            @ self.inv_band
+        th = th - mean(th)
+        bal = lambda x: core.balanced_temperature(type(s)(s.u, x, s.q, s.lnps))  # noqa: E731
+        dtp = bal(th)
+        dtp = (dtp - mean(dtp)).double()
+        cg = (CP_DRY * self.gamma_of(core, s)).double() * dm  # J/K² per cell: the quadratic form's weight
+        scale = torch.nan_to_num(torch.sqrt(tgt / (0.5 * cg * dtp**2).sum(-1).clamp_min(1e-300)))
+        th = scale[..., None].to(th.dtype) * th
+        dtp = bal(th)  # again: the balanced part reads the layers above and below, each scaled by its own factor
+        dtp = (dtp - mean(dtp)).double()
+        tb = core.balanced_temperature(s)
+        tp = (tb - mean(tb)).double()
+        Lt, Qt = (cg * tp * dtp).sum(-1), (0.5 * cg * dtp**2).sum(-1)  # [B, L]
+        over = (Lt + Qt).sum(-1) > cap
+        if over.any():  # as the kick: scaled down to what the reservoir may pay
+            L1, Q1 = Lt.sum(-1), Qt.sum(-1)
+            disc = torch.sqrt(L1**2 + 4 * Q1 * cap)
+            a = torch.where(L1 >= 0, 2 * cap / (L1 + disc).clamp_min(1e-300), (disc - L1) / (2 * Q1).clamp_min(1e-300))
+            a = torch.where(over, torch.nan_to_num(a).clamp(0.0, 1.0), torch.ones_like(a))
+            th = th * a[:, None, None].to(th.dtype)
+            Lt, Qt = a[:, None] * Lt, a[:, None] ** 2 * Qt
+            self._note("limited_ape", over.double())
+        dA = Lt + Qt  # [B, L]
+        warm = dA / (CP_DRY * dm.sum(-1))  # K: the enthalpy the feed took from the layer, given back as it was taken
+        self._note("realised_ape", dA.sum(-1))
+        self._note("quadratic_ape", Qt.sum(-1))
+        return s.temp + th + warm[..., None].to(th.dtype), dA.sum(-1)
 
     # ------------------------------------------------------------------ the path structure of dW (design.md §60)
     def path_pattern(self, batch: int, dt: float) -> torch.Tensor:
