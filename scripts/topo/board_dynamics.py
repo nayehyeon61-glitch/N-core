@@ -10,7 +10,7 @@ the analyses at the same hours:
   gone     share of the deep pairs of the day before that are not there any more
   placed   correlation of the members' mean board with the true one, both without the season's mean; beside it that of the
            board of the start, as if the pairs stayed where they were
-  CRPS     (fair) over that of boards of the same season in the years 2013–2016
+  CRPS     (fair) over that of boards of the same season in the years 2013–2016; 1 = no more than the season tells
 
 A topology that stays on nature's attractor holds, bears and loses as many as nature does on every day of the forecast.
 
@@ -33,11 +33,12 @@ import day_net as dn  # noqa: E402
 ROWS = [f"{r} {k}" for r in ("vo250", "vo500", "vo850", "t250", "t500", "t850") for k in ("high", "low")]
 
 
-def fair_crps(x, y):
-    """[…] of members x [m, …] against y […]."""
+def fair_crps(x, y, centred=False):
+    """[…] of members x [m, …] against y […]. ``centred``: members whose random parts sum to zero, as the operator draws them
+    in the core, lie √(m / (m − 1)) further from one another than independent ones; their distances are brought back."""
     m = len(x)
     w = (2 * np.arange(1, m + 1) - m - 1).reshape(-1, *[1] * y.ndim)
-    return np.abs(x - y).mean(0) - (np.sort(x, 0) * w).sum(0) / (m * (m - 1))
+    return np.abs(x - y).mean(0) - (np.sort(x, 0) * w).sum(0) / (m * (m - 1)) * (((m - 1) / m) ** 0.5 if centred else 1.0)
 
 
 def main():
@@ -73,7 +74,7 @@ def main():
     y, m = true[:, 1:] - clim[:, None], f.mean(1) - clim[:, None]
     along = lambda y, m: (mean(y * m).sum(0) / np.sqrt(mean(y * y).sum(0) * mean(m * m).sum(0))).tolist()  # noqa: E731
     out["placed"], out["stayed"] = along(y, m), along(y, np.broadcast_to(true[:, :1] - clim[:, None], y.shape))
-    c = np.stack([mean(fair_crps(np.moveaxis(f[:, :, k], 1, 0), true[:, k + 1])).mean(0) for k in range(D)])
+    c = np.stack([mean(fair_crps(np.moveaxis(f[:, :, k], 1, 0), true[:, k + 1], centred=True)).mean(0) for k in range(D)])
     s = np.stack([mean(fair_crps(np.moveaxis(near, 1, 0), true[:, k + 1])).mean(0) for k in range(D)])
     out["crps"] = (c / s).tolist()
     json.dump(out, open(os.path.join(d, f"{w}_board.json"), "w"), indent=1)

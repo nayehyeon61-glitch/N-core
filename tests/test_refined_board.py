@@ -61,3 +61,15 @@ def test_every_point_belongs_to_the_nearest_cell():
     k = 60 * 240 + 100  # the equator, 150° E
     assert divmod(int(c[k]), 64)[1] == cell(0.0, 150.0)[1] and abs(CLAT[c[k] // 64]) < 2.82 and (w > 0).all()
     assert len(np.unique(c)) == 32 * 64
+
+
+def test_score_of_members_drawn_with_zero_sum():
+    # truth and members of one distribution: the score is E|x − x′| / 2 = 1 / √π, for independent members and for centred ones
+    from board_dynamics import fair_crps
+
+    rng = np.random.default_rng(0)
+    x, y = rng.standard_normal((4, 200000)), rng.standard_normal(200000)
+    c = (x - x.mean(0)) * (4 / 3) ** 0.5
+    assert abs(fair_crps(x, y).mean() * np.pi**0.5 - 1) < 0.01
+    assert abs(fair_crps(c, y, centred=True).mean() * np.pi**0.5 - 1) < 0.01
+    assert fair_crps(c, y).mean() * np.pi**0.5 < 0.86  # what the fair rule would give them

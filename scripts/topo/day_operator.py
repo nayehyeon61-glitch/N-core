@@ -314,15 +314,14 @@ def test(a):
     crps, power = np.zeros((2, Q, len(bands))), np.zeros((3, Q, len(bands)))
     var, sq, zs = {k: [] for k in names}, [], []
     t0 = time.time()
-    centred = lambda h: (h - h.mean(0)) * math.sqrt(m / (m - 1))  # noqa: E731
     for i in te:
-        g0 = D["creation"](centred(torch.randn(m, Q, M, generator=gen)))
+        g0 = D["creation"](torch.randn(m, Q, M, generator=gen))  # independent members: the fair CRPS is not fair to centred ones
         g1 = torch.tensor(np.array(before[D["days"][i] - 1]))  # yesterday's (the days follow one another)
         c = [torch.from_numpy(D["C"][i].astype(np.float32))[None], D["fixed"], torch.tensor(D["ang"][i])[None, :, None, None].expand(1, 2, H, W)]
         if D["before"] is not None:
             c.append(((g1 @ D["to_grid"])[None] / rms).view(1, Q, H, W))
         with torch.no_grad():
-            go, zo = carry(flow, g0, centred(torch.randn(m, K, H, W, generator=gen)), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together, a.order)
+            go, zo = carry(flow, g0, torch.randn(m, K, H, W, generator=gen), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together, a.order)
         size = 1.0
         if panel:
             size = torch.from_numpy(np.exp(0.5 * (np.asarray(lnvar[D["days"][i]], np.float32).reshape(Q, -1) @ W_.T)))
