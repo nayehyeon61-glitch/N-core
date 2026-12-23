@@ -83,7 +83,17 @@ def test_the_loss_on_the_grid_is_the_loss_in_the_modes(tmp_path):
     size = np.sqrt((D.w[D.train].astype(np.float64) ** 2).sum(-1).mean(0))
     unit = torch.tensor(size / D.area**0.5, dtype=torch.float32)
     r = torch.from_numpy(D.w[30:]) * torch.rand(1, 10, 1)
+    there = lambda x: x @ torch.tensor(D.to_grid) / unit[:, None]  # noqa: E731
     for share in de.COUNTS.values():
-        there = de.Counted(a, D, share)
-        want = there(r)
-        assert torch.allclose(there.on_grid(D, unit)(r @ torch.tensor(D.to_grid) / unit[:, None]), want, rtol=1e-4)
+        count = de.Counted(a, D, share)
+        want = count(r)
+        assert torch.allclose(count.on_grid(D, unit, there(torch.from_numpy(D.w)).numpy())(there(r)), want, rtol=1e-4)
+
+
+def test_the_factors_by_degree_undo_what_the_grid_smooths():
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(400, 3, len(DEG)))
+    damp = np.array([1.0, 0.8, 0.5])[DEG]
+    f = de.factors(x * damp, x + rng.normal(size=x.shape), DEG)
+    # a degree goes with its neighbours: Σ (modes · damping) / Σ (modes · damping²)
+    assert f.shape == (3, 3) and np.allclose(f[:, 2], (3 * 0.8 + 5 * 0.5) / (3 * 0.64 + 5 * 0.25), atol=0.15) and (f[:, 0] < f[:, 2]).all()

@@ -145,9 +145,11 @@ class Counted:
         """{quantity: its share that ``r`` leaves, the mean over days, rows and the day's end and mean}"""
         return {k: ((((self.what[k][0] @ r) * self.what[k][1]).square().sum(-1)) / self.size[k]).mean() for k in names or self.what}
 
-    def on_grid(self, D, unit):
-        """From here on ``self(r)`` takes maps r [B, 2P, H · W] in units of the rows ``unit`` [2P] instead of modes. The
-        projection on the modes took two thirds of the time of a fit."""
+    def on_grid(self, D, unit, target):
+        """From here on ``self(r)`` takes maps r [B, 2P, H · W] in units of the rows ``unit`` [2P] instead of modes, and counts
+        every quantity in units of what ``target`` [T, 2P, H · W] has of it. The projection on the modes took two thirds of the
+        time of a fit. The way from the mesh to the grid and back smooths the small scales; the factors by degree that
+        ``gain`` gives the network's mean undo it."""
         import torch
         cosw = np.cos(np.deg2rad(D.lat))
         self.area = torch.tensor(np.repeat(cosw / cosw.sum() / len(D.lon), len(D.lon)), dtype=torch.float32)  # [H · W], sums to 1
@@ -157,21 +159,25 @@ class Counted:
             rows = torch.where(C.abs().sum(0) > 0)[0]
             one = C.shape[0] == len(rows) and bool((C[:, rows] == torch.eye(len(rows))).all())  # nothing but some of the rows
             K = None if bool((f == 1).all()) else torch.tensor((D.to_modes * f.numpy()) @ D.to_grid)
-            size = self.size[k] / D.area
-            self.maps[k] = (rows, unit[rows] / size.sqrt() if one else C[:, rows] * unit[rows] / size.sqrt()[:, None], one, K)
+            self.maps[k] = [rows, unit[rows] if one else C[:, rows] * unit[rows], one, K]
+        on = np.where(D.train)[0]
+        for k, q in self.maps.items():
+            size = sum(self.square(k, torch.from_numpy(target[i].astype(np.float32))).double().sum(0) for i in np.array_split(on, -(-len(on) // 64))) / len(on)
+            q[1] = q[1] / (size.sqrt().float() if q[2] else size.sqrt().float()[:, None])
         return self
+
+    def square(self, k, r):
+        """[B, K]: the mean square over the sphere of the quantities ``k`` of the maps r."""
+        rows, C, one, K = self.maps[k]
+        x = r if len(rows) == r.shape[1] else r[:, rows]
+        x = x * C[:, None] if one else C @ x
+        return (x if K is None else x @ K).square() @ self.area
 
     def __call__(self, r):
         if not hasattr(self, "maps"):
             q = self.left(r, self.share)
             return sum(w * q[k] for k, w in self.share.items())
-        total = 0.0
-        for k, w in self.share.items():
-            rows, C, one, K = self.maps[k]
-            x = r if len(rows) == r.shape[1] else r[:, rows]
-            x = x * C[:, None] if one else C @ x
-            total = total + w * ((x if K is None else x @ K).square() @ self.area).mean()
-        return total
+        return sum(w * self.square(k, r).mean() for k, w in self.share.items())
 
 
 class Net:
@@ -222,11 +228,11 @@ def fit(a):
     rng = np.random.default_rng(a.seed)
     N = Net(D, X, a.width, a.blocks, a.drop)
     unit = N.unit[0, :, 0]
-    count = Counted(a, D, COUNTS[a.counts]).on_grid(D, unit)
-    aw = count.area
-    target = np.empty((len(D.w), 2 * P, len(aw)), np.float16)  # what is left, on the grid in units of its rows
+    target = np.empty((len(D.w), 2 * P, len(D.lat) * len(D.lon)), np.float16)  # what is left, on the grid in units of its rows
     for i in np.array_split(np.arange(len(target)), -(-len(target) // 32)):
         target[i] = (torch.from_numpy(D.w[i]) @ N.to_grid / N.unit).numpy()
+    count = Counted(a, D, COUNTS[a.counts]).on_grid(D, unit, target)
+    aw = count.area
 
     def loss(i, turned=None):
         m, s = N.maps(i, turned)
@@ -305,14 +311,16 @@ def fit(a):
 
 
 def tell(a, D, N, count, days):
-    """The share that the network's mean leaves of every counted quantity, {name of the days: {quantity: share}}, printed."""
+    """The share that the network's mean, with its factors by row and degree (``factors``) from the first of ``days``, leaves of
+    every counted quantity, {name of the days: {quantity: share}}, printed."""
     import torch
-    got = {}
+    got, f = {}, None
     for name, ix in days.items():
         with torch.no_grad():
-            q = [{k: float(v) * len(j) for k, v in count.left(torch.from_numpy(D.w[j]) - N.ask(j)[0]).items()} for j in np.array_split(ix, -(-len(ix) // 32))]
-            one = [{k: float(v) * len(j) for k, v in count.left(torch.from_numpy(D.w[j])).items()} for j in np.array_split(ix, -(-len(ix) // 32))]
-        got[name] = {k: sum(x[k] for x in q) / sum(x[k] for x in one) for k in q[0]}
+            m = np.concatenate([N.ask(j)[0].numpy() for j in np.array_split(ix, -(-len(ix) // 32))])
+        f = factors(m, D.w[ix], D.deg)[:, D.deg].astype(np.float32) if f is None else f
+        q = [[{k: float(v) * len(j) for k, v in count.left(torch.from_numpy(D.w[ix[j]] - x)).items()} for x in (m[j] * f, 0.0)] for j in np.array_split(np.arange(len(ix)), -(-len(ix) // 32))]
+        got[name] = {k: sum(x[0][k] for x in q) / sum(x[1][k] for x in q) for k in count.what}
         print(f"share left by the mean, {name}: " + "  ".join(f"{k} {v:.4f}" for k, v in got[name].items()), flush=True)
     return got
 
@@ -359,18 +367,21 @@ def predict(a):
     gain(a, D, m)
 
 
+def factors(x, w, deg):
+    """[2P, N + 1]: the factor of every row and degree that brings the network's mean ``x`` [T, 2P, M] closest to what was left,
+    ``w``, a degree together with its two neighbours. Below 1 where the mean holds more of the network's noise than of what is
+    there; above 1 at the small scales of a network that was fitted on the grid."""
+    by = lambda v: np.stack([v[..., deg == n].astype(np.float64).sum((0, 2)) for n in range(int(deg.max()) + 1)], 1)  # noqa: E731
+    near = lambda v: v + np.pad(v[:, 1:], ((0, 0), (0, 1))) + np.pad(v[:, :-1], ((0, 0), (1, 0)))  # noqa: E731
+    return (near(by(x * w)) / np.maximum(near(by(x * x)), 1e-30)).clip(0, 3)
+
+
 def gain(a, D, m):
     import torch
     file = os.path.join(ROOT, a.out_dir, f"{a.name}.pt")
     ck = torch.load(file, map_location="cpu", weights_only=False)
     held = np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
-    N = int(D.deg.max())
-    by = lambda x: np.stack([x[..., D.deg == n].astype(np.float64).sum((0, 2)) for n in range(N + 1)], 1)  # noqa: E731
-    x, w = np.asarray(m[held]), D.w[held]
-    top, low = by(x * w), by(x * x)
-    near = lambda v: v + np.pad(v[:, 1:], ((0, 0), (0, 1))) + np.pad(v[:, :-1], ((0, 0), (1, 0)))  # noqa: E731
-    g = (near(top) / np.maximum(near(low), 1e-30)).clip(0, 1.25)
-    ck["gain"] = g
+    g = ck["gain"] = factors(np.asarray(m[held]), D.w[held], D.deg)
     torch.save(ck, file)
     te = np.where(~D.train)[0]
     v = D.w[te]
