@@ -232,8 +232,9 @@ class PiField(nn.Module):
                  noise_gain: str | dict | None = None,
                  transfer: str | dict | None = None, topo_gate: str | dict | None = None,
                  creation_map: str | dict | None = None, latitude: float = 1.0, source_q: float = 1.0,
-                 attractor: str | dict | None = None):
-        """``attractor`` (design.md §65.23, "flow" only): the controller that holds the members at the level of
+                 attractor: str | dict | None = None, tie: str | dict | None = None):
+        """``tie`` (design.md §65.26, "flow" only): the state tie of the small scales, ``set_tie``.
+        ``attractor`` (design.md §65.23, "flow" only): the controller that holds the members at the level of
         the attractor, the spec of ``ncore.stochastic.attractor.AttractorControl`` with ``tables`` (the level table
         and reference model of scripts/topo/attractor_level.py): it folds back the bands of ζ and T in which the
         members hold more than ERA5 would after such a start and stretches those in which they hold less, by a
@@ -501,6 +502,9 @@ class PiField(nn.Module):
         self._creation_map_spec = creation_map
         self.attractor = None
         self._attractor_spec = attractor
+        self.tie_rate: torch.Tensor | None = None  # [P, M] per day (``set_tie``)
+        self.tie_left: torch.Tensor | None = None  # [P, M] the innovation's share of the random force's amplitude
+        self._tie_spec = tie
         self.transfer = None
         if transfer is not None:
             if evolution != "flow":
@@ -609,6 +613,10 @@ class PiField(nn.Module):
             if evolution != "flow":
                 raise ValueError("attractor is implemented for evolution='flow'")
             self.set_attractor(core, self._attractor_spec)
+        if self._tie_spec is not None:
+            if evolution != "flow":
+                raise ValueError("tie is implemented for evolution='flow'")
+            self.set_tie(self._tie_spec)
         self.to(core.ops.mass.device)  # built beside a world already on a GPU (design.md §64): follow its device
 
     # ------------------------------------------------------------------ the state as the fit sees it
@@ -637,6 +645,45 @@ class PiField(nn.Module):
                 json.load(open(spec))
         self.creation_map = CreationMap(core, self, spec)
         return self.creation_map
+
+    def set_tie(self, spec):
+        """Attach (or with None remove) the state tie (design.md §65.26): what a day takes back of the forecast's own
+        structure of a scale, and what it creates instead.
+
+        The one-day residual δ (truth − forecast f) of the law's world is not independent of the forecast it
+        corrects. Per row and degree δ = −β f + innovation: the forecast's small scales are only partly those of
+        the truth, so the truth given the forecast is (1 − β) f plus an innovation of variance (1 − ρ²) var δ,
+        ρ = corr(δ, f). A random force drawn without regard to the state adds var δ to a structure it leaves
+        whole, and the members' small scales hold more variance than the atmosphere's (ζ of degree 29–30 after a
+        day: 0.74 + 0.70 instead of 1). The tie is the pair the regression gives: the annihilation −κ x′ of the
+        member's own anomaly, κ = −ln(1 − β) per day, and the random force scaled by √(1 − ρ²).
+
+        ``spec``: the file of ``scripts/topo/state_tie.py`` or its content: ``rate`` [P, N + 1] (κ per day, per
+        row and degree label) and ``left`` [P, N + 1] (√(1 − ρ²)); optionally ``strength`` (× κ), ``n_min`` and
+        ``n_max`` (the degree labels it acts on) and ``noise`` (False leaves the random force as it is)."""
+        if spec is None:
+            self.tie_rate = self.tie_left = None
+            return
+        if isinstance(spec, str):
+            spec = {"tables": spec}
+        t = spec.get("tables", spec)
+        if isinstance(t, str):
+            if not os.path.exists(t):  # a path relative to the repository (as the forecast specs give it)
+                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                t = os.path.join(root, t)
+            t = torch.load(t, map_location="cpu", weights_only=False)
+        rate, left = torch.as_tensor(t["rate"]).double(), torch.as_tensor(t["left"]).double()
+        if rate.shape != (self.P, self.n_max + 1) or left.shape != rate.shape:
+            raise ValueError(f"tie: rate and left must be [{self.P}, {self.n_max + 1}], got {tuple(rate.shape)}")
+        if bool((rate < 0).any()) or bool((left < 0).any()) or bool((left > 1).any()):
+            raise ValueError("tie: rate must be ≥ 0 and left in [0, 1]")
+        lo = int(spec.get("n_min", t.get("n_min", 0)))
+        hi = int(spec.get("n_max", t.get("n_max", self.n_max)))
+        on = ((self.deg >= lo) & (self.deg <= hi)).to(rate.dtype).cpu()
+        deg = self.deg.cpu()
+        like = self.inv
+        self.tie_rate = (float(spec.get("strength", 1.0)) * rate[:, deg] * on).to(like)
+        self.tie_left = (1 - (1 - left[:, deg]) * on).to(like) if spec.get("noise", True) else None
 
     def set_attractor(self, core, spec):
         """Attach (or with None remove) the controller of the attractor's level
@@ -844,9 +891,12 @@ class PiField(nn.Module):
         return d @ self.inv
 
     def drift(self, core, s, doy) -> torch.Tensor:
-        """One-day increment [B, P, V] of the state-dependent part and the source: J + B_n[x′, ∂_λx′]."""
+        """One-day increment [B, P, V] of the state-dependent part and the source: J + B_n[x′, ∂_λx′] (and the state
+        tie, if one is set)."""
         xa = self.pack_state(s) - self.seasonal(self.xbar, doy)
         d = self.gain * self.law(core, xa) + self.source * self.seasonal(self.src, doy)
+        if self.tie_rate is not None:  # the state tie (§65.26), outside the law's gain
+            d = d - (self.tie_rate * (xa @ self.fwd)) @ self.inv
         return d if self.src_after is None else d + self.source * self.seasonal(self.src_after, doy)
 
     def _z(self, batch: int) -> torch.Tensor:
@@ -1056,6 +1106,8 @@ class PiForcing:
             if pi.lat_kinds:
                 self.lat = pi.lat_regressors(self.reg)
                 det_m = det_m + pi.gain * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)
+            if pi.tie_rate is not None:  # the state tie (§65.26): the day takes back part of the member's own
+                det_m = det_m - pi.tie_rate * cx  # structure of a scale
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
                 self.det = pi.apply_transfer(self.det)
@@ -1076,11 +1128,13 @@ class PiForcing:
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)
                 y = pi.ar
+                if pi.tie_left is not None:  # the innovation's share: the rest of the residual is the tie's (§65.26)
+                    y = y * pi.tie_left
                 if pi.drive is not None:  # the random force's two sources (design.md §54)
-                    y = pi.ar * pi.drive_scale(cx, self.reg)[:, None, :]
+                    y = y * pi.drive_scale(cx, self.reg)[:, None, :]
                 if pi.noise_project:  # onto the conservation laws' manifold (§56.6)
                     y = pi.project_noise(cx, y)
-                if pi.drive is not None or pi.noise_project:
+                if pi.drive is not None or pi.noise_project or pi.tie_left is not None:
                     self.rand = pi.noise * (y @ pi.inv)
                 if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
@@ -1191,6 +1245,10 @@ class PiForcing:
                 pm = (xt * pi.hm * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)).sum(-2) @ bw
                 for j, b in enumerate(LEDGER_BANDS):
                     acc(f"law_latitude_{b}", scale * pm[:, j])
+            if pi.tie_rate is not None:  # the work of the state tie (≤ 0), outside the law's gain
+                pm = -(xt * xt * pi.tie_rate).sum(-2) @ bw
+                for j, b in enumerate(LEDGER_BANDS):
+                    acc(f"law_tie_{b}", pi.ledger_every * dt / self.seconds / pi.area * pm[:, j])
             # time-weighted energies (J/m² × s; the mean follows on division by the seconds): the anomaly's and
             # the momentum's, ½|x̃|² and ½|Π̃|², per band
             ew = pi.ledger_every * dt / pi.area

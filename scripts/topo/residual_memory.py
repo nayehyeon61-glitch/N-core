@@ -62,8 +62,8 @@ def collect(a):
     import torch
     from ncore.forecast import day_of_year
     fc, pi, _ = world(a)
-    first = dt.date.fromisoformat(a.start)
-    days = [(first + dt.timedelta(days=i * a.stride)).isoformat() for i in range(a.days)]
+    days = [(dt.date.fromisoformat(f) + dt.timedelta(days=i * a.stride)).isoformat() for f in a.start
+            for i in range(a.days)]  # one run of days from every start
     kinds = [i for i, k in enumerate(pi.kinds) if k in ("x", "dx")]
     Y, X, Q = [], [], []
     m = fc.models["w"]
@@ -353,7 +353,8 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "runs/topo/memory"))
     ap.add_argument("--data", default=os.environ.get("NCORE_DATA", os.path.join(ROOT, "data/era5_5p625_daily")))
     ap.add_argument("--world", default=os.path.join(ROOT, "runs/topo/ip8.arg"))
-    ap.add_argument("--start", default="2017-01-02")
+    ap.add_argument("--start", nargs="+", default=["2017-01-02"], help="collect: the first day (several: a run of "
+                    "--days from each)")
     ap.add_argument("--days", type=int, default=240)
     ap.add_argument("--stride", type=int, default=1, help="collect: days between the collected days (1 for analyse)")
     ap.add_argument("--batch", type=int, default=12)
