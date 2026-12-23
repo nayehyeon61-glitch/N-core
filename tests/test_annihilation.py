@@ -303,6 +303,37 @@ def test_the_vapour_has_rows_of_its_own(rows, tmp_path):  # noqa: F811
     assert float(dry.abs().max()) == 0
 
 
+def test_the_humidity_lives_between_the_members_too(rows, tmp_path):  # noqa: F811
+    from ncore.forecast import Forecaster
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V, Q = t["n_max"] + 1, t["xbar"].shape[-1], P + L
+    variance = torch.zeros(3, L, V)
+    variance[0] = 4e-8  # an anomaly of 0.2 g/kg
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, Q, 18 * Q), "forecast": torch.zeros(4, 3, Q, V), "start": torch.zeros(3, Q, V), "vapour": variance}}, tmp_path / "a.pt")
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * Q, 2 * Q))
+    S[1:, range(P, Q), range(P, Q)] = 0.09 * 4 * np.pi * 6.371e6**2 / len(pi.deg)  # three tenths of the anomaly's size, nothing else
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / "op.pt")
+    m = model(str(tmp_path / "a.pt"), operator={"file": str(tmp_path / "op.pt"), "lived": 0.7, "breed": 2})
+    today = {k: v[:1] for k, v in state().items()}
+    today["q"] = torch.full_like(today["q"], 2e-3)
+    fc = Forecaster.__new__(Forecaster)
+    fc.models, fc.cosz = {"w": m}, None
+    fc._packed_past = lambda m, t0, b: (None, [True], today, t0 - 86400.0 * b)
+    assert fc.pi_warm_start(today, torch.tensor([86400.0 * 40]), members=4) == ["w"]
+    d = m.operator.first
+    assert d.shape == (4, 2 * Q, V)
+    rms = lambda v: float(v.square().mean().sqrt())  # noqa: E731
+    assert 0.05 < rms(d[:, P:Q]) < 0.6 and rms(d[:, L:2 * L]) < 0.05  # the humidity's departures live, the temperature's hardly
+    with torch.no_grad():
+        y = m({k: v.repeat_interleave(4, 0) for k, v in today.items()}, {"time": torch.full((4,), 86400.0 * 40)})
+    w = m.created[:, P:Q]
+    assert 0.15 < rms(w) < 0.6 and float(w.sum(0).abs().max()) < 1e-3 * float(w.abs().max())
+    q = m._last[3].q  # what goes on to the next day
+    assert float(q.min()) >= 0 and 0.15 < rms(q - q.mean(0)) / 2e-4 < 0.6 and torch.isfinite(y["q"]).all()
+
+
 def test_the_panel_stays_inside_what_it_was_shown(rows, tmp_path):  # noqa: F811
     """A need of yesterday far beyond nature's asks for no more than the largest size nature ever asked for."""
     from ncore.stochastic.panel import limits, within
