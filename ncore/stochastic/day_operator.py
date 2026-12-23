@@ -13,9 +13,10 @@ of the deepest high and low of the persistent homology in every 5.625° cell, 6 
 So the topology is a variable of the forecast: it starts from the refined analysis, it conditions what the day creates,
 and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses.
 
-The parts are drawn one after the other, each knowing those before it (``STAGES``): the force and offset of the large
-scales first, then those of the small ones that go with them, then the board that goes with both. So the first choice is
-a probable one, and the panel that is turned next is the conditional panel of that choice.
+The parts are drawn one after the other, each knowing those before it (``STAGES``, ``ORDER``): what is created on the large
+scales first, then the board that goes with it, i.e. which highs and lows of the refined field will be there and how deep,
+and then the small scales of what is created, given both. So the first choice is a probable one, the board that is
+turned next is the conditional panel of that choice, and it steers the finer part of creation.
 
 The flow carries a Gaussian draw to a draw of the data along the trigonometric path x_t = cos(πt/2) x₀ + sin(πt/2) x₁
 (Lipman et al. 2023, arXiv:2210.02747; Albergo & Vanden-Eijnden 2023, arXiv:2209.15571). Every part has a time of its
@@ -36,7 +37,8 @@ from torch import nn
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels
 
 TIME = 4  # sin and cos of πt/2 and of πt, as maps, for every part
-STAGES = ((1, 12), (13, 999))  # the degrees of the force that are drawn first and second; the board comes last
+STAGES = ((1, 12), (13, 999))  # the degrees of the first two parts of what is created; the third part is the board
+ORDER = (0, 2, 1)  # in which the parts are drawn (the network knows every order: each part has a time of its own)
 
 
 class DayFlow(nn.Module):
@@ -86,11 +88,13 @@ def path(x0, x1, t):
 
 
 @torch.no_grad()
-def carry(flow: DayFlow, g, z, c, steps: int = 4, together: bool = False):
-    """The base draws (g, z) along the learned flow (Heun's method, ``steps`` for every part): one part after the other,
-    or all of them ``together``."""
+def carry(flow: DayFlow, g, z, c, steps: int = 4, together: bool = False, order=ORDER):
+    """The base draws (g, z) along the learned flow (Heun's method, ``steps`` for every part): one part after the other in
+    the ``order``, or all of them ``together``."""
     h, t = 1.0 / steps, torch.zeros(g.shape[0], flow.parts)
-    for parts in [list(range(flow.parts))] if together else [[k] for k in range(flow.parts)]:
+    if sorted(order) != list(range(flow.parts)):
+        raise ValueError(f"an order of the parts 0 … {flow.parts - 1}, not {order}")
+    for parts in [list(range(flow.parts))] if together else [[k] for k in order]:
         move = torch.zeros(1, flow.parts)
         move[:, parts] = 1.0
         on, last = flow.spread(move)
@@ -116,15 +120,15 @@ class DayOperator(nn.Module):
     ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
-    ``mean``: one on that mean. ``steps``: of the flow for every part; ``together``: all parts at once."""
+    ``mean``: one on that mean. ``steps``: of the flow for every part; ``order``: of the parts; ``together``: all parts at once."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
-                 together: bool = False):
+                 together: bool = False, order=ORDER):
         super().__init__()
         from ncore.stochastic.response import cholesky
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
-        self.scale, self.mean, self.together, self.silent = float(scale), float(mean), bool(together), False
+        self.scale, self.mean, self.together, self.silent, self.order = float(scale), float(mean), bool(together), False, tuple(order)
         self.at_end = ck.get("when") == "end"  # what it draws belongs to the day's end and mean, not to its force and offset
         self.deg = np.asarray(ck["deg"])
         at = [np.where(self.deg == n)[0] for n in range(int(self.deg.max()) + 1)]
@@ -219,7 +223,7 @@ class DayOperator(nn.Module):
             clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
             z = clim if self.z is None else self.z
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))
-            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together)
+            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together, self.order)
             self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
         self.g = g
         M = self.members

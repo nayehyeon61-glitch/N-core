@@ -9,10 +9,11 @@ what is created at the end of a day and in its mean, ŵ, and of the board z′ o
          refined field at the start), pairs-24 (a day earlier), force (yesterday's ŵ)
 
 The four years 2013–2016 are the training unit; 2017 is unseen. The parts are drawn one after the other (large scales of ŵ,
-small scales, board), so every part has its own time in the fit and its own loss, relative to a velocity of zero, which is
+board, small scales), so every part has its own time in the fit and its own loss, relative to a velocity of zero, which is
 the best one for a Gaussian with nothing known (a share ρ² of it known beforehand brings it to √(1 − ρ²)); how much less it is
-with the parts before it given is what the first choice says about the second. Every set of conditions is withheld (zeros)
-from a share ``--forget`` of the days, so that one network also tells what each of them is worth: its loss without it.
+with other parts given is what those say about it: with the board given, how far the topology of the day's end settles what
+is created. Every set of conditions is withheld (zeros) from a share ``--forget`` of the days, so that one network also tells
+what each of them is worth: its loss without it.
 
 ``test`` scores the drawn distributions on days of the unseen year: ``--members`` draws, times panel 1's size, against what the
 days really left, beside the Gaussian creation with its memory (fair CRPS of the fields by row and band of degrees, and the
@@ -42,7 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_end as de  # noqa: E402
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
-from ncore.stochastic.day_operator import STAGES, DayFlow, carry, path  # noqa: E402
+from ncore.stochastic.day_operator import ORDER, STAGES, DayFlow, carry, path  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, grid_to_cells, season  # noqa: E402
 
 ROOT = df.ROOT
@@ -202,22 +203,25 @@ def fit(a):
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.15)
     rng = np.random.default_rng(a.seed)
 
-    def score(ix, alone=False, without=()):
-        """[parts]: the loss of every part as it is drawn, with the parts before it given (``alone``: not given) and those
-        after it not begun, and all conditions but ``without``; the same noises and times every time it is asked."""
+    def score(ix, part, given=(), without=()):
+        """The loss of a part with the parts ``given`` known, those that are neither not begun, and all conditions but
+        ``without``; the same noises and times every time it is asked."""
         flow.eval()
-        gen = torch.Generator().manual_seed(1234)
-        s = np.zeros(parts)
+        gen = torch.Generator().manual_seed(1234 + part)
+        s = 0.0
         with torch.no_grad():
-            for k in range(parts):
-                for j in range(0, len(ix), 32):
-                    i = ix[j:j + 32]
-                    t = torch.zeros(len(i), parts)
-                    t[:, :k] = 0.0 if alone else 1.0
-                    t[:, k] = (torch.arange(len(i)) + torch.rand(len(i), generator=gen)) / len(i)
-                    s[k] += float(loss(i, gen, t, without=without)[:, k].sum())
+            for j in range(0, len(ix), 32):
+                i = ix[j:j + 32]
+                t = torch.zeros(len(i), parts)
+                t[:, list(given)] = 1.0
+                t[:, part] = (torch.arange(len(i)) + torch.rand(len(i), generator=gen)) / len(i)
+                s += float(loss(i, gen, t, without=without)[:, part].sum())
         flow.train()
         return s / len(ix)
+
+    def as_drawn(ix, without=()):
+        """[parts]: every part as it is drawn, those before it in ``ORDER`` given."""
+        return np.array([score(ix, k, ORDER[:ORDER.index(k)], without) for k in range(parts)])
 
     say = lambda v: " ".join(f"{n} {x:.4f}" for n, x in zip(names, v))  # noqa: E731
     weight = torch.tensor([1.0] * len(STAGES) + [a.board_weight])
@@ -225,7 +229,7 @@ def fit(a):
     print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); 1 = nothing known", flush=True)
     best, state = 1e9, None
     flow.net.to(memory_format=torch.channels_last)
-    flow.net.half = True  # the scores too: the same to 1e-4
+    flow.net.half = True  # half precision, 2.5 × faster; the scores too, all in the same one
     for ep in range(a.epochs):
         perm, seen = rng.permutation(tr), np.zeros(parts)
         for j in range(0, len(perm), a.batch):
@@ -238,7 +242,7 @@ def fit(a):
             sched.step()
             seen += e.detach().sum(0).numpy()
         if ep % a.say == a.say - 1 or ep == a.epochs - 1:
-            v = score(held)
+            v = as_drawn(held)
             m = float(v @ weight.numpy())
             if m < best:
                 best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
@@ -248,11 +252,14 @@ def fit(a):
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
                 "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"], "when": "end",
                 "steps": a.steps}, os.path.join(out, f"{a.name}.pt"))
-    v, u = score(te), score(te, alone=True)
-    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "test loss": v.tolist(), "alone": u.tolist()}
-    print(f"{a.year}, unseen, loss of the flow (1 = nothing known): {say(v)}; every part without the ones before it: {say(u)}", flush=True)
+    v = as_drawn(te)
+    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "order": ORDER, "test loss": v.tolist(), "given": {}}
+    print(f"{a.year}, unseen, loss of the flow as it is drawn (1 = nothing known): {say(v)}", flush=True)
+    for k, given in ((0, ()), (1, ()), (1, (0,)), (1, (2,)), (1, (0, 2)), (2, ()), (2, (0,)), (2, (0, 1))):
+        result["given"][f"{names[k]} | {' + '.join(names[g] for g in given)}"] = score(te, k, given)
+    print("  with other parts known: " + "; ".join(f"{k} {x:.4f}" for k, x in result["given"].items()), flush=True)
     if a.forget:
-        result["without"] = {s: score(te, without=(s,)).tolist() for s in D["at"]}
+        result["without"] = {s: as_drawn(te, (s,)).tolist() for s in D["at"]}
         print("  with one set of conditions withheld: " + "; ".join(f"{s}: {say(x)}" for s, x in result["without"].items()), flush=True)
     json.dump(result, open(os.path.join(out, f"{a.name}.json"), "w"), indent=1)
 
@@ -311,7 +318,7 @@ def test(a):
         if D["before"] is not None:
             c.append(((g1 @ D["to_grid"])[None] / rms).view(1, Q, H, W))
         with torch.no_grad():
-            go, zo = carry(flow, g0, centred(torch.randn(m, K, H, W, generator=gen)), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together)
+            go, zo = carry(flow, g0, centred(torch.randn(m, K, H, W, generator=gen)), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together, a.order)
         size = 1.0
         if panel:
             size = torch.from_numpy(np.exp(0.5 * (np.asarray(lnvar[D["days"][i]], np.float32).reshape(Q, -1) @ W_.T)))
@@ -411,6 +418,7 @@ def main():
     ap.add_argument("--no-mirror", dest="mirror", action="store_false", help="do not fit in the world with exchanged hemispheres too")
     ap.add_argument("--steps", type=int, default=4, help="of the flow, for every part")
     ap.add_argument("--together", action="store_true", help="test: all parts at once")
+    ap.add_argument("--order", type=int, nargs="+", default=ORDER, help="test: in which the parts are drawn (0 large scales, 1 small scales, 2 board)")
     ap.add_argument("--without", nargs="*", default=[], help="test: sets of conditions to withhold")
     ap.add_argument("--members", type=int, default=8)
     ap.add_argument("--every", type=int, default=6)
