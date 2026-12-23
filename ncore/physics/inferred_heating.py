@@ -102,12 +102,18 @@ class InferredHeating(nn.Module):
     years, the land mask and height of its grid). ``latent``, ``sensible``: factors on the two anomalies.
     ``min_degree`` > 0 drops the heating's spherical-harmonic degrees below it on the mesh (§24's remedy when the
     planetary part is counted twice); the vapour sink keeps all degrees. ``modes``: the mesh's own harmonics
-    [V, M] with their degrees [M] (the Π field's), needed for ``min_degree`` and for ``spread``."""
+    [V, M] with their degrees [M] (the Π field's), needed for ``min_degree`` and for ``spread``.
+
+    ``reference``: the heating climate the core already holds, an .npz of ``latent`` and ``sensible`` [3, lat, lon]
+    (mean and first annual harmonic, as ``heating_clim.npz``). The network gives the anomaly from the climate of its
+    training years; a core whose standing source was fitted on the residuals of another year holds that year's mean
+    heating already, so the anomaly it lacks is the one from that year's climate: the difference of the two climates
+    is added to what the network gives (design.md §65.29 (15))."""
 
     def __init__(self, core, mesh_lat, mesh_lon, levels_hpa, lat_deg, lon_deg, file: str, latent: float = 1.0,
                  sensible: float = 1.0, sink: str | None = "q", top: float = 0.15, depth: float = 0.1,
                  spread: float = 0.0, spread_degree: int = 24, spread_days: float = 1.2, min_degree: int = 0,
-                 members: int = 1, seed: int = 0):
+                 members: int = 1, seed: int = 0, reference: str | None = None):
         super().__init__()
         blob = torch.load(file, map_location="cpu", weights_only=False)
         if tuple(blob["levels"]) != HEAT_LEVELS:
@@ -123,6 +129,14 @@ class InferredHeating(nn.Module):
         self.register_buffer("sd", t(blob["sd"]))
         self.register_buffer("scale", t(blob["scale"]))
         self.register_buffer("clim", t(blob["clim"]))  # [3, 2, lat, lon]
+        shift = None  # [3, 2, lat, lon]: the training years' climate less the reference's
+        if reference is not None:
+            r = np.load(reference)
+            ref = torch.stack([t(r["latent"]), t(r["sensible"])], 1)
+            if ref.shape != self.clim.shape:
+                raise ValueError(f"the reference climate {tuple(ref.shape)} is not on the network's grid {tuple(self.clim.shape)}")
+            shift = self.clim - ref
+        self.register_buffer("shift", shift)
         keep = blob.get("keep")  # [C] of 0 / 1: the channels the network was fitted with (all of them if absent)
         self.register_buffer("keep", torch.ones(len(CHANNELS)) if keep is None else t(keep))
         self.register_buffer("land", t(blob["land"]))
@@ -180,7 +194,10 @@ class InferredHeating(nn.Module):
         clim = seasonal_eval(self.clim, doy + 1)
         ch = heat_channels(x, self.levels, self.lat_deg, self.land, self.height, doy, clim)
         o = self.net((ch - self.mu) / self.sd * self.keep[None, :, None, None])
-        return o[:, :2] * self.scale, torch.exp(0.5 * o[:, 2:].clamp(-8, 8)) * self.scale
+        mean = o[:, :2] * self.scale
+        if self.shift is not None:  # counted from the reference's climate
+            mean = mean + seasonal_eval(self.shift, doy + 1)
+        return mean, torch.exp(0.5 * o[:, 2:].clamp(-8, 8)) * self.scale
 
     def _random(self, shape, like):
         """A unit-variance field per row and heating [B, 2, V], smooth in space, remembered over ``spread_days``."""

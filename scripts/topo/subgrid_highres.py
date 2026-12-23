@@ -413,6 +413,11 @@ def heatfields(a):
           f"sensible {np.nansum(sen_heat[1:] * area) / (area.sum() * n):.1f}")
     np.savez(os.path.join(a.out, f"heating_{a.year}.npz"), latent=lat_heat.astype(np.float32),
              sensible=sen_heat.astype(np.float32), lat=c["lat"].astype(float), lon=c["lon"].astype(float))
+    # that year's own climate (mean and first annual harmonic): the reference of a core whose standing source was
+    # fitted on that year's residuals (``InferredHeating(reference=…)``)
+    doy = np.arange(n + 1)
+    np.savez(os.path.join(a.out, f"heating_ref_{a.year}.npz"), latent=seasonal_fit(lat_heat.astype(float), doy),
+             sensible=seasonal_fit(sen_heat.astype(float), doy), years=np.array([a.year]))
 
 
 def heating(a):
@@ -622,9 +627,11 @@ VARIANTS = {"none": None,
             "true (clim)": _HEAT("clim"), "true (clim) + sink q": _HEAT("clim", sink="q"),
             "true (clim) + sink q deep": _HEAT("clim", sink="q deep"),
             "net": _HEAT("net"), "net + sink q": _HEAT("net", sink="q"), "net + sink q deep": _HEAT("net", sink="q deep"),
+            "net (ref) + sink q": _HEAT("netref", sink="q"),
             "module": _HEAT("module"), "module + sink q": _HEAT("module", sink="q"),
             "module + sink q deep": _HEAT("module", sink="q deep"),
-            "module + sink q, n >= 6": {**_HEAT("module", sink="q"), "min_degree": 6}}
+            "module + sink q, n >= 6": {**_HEAT("module", sink="q"), "min_degree": 6},
+            "module (ref) + sink q": {**_HEAT("module", sink="q"), "ref": True}}
 
 
 def inject(a):
@@ -640,6 +647,9 @@ def inject(a):
            "clim"  the data's heating less the mean and annual cycle of other years (``--clim``, as a network
                    that never saw this year must count it)
            "net"   the anomaly a network infers from the start state (``--net-pred``, ``precision_net.py heat``)
+           "netref" the same counted from the climate of ``--ref`` (the year the core's standing source was fitted
+                   on) and not from the network's training years: the network's anomaly + the two climates'
+                   difference. For this year's own ``heating_ref_<year>.npz`` that is net + own − clim
            "module" the core's own module (``ncore.physics.inferred_heating``, the network of ``--net``) reading
                    the state every forecast day starts from: on the first day the analysis, afterwards the
                    forecast's own state. This is what a world with ``inferred_heating`` runs
@@ -663,6 +673,8 @@ def inject(a):
     need = {spec["heat"] for spec in variants.values() if spec}
     if "module" in need:  # the data's heating beside what the module infers
         need = (need - {"module"}) | {"own"}
+    if "netref" in need:
+        need |= {"net", "clim"}
     heat = {}
     if "own" in need:
         heat["own"] = {k: seasonal_anomaly(h[k].astype(float), doy) for k in ("latent", "sensible")}
@@ -673,6 +685,11 @@ def inject(a):
         nt = np.load(a.net_pred)
         assert nt["latent"].shape == h["latent"].shape, "the network's file is of another year or grid"
         heat["net"] = {k: nt[k].astype(float) for k in ("latent", "sensible")}
+    if "netref" in need:
+        rf = np.load(a.ref)
+        cl = np.load(a.clim)
+        heat["netref"] = {k: heat["net"][k] + seasonal_eval(cl[k].astype(float), doy) - seasonal_eval(rf[k].astype(float), doy)
+                          for k in ("latent", "sensible")}
     fc, pi, _ = rm.world(argparse.Namespace(world=os.path.join(ROOT, a.world), data=a.coarse))
     m = fc.models["w"]
     core = m.core
@@ -691,7 +708,8 @@ def inject(a):
         if spec and spec["heat"] == "module":
             from ncore.physics.inferred_heating import InferredHeating
             modules[v] = InferredHeating(core, mesh.lat, mesh.lon, fc.levels, fc.lat, fc.lon, a.net, latent=spec["latent"],
-                                         sensible=spec["sensible"], sink=spec["sink"], min_degree=spec.get("min_degree", 0))
+                                         sensible=spec["sensible"], sink=spec["sink"], min_degree=spec.get("min_degree", 0),
+                                         reference=a.ref if spec.get("ref") else None)
             modules[v].set_modes(pi.fwd, pi.inv, pi.deg)
     fwd, deg = pi.fwd.double(), pi.deg.cpu()
     lev = [int(x) for x in fc.levels]
@@ -828,6 +846,9 @@ def main():
     ap.add_argument("--clim", default=os.path.join(ROOT, "runs/topo/subgrid/heating_clim.npz"), help="inject: the "
                     "heating's mean and annual cycle of other years (precision_net.py heat writes it)")
     ap.add_argument("--net-pred", default=None, help="inject: the heating a network infers for the year")
+    ap.add_argument("--ref", default=os.path.join(ROOT, "runs/topo/subgrid/heating_ref_2017.npz"), help="inject: the "
+                    "heating climate the core already holds (the year its standing source was fitted on; heatfields "
+                    "writes heating_ref_<year>.npz), for the variants \"… (ref) …\"")
     ap.add_argument("--net", default=os.path.join(ROOT, "runs/topo/subgrid/heating_net.pt"), help="inject: the network "
                     "of the core's module (variants \"module …\")")
     ap.add_argument("--days", type=int, default=1, help="inject: the days every forecast is carried on")

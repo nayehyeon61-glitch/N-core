@@ -195,3 +195,29 @@ def test_in_the_model(tmp_path):
             assert torch.allclose(off[k], base[k], atol=1e-6 * float(base[k].abs().max()))
     with pytest.raises(ValueError, match="time"):
         hot(x, None)
+
+
+def test_reference_climate_shifts_the_anomaly(tmp_path):
+    """With ``reference`` the anomaly is counted from that climate: the two climates' difference is added."""
+    core, lat_v, lon_v, x, s0 = _world(5)
+    file = _file(tmp_path)
+    g = torch.Generator().manual_seed(3)
+    ref = {"latent": (60.0 + 10 * torch.randn(3, 32, 64, generator=g)).numpy(),
+           "sensible": (5 * torch.randn(3, 32, 64, generator=g)).numpy()}
+    path = tmp_path / "heating_ref.npz"
+    np.savez(path, **ref, years=np.array([2017]))
+    plain = InferredHeating(core, lat_v, lon_v, LEVELS, LAT, LON, file)
+    shifted = InferredHeating(core, lat_v, lon_v, LEVELS, LAT, LON, file, reference=str(path))
+    doy = torch.tensor([10, 100, 300])
+    _size(plain, x, doy, 50.0)  # the random network's 10⁵ W/m² would drown the difference in rounding
+    shifted.scale.copy_(plain.scale)
+    m0, s0_ = plain.infer(x, doy)
+    m1, s1 = shifted.infer(x, doy)
+    clim = seasonal_eval(plain.clim, doy + 1)  # the training years' climate of the day the window ends in
+    want = clim - seasonal_eval(torch.stack([torch.as_tensor(ref["latent"]), torch.as_tensor(ref["sensible"])], 1).float(), doy + 1)
+    assert torch.allclose(m1 - m0, want, atol=1e-3)
+    assert torch.equal(s0_, s1)  # the spread is the network's
+    assert float((m1 - m0).abs().max()) > 1.0
+    with pytest.raises(ValueError, match="grid"):
+        np.savez(path, latent=np.zeros((3, 16, 32)), sensible=np.zeros((3, 16, 32)))
+        InferredHeating(core, lat_v, lon_v, LEVELS, LAT, LON, file, reference=str(path))

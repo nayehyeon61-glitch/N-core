@@ -398,9 +398,10 @@ class RiemannianGCM(nn.Module):
                 raise ValueError("inferred_heating is implemented for the σ core")
             from ncore.physics.inferred_heating import InferredHeating
             ikw = dict(inferred_heating)
-            if not os.path.isabs(ikw["file"]) and not os.path.exists(ikw["file"]):
-                ikw["file"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                                           ikw["file"])
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            for k in ("file", "reference"):  # paths of a world's arg are given from the repository's root
+                if ikw.get(k) and not os.path.isabs(ikw[k]) and not os.path.exists(ikw[k]):
+                    ikw[k] = os.path.join(root, ikw[k])
             self.inferred = InferredHeating(self.core, self.mesh.lat, self.mesh.lon, levels_hpa, lat_deg, lon_deg, **ikw)
             pi = getattr(self.core, "pi", None)
             if pi is not None:  # the mesh's harmonics, for min_degree and the random part
