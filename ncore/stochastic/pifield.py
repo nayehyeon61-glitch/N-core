@@ -1041,10 +1041,12 @@ class PiField(nn.Module):
             d = d - (self.tie_rate * self.tied(xa @ self.fwd)) @ self.inv
         return d if self.src_after is None else d + self.source * self.seasonal(self.src_after, doy)
 
-    def _z(self, batch: int) -> torch.Tensor:
-        """Standard normal mode coefficients [batch, P, M], centred over the members of an initial state."""
+    def _z(self, batch: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Standard normal mode coefficients [batch, P, M], centred over the members of an initial state.
+        ``generator``: another stream than the field's own (the flow operator's)."""
         M, P = self.deg.shape[0], self.P
-        z = rng.randn(batch, P, M, generator=self.generator, dtype=self.inv.dtype, device=self.inv.device)
+        z = rng.randn(batch, P, M, generator=self.generator if generator is None else generator,
+                      dtype=self.inv.dtype, device=self.inv.device)
         K = self.members
         if K > 1 and batch % K == 0:
             z = z.view(batch // K, K, P, M)
@@ -1170,6 +1172,8 @@ class PiField(nn.Module):
             self.topo_gate.reset()
         if getattr(self, "attractor", None) is not None:
             self.attractor.reset()
+        if getattr(self, "flow_op", None) is not None:
+            self.flow_op.reset()
         self.book = {}
         self.ar = None
         self.mom, self._c_last, self._d_last = None, None, None

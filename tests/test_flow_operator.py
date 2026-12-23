@@ -273,9 +273,10 @@ def test_silent_operator_is_the_tie_alone_and_draws_no_random_number(setup):
         op = pi.flow_op
         cx = (pi.pack_state(state(4)) - pi.seasonal(pi.xbar, doy)) @ pi.fwd
         pi.generator = torch.Generator().manual_seed(11)
+        pi.reset()
         full = op.draw(pi, cx, doy)
         assert float(op.last["innovation"].abs().max()) > 0
-        pi.generator = torch.Generator().manual_seed(11)
+        pi.reset()
         op.silent = True
         out = op.draw(pi, cx, doy)
         op.silent = False
@@ -287,9 +288,40 @@ def test_silent_operator_is_the_tie_alone_and_draws_no_random_number(setup):
         else:  # ln pₛ of the tie by the random force's own regression
             zr = torch.linalg.solve_triangular(op.c_rr, tie[..., op.sel].permute(2, 1, 0), upper=False)
             assert torch.allclose(out[:, R][:, op.sel], torch.einsum("mr,mrb->bm", op.c_lr, zr), rtol=1e-10, atol=0)
-        # the generator is where it was: the next numbers are the seed's first
+        # no stream moved: the field's next numbers are its seed's first, and the operator's next draw is its first
         fresh = torch.randn(3, generator=torch.Generator().manual_seed(11), dtype=F64)
         assert torch.equal(torch.randn(3, generator=pi.generator, dtype=F64), fresh)
+        assert torch.equal(op.draw(pi, cx, doy), full)
+
+
+def test_operator_draws_from_its_own_stream(setup):
+    """Its draws leave the random force's numbers as they are without the operator (a world with it stays paired
+    with the same world without), and a forecast repeats: the stream is seeded from the field's and starts again
+    with every reset."""
+    core, state, tb, file, L, P, R = setup
+    doy = [10.0]
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2, flow_op={"file": file})
+    op = pi.flow_op
+    cx = (pi.pack_state(state(4)) - pi.seasonal(pi.xbar, doy)) @ pi.fwd
+    pi.generator = torch.Generator().manual_seed(11)
+    untouched = pi._z(4)
+    pi.generator = torch.Generator().manual_seed(11)
+    pi.reset()
+    first = op.draw(pi, cx, doy)
+    assert torch.equal(pi._z(4), untouched)  # the field's stream did not move
+    second = op.draw(pi, cx, doy)
+    assert not torch.allclose(first, second)  # the operator's own stream goes on …
+    pi.reset()
+    assert torch.equal(op.draw(pi, cx, doy), first)  # … and starts again with a new forecast
+    pi.generator = torch.Generator().manual_seed(12)  # another seed of the field: another stream of the operator
+    pi.reset()
+    assert not torch.allclose(op.draw(pi, cx, doy), first)
+    pi.generator = None  # no generator: the global stream
+    pi.reset()
+    torch.manual_seed(3)
+    a = op.draw(pi, cx, doy)
+    torch.manual_seed(3)
+    assert torch.equal(op.draw(pi, cx, doy), a) and op.stream(pi) is None
 
 
 def test_warm_start_makes_yesterdays_forecast_with_the_operator_silent(setup):

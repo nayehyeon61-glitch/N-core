@@ -208,7 +208,24 @@ class FlowOperator(nn.Module):
             keep[lrow] = 1 - part.to(dt)
         self.register_buffer("keep", keep, persistent=False)
         self.silent = False  # the tie alone and no draw: yesterday's deterministic forecast of the warm start
+        self._gen = None  # its own stream of random numbers (``stream``), made anew after every ``reset``
         self.last: dict = {}  # of the latest draw: the parts of the increment in the modes (for the ledger, tests)
+
+    def reset(self):
+        """A new forecast: the operator's stream starts again (``PiField.reset`` calls it)."""
+        self._gen = None
+
+    def stream(self, pi) -> torch.Generator | None:
+        """The operator's own stream of random numbers: seeded from the Π field's generator, so that a forecast
+        repeats, but apart from it, so that the random force keeps the numbers it has without the operator and a
+        world with the operator stays paired with the same world without. None (the global stream) if the field
+        has no generator."""
+        g = pi.generator
+        if g is None:
+            return None
+        if self._gen is None:
+            self._gen = torch.Generator(device=g.device).manual_seed(g.initial_seed() + 7919)
+        return self._gen
 
     def condition(self, pi, cx: torch.Tensor, doy):
         """(f [B, R, M], c [B, V, 2R + 5]): the members' forecast as the operator's data held it (the anomaly
@@ -240,7 +257,7 @@ class FlowOperator(nn.Module):
             zero = torch.zeros_like(tie)
             self.last = {"f": f, "base": zero, "innovation": zero, "tie": tie, "mean": None, "random": None}
             return out
-        z = pi._z(B) if z is None else z
+        z = pi._z(B, self.stream(pi)) if z is None else z
 
         def carry(zb):  # base coefficients [B, R, m] → (the base draw, the innovation) in the modes [B, R, M]
             e0 = torch.zeros(B, R, cx.shape[-1], dtype=cx.dtype, device=cx.device)
@@ -253,8 +270,8 @@ class FlowOperator(nn.Module):
         mean = rand = None
         if self.mean_draws > 1:  # what the state fixes, and the member's own random part
             J, K = self.mean_draws, self.members
-            rest = [carry(-zb)[1]] if self.antithetic else [carry(pi._z(B)[:, self.rows][..., self.sel])[1]
-                                                            for _ in range(J - 1)]
+            rest = [carry(-zb)[1]] if self.antithetic else [
+                carry(pi._z(B, self.stream(pi))[:, self.rows][..., self.sel])[1] for _ in range(J - 1)]
             mean = (first + sum(rest)) / J
             rand = (first - mean) * (1.0 if self.antithetic else (J / (J - 1)) ** 0.5)
             if self.centre and K > 1 and B % K == 0:
