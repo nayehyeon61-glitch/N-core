@@ -34,7 +34,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels
+from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels, within
 
 TIME = 4  # sin and cos of πt/2 and of πt, as maps, for every part
 STAGES = ((1, 12), (13, 999))  # the degrees of the first two parts of what is created; the third part is the board
@@ -120,7 +120,8 @@ class DayOperator(nn.Module):
     ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
-    ``mean``: one on that mean. ``steps``: of the flow for every part; ``order``: of the parts; ``together``: all parts at once."""
+    ``mean``: one on that mean. ``steps``: of the flow for every part; ``order``: of the parts; ``together``: all parts at once.
+    ``record``: a list takes the board after every day."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER):
@@ -142,7 +143,7 @@ class DayOperator(nn.Module):
         self.register_buffer("inv", torch.tensor(inv), persistent=False)
         self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
         self._first = (None, None)
-        self.z = self.z_before = self.g = self.flow = None
+        self.z = self.z_before = self.g = self.flow = self.record = None
         self.sets, self.K = [], 0
         lag = np.zeros((self.rows, len(self.modes))) if ck.get("lag1") is None else np.repeat(np.atleast_2d(np.asarray(ck["lag1"], float)), self.P, 0)[:self.rows]
         self.lag = torch.tensor(lag, dtype=torch.float32)[:, self.deg][None]  # [1, rows, M], of the Gaussian force
@@ -196,7 +197,7 @@ class DayOperator(nn.Module):
         return g
 
     def _conditions(self, x, S, z, before, rows):
-        B, (H, W), c = len(S), self.shape, []
+        B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}
         for name in self.sets:
             if name == "start":
                 c.append(torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep[name], self.levels)))
@@ -206,6 +207,8 @@ class DayOperator(nn.Module):
                 c.append((b - torch.as_tensor(k["mean"])[None, :, None, None]) / torch.as_tensor(k["sd"])[None, :, None, None])
             elif name in rows:  # rows of the Π field on the mesh: where the day arrived, what the day before needed
                 c.append((((rows[name].double() @ self.fwd).float() @ self.flow.to_grid) / torch.as_tensor(self.keep[name])[None, :, None]).view(B, -1, H, W))
+            if name in limit:
+                c[-1] = within(c[-1], limit[name])
         c += [self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)]
         if "force" in self.sets:
             g1 = torch.zeros(B, self.rows, len(self.deg)) if self.g is None else self.g
@@ -225,6 +228,8 @@ class DayOperator(nn.Module):
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))
             g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together, self.order)
             self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
+            if self.record is not None:
+                self.record.append(self.z.half().numpy())
         self.g = g
         M = self.members
         if (self.scale, self.mean) != (1.0, 1.0) and B % M == 0:

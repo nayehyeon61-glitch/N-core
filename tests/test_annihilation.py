@@ -237,3 +237,26 @@ def test_the_vapour_has_rows_of_its_own(rows, tmp_path):  # noqa: F811
     v = m.pi.annihilation.vapour
     dry = v.added(torch.full((1, L, V), 1e-5), torch.full((1, L, V), -9.0), torch.tensor([0]))
     assert float(dry.abs().max()) == 0
+
+
+def test_the_panel_stays_inside_what_it_was_shown(rows, tmp_path):  # noqa: F811
+    """A need of yesterday far beyond nature's asks for no more than the largest size nature ever asked for."""
+    from ncore.stochastic.panel import limits, within
+    x = np.random.default_rng(0).normal(size=(100, 2, 32, 64)).astype(np.float32)
+    lim = limits(x)
+    assert lim.shape == (2, 32) and np.array_equal(lim, lim[:, ::-1]) and torch.equal(within(torch.tensor(x), lim), torch.tensor(x))
+    far = within(torch.tensor(10 * x), lim).abs()
+    assert float(far.amax((0, 3)).sub(torch.tensor(lim)).abs().max()) < 1e-6 and torch.equal(within(torch.tensor(x), None), torch.tensor(x))
+    plain, _, P, L = rows
+    pi, net = model(plain).pi, end_network(tmp_path / "net.pt", P, L, 5.0)
+    ck = torch.load(net, weights_only=False)
+    ck["keep"]["limit"] = {"start": np.full((ck["cin"] - 2 * P - 6, 32), 9.0), "arrival": np.full((P, 32), 9.0), "last": np.full((P, 32), 9.0)}
+    ck["range"] = np.stack([np.full((2 * P, 32), -1.0), np.full((2 * P, 32), 1.0)], -1)
+    torch.save(ck, tmp_path / "held.pt")
+    from test_day_parts import LEVELS
+
+    from ncore.stochastic.panel import EndPanel
+    need, end = 1e4 * torch.randn(2, P, pi.inv.shape[1]), torch.zeros(2, P, pi.inv.shape[1])
+    free, held = (EndPanel(pi, f, LEVELS)(state(), torch.tensor([0, 0]), end, need) for f in (net, str(tmp_path / "held.pt")))
+    assert float(held[1].max()) <= np.exp(0.5) + 1e-5 < float(free[1].max()) and float(held[1].min()) >= np.exp(-0.5) - 1e-5
+    assert float(held[0].abs().max()) < 0.1 * float(free[0].abs().max())

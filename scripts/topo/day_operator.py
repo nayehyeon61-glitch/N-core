@@ -73,6 +73,7 @@ def conditions(a, sets, f, dates, ok, train, st):
         n = x.shape[1] - 2 * P
         x = {"start": x[ok, :n], "arrival": x[ok, n:n + P], "last": x[ok, n + P:]}
         keep.update({s: k[s] for s in x if s in sets})
+        keep["limit"] = {s: k["limit"][s] for s in x if s in sets}
     for s in sets:
         if s in ("start", "arrival", "last"):
             C.append(x.pop(s))

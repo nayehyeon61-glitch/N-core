@@ -98,6 +98,24 @@ def start_channels(state: dict, S: np.ndarray, keep: dict, levels) -> np.ndarray
     return np.concatenate(out, 1).astype(np.float32)
 
 
+def within(c: torch.Tensor, limit) -> torch.Tensor:
+    """The channels ``c`` [B, C, lat, lon] held inside what a network has been shown: at every latitude not farther from zero
+    than ``limit`` [C, lat], the farthest that nature went in the years of the fit (None: as they are). A forecast feeds a
+    network with what the network has made the day before, and outside of nature's range nothing holds its answers."""
+    if limit is None:
+        return c
+    m = torch.as_tensor(np.asarray(limit, np.float32)).to(c)[None, :, :, None]
+    return torch.minimum(torch.maximum(c, -m), m)
+
+
+def limits(x: np.ndarray) -> np.ndarray:
+    """[C, lat]: the largest absolute value of the channels [T, C, lat, lon] at every latitude, on either hemisphere."""
+    m = np.zeros(x.shape[1:3], np.float32)
+    for i in range(0, len(x), 64):
+        m = np.maximum(m, np.abs(x[i:i + 64]).max((0, 3)))
+    return np.maximum(m, m[:, ::-1])
+
+
 def fixed_channels(land, height_km, lat_deg, n_lon: int) -> np.ndarray:
     """Land, height, sin and cos of the latitude [4, lat, lon]."""
     la = np.deg2rad(np.asarray(lat_deg, float))[:, None] * np.ones((1, n_lon))
@@ -211,8 +229,10 @@ class EndPanel(nn.Module):
     day before needed, ``last`` [B, P, V]. The mean is to be added; the size, in units of the row's rms on the sphere, is the
     precision with which the rest is to be drawn.
 
-    ``file``: what ``scripts/topo/day_end.py fit`` keeps; its "gain" [2P, N + 1] is what of the mean is right for every row and
-    degree (``predict``). ``scale``: a factor on the mean; ``precision``: False, the same size everywhere."""
+    ``file``: what ``scripts/topo/day_end.py fit`` and ``predict`` keep: "gain" [2P, N + 1], what of the mean is right for every
+    row and degree; "limit" and "range", the inputs (``within``) and the ln σ² [2P, lat, 2] that the days of the fit had at every
+    latitude. Without the last two the size of what is created feeds on itself: a large need yesterday asks for a large size today.
+    ``scale``: a factor on the mean; ``precision``: False, the same size everywhere."""
 
     def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True):
         super().__init__()
@@ -244,6 +264,10 @@ class EndPanel(nn.Module):
         reg("unit", torch.as_tensor(ck["unit"])[None, :, None])
         reg("arrival", torch.as_tensor(np.asarray(ck["keep"]["arrival"]))[None, :, None])
         reg("last", torch.as_tensor(np.asarray(ck["keep"]["last"]))[None, :, None])
+        self.limit = ck["keep"].get("limit")
+        lo, hi = (-np.inf, np.inf) if ck.get("range") is None else np.repeat(np.asarray(ck["range"], np.float32), len(lon), 1).transpose(2, 0, 1)
+        reg("least", lo)
+        reg("most", hi)
 
     @torch.no_grad()
     def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
@@ -251,9 +275,11 @@ class EndPanel(nn.Module):
         ch = torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels))
         B, (H, W) = len(S), self.shape
         ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
-        rows = [((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for v, s in ((arrival, self.arrival), (last, self.last))]
-        c = torch.cat([ch, *rows, self.fixed.expand(B, -1, -1, -1), ang], 1)
+        c = {"start": ch, **{k: ((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for k, v, s in (("arrival", arrival, self.arrival), ("last", last, self.last))}}
+        c = [v if self.limit is None else within(v, self.limit[k]) for k, v in c.items()]
+        c = torch.cat([*c, self.fixed.expand(B, -1, -1, -1), ang], 1)
         o = 0.5 * (self.net(c) + self.mirror.back(self.net(self.mirror.into(c))))
         m, s = o.flatten(2).split([2 * self.P, 2 * self.P], 1)
+        s = torch.minimum(torch.maximum(s, self.least), self.most)
         size = (0.5 * (s @ self.size_to_cells)).exp() if self.precision else torch.ones(B, 2 * self.P, self.size_to_cells.shape[1])
         return (self.scale * ((m @ self.to_modes) * self.gain @ self.inv) * self.unit).to(self.dtype), size.to(self.dtype)

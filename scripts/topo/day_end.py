@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from day_annihilation import BANDS, groups  # noqa: E402
-from ncore.stochastic.panel import Mirror, UNet, fixed_channels, grid_to_cells, season, start_signs  # noqa: E402
+from ncore.stochastic.panel import Mirror, UNet, fixed_channels, grid_to_cells, limits, season, start_signs  # noqa: E402
 
 ROOT = df.ROOT
 WHAT = ("day's end", "mean of the day")
@@ -85,6 +85,7 @@ def channels(a, D):
         out.append(g)
         keep[k] = s
         setattr(D, k, None)  # done with: a gigabyte's third
+    keep["limit"] = {k: limits(v[D.train]) for k, v in zip(("start", "arrival", "last"), out)}
     return np.concatenate(out, 1), keep
 
 
@@ -222,13 +223,14 @@ def predict(a):
     """m [T, 2P, M] and ln σ² [T, 2P, H, W] of every day of the collection → <name>_mean.npy, <name>_lnvar.npy. The mean of a
     row is fitted as a whole, so where a row has little (its largest scales) it may hold more of the network's noise than
     of what is there: every row and degree gets the factor that suits it best on the days of the fitting years that were
-    held out ("gain", kept with the network)."""
+    held out ("gain", kept with the network). Kept too: how far its inputs and ln σ² went at every latitude in those years
+    ("limit", "range"), which a forecast that has moved away from nature may not leave (``panel.EndPanel``)."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
     ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
     D = Days(a)
-    X, _ = channels(a, D)
+    X, keep = channels(a, D)
     N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
     N.net.eval()
     T, H, W = len(D.dates), len(D.lat), len(D.lon)
@@ -239,6 +241,10 @@ def predict(a):
             x, y = N.ask(i)
             m[i], s[i] = x.numpy(), y.view(len(i), -1, H, W).numpy()
     s.flush()
+    ck["keep"]["limit"] = keep["limit"]  # what the network has been shown, and what it answered
+    y = np.asarray(s, np.float32)[D.train]
+    ck["range"] = np.stack([y.min((0, 3)), y.max((0, 3))], -1)
+    torch.save(ck, os.path.join(out, f"{a.name}.pt"))
     gain(a, D, m)
 
 
