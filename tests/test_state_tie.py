@@ -318,6 +318,10 @@ def test_gate_in_the_forcing_and_the_random_force(setup):
     create = pi.gate_creation(2)
     assert (create[:, :L] == 1).all() and float(create[:, L:2 * L][..., on].min()) > 1  # more temperature creation
     assert torch.allclose(f.rand, pi.noise * ((pi.ar * create) @ pi.inv), rtol=1e-10, atol=1e-30)
-    keys = sorted(k for k in pi.book if k.startswith("gate_"))
-    assert keys == ["gate_excess_temp_n3-6", "gate_excess_zeta_n3-6", "gate_open_temp_n3-6", "gate_open_zeta_n3-6"]
-    assert float(pi.book["gate_open_zeta_n3-6"].min()) > 0 and float(pi.book["gate_open_temp_n3-6"].abs().max()) == 0
+    keys = sorted(k for k in pi.book if k.startswith("gate_"))  # per field, third of the layers and band
+    assert keys == sorted(f"gate_{nm}_{f}_{part}_n3-6" for nm in ("excess", "open") for f in ("zeta", "temp")
+                          for part in ("top", "mid", "low"))
+    for part in ("top", "mid", "low"):
+        assert float(pi.book[f"gate_open_zeta_{part}_n3-6"].min()) > 0
+        assert float(pi.book[f"gate_open_temp_{part}_n3-6"].abs().max()) == 0
+        assert float(pi.book[f"gate_excess_temp_{part}_n3-6"].max()) < 0

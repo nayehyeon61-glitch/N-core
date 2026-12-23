@@ -1230,16 +1230,18 @@ class PiForcing:
             if pi.tie_rate is not None:  # the state tie (§65.26): the day takes back part of the member's own
                 if pi.tie_gate is not None:  # structure of a scale; a gate first reads the members' level
                     st = pi.gate_refresh(cx, self.doy, self._dt / 86400.0)
-                    if pi.ledger_every:  # time integrals of the reading and of the gate's opening
-                        k = cx.shape[0] // st["e"].shape[0]
+                    if pi.ledger_every:  # time integrals of the reading and of the gate's opening, per field,
+                        k = cx.shape[0] // st["e"].shape[0]  # third of the layers (from the top) and band
                         for f in pi.fields:
                             if f == "lnps":
                                 continue
-                            for j, (lo, hi) in enumerate(pi.tie_gate["bands"]):
-                                for nm, v in (("excess", st["e"]), ("open", st["a"])):
-                                    key = f"gate_{nm}_{f}_n{lo}-{hi}"
-                                    val = v[:, pi.rows[f], j].mean(-1).repeat_interleave(k).double()
-                                    pi.book[key] = pi.book.get(key, 0.0) + self._dt * val
+                            r = torch.arange(pi.P, device=cx.device)[pi.rows[f]]
+                            for part, rr in zip(("top", "mid", "low"), torch.tensor_split(r, 3)):
+                                for j, (lo, hi) in enumerate(pi.tie_gate["bands"]):
+                                    for nm, v in (("excess", st["e"]), ("open", st["a"])):
+                                        key = f"gate_{nm}_{f}_{part}_n{lo}-{hi}"
+                                        val = v[:, rr, j].mean(-1).repeat_interleave(k).double()
+                                        pi.book[key] = pi.book.get(key, 0.0) + self._dt * val
                 det_m = det_m - pi.tie_rate * pi.tied(cx)
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
