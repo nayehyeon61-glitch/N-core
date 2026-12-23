@@ -8,7 +8,8 @@ the analyses at the same hours:
   held     share of the area with a deep pair (deeper than four fifths of the pairs of 2013–2016) on day k
   born     share of those deep pairs that were not there the day before
   gone     share of the deep pairs of the day before that are not there any more
-  placed   correlation of the members' mean board with the true one, both without the season's mean
+  placed   correlation of the members' mean board with the true one, both without the season's mean; beside it that of the
+           board of the start, as if the pairs stayed where they were
   CRPS     (fair) over that of boards of the same season in the years 2013–2016
 
 A topology that stays on nature's attractor holds, bears and loses as many as nature does on every day of the forecast.
@@ -70,7 +71,8 @@ def main():
         h0, h1 = mean(was).mean((0, 1)), mean(is_).mean((0, 1))  # [D, K]
         out[name] = {"held": h1.tolist(), "born": (mean(is_ & ~was).mean((0, 1)) / h1).tolist(), "gone": (mean(was & ~is_).mean((0, 1)) / h0).tolist()}
     y, m = true[:, 1:] - clim[:, None], f.mean(1) - clim[:, None]
-    out["placed"] = (mean(y * m).sum(0) / np.sqrt(mean(y * y).sum(0) * mean(m * m).sum(0))).tolist()
+    along = lambda y, m: (mean(y * m).sum(0) / np.sqrt(mean(y * y).sum(0) * mean(m * m).sum(0))).tolist()  # noqa: E731
+    out["placed"], out["stayed"] = along(y, m), along(y, np.broadcast_to(true[:, :1] - clim[:, None], y.shape))
     c = np.stack([mean(fair_crps(np.moveaxis(f[:, :, k], 1, 0), true[:, k + 1])).mean(0) for k in range(D)])
     s = np.stack([mean(fair_crps(np.moveaxis(near, 1, 0), true[:, k + 1])).mean(0) for k in range(D)])
     out["crps"] = (c / s).tolist()
@@ -81,7 +83,7 @@ def main():
     for g, r in (("vorticity", slice(0, 6)), ("temperature", slice(6, 12))):
         for key in ("held", "born", "gone"):
             print(f"  {g:11s} {key:6s} nature {v(out['nature'][key], r)} | forecast {v(out['forecast'][key], r)}")
-        print(f"  {g:11s} placed {v(out['placed'], r)} | CRPS over the season's {v(out['crps'], r)}")
+        print(f"  {g:11s} placed {v(out['placed'], r)} (the start's {v(out['stayed'], r)}) | CRPS over the season's {v(out['crps'], r)}")
 
 
 if __name__ == "__main__":
