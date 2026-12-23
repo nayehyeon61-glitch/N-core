@@ -719,11 +719,14 @@ class Forecaster:
         sel = [k for k, h in enumerate(ok) if h]
         if sel:
             m.pi.reset()
+            keep = (m.pi.noise, m.pi.ledger_every, m.exchange)
+            m.pi.noise, m.pi.ledger_every, m.exchange = 0.0, 0, None  # nothing random in that forecast
             if op is not None:
                 op.silent = True
             try:
                 m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
             finally:
+                m.pi.noise, m.pi.ledger_every, m.exchange = keep
                 if op is not None:
                     op.silent = False
             doy = torch.tensor([day_of_year(t) for t in tp.tolist()])
