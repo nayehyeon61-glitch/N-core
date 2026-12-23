@@ -151,9 +151,12 @@ def statistics(data, train, deg, part, R):
         cnt.index_add_(0, deg, torch.full((len(deg),), float(len(e)), dtype=torch.float64))
     C = C / cnt.clamp_min(1).view(-1, 1, 1)
     eye = torch.eye(R, dtype=torch.float64)
-    chol = torch.stack([torch.linalg.cholesky(C[k] + 1e-6 * C[k].diagonal().mean().clamp_min(1e-300) * eye)
-                        if cnt[k] > 0 and float(C[k].diagonal().sum()) > 0 else torch.zeros(R, R, dtype=torch.float64)
-                        for k in range(n)])
+    chol = torch.zeros(n, R, R, dtype=torch.float64)
+    for k in range(n):  # the rows have different units (ζ, T): factor the correlations, then put the amplitudes back
+        sd = C[k].diagonal().clamp_min(0).sqrt()
+        if cnt[k] > 0 and float(sd.min()) > 0:
+            corr = C[k] / (sd[:, None] * sd[None, :])
+            chol[k] = sd[:, None] * torch.linalg.cholesky((corr + 1e-6 * eye) / (1 + 1e-6))
     return beta, chol
 
 
@@ -300,6 +303,9 @@ def test(a):
     nb, mask = tab["vnb"]
     E = {v: [] for v in VARIANTS}  # smoothed squares of the innovation of two rows, per day
     show = [7, R // 2 + 10]  # ζ at σ 0.5 and T at σ 0.83
+    # the mean of ``--mean-draws`` draws against the truth (what of the innovation the state fixes), and their
+    # variance about that mean against the truth's distance from it
+    err2, tru2, var2 = (torch.zeros(R, dtype=torch.float64) for _ in range(3))
     t0, j0 = time.time(), 0
     for i0 in range(0, len(days), a.days):
         ii = days[i0:i0 + a.days]
@@ -308,7 +314,18 @@ def test(a):
         truth = F[ci][0][ii].double()  # ε on the vertices
         x0 = base_draw(p["chol"], deg, part, pc.inv, len(ii))
         x1 = sample(net, (x0.float() / s_e[:, None]).transpose(1, 2), p["cond"](ci, ii), a.steps)
-        flow = (((x1.transpose(1, 2) * s_e[:, None]).double() @ pc.fwd) * part) @ pc.inv
+        back = lambda x: (((x.transpose(1, 2) * s_e[:, None]).double() @ pc.fwd) * part) @ pc.inv  # noqa: E731
+        flow = back(x1)
+        if a.mean_draws > 1:
+            more = [flow] + [back(sample(net, (base_draw(p["chol"], deg, part, pc.inv, len(ii)).float()
+                                               / s_e[:, None]).transpose(1, 2), p["cond"](ci, ii), a.steps))
+                             for _ in range(a.mean_draws - 1)]
+            more = torch.stack(more)  # [draws, B, R, V]
+            mu = more.mean(0)
+            wv = p["w"].double()
+            err2 += ((truth - mu).square() * wv).sum((0, 2))
+            tru2 += (truth.square() * wv).sum((0, 2))
+            var2 += (more.var(0) * wv).sum((0, 2))
         near = [int(np.argmin(np.abs((doy_o - doy[i] - np.random.randint(-10, 11) + 182.6) % 365.25 - 182.6))) for i in ii]
         other = ((d_o[near].double() + beta * f_o[near].double()) * part) @ pc.inv
         for k, s in enumerate((truth, x0, flow, other)):
@@ -320,6 +337,16 @@ def test(a):
             print(f"{j0}/{len(days)} days, {time.time() - t0:.0f} s", flush=True)
     a.cmd, a.draws = "flow_noise test", 1
     ds.report(a, VARIANTS, hist, daily, kept, len(days), R)
+    if a.mean_draws > 1:
+        K = a.mean_draws
+        print(f"\nthe mean of {K} draws: share of the innovation's variance it explains (corrected for the {K} draws: "
+              "1 − (error² − variance/K) / truth²) | variance of the draws / (error² − variance/K)")
+        L = R // 2
+        for name, rows in (("zeta top", range(0, 3)), ("zeta troposphere", range(3, 10)), ("zeta near ground", range(10, L)),
+                           ("T top", range(L, L + 3)), ("T troposphere", range(L + 3, L + 10)), ("T near ground", range(L + 10, R))):
+            rows = list(rows)
+            e, t, v = (float((x[rows] / tru2[rows]).mean()) for x in (err2, tru2, var2))
+            print(f"  {name:17s} {1 - (e - v / K):+.3f} | {v / max(e - v / K, 1e-30):.2f}")
     print("\nplace of the innovation's energy: correlation of the smoothed squares with the truth's over days and "
           "vertices (log, the mean of every vertex removed) | zeta sigma 0.5, T sigma 0.83")
     lt = torch.cat(E["truth"]).clamp_min(1e-30).log()
@@ -348,6 +375,7 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--steps", type=int, default=8, help="test: steps of the flow")
+    ap.add_argument("--mean-draws", type=int, default=4, help="test: draws per day for the mean the state fixes (1: none)")
     ap.add_argument("--every", type=int, default=3, help="test: every this many days of the left-out collection")
     ap.add_argument("--days", type=int, default=8, help="days per batch of the data and of the test")
     ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)
