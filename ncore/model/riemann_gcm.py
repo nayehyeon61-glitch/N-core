@@ -775,7 +775,16 @@ class RiemannianGCM(nn.Module):
             kw["tap"] = lambda k, s: passed.append(s) if k % every == 0 else None
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
                                  scheme=self.time_scheme, doy=doy, **kw)
-        d0 = self.diagnose(seen)
+        d0, came = self.diagnose(seen), passed
+
+        def lived(p, h):
+            """What becomes of the rows ``p`` [B, P, V] that enter the state after ``h`` of the day's ``day_means`` parts: the
+            rest of the day once more with them, less the day as it was, at its end and in its mean [B, 2P, V]."""
+            H, there, pack = self.day_means, [], self.pi.annihilation.pack
+            self.core.integrate(self.shifted(came[h - 1] if h else s0, p, doy), self.step_seconds * (H - h) / H, every * (H - h), forcing=tend,
+                                column=column, scheme=self.time_scheme, doy=doy, tap=lambda k, s: there.append(s) if k % every == 0 else None)
+            d = [pack(a, doy) - pack(b, doy) for a, b in zip(there, came[h:])]
+            return torch.cat([d[-1], sum(d) / H], 1)
 
         def on_grid(s):
             inc = self.to_grid_increment(d0, self.diagnose(s))
@@ -819,7 +828,7 @@ class RiemannianGCM(nn.Module):
         before = self.needed if follows else self.yesterday  # what the last day needed at its end
         gone = law(own, start, doy, before)
         passed = self.passed = [self.shifted(s, g + law.yearly(h, doy), doy) for h, (s, g) in enumerate(zip(passed, gone))]
-        made = self._made(x, doy, [s + g for s, g in zip(own, gone)], before, follows)
+        made = self._made(x, doy, [s + g for s, g in zip(own, gone)], before, follows, lived)
         end, self.needed = passed[-1], gone[-1]
         if made is not None:
             end, self.needed = self.shifted(end, made[:, :P], doy), gone[-1] + made[:, :P]
@@ -833,11 +842,12 @@ class RiemannianGCM(nn.Module):
         self._last = (y, s1, last, self.shifted(end, held, doy))
         return y
 
-    def _made(self, x, doy, hours, before, follows=True):
+    def _made(self, x, doy, hours, before, follows=True, lived=None):
         """What the day's end is given beside the annihilation [B, 2P, V], for the rows of the state the next day sets out
         from and of the mean of the day: what panel 1 knows of the rest and the operator's draw of what nobody knows, with
         the size panel 1 gives it (design.md §65.32). ``hours``: the rows of the day's states once the annihilation has acted;
-        what they differ by between the members is what an operator with ``lived`` makes a share of its draw of."""
+        what they differ by between the members is what an operator with ``lived`` makes a share of its draw of. ``lived(p, h)``:
+        what becomes of rows that enter the state inside the day, for an operator with ``inside``."""
         end = hours[-1]
         op = self.operator if self.operator is not None and self.operator.at_end and not self.operator.silent else None
         if self.end_panel is None and op is None:
@@ -858,6 +868,8 @@ class RiemannianGCM(nn.Module):
             w = torch.cat(op(x, doy, arrival, before, grown), 1)
             if size is not None:
                 w = ((w * size) @ self.pi.fwd) @ self.pi.inv
+            if op.inside is not None:
+                w = op.grown_inside(w, lived(w[:, :op.P], round(op.inside * self.day_means)))
             self.created, made = w, w if made is None else made + w
         return made
 

@@ -164,10 +164,17 @@ class DayOperator(nn.Module):
     have the right size, scales and balance still do not lie in the directions in which the day's flow lets things grow, what a
     day in the core has left between the members does. ``first``: that of a forecast's first day, whose members set out as one
     state: they are bred on the ``breed`` days before (``Forecaster._lived``). ``along``: the correlation of that share with
-    what the member itself differs by already: a real forecast goes on erring a little in the direction in which it is wrong."""
+    what the member itself differs by already: a real forecast goes on erring a little in the direction in which it is wrong.
+
+    ``inside``: {"after": part of the day, "share": as ``lived``}: what is drawn enters the state after that part of the day, and
+    that share of the creation's variance is what the day's flow has made of it by the day's end (``grown_inside``). What a real
+    forecast lacks arises all day long and has followed the flow when the day ends; a draw at the end has not, and grows more
+    slowly on the next day. (Hamill & Whitaker 2011, MWR 139, 117: additive noise that knows nothing of the flow is what keeps
+    an ensemble's spread from growing, and evolving it before it is added helps.)"""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
-                 together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0):
+                 together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0,
+                 inside: dict | None = None):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
@@ -184,10 +191,17 @@ class DayOperator(nn.Module):
         self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
         self.creation = Creation.of(ck, self.fwd)
         self.lived, self.breed, self.along, self.first = None, int(breed), float(along), None
+
+        def by_degree(share):
+            at = np.array([[0, share]] if np.ndim(share) == 0 else share, float)
+            return np.interp(np.arange(self.deg.max() + 1), at[:, 0], at[:, 1])
+
+        self.inside = None
+        if inside is not None:
+            self.inside, self.share = float(inside["after"]), torch.tensor(by_degree(inside["share"])).float()
         if np.any(lived):
             n = torch.tensor(self.deg, dtype=torch.float32)
-            at = np.array([[0, lived]] if np.ndim(lived) == 0 else lived, float)
-            self.lived = np.interp(np.arange(self.deg.max() + 1), at[:, 0], at[:, 1]).tolist()
+            self.lived = by_degree(lived).tolist()
             gauss = lambda km: torch.exp(-0.5 * n * (n + 1) * (km / 6371.0) ** 2)  # noqa: E731  smoothing by a Gaussian of that width
             self.near, s = gauss(near_km), gauss(reach_km)
             self.smooth = s / (self.inv.float() * s[:, None]).square().sum(0).mean().sqrt()  # of white noise, to a field of size 1
@@ -241,6 +255,22 @@ class DayOperator(nn.Module):
     def _base(self, B: int, grown=None):
         g = self.creation(self._centred(torch.randn(B, self.rows, len(self.deg), generator=self.pi[0].generator)))
         return self.alive(g, grown) if self.lived is not None and grown is not None and self.members > 1 and B % self.members == 0 else g
+
+    def grown_inside(self, w, d):
+        """The creation ``w`` [B, rows, V] with its ``share`` made of ``d``, what the day's flow has made of its rows of the state
+        since they entered it. The flow changes their size too; what is created keeps the size it was drawn with: every row and
+        degree the variance ``w`` has there (over the batch and the neighbouring degrees)."""
+        w, d = ((v.double() @ self.fwd).float() for v in (w, d))
+        N, deg = len(self.share), torch.as_tensor(self.deg)
+
+        def power(v):
+            q = torch.zeros(v.shape[1], N).index_add_(1, deg, (v * (deg > 0)).square().sum(0))
+            return torch.nn.functional.avg_pool1d(torch.nn.functional.pad(q[None], (2, 2), mode="replicate"), 5, 1)[0].clamp_min(1e-30)
+
+        size = power(w)
+        r = w * (1 - self.share).sqrt()[deg] + d * (self.share * size / power(d)).sqrt()[:, deg]
+        r = r * (size / power(r)).sqrt()[:, deg] * (deg > 0)
+        return (r.double() @ self.inv).to(self.pi[0].inv.dtype)
 
     def alive(self, g, grown):
         """The creation ``g`` [B, rows, M] with a share ``lived`` of its variance taken from what a day in the core has left

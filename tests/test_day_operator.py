@@ -205,6 +205,26 @@ def test_a_creation_that_has_lived_in_the_members(tmp_path):
     assert torch.equal(a, op._base(8))
 
 
+def test_a_creation_that_the_day_has_carried_keeps_its_size(tmp_path):
+    f, ck = checkpoint(tmp_path, "start")
+    to_modes, to_grid, deg = sphere(ck["lat"], ck["lon"], N)
+    ck.update(state=None, tie=None, to_grid=to_grid.T, to_modes=to_modes.T, inv=to_grid.T, deg=deg)
+    torch.save(ck, f)
+    op = DayOperator(field(4, 3), f, LEVELS, inside={"after": 0.5, "share": [[1, 1.0], [3, 0.2]]})
+    assert op.inside == 0.5 and np.allclose(op.share, [1, 1, 0.6, 0.2])
+    back, gen = torch.as_tensor(to_modes.T).float(), torch.Generator().manual_seed(2)
+    w, d = (torch.randn(2000, P, 16, generator=gen) * torch.tensor(c)[:, None] for c in ([1e-5, 1.0, 1e-3], [3e-5, 0.2, 1e-3]))
+    w[..., 0] = 0  # nothing is created in the mean of the sphere, whatever the flow makes of it
+    r = op.grown_inside(w @ op.inv.float(), d @ op.inv.float()) @ back
+    size = lambda c: torch.stack([c[..., torch.as_tensor(deg == n)].square().mean((0, 2)) for n in range(1, N + 1)])  # noqa: E731
+    assert torch.allclose(size(r), size(w), rtol=0.1) and float(r[..., 0].abs().max()) < 1e-6 * float(r.abs().max())
+    for n, share in ((1, 1.0), (2, 0.6), (3, 0.2)):
+        m = torch.as_tensor(deg == n)
+        for q in range(P):
+            c = torch.corrcoef(torch.stack([v[:, q][:, m].ravel() for v in (r, d, w)]))[0, 1:]
+            assert torch.allclose(c.square(), torch.tensor([share, 1 - share]), atol=0.05)
+
+
 def test_season_and_levels():
     assert set(FULL) <= set(LEVELS) and season([0]).shape == (1, 3)
 

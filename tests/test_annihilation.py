@@ -334,6 +334,40 @@ def test_the_humidity_lives_between_the_members_too(rows, tmp_path):  # noqa: F8
     assert float(q.min()) >= 0 and 0.15 < rms(q - q.mean(0)) / 2e-4 < 0.6 and torch.isfinite(y["q"]).all()
 
 
+def test_what_is_created_inside_the_day_has_followed_its_flow(rows, tmp_path):  # noqa: F811
+    """A draw that enters the state at noon: the rest of the day is the day itself where nothing was drawn, and what was drawn
+    has moved with the wind by the evening."""
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 12 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    pi, made = model(plain).pi, {}
+    for name, size in (("nothing", 0.0), ("draw", 1.0)):
+        S = np.zeros((N, 2 * P, 2 * P))
+        S[1:, range(L, 2 * L), range(L, 2 * L)] = size * 0.09 * 4 * np.pi * 6.371e6**2 / len(pi.deg)  # 0.3 K in the state's rows
+        S[1:, range(P + L, P + 2 * L), range(P + L, P + 2 * L)] = S[1:, range(L, 2 * L), range(L, 2 * L)] / 4
+        torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / f"{name}.pt")
+        for inside in (None, {"after": 0.5, "share": 0.0}, {"after": 0.5, "share": 1.0}):
+            m = model(str(tmp_path / "a.pt"), operator={"file": str(tmp_path / f"{name}.pt"), **({} if inside is None else {"inside": inside})})
+            m.pi.generator, seen = torch.Generator().manual_seed(0), []
+            if inside is not None:
+                whole = m.operator.grown_inside
+                m.operator.grown_inside = lambda w, d, whole=whole, seen=seen: seen.append(d) or whole(w, d)
+            with torch.no_grad():
+                y = m(state(), FORCE)
+            assert torch.isfinite(y["t"]).all() and (inside is None or seen[0].shape == m.created.shape)
+            made[name, None if inside is None else inside["share"]] = m.created, seen
+    assert float(made["nothing", 1.0][1][0].abs().max()) < 1e-3  # K, and a rounding error of the day's own increments
+    w, _ = made["draw", None]
+    assert torch.allclose(made["draw", 0.0][0], w, atol=1e-4 * float(w.abs().max()))
+    r, (d,) = made["draw", 1.0]
+    T = slice(L, 2 * L)
+    corr = lambda a, b: float((a[:, T] * b[:, T]).sum() / (a[:, T].square().sum() * b[:, T].square().sum()).sqrt())  # noqa: E731
+    assert abs(float(r[:, T].square().mean() / w[:, T].square().mean()) - 1) < 0.1 and corr(r, d) > 0.9  # one factor per degree
+    assert 0.3 < corr(d, w) < 0.995  # what the flow has made of it is still that draw, and not the draw as it was
+    assert float(d[:, P + L:P + 2 * L].square().mean()) < 0.5 * float(d[:, T].square().mean())  # half of the day went by without it
+
+
 def test_the_panel_stays_inside_what_it_was_shown(rows, tmp_path):  # noqa: F811
     """A need of yesterday far beyond nature's asks for no more than the largest size nature ever asked for."""
     from ncore.stochastic.panel import limits, within
