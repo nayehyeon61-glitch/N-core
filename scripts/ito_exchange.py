@@ -76,7 +76,8 @@ def main():
     ap.add_argument("--hybrid", default=None, help="a hybrid checkpoint: the variants run on it instead of the pure core")
     ap.add_argument("--save-fields", nargs="*", default=[], metavar="CHANNEL",
                     help="keep these channels (z500 t850 …) of every member, NAME.fields.npy [N, M, D, K, H, W], and "
-                         "of ERA5, truth.fields.npy [N, D, K, H, W] (the persistence diagrams of design.md §65)")
+                         "of ERA5, truth.fields.npy [N, D, K, H, W] (the persistence diagrams of design.md §65); of an "
+                         "operator that carries a board of persistent pairs that too, NAME.board.npy (§65.32)")
     ap.add_argument("--no-save-mean", action="store_true",
                     help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
                          "(kept by default: a Kalman graph world, design.md §19)")
@@ -259,6 +260,9 @@ def main():
                 if att.eq.noise is not None:
                     att.eq.noise_gen = torch.Generator().manual_seed(a.seed * 100003 + i0 + 13)
                     att.eq.advance_noise(len(tm), restart=True)
+            carried = model.operator if a.save_fields and model.operator is not None and model.operator.flow is not None else None
+            if carried is not None:
+                carried.record = []
             out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
@@ -280,6 +284,12 @@ def main():
                                                shape=(shp[0], *shp[2:]))
                 ta[i0:i0 + n] = tr[:, :, ci]
                 del fa, ta
+                if carried is not None:  # the board the operator carries on: [dates, M, D, pairs, H, W], ln(1 + depth)
+                    b = np.stack(carried.record, 1)
+                    bp = os.path.join(a.out, f"{name}.board.npy")
+                    ba = np.lib.format.open_memmap(bp, mode="r+" if os.path.exists(bp) and i0 > 0 else "w+", dtype=b.dtype, shape=(len(dates), M, *b.shape[1:]))
+                    ba[i0:i0 + n] = b.reshape(n, M, *b.shape[1:])
+                    del ba
             if model.exchange is not None:
                 bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
                     {**from_arr(torch.as_tensor(out[:, -1]), L), "t2m": xm["t2m"]})).items()}

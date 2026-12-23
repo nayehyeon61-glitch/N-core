@@ -97,7 +97,9 @@ def test_the_past_is_read_and_the_board_moves_on(tmp_path):
     assert torch.equal(got[0][0], got[3][0]) and torch.equal(got[0][1], got[3][1])
     assert not torch.allclose(got[0][0], got[1][0]) and not torch.allclose(got[0][0], got[2][0])
     assert torch.equal(got[1][2], (board + 1).repeat_interleave(2, 0))
+    op.record = []
     second, _ = op(x, doy)  # the next day reads the force and the board the first one gave
+    assert len(op.record) == 1 and np.array_equal(op.record[0], op.z.half().numpy())
     assert torch.isfinite(second).all() and not torch.allclose(second, got[3][0])
     assert (op.z >= 0).all()
 
