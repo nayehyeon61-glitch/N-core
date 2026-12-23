@@ -363,3 +363,43 @@ def test_warm_start_makes_yesterdays_forecast_with_the_operator_silent(setup):
     with pytest.raises(RuntimeError, match="blown up"):
         fc.pi_warm_start(today, torch.zeros(2), members=2)
     assert pi.flow_op.silent is False and pi.noise == 1.0  # restored whatever happens
+
+
+def test_operator_can_work_on_the_first_days_only(setup):
+    """``days``: until then the world is the one whose operator works every day, afterwards the random force is the
+    one of the world without an operator; the warm start's silent forecast does not count as a day, and a reset
+    starts the count again."""
+    core, state, tb, file, L, P, R = setup
+    s, n, dt = state(4), 4, 21600.0
+
+    def forecast(flow_op, days=3, silent_first=False):
+        pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2, flow_op=flow_op)
+        pi.generator = torch.Generator().manual_seed(11)
+        pi.reset()
+        if silent_first:
+            pi.flow_op.silent = True
+            pi.flow_op.draw(pi, (pi.pack_state(s) - pi.seasonal(pi.xbar, [10.0])) @ pi.fwd, [10.0])
+            pi.flow_op.silent = False
+        out = []
+        for d in range(days):
+            f = pi.forcing(core, s, [10.0 + d], 86400.0, n_steps=n)
+            for _ in range(n):
+                f.begin_step(core, s, dt)
+                out.append((f.rand.clone(), None if f.op is None else f.op.clone()))
+        return pi, out
+
+    every = forecast({"file": file, "window": 1})[1]
+    none = forecast(None)[1]
+    for silent_first in (False, True):
+        pi, first = forecast({"file": file, "window": 1, "days": 2}, silent_first=silent_first)
+        for k in range(2 * n):  # days 1 and 2
+            assert torch.equal(first[k][0], every[k][0]) and (first[k][1] is None) == (every[k][1] is None)
+        assert torch.equal(first[2 * n - 1][1], every[2 * n - 1][1])
+        for k in range(2 * n, 3 * n):  # day 3
+            assert torch.equal(first[k][0], none[k][0]) and first[k][1] is None
+        assert not torch.equal(first[0][0], none[0][0])
+        assert not pi.flow_op.active
+        pi.reset()
+        assert pi.flow_op.active
+    with pytest.raises(ValueError, match="days"):
+        PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2, flow_op={"file": file, "days": 0})

@@ -130,6 +130,10 @@ class FlowOperator(nn.Module):
                   base draw and the random part is the odd half (False)
     ``centre``    the members' random parts sum to zero over the members of an initial state, as the Π field's own
                   random force does, so the ensemble mean moves only by what the state fixes (True when split)
+    ``days``      the forecast days on which the operator works, from the first; afterwards the Π field's own random
+                  force is alone again (None: every day). The operator learned p(ε | f) from forecasts one day from
+                  the truth; a member's state drifts away from those with the lead, and what the operator adds every
+                  day grows into the large scales' error a week later (§65.27 (8))
 
     Why the split: a member's innovation is one draw of p(ε | f), and K members' draws do not cancel in their mean
     as the Π field's centred Gaussian force does: the mean would carry a noise of variance var ε / K into the
@@ -167,6 +171,10 @@ class FlowOperator(nn.Module):
         self.mean_draws = int(spec.get("mean_draws", 1))
         self.antithetic = bool(spec.get("antithetic", False))
         self.centre = bool(spec.get("centre", self.mean_draws > 1))
+        self.days = None if spec.get("days") is None else int(spec["days"])
+        if self.days is not None and self.days < 1:
+            raise ValueError("days must be at least 1 (or None: every day)")
+        self.drawn = 0  # days drawn since the last ``reset``
         if self.mean_draws < 1 or (self.antithetic and self.mean_draws != 2):
             raise ValueError("mean_draws must be at least 1, and 2 with antithetic draws")
         self.members = int(getattr(pi, "members", 1))
@@ -212,8 +220,14 @@ class FlowOperator(nn.Module):
         self.last: dict = {}  # of the latest draw: the parts of the increment in the modes (for the ledger, tests)
 
     def reset(self):
-        """A new forecast: the operator's stream starts again (``PiField.reset`` calls it)."""
+        """A new forecast: the operator's stream and its count of days start again (``PiField.reset`` calls it)."""
         self._gen = None
+        self.drawn = 0
+
+    @property
+    def active(self) -> bool:
+        """Whether the operator works on the forecast day that starts now."""
+        return self.days is None or self.drawn < self.days
 
     def stream(self, pi) -> torch.Generator | None:
         """The operator's own stream of random numbers: seeded from the Π field's generator, so that a forecast
@@ -257,6 +271,7 @@ class FlowOperator(nn.Module):
             zero = torch.zeros_like(tie)
             self.last = {"f": f, "base": zero, "innovation": zero, "tie": tie, "mean": None, "random": None}
             return out
+        self.drawn += 1
         z = pi._z(B, self.stream(pi)) if z is None else z
 
         def carry(zb):  # base coefficients [B, R, m] → (the base draw, the innovation) in the modes [B, R, M]

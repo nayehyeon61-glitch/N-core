@@ -1304,6 +1304,7 @@ class PiForcing:
         self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
         self.rand = None
         self.op = None  # the operator's increment while it enters (one-day-increment units [B, P, V]; §65.27)
+        self.op_on = getattr(pi, "flow_op", None) is not None and pi.flow_op.active  # does it work on this day
         self._op_v = self._op_m = None  # the same held over its window, on the vertices and in the modes
         self.reg = None  # the regressors of the law in mode space [B, R, M] (flow form)
         self.lat = None  # those of its latitude part [B, R_l, M]
@@ -1397,7 +1398,7 @@ class PiForcing:
                     y = y * pi.drive_scale(cx, self.reg)[:, None, :]
                 if pi.noise_project:  # onto the conservation laws' manifold (§56.6)
                     y = pi.project_noise(cx, y)
-                op = pi.flow_op
+                op = pi.flow_op if self.op_on else None
                 if op is not None:  # the operator draws those degrees at the day's end (§65.27)
                     K = pi.members
                     if op.memory and K > 1 and y.shape[0] % K == 0:
@@ -1420,8 +1421,8 @@ class PiForcing:
             if self.rand is not None and getattr(pi, "topo_gate", None) is not None:  # creation moved to seeds (§65.7)
                 self.rand = pi.topo_gate.apply_noise(core, xa + self.xbar, self.rand)
             self.op = None
-            if pi.flow_op is not None:  # the small scales' innovation of the day, given the day's forecast (§65.27)
-                op = pi.flow_op
+            if pi.flow_op is not None and self.op_on:  # the small scales' innovation of the day, given the day's
+                op = pi.flow_op  # forecast (§65.27)
                 if abs(self.seconds - 86400.0) > 1.0:
                     raise ValueError("the operator's statistics are a day's: its forcing must span one day")
                 w = min(op.window, self.n_steps)
