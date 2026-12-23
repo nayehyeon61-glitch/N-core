@@ -10962,6 +10962,9 @@ NCORE_THREADS=4 python -u scripts/ito_exchange.py --out runs/topo/e12cmap2JMq --
 python scripts/topo/compare_all.py NEW/result.json:세계 runs/topo/y19e_cmap2JMq/result.json:cmap2JMq --json out.json
 ```
 
+  2018년의 실행은 기록을 남기는 임시 스크립트로 감싸서 돌렸으므로, 위의 명령만으로 같은 값이 나오는지 하루 예보로 확인했다(09:50 KST):
+  출발일이 같은 두 날짜의 멤버 8개가 다섯 변수 모두 비트 단위로 같다. 출발일은 `--days`에 따라 달라지므로(나머지 10개 날짜는 달라서 견주지
+  못했다) 짧게 돌려 견줄 때는 `--dates-of 10`을 준다.
 - 기준에 남아 있는 손해: 더한 원천이 없는 `cmap2`보다 u250의 fair CRPS가 5–10일에 1.2–3.3 % 나쁘고, 열대의 지면 가까운 바람과 온도, 극지
   z500의 낮은 편향이 수증기의 원천을 넣기 전보다 나쁘다((13)).
 
