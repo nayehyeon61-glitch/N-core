@@ -339,6 +339,52 @@ def test_fixed_amplitude_control_releases_the_same_power_everywhere_and_books_no
     assert float(c.DIV(s1.u - s.u).abs().max()) < 1e-12 * float((s1.u - s.u).abs().max())
 
 
+def test_kick_gate_scales_the_release_layer_by_layer_and_keeps_the_rest_in_the_reservoir():
+    """design.md §65.23: with a gate g [B, L, V] (the attractor controller's creation factor) the expected release is
+    Σ Δm k g dt/τ_b; a layer with a uniform g gets the same kick times √g, and what is held back stays in the pool."""
+    from ncore.stochastic.exchange import DualItoExchange
+
+    c = core()
+    s = state(c)
+    L, V = s.temp.shape[-2:]
+    k, tau, dt = 8.0, 6.0, 1800.0
+    kw = dict(tau_b_h=tau, band=(2, 8), init="zero", c_visc=0.0, c_ape=0.0, spread_km=0.0, release_profile="mass")
+    g = torch.ones(1, L, V, dtype=torch.float64)
+    g[:, :3] = 0.25
+
+    class Gate:
+        def kick_gate(self, lo, hi):
+            assert (lo, hi) == (2, 8)
+            return g
+
+    du = []
+    for gate in (None, Gate()):
+        ex = DualItoExchange(c, fixed_specific=k, **kw)
+        ex.generator = torch.Generator().manual_seed(0)
+        ex.gate = gate
+        s0 = ex.feed(c, s, dt)
+        du.append(ex.release(c, s0, dt).u - s0.u)
+        dm = ex._dm(c, s0)
+        want = (dm * k * (1.0 if gate is None else g) * dt / (tau * 3600.0)).sum()
+        assert abs(float(ex.book["expected"].sum() / want - 1)) < 1e-9
+    assert torch.allclose(du[1][:, :3], 0.5 * du[0][:, :3]) and torch.allclose(du[1][:, 3:], du[0][:, 3:])
+    # with a reservoir: the pool loses less
+    left = []
+    for gate in (None, Gate()):
+        ex = DualItoExchange(c, **kw)
+        ex.generator = torch.Generator().manual_seed(0)
+        ex.gate = gate
+        ex.feed(c, s, dt)
+        ex.pool = torch.full_like(s.temp, 50.0) * ex._mpa(c, s)
+        e0 = ex.energy()
+        ex.release(c, s, dt)
+        left.append(float((ex.energy() / e0).sum()))
+    assert left[0] < left[1] < 1.0
+    ex.gate = type("Bad", (), {"kick_gate": lambda self, lo, hi: g[:, :2]})()
+    with pytest.raises(ValueError):
+        ex.release(c, s, dt)
+
+
 def test_dual_ito_exchange_route_pi_debits_the_release_without_a_kick():
     """§54: route="pi" leaves the state alone, debits the reservoir by exactly its release R = k Δt/τ_b and reports
     the release rate (W/m²) that drives the Π field's random force."""

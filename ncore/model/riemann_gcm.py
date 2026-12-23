@@ -314,6 +314,13 @@ class RiemannianGCM(nn.Module):
 
             self.core.mesh_rotation = rot  # the Π tables hold fields on the vertices of the default mesh
             self.core.pi = PiField(self.core, **dict(pi_field))
+            att = getattr(self.core.pi, "attractor", None)
+            if att is not None and att.kicks:  # design.md §65.23: the Itô kicks follow the controller's creation factor
+                if self.exchange is None or not dual_variables or getattr(self.exchange, "route", "kick") != "kick":
+                    raise ValueError("attractor kicks=True needs the dual core's Itô exchange with route='kick'")
+                if rot is not None:
+                    raise ValueError("attractor kicks=True needs the default mesh (the gate lives on the Π field's vertices)")
+                self.exchange.gate = att
             if self.core.pi.drive is not None:  # design.md §54: the Itô reservoir's release drives the random force
                 if self.exchange is not None and getattr(self.exchange, "route", "kick") == "pi":
                     self.core.pi.set_exchange(self.exchange)

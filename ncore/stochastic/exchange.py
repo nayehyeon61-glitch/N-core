@@ -142,6 +142,10 @@ class ItoEnergyExchange(nn.Module):
         self._prefill_left = self.prefill  # W/m² of the climatological content still being released (route "pi")
         self.rate: torch.Tensor | None = None  # the last release rate (W/m²) for route = "pi"
         self.fixed_k = None if fixed_specific is None else float(fixed_specific)
+        # the attractor's controller (design.md §65.23; set by the model, dual core only): an object whose
+        # ``kick_gate(n_lo, n_hi)`` gives the factor g [B, L, V] on the release of every layer and cell (None: 1).
+        # What is not released stays in the reservoir.
+        self.gate = None
         if stability not in ("reference", "local"):
             raise ValueError(f"stability must be 'reference' or 'local', got {stability!r}")
         if release_profile not in ("layer", "mass"):
@@ -831,8 +835,13 @@ class DualItoExchange(ItoEnergyExchange):
             return self.path_step(core, s, dt)
         me = (self._mpa_edge(core, s) * core.area_edge).double()  # kg per rhombus and layer
         u = s.u
-        w = ((torch.sqrt(k.clamp_min(0)) * self.pattern(u.shape[0], u.shape[1], 1.0, step=dt)) @ self.fwd_band) \
-            @ self.inv_band
+        g = self.gate.kick_gate(*self.band) if self.gate is not None else None
+        if g is not None:  # creation held at the attractor's level: less is released where a member holds too much
+            if g.shape != k.shape:
+                raise ValueError(f"kick gate of shape {tuple(g.shape)} for a reservoir of shape {tuple(k.shape)}")
+            R = R * g.to(R.dtype)
+        w = ((torch.sqrt((k if g is None else k * g.to(k.dtype)).clamp_min(0))
+              * self.pattern(u.shape[0], u.shape[1], 1.0, step=dt)) @ self.fwd_band) @ self.inv_band
         du = core.SKEW(core.C2V(w))
         Qw = (me * du.double() ** 2).sum(-1)
         rho_t = self.memory_rho(dt)

@@ -193,7 +193,9 @@ class AttractorControl(nn.Module):
     random force by the ratio to the mean level).
     For the learned law: ``learned`` = the keywords of ``RuleController`` and ``weights`` (what ``export`` gave, or
     its file), ``save`` (a file the weights are written to once a forecast day), ``pair`` (κ in days) and
-    ``pair_range`` (the bounds of exp(κ U))."""
+    ``pair_range`` (the bounds of exp(κ U)).
+    ``kicks``: True lets the model give ``kick_gate`` to the Itô exchange too (the release of the reservoir follows
+    the creation factor of the vorticity rows)."""
 
     def __init__(self, core, pi, spec: dict):
         super().__init__()
@@ -252,6 +254,7 @@ class AttractorControl(nn.Module):
         acts[self.row_idx] = 1.0
         self.register_buffer("acts", acts.to(dt), persistent=False)  # [P]: 1 on the controlled rows
         self.history_file, self.history = spec.get("history"), []
+        self.kicks = bool(spec.get("kicks", False))
         cr = spec.get("creation")
         self.rho0 = self.gate_max = None
         if cr:
