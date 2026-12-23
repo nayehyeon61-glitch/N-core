@@ -93,6 +93,8 @@ class RiemannianGCM(nn.Module):
         commutator: dict | None = None,
         condensation: dict | None = None,
         inferred_heating: dict | None = None,
+        panel: dict | None = None,
+        operator: dict | None = None,
         partition: str | None = None,
         partition_nu: str = "physical",
         continuous_mesh: bool = False,
@@ -123,6 +125,7 @@ class RiemannianGCM(nn.Module):
         self.continuous_mesh = bool(continuous_mesh)
         self._last = None
         self.passed = []
+        self.offset = None
         # output_remap="face" (design.md §32): the mesh increments go to the grid through a cubic inside every face
         # (in the face's own plane) and the winds as ζ, δ (2-forms) through the grid's spherical harmonics, instead of
         # the P1 (barycentric) map and vertex wind vectors. Static fields and the encoding keep the bilinear map.
@@ -415,6 +418,29 @@ class RiemannianGCM(nn.Module):
             pi = getattr(self.core, "pi", None)
             if pi is not None:  # the mesh's harmonics, for min_degree and the random part
                 self.inferred.set_modes(pi.fwd, pi.inv, pi.deg)
+        # panel 1 as a network (design.md §65.31): the day's model error inferred from the state every forecast day starts
+        # from, as the day's own sources of the Π field and of the vapour (kwargs of ncore.stochastic.panel.DayPanel)
+        # and the operator of the day (§65.32): the flow-matching draw of the rest of that error, for every member, from
+        # the state and the topology of the refined field, which it carries on (kwargs of ncore.stochastic.day_operator)
+        self.panel = self.operator = None
+        if panel is not None or operator is not None:
+            from ncore.stochastic.day_operator import DayOperator
+            from ncore.stochastic.panel import DayPanel
+            pi = getattr(self.core, "pi", None)
+            if pi is None or pi.evolution != "flow":
+                raise ValueError("panel and operator give sources to a Π field of the flow form")
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+            def rooted(kw):
+                kw = dict(kw)
+                if not os.path.isabs(kw["file"]) and not os.path.exists(kw["file"]):
+                    kw["file"] = os.path.join(root, kw["file"])
+                return kw
+
+            if panel is not None:
+                self.panel = DayPanel(pi, levels_hpa=levels_hpa, **rooted(panel))
+            if operator is not None:
+                self.operator = DayOperator(pi, levels_hpa=levels_hpa, **rooted(operator))
         self.dual_variables = bool(dual_variables)
         if dual_variables:
             bad = {"transport_correction": transport_correction, "poisson_correction": poisson_correction,
@@ -635,8 +661,17 @@ class RiemannianGCM(nn.Module):
 
         return f
 
+    def shifted(self, s, b: torch.Tensor):
+        """The core state ``s`` moved by the rows ``b`` [B, P, V] of the Π field: ζ and T of the layers, ln pₛ."""
+        r = self.pi.rows
+        z, t, p = (b[:, r[k]].to(s.temp) for k in ("zeta", "temp", "lnps"))
+        if hasattr(s, "u"):
+            return type(s)(s.u + self.core.wind_increment(z), s.temp + t, s.q, s.lnps + p[:, 0])
+        return type(s)(s.zeta + z, s.div, s.temp + t, s.q, s.lnps + p[:, 0])
+
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
         x, forcings = self.on_device(x), self.on_device(forcings)
+        self.offset = None  # the day's own, from panel 1's network
         bc = None
         if self.column is not None:
             if "t2m" not in x or forcings is None or "time" not in forcings:
@@ -647,16 +682,20 @@ class RiemannianGCM(nn.Module):
                 bc["t_ref_p"] = self.t_clim_mesh[day_of_year(forcings["time"]).to(self.t_clim_mesh.device)]
                 bc["ln_p"] = self.ln_p_levels
         if self.continuous_mesh and self._last is not None and x is self._last[0]:
-            s0 = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
-            if self.day_means:
-                x = self._last[2]  # and that end on the grid: what was handed out is the mean of the day
+            s0 = seen = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
+            if self.day_means:  # what was handed out is the mean of the day: that end on the grid, and what of the
+                x, seen = self._last[2:]  # mesh it was read off (the state with its offset)
         else:
-            s0 = self.encode(x)
+            e0 = self.encode(x)
             if hasattr(self.core, "reset_partner"):
                 self.core.reset_partner()  # a new forecast: the partners start empty
             if self.inferred is not None:
                 self.inferred.reset()
-            s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
+            for part in (self.panel, self.operator):
+                if part is not None:
+                    part.reset()
+            s0 = seen = self.balance(e0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
+            self.began = (e0, s0)  # the forecast's analysis on the mesh and what the balance made of it
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
@@ -670,6 +709,13 @@ class RiemannianGCM(nn.Module):
             if forcings is None or "time" not in forcings:
                 raise ValueError("pi_field needs forcings['time'] (the season of its source)")
             doy = day_of_year(forcings["time"])
+            if self.panel is not None:
+                self.pi.push, self.pi.push_q, self.offset = self.panel(x, doy)
+            if self.operator is not None:
+                g, b = (None, None) if self.operator.silent else self.operator(x, doy)
+                plus = lambda p, q: q if p is None else p if q is None else p + q  # noqa: E731
+                self.pi.push = plus(self.pi.push if self.panel is not None else None, g)
+                self.offset = plus(self.offset, b)
         noise = None
         if self.noise is not None and self.physics is not None:
             tscale = {f: getattr(self.physics, f"{f}_tscale") for f in ("zeta", "div", "temp", "q", "phib")}
@@ -698,7 +744,7 @@ class RiemannianGCM(nn.Module):
             kw["tap"] = lambda k, s: passed.append(s) if k % every == 0 else None
         s1 = self.core.integrate(s0, self.step_seconds, self.n_substeps, forcing=tend, noise=noise, column=column,
                                  scheme=self.time_scheme, doy=doy, **kw)
-        d0 = self.diagnose(s0)
+        d0 = self.diagnose(seen)
 
         def on_grid(s):
             inc = self.to_grid_increment(d0, self.diagnose(s))
@@ -715,10 +761,19 @@ class RiemannianGCM(nn.Module):
             if self.continuous_mesh:
                 self._last = (y, s1)
             return y
+        # the offset between nature's state and the core's own (truth − core, the same at every hour of the day): what a
+        # start from an analysis turns into within hours and what no source removes. It belongs to what is read off the
+        # core, not to its state, which goes on as it is.
+        off = self.offset
+        if self.pi is not None and getattr(self.pi, "offset", None) is not None:
+            c = self.pi.seasonal(self.pi.offset, doy)
+            off = c if off is None else off + c
+        if off is not None:
+            passed = [self.shifted(s, off) for s in passed]
         self.passed = passed  # the states of the day on the mesh
         states = [on_grid(s) for s in passed]
         y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
-        self._last = (y, s1, states[-1])
+        self._last = (y, s1, states[-1], passed[-1])
         return y
 
 

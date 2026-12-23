@@ -1,0 +1,194 @@
+"""Panel 1 inside the core: the day's model error inferred from the state the day starts from (design.md §65.31).
+
+``UNet`` reads the coarse state on the data's grid; ``DayPanel`` makes its channels from the state the core is in at the
+start of every forecast day and turns the output into the day's sources of the Π field, a constant tendency of the 27
+rows (ζ and T on 13 layers, ln pₛ) and of the water vapour, and into the offset between nature's state and the core's own
+in these rows. ``scripts/topo/day_net.py`` fits the network behind the core's linear response to such a source, so what it
+gives is already what the core has to be given.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+from torch import nn
+
+FULL = (250, 500, 700, 850, 925)  # hPa: the levels whose full wind, temperature and vapour the network sees
+YEAR_DAYS = 365.25
+
+
+def pad(x):
+    """One row and column around [B, C, lat, lon]: periodic in longitude, over a pole the row across (180° on)."""
+    n = x.shape[-1] // 2
+    x = torch.cat([torch.roll(x[:, :, :1], n, -1), x, torch.roll(x[:, :, -1:], n, -1)], 2)
+    return torch.cat([x[..., -1:], x, x[..., :1]], 3)
+
+
+class Block(nn.Module):
+    def __init__(self, d: int, drop: float):
+        super().__init__()
+        self.a, self.b = nn.Conv2d(d, d, 3), nn.Conv2d(d, d, 3)
+        self.drop = nn.Dropout2d(drop)
+        nn.init.zeros_(self.b.weight)
+        nn.init.zeros_(self.b.bias)
+
+    def forward(self, x):
+        h = self.a(pad(nn.functional.gelu(x)))
+        return x + self.b(pad(self.drop(nn.functional.gelu(h))))
+
+
+class UNet(nn.Module):
+    """Three grids (5.6°, 11°, 22°) with ``blocks`` residual blocks on the way down and up; the output starts at 0."""
+
+    def __init__(self, cin: int, cout: int, width: int = 64, blocks: int = 1, drop: float = 0.0):
+        super().__init__()
+        w = (width, width * 3 // 2, width * 2)
+        self.first = nn.Conv2d(cin, w[0], 1)
+        self.down = nn.ModuleList([nn.Sequential(*[Block(d, drop) for _ in range(blocks)]) for d in w])
+        self.coarser = nn.ModuleList([nn.Conv2d(w[i], w[i + 1], 1) for i in range(2)])
+        self.finer = nn.ModuleList([nn.Conv2d(w[i + 1], w[i], 1) for i in range(2)])
+        self.up = nn.ModuleList([nn.Sequential(*[Block(d, drop) for _ in range(blocks)]) for d in w[:2]])
+        self.last = nn.Conv2d(w[0], cout, 1)
+        nn.init.zeros_(self.last.weight)
+        nn.init.zeros_(self.last.bias)
+
+    def forward(self, x):
+        x = self.first(x)
+        skip = []
+        for i in range(3):
+            x = self.down[i](x)
+            if i < 2:
+                skip.append(x)
+                x = self.coarser[i](nn.functional.avg_pool2d(x, 2))
+        for i in (1, 0):
+            x = skip[i] + nn.functional.interpolate(self.finer[i](x), scale_factor=2, mode="nearest")
+            x = self.up[i](x)
+        return self.last(nn.functional.gelu(x))
+
+
+def season(doy) -> np.ndarray:
+    w = 2 * np.pi * np.asarray(doy, float) / YEAR_DAYS
+    return np.stack([np.ones_like(w), np.cos(w), np.sin(w)], 1).astype(np.float32)
+
+
+def start_channels(state: dict, S: np.ndarray, keep: dict, levels) -> np.ndarray:
+    """The channels [T, C, lat, lon] of the states ``state`` = {u, v, t, q, z [T, L, lat, lon], sp [T, lat, lon]}:
+    their departure from the climate ``keep[v]["clim"]`` [3, L, lat, lon] of the season ``S`` [T, 3] in units of
+    ``sd``, and the full u, v, T, q on FULL (centred by ``full_mean``, in units of ``full_sd``)."""
+    lev = [int(x) for x in levels]
+    out = []
+    for v in ("u", "v", "t", "q", "z", "sp"):
+        x = np.asarray(state[v], np.float32)
+        x = x if x.ndim == 4 else x[:, None]
+        k = keep[v]
+        out.append((x - np.tensordot(S, k["clim"], 1)) / k["sd"][None, :, None, None])
+        if v in ("u", "v", "t", "q"):
+            out.append((x[:, [lev.index(p) for p in FULL]] - k["full_mean"][None, :, None, None]) / k["full_sd"][None, :, None, None])
+    return np.concatenate(out, 1).astype(np.float32)
+
+
+def fixed_channels(land, height_km, lat_deg, n_lon: int) -> np.ndarray:
+    """Land, height, sin and cos of the latitude [4, lat, lon]."""
+    la = np.deg2rad(np.asarray(lat_deg, float))[:, None] * np.ones((1, n_lon))
+    return np.stack([np.asarray(land), np.asarray(height_km), np.sin(la), np.cos(la)]).astype(np.float32)
+
+
+def start_signs() -> np.ndarray:
+    """The channels of ``start_channels`` in the mirrored world: the northward wind changes its sign."""
+    n = {"u": 13 + len(FULL), "v": 13 + len(FULL), "t": 13 + len(FULL), "q": 13 + len(FULL), "z": 13, "sp": 1}
+    return np.concatenate([np.full(c, -1.0 if v == "v" else 1.0) for v, c in n.items()]).astype(np.float32)
+
+
+class Mirror:
+    """The planet with its hemispheres exchanged obeys the same laws (the same rotation, a mirrored geography, the
+    seasons half a year on): maps turned over in latitude, pseudo-scalars (vorticity, the northward wind) with the other
+    sign. A network of the state may be asked in both worlds; its two answers, the second one turned back, are two views
+    of one day, in the fit (twice the days) and in use (their mean).
+
+    ``sign``, ``order``: of the input channels before the fixed ones (land, height, sin φ, cos φ) and the season (cos,
+    sin); ``out``: the signs of the output channels."""
+
+    def __init__(self, sign, out, order=None):
+        t = lambda x: torch.as_tensor(np.asarray(x, np.float32))[None, :, None, None]  # noqa: E731
+        self.sign, self.out = t(np.concatenate([sign, [1, 1]])), t(out)
+        self.order = None if order is None else torch.as_tensor(np.asarray(order))
+
+    def into(self, x):
+        n = self.sign.shape[1] - 2
+        c = x[:, :n] if self.order is None else x[:, :n][:, self.order]
+        return torch.cat([torch.cat([c, x[:, n:n + 2]], 1).flip(-2) * self.sign, x[:, n + 2:n + 4], -x[:, n + 4:]], 1)
+
+    def back(self, y):
+        return y.flip(-2) * self.out
+
+
+def grid_to_cells(lat, lon, xyz) -> np.ndarray:
+    """Bilinear weights [V, lat · lon] from the equiangular grid (degrees, south → north) to the mesh's cells (held
+    beyond the first and last row, periodic in longitude)."""
+    la, lo = np.rad2deg(np.arcsin(np.clip(xyz[:, 2], -1, 1))), np.rad2deg(np.arctan2(xyz[:, 1], xyz[:, 0])) % 360.0
+    H, W = len(lat), len(lon)
+    fi = np.clip((la - lat[0]) / (lat[1] - lat[0]), 0, H - 1)
+    i0 = np.minimum(fi.astype(int), H - 2)
+    fj = ((lo - lon[0]) % 360.0) / (lon[1] - lon[0])
+    j0 = fj.astype(int) % W
+    a, b = fi - i0, fj - np.floor(fj)
+    out = np.zeros((len(xyz), H * W))
+    rows = np.arange(len(xyz))
+    for i, j, w in ((i0, j0, (1 - a) * (1 - b)), (i0, (j0 + 1) % W, (1 - a) * b), (i0 + 1, j0, a * (1 - b)), (i0 + 1, (j0 + 1) % W, a * b)):
+        np.add.at(out, (rows, i * W + j), w)
+    return out
+
+
+class DayPanel(nn.Module):
+    """``forward(x, doy)`` → (source of the Π rows [B, P, V] and of the vapour [B, L, V], per day; offset of the rows [B, P, V]).
+
+    ``pi``: the Π field whose rows and modes the network's output is laid on. ``file``: what ``day_net.py fit`` keeps.
+    ``scale``: a factor on the output; ``by_day``: the factors of the first, second … forecast day (the last one for all
+    later days), for a state that is less and less the analysis the network was fitted on. ``top_degree``: only the
+    output's degrees up to it go in. ``vapour``: a factor on the vapour's source."""
+
+    def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, by_day=None, top_degree: int | None = None, vapour: float = 1.0):
+        super().__init__()
+        ck = torch.load(file, map_location="cpu", weights_only=False)
+        if str(ck["sets"]).strip() != "start":
+            raise ValueError(f"the network reads {ck['sets']!r}: only the start state is known in the core")
+        self.keep, self.levels = ck["keep"]["start"], [int(x) for x in levels_hpa]
+        self.P, self.L, self.dtype = pi.P, len(self.levels), pi.inv.dtype
+        self.scale, self.vapour = float(scale), float(vapour)
+        self.by_day = None if by_day is None else [float(x) for x in by_day]
+        self.day = 0  # forecast days since ``reset``
+        self.net = UNet(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
+        self.net.load_state_dict(ck["state"])
+        self.mirror = Mirror(start_signs(), ck["out_signs"]) if ck.get("mirror") else None
+        self.net.eval()
+        for q in self.net.parameters():
+            q.requires_grad_(False)
+        lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
+        self.register_buffer("fixed", torch.tensor(fixed_channels(ck["land"], ck["height"], lat, len(lon)))[None], persistent=False)
+        W = grid_to_cells(lat, lon, np.asarray(ck["xyz"], float))
+        on = (pi.deg >= 1) & (pi.deg <= (top_degree if top_degree is not None else int(pi.deg.max())))
+        back = (pi.fwd.double() * on.double()) @ pi.inv.double()  # [V, V]: only the modes the source was fitted in
+        self.register_buffer("to_cells", (torch.tensor(W).T @ back).float(), persistent=False)  # [lat · lon, V]
+        area = float(pi.fwd.double().sum(0).square().sum())  # of the sphere, which the modes are normalised with: a map of rms 1 has coefficients of norm √area
+        self.register_buffer("unit", torch.cat([torch.as_tensor(ck[k]) for k in ("amp", "bamp", "qamp")]).float() / math.sqrt(area), persistent=False)
+
+    def reset(self):
+        self.day = 0
+
+    @torch.no_grad()
+    def forward(self, x: dict, doy: torch.Tensor):
+        S = season(doy.cpu().numpy())
+        ch = start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels)
+        B, _, H, W = ch.shape
+        ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
+        c = torch.cat([torch.tensor(ch), self.fixed.expand(B, -1, -1, -1), ang], 1)
+        o = self.net(c)
+        if self.mirror is not None:
+            o = 0.5 * (o + self.mirror.back(self.net(self.mirror.into(c))))
+        o = o.flatten(2)
+        f = self.scale if self.by_day is None else self.scale * self.by_day[min(self.day, len(self.by_day) - 1)]
+        self.day += 1
+        o = (f * (o @ self.to_cells) * self.unit[None, :, None]).to(self.dtype)
+        f, b, q = o.split([self.P, self.P, self.L], 1)
+        return f, self.vapour * q, b

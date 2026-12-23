@@ -6,12 +6,14 @@ A day of the model starts from the last analysis of a day (18 UTC, without the s
 forecasts of the deterministic world (law, source, relaxation; no random force, no Itô exchange).
 
   collect   for the starts of ``--years``: the error (analysis − forecast) after 6, 12, 18, 24 h on the modes
-            [days, 4, P, M], the anomaly of the start [x′, ∂_λx′], the error of the water vapour on the layers after
-            24 h, and the error of the mean of the day on the grid. ``--push S``: every forecast carries a constant
-            source of its own, random, S times the size of the one-day residual of its component and degree. In parts
-            (``--part i/n``) that resume.
-  response  the change of the error by the push, regressed per degree on the pushes: R_n (6k h) [4, P, 2P], what a
-            constant source f (per day) and its ∂_λf leave in every component after 6k h
+            [days, 4, P, M], what the balance took from the start, the anomaly of the start [x′, ∂_λx′], the error of
+            the water vapour on the layers after 24 h, and the error of the mean of the day on the grid. ``--push S``:
+            every forecast carries a constant source of its own, random, S times the size of the one-day residual of its
+            component and degree. In parts (``--part i/n``) that resume.
+  response  the change of the error by the push, regressed per degree on the pushes: R_n (6k h), what a constant source f
+            (per day) and its products (``KINDS``) leave in every component after 6k h (``moving_response.py``: the
+            same with the source carried by the day's wind)
+  compare   the errors of a changed world on the same days: rmse of the mean of the day with its interval
 
 The modes of one degree span a degenerate eigenspace, and a process with another number of threads computes another
 basis of it: every part keeps its own (``inv``, ``fwd``) and ``load`` maps the parts to the first one's.
@@ -86,7 +88,7 @@ def collect(a):
     P, M, L, V = pi.P, pi.inv.shape[0], fc.L, pi.inv.shape[1]
     view = lambda s: pi.view(s) if pi.view is not None and not hasattr(s, "zeta") else s  # noqa: E731
     kinds = [i for i, k in enumerate(pi.kinds) if k in ("x", "dx")]
-    shapes = {"err": (len(days), 4, P, M), "start": (len(days), len(kinds), P, M), "err_q": (len(days), L, V),
+    shapes = {"err": (len(days), 4, P, M), "balance": (len(days), P, M), "start": (len(days), len(kinds), P, M), "err_q": (len(days), L, V),
               "err_grid": (len(days), len(FIELDS), len(fc.lat), len(fc.lon))}
     if a.push:
         shapes["push"] = (len(days), P, M)
@@ -129,7 +131,9 @@ def collect(a):
                 e = mean[v] - y[v]
                 A["err_grid"][i0:i0 + len(ds), j] = (e if lev is None else e[:, levels.index(lev)]).float().numpy()
             doy = torch.tensor([day_of_year(t) for t in t0.tolist()])
-            r = pi.regressors(m, pi.pack_state(m.encode(x0)) - pi.seasonal(pi.xbar, doy))
+            enc, set_out = m.began
+            A["balance"][i0:i0 + len(ds)] = ((pi.pack_state(enc) - pi.pack_state(set_out)) @ pi.fwd).float().numpy()
+            r = pi.regressors(m, pi.pack_state(enc) - pi.seasonal(pi.xbar, doy))
             A["start"][i0:i0 + len(ds)] = r.view(len(ds), len(pi.kinds), P, -1)[:, kinds].float().numpy()
             for v in A.values():
                 v.flush()
@@ -145,25 +149,44 @@ def parts(out):
             if p.startswith("p") and os.path.exists(os.path.join(d, p, "basis.npz"))]
 
 
-def load(out, names=("err",), dtype=np.float32):
+def load(out, names=("err",), dtype=np.float32, handed=False):
     """The collection ``out`` (all its parts in order): {name: array, "dates", "deg", "inv", "fwd", "rows", "levels"};
-    mode coefficients in the basis of the first part."""
+    mode coefficients in the basis of the first part. "err" is the error of the core's own state; with ``handed`` that of
+    the state the core hands out (the analysis plus the change of its own state), which does not hold what the balance
+    took from the start."""
     ps = parts(out)
-    b0 = np.load(os.path.join(ps[0], "basis.npz"), allow_pickle=True)
-    got = {n: [] for n in names}
-    dates = []
-    for p in ps:
-        b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
-        done = json.load(open(os.path.join(p, "state.json")))["done"]
-        dates += list(b["dates"][:done])
-        same = np.abs(b["inv"] - b0["inv"]).max() <= 1e-6 * np.abs(b0["inv"]).max()
-        for n in names:
-            x = np.load(os.path.join(p, f"{n}.npy"), mmap_mode="r")[:done].astype(dtype)
-            if n in ("err", "start", "push") and not same:
-                x = (x @ (b["inv"] @ b0["fwd"]).astype(dtype)).astype(dtype)
-            got[n].append(x)
-    return {**{n: np.concatenate(v) for n, v in got.items()}, "dates": np.array(dates), "deg": b0["deg"], "inv": b0["inv"], "fwd": b0["fwd"],
-            "rows": json.loads(str(b0["rows"])), "levels": list(b0["levels"])}
+    bs = [np.load(os.path.join(p, "basis.npz"), allow_pickle=True) for p in ps]
+    done = [json.load(open(os.path.join(p, "state.json")))["done"] for p in ps]
+    b0, at = bs[0], np.cumsum([0] + done)
+    got = {}
+    for n in names:
+        for k, (p, b) in enumerate(zip(ps, bs)):
+            f = np.load(os.path.join(p, f"{n}.npy"), mmap_mode="r")
+            if k == 0:
+                got[n] = np.empty((at[-1], *f.shape[1:]), dtype)
+            x = got[n][at[k]:at[k + 1]]
+            x[:] = f[:done[k]]
+            if n == "err" and handed:
+                x -= np.load(os.path.join(p, "balance.npy"), mmap_mode="r")[:done[k], None]
+            if n in ("err", "start", "push") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
+                turn = (b["inv"] @ b0["fwd"]).astype(dtype)
+                for i in range(0, len(x), 32):
+                    x[i:i + 32] = x[i:i + 32] @ turn
+    return {**got, "dates": np.concatenate([b["dates"][:d] for b, d in zip(bs, done)]), "deg": b0["deg"], "inv": b0["inv"], "fwd": b0["fwd"],
+            "rows": json.loads(str(b0["rows"])), "levels": list(b0["levels"]), "world": json.loads(str(b0["arg"]))["world"]}
+
+
+def yearly(x, S, train=None):
+    """What repeats every year in x [T, …]: the fit [3, …] on the season S [T, 3] over the days ``train``, taken off x in
+    place on all days."""
+    T = len(x)
+    f = x.reshape(T, -1)
+    on = np.arange(T) if train is None else np.where(train)[0]
+    b = sum(S[i].T @ f[i].astype(np.float64) for i in np.array_split(on, max(1, len(on) // 64)))
+    C = np.linalg.solve(S[on].T @ S[on], b)
+    for i in range(0, T, 64):
+        f[i:i + 64] -= (S[i:i + 64] @ C).astype(x.dtype)
+    return C.reshape(3, *x.shape[1:])
 
 
 def score(a, dirs=None):
@@ -262,148 +285,30 @@ def response(a):
 LAW = ("x", "dx", "mx", "mdx", "mmx", "mmdx")  # the same blocks of the state's anomaly, as PiField names them
 
 
-class Days:
-    """A collection as regressions read it: the errors v [T, 4P, M] in units of their own size, without the part that
-    repeats every year; the blocks of the start's anomaly [T, 6P, M]; which days have a yesterday in it."""
-
-    def __init__(self, a, out, train=None):
-        z = load(out, ("err", "start"))
-        self.deg, self.rows, self.inv, self.fwd = z["deg"], z["rows"], z["inv"], z["fwd"]
-        self.dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
-        T, _, P, M = z["err"].shape
-        self.T, self.P, self.M = T, P, M
-        self.train = np.array([d.year in (train or a.train) for d in self.dates])
-        self.S = rm.season([d.timetuple().tm_yday - 1 for d in self.dates])
-        y = z["err"].reshape(T, 4 * P, M)
-        self.ysd = np.sqrt(np.stack([(y[:, i].astype(np.float64) ** 2).mean() for i in range(4 * P)]))  # [4P]
-        self.y = y / self.ysd[:, None].astype(np.float32)
-        ops = operators(z)
-        self.ops = ops
-        x, d = z["start"][:, 0], z["start"][:, 1]
-        blocks = [x, d, x @ ops[0], d @ ops[0], x @ ops[1], d @ ops[1]]
-        self.xsd = np.sqrt(np.array([(b[:, i].astype(np.float64) ** 2).mean() for b in blocks[:2] for i in range(P)]))
-        scale = np.concatenate([self.xsd] * 3).astype(np.float32)
-        self.X = np.concatenate(blocks, 1) / scale[:, None]
-        self.xscale = scale
-        order = {d: i for i, d in enumerate(self.dates)}
-        self.before = np.array([order.get(d - dt.timedelta(days=1), -1) for d in self.dates])
-        self.C = self.standing(np.where(self.train)[0])  # [3, 4P, M]
-        self.v = self.y - np.tensordot(self.S.astype(np.float32), self.C.astype(np.float32), 1)
-
-    def standing(self, days, shrink=False):
-        C = np.tensordot(np.linalg.pinv(self.S[days]), self.y[days].astype(np.float64), 1)
-        return C
-
-
-def stats(a):
-    """What a day's error holds that is known at its start, out of sample (fitted on ``--train``, read on the other
-    years): the part that repeats every year, a law on the start's anomaly (without and with the latitude), the
-    memory of yesterday's error (its last value, one number per degree as the warm start has it; a matrix; a matrix
-    on its four values). Per hour and for the mean of the day."""
-    D = Days(a, a.out)
-    P, N = D.P, int(D.deg.max())
-    ok = D.before >= 0
-    tr, te = np.where(D.train & ok)[0], np.where(~D.train & ok)[0]
-    last = np.arange(3 * P, 4 * P)
-    models = ("standing", "law", "law + latitude", "memory (number)", "law + memory", "law + memory (matrix)", "law + memory (4 times)")
-    err = {m: np.zeros((5, P, N + 1)) for m in models}
-    tot = np.zeros((5, P, N + 1))
-
-    def five(r):  # squares at the four hours and of the mean of the day, by component: r [T, m, 4P]
-        r = (r * D.ysd).reshape(*r.shape[:2], 4, P)
-        return np.concatenate([(r**2).sum((0, 1)), (r.mean(2) ** 2).sum((0, 1))[None]])
-
-    for n in range(1, N + 1):
-        s = D.deg == n
-        g = lambda A, i: A[i][:, :, s].transpose(0, 2, 1).astype(np.float64)  # noqa: E731, B023
-        flat = lambda x: x.reshape(-1, x.shape[-1])  # noqa: E731
-        Vr, Ve, Xr, Xe = g(D.v, tr), g(D.v, te), g(D.X, tr), g(D.X, te)
-        Mr, Me = g(D.v, D.before[tr]), g(D.v, D.before[te])
-        tot[..., n] = five(g(D.y, te))
-        err["standing"][..., n] = five(Ve)
-        rho = (Vr[..., last] * Mr[..., last]).sum() / (Mr[..., last] ** 2).sum()
-        err["memory (number)"][..., n] = five(Ve - rho * np.tile(Me[..., last], 4) * np.repeat([0.25, 0.5, 0.75, 1.0], P))
-        plain = np.arange(2 * P)
-        for m, (fr, fe) in {"law": (Xr[..., plain], Xe[..., plain]), "law + latitude": (Xr, Xe),
-                            "law + memory (matrix)": (np.concatenate([Xr, Mr[..., last]], -1), np.concatenate([Xe, Me[..., last]], -1)),
-                            "law + memory (4 times)": (np.concatenate([Xr, Mr], -1), np.concatenate([Xe, Me], -1))}.items():
-            A = ridge(flat(fr), flat(Vr), a.ridge)
-            err[m][..., n] = five(Ve - fe @ A.T)
-            if m == "law + latitude":  # the memory of what the law leaves, one number per degree
-                Rr, Re = Vr - fr @ A.T, Ve - fe @ A.T
-                Qr, Qe = Mr[..., last] - (g(D.X, D.before[tr]) @ A.T)[..., last], Me[..., last] - (g(D.X, D.before[te]) @ A.T)[..., last]
-                q = (Rr[..., last] * Qr).sum() / (Qr**2).sum()
-                err["law + memory"][..., n] = five(Re - q * np.tile(Qe, 4) * np.repeat([0.25, 0.5, 0.75, 1.0], P))
-    print(f"{len(tr)} days fitted, {len(te)} read; share of the square of the error explained out of sample after 6 / 24 h / in the mean of the day | "
-          + " | ".join(models))
-    for g_, (r0, r1) in D.rows.items():
-        for b, (lo, hi) in rm.BANDS.items():
-            c = slice(r0, r1)
-            w = 1 / tot[:, c, lo:hi + 1].sum(-1, keepdims=True)  # every component counts the same
-            sh = {m: 1 - (err[m][:, c, lo:hi + 1] * w).sum((1, 2)) / (r1 - r0) for m in models}
-            print(f"  {g_:5s} {b:7s} " + " | ".join(f"{sh[m][0]:+.2f} {sh[m][3]:+.2f} {sh[m][4]:+.2f}" for m in models), flush=True)
-
-
-class Response:
-    """The core's day as a linear map: a constant source g [T, P, M] (in units of the push of its component and
-    degree) → the error it takes away after 6, 12, 18, 24 h [T, 4P, M] (in units of the error's own size by component,
-    hour and degree); its transpose, and the source that explains given errors: argmin |z − R g|² + λ |g|², the
-    weak-constraint assimilation of the day's four analyses with a model error that is constant over the day."""
-
-    def __init__(self, path, D):
-        import torch
-        z = np.load(path)
-        assert np.abs(z["inv"] - D.inv).max() <= 1e-6 * np.abs(D.inv).max(), "other mode bases"
-        assert tuple(z["kinds"]) == KINDS
-        N, P = int(D.deg.max()), D.P
-        self.deg, self.P = D.deg, P
-        amp = z["amp"]  # [P, N + 1]: the rms of the pushes
-        size = np.stack([np.sqrt((D.y[:, :, D.deg == n].astype(np.float64) ** 2).mean((0, 2))) for n in range(N + 1)], 1) * D.ysd[:, None]
-        self.amp, self.size = np.where(amp > 0, amp, 1.0), np.where(size > 0, size, 1.0)  # physical units
-        A = z["R"].astype(np.float64)  # [N + 1, 4P, 6P] in units of z["sd"] on both sides
-        A = A * np.tile(z["sd"], 4)[None, :, None] / np.tile(z["sd"], len(KINDS))[None, None, :]
-        A = A / self.size.T[:, :, None]
-        self.A = torch.tensor(A[D.deg], dtype=torch.float32)  # [M, 4P, 6P]: physical sources → errors in their units
-        self.ops = tuple(torch.tensor(o) for o in D.ops)
-        self.a = torch.tensor(self.amp[:, D.deg], dtype=torch.float32)  # [P, M]
-        self.on = torch.tensor((D.deg > 0).astype(np.float32))
-
-    def forward(self, g):
-        import torch
-        mu1, mu2, rot = self.ops
-        f = g * self.a * self.on
-        d = f @ rot
-        F = torch.cat([f, d, f @ mu1, d @ mu1, f @ mu2, d @ mu2], 1)
-        return torch.bmm(self.A, F.permute(2, 1, 0)).permute(2, 1, 0)
-
-    def transpose(self, y):
-        import torch
-        mu1, mu2, rot = self.ops
-        G = torch.bmm(self.A.transpose(1, 2), y.permute(2, 1, 0)).permute(2, 1, 0).split(self.P, 1)
-        f = G[0] + G[2] @ mu1.T + G[4] @ mu2.T
-        d = G[1] + G[3] @ mu1.T + G[5] @ mu2.T
-        return (f + d @ rot.T) * self.a * self.on
-
-    def invert(self, z, lam, steps=60, tol=1e-3):
-        """z [T, 4P, M] (physical) → the source [T, P, M] (physical, per day)."""
-        import torch
-        z = torch.tensor(np.asarray(z) / self.size[:, self.deg], dtype=torch.float32)
-        b = self.transpose(z)
-        g = torch.zeros_like(b)
-        r, p = b.clone(), b.clone()
-        rr = (r * r).sum((1, 2), keepdim=True)
-        r0 = rr.clone()
-        for k in range(steps):
-            q = self.transpose(self.forward(p)) + lam * p
-            alpha = rr / (p * q).sum((1, 2), keepdim=True).clamp_min(1e-30)
-            g, r = g + alpha * p, r - alpha * q
-            new = (r * r).sum((1, 2), keepdim=True)
-            if float((new / r0.clamp_min(1e-30)).max()) < tol**2:
-                break
-            p, rr = r + new / rr.clamp_min(1e-30) * p, new
-        left = z - self.forward(g)
-        self.last = {"steps": k + 1, "left": ((left**2).sum((1, 2)) / (z**2).sum((1, 2)).clamp_min(1e-30)).numpy()}
-        return (g * self.a * self.on).numpy()
+def balance(a):
+    """What the balance takes from every start of the collection ``--out``: the rows of the encoded analysis less those of
+    the state the forecast sets out from, on the modes → balance.npy [days, P, M] in every part (``collect`` keeps it
+    itself since). The core hands out the analysis it started from plus the change of its own state, so this difference
+    is not an error of the forecast, but the errors of the core's state hold it at every hour."""
+    import torch
+    fc, pi, m = world(a)
+    if m.init_diabatic:
+        raise SystemExit("a diabatic balance needs the day's forcings: not written")
+    k, n = (int(v) for v in a.part.split("/"))
+    t0 = time.time()
+    for p in parts(a.out)[k::n]:
+        b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
+        dates = [str(d) for d in b["dates"]]
+        there = (pi.inv.numpy() @ b["fwd"]).astype(np.float32) if np.abs(b["inv"] - pi.inv.numpy()).max() > 1e-6 * np.abs(b["inv"]).max() else None
+        out = np.zeros((len(dates), pi.P, pi.inv.shape[0]), np.float32)
+        with torch.no_grad():
+            for i in range(0, len(dates), a.batch):
+                x0, _ = fc.initial_state(dates[i:i + a.batch])
+                e = m.encode(x0)
+                c = ((pi.pack_state(e) - pi.pack_state(m.balance(e))) @ pi.fwd).float().numpy()
+                out[i:i + len(c)] = c if there is None else c @ there
+        np.save(os.path.join(p, "balance.npy"), out)
+        print(f"{p}: {len(dates)} days ({time.time() - t0:.0f} s)", flush=True)
 
 
 def shrunk(C, S, u, deg):
@@ -419,86 +324,6 @@ def shrunk(C, S, u, deg):
         se2 = lev[:, None, None] * (var * ((1 + rho) / (1 - rho))[:, None])[None]
         out[:, :, s] = C[:, :, s] * (1 - se2.sum(-1) / (C[:, :, s] ** 2).sum(-1).clip(1e-300)).clip(0, 1)[..., None]
     return out
-
-
-def solve(a):
-    """Tables for the world of ``--world`` with what its day still misses, put as sources through the inverse of the
-    core's response: the part that repeats every year (added to the source after the transfer), a law on the start's
-    anomaly (added to the law after the transfer) and the memory of yesterday's four errors (``memory``)."""
-    import torch
-    D = Days(a, a.out)
-    Rs = Response(os.path.join(ROOT, a.response), D)
-    P, M, N, deg = D.P, D.M, int(D.deg.max()), D.deg
-    ok = D.before >= 0
-    tr = np.where(D.train & ok)[0]
-    parts_ = a.parts.split("+")
-    # what repeats every year
-    C = shrunk(D.C, D.S[D.train], D.v[D.train], deg) * D.ysd[None, :, None]
-    J = Rs.invert(C, a.lam_source, a.steps)
-    print(f"{int(D.train.sum())} days | the yearly part of the error as a source: {Rs.last['steps']} steps, left unexplained (mean, cos, sin) "
-          + " ".join(f"{v:.2f}" for v in Rs.last["left"]), flush=True)
-    # what the start's anomaly and yesterday's error tell of the rest, per degree
-    use = tr[:: max(1, len(tr) // a.sample)]
-    zx, zm = np.zeros((len(use), 4 * P, M), np.float32), np.zeros((len(use), 4 * P, M), np.float32)
-    g = lambda A, i, s: A[i][:, :, s].transpose(0, 2, 1).astype(np.float64)  # noqa: E731
-    flat = lambda x: x.reshape(-1, x.shape[-1])  # noqa: E731
-    X6 = np.arange(D.X.shape[1])
-    for n in range(1, N + 1):
-        s = deg == n
-        V, X, Me = g(D.v, tr, s), g(D.X, tr, s), g(D.v, D.before[tr], s)
-        F = np.concatenate([X] + ([Me] if "memory" in parts_ else []), -1)
-        A = ridge(flat(F), flat(V), a.ridge)
-        zx[:, :, s] = (g(D.X, use, s) @ A[:, X6].T).transpose(0, 2, 1)
-        if "memory" in parts_:
-            zm[:, :, s] = (g(D.v, D.before[use], s) @ A[:, len(X6):].T).transpose(0, 2, 1)
-    js = json.loads(open(a.world).read().partition("=")[2])
-    tables = torch.load(js["pi_field"]["tables"], map_location="cpu", weights_only=False)
-    inv = torch.tensor(D.inv, dtype=torch.float64)
-    dJ = (torch.tensor(J, dtype=torch.float64) @ inv).to(tables["src"].dtype)
-    tables["src_after"] = dJ + (tables["src_after"] if tables.get("src_after") is not None else 0)
-    how = {"collection": a.out, "response": a.response, "train": a.train, "parts": a.parts, "lam": [a.lam_source, a.lam_law], "ridge": a.ridge}
-
-    def back(z, F, scale, what):
-        """The source f that makes the errors z, as a matrix per degree on the regressors F (physical units)."""
-        f = np.concatenate([Rs.invert(z[i:i + 64] * D.ysd[:, None].astype(np.float32), a.lam_law, a.steps) for i in range(0, len(z), 64)])
-        B = np.zeros((N + 1, P, F.shape[1]))
-        left = np.zeros(2)
-        fs = np.sqrt((f**2).mean((0, 2)))
-        for n in range(1, N + 1):
-            s = deg == n
-            Y, G = flat(f[:, :, s].transpose(0, 2, 1) / fs).astype(np.float64), flat(F[:, :, s].transpose(0, 2, 1)).astype(np.float64)
-            A = ridge(G, Y, 1e-4)
-            left += ((Y - G @ A.T) ** 2).sum(), (Y**2).sum()
-            B[n] = A * fs[:, None] / scale[None, :]
-        print(f"{what}: {len(z)} days, {Rs.last['steps']} steps, left unexplained {Rs.last['left'].mean():.2f} by a constant source, "
-              f"{left[0] / left[1]:.3f} of that source by one matrix per degree", flush=True)
-        return B
-
-    if "law" in parts_:
-        B = back(zx, D.X[use], D.xscale, "the law on the start's anomaly")
-        if tables.get("after") is not None:
-            assert list(tables["after"]["kinds"]) == list(LAW)
-            B = B + np.asarray(tables["after"]["B"], dtype=np.float64)
-        tables["after"] = {"kinds": list(LAW), "B": torch.tensor(B), "fit": how}
-    if "memory" in parts_:
-        A = back(zm, D.v[D.before[use]], D.ysd, "the memory of yesterday's four errors")
-        tables["memory"] = {"A": torch.tensor(A), "hours": list(HOURS), "fit": how}
-    if "vapour" in parts_:  # the vapour's own standing source, as it is (its response is close to one)
-        q = load(a.out, ("err_q",))["err_q"][D.train].astype(np.float64)
-        T, L, Vn = q.shape
-        yq = (q.reshape(-1, Vn) @ D.fwd.astype(np.float64)).reshape(T, L, M)
-        S = D.S[D.train]
-        Cq = np.tensordot(np.linalg.pinv(S), yq, 1)
-        Cq = shrunk(Cq, S, yq - np.tensordot(S, Cq, 1), deg)
-        tables["src_q"] = tables["src_q"] + torch.tensor(Cq @ D.inv.astype(np.float64)).to(tables["src_q"].dtype)
-    tables["frame"] = how
-    os.makedirs(os.path.dirname(os.path.join(ROOT, a.tables_out)), exist_ok=True)
-    torch.save(tables, os.path.join(ROOT, a.tables_out))
-    js["pi_field"]["tables"] = a.tables_out
-    js["day_means"] = 4
-    name = os.path.splitext(os.path.basename(a.spec_out))[0]
-    open(os.path.join(ROOT, a.spec_out), "w").write(f"{name}={json.dumps(js)}")
-    print(f"tables → {a.tables_out}\nworld → {a.spec_out}")
 
 
 def compare(a):
@@ -548,19 +373,10 @@ def compare(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["collect", "score", "response", "stats", "solve", "compare"])
+    ap.add_argument("mode", choices=["collect", "balance", "score", "response", "compare"])
     ap.add_argument("--pushed", default="runs/topo/frame/push", help="response: the collection with --push")
     ap.add_argument("--ridge", type=float, default=0.01)
-    ap.add_argument("--response", default="runs/topo/frame/it0/response.npz")
-    ap.add_argument("--parts", default="source+law+memory+vapour", help="solve: what goes into the new tables")
-    ap.add_argument("--lam-source", type=float, default=0.01)
-    ap.add_argument("--lam-law", type=float, default=0.03)
-    ap.add_argument("--steps", type=int, default=60, help="solve: conjugate gradient steps")
-    ap.add_argument("--sample", type=int, default=240, help="solve: days whose law and memory are inverted")
-    ap.add_argument("--tables-out", default="runs/topo/frame/pi_f1.pt")
-    ap.add_argument("--spec-out", default="runs/topo/f1.arg")
     ap.add_argument("--other", help="compare: the collection of the changed world")
-    ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016], help="the years the regressions are fitted on")
     ap.add_argument("--block", type=int, default=10, help="days per block of the out-of-sample split (alternating)")
     ap.add_argument("--world", default=os.path.join(ROOT, "runs/topo/subgrid/world.arg"))
     ap.add_argument("--data", default=os.path.join(ROOT, "data/era5_5p625_daily"))
@@ -576,7 +392,7 @@ def main():
     ap.add_argument("--push-size", default="runs/topo/memory_all/residual.npz", help="the residual that gives the pushes their size")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"collect": collect, "score": score, "response": response, "stats": stats, "solve": solve, "compare": compare}[a.mode](a)
+    {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare}[a.mode](a)
 
 
 if __name__ == "__main__":

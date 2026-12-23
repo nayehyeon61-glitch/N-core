@@ -1,0 +1,196 @@
+"""The operator of the day: flow matching of the day's force and of the refined field's pairs (design.md §65.32).
+
+감자 (12-24 00:14–01:27): the operator learns p(z | (y|x)): x the coarse state, y the field panel 1 refines it to, z the
+combination of that field's topology; and how the combination changes in time.
+
+A day of the core is driven by a force that is constant over it, and what is read off the core stands off nature by an
+offset (27 rows each in the mesh's modes; ``response.py``): g. What is a function of the coarse state is panel 1's
+(``panel.py``). The rest is drawn, together with the board z′ the refined field will have when the day is over (the depth
+of the deepest high and low of the persistent homology in every 5.625° cell, 6 rows):
+
+    (g, z′) ~ p( · | x, z, g₋₁),        then z ← z′, g₋₁ ← g.
+
+So the topology is a variable of the forecast: it starts from the refined analysis, it conditions what the day creates,
+and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses.
+
+The flow carries a Gaussian draw to a draw of the data along the trigonometric path x_t = cos(πt/2) x₀ + sin(πt/2) x₁
+(Lipman et al. 2023, arXiv:2210.02747; Albergo & Vanden-Eijnden 2023, arXiv:2209.15571). For g the base has the force's
+own covariance per degree (``day_noise.py``), so a network that has learned nothing is the Gaussian random force; for z′
+it is white. g lives in the modes, the network on the data's grid. Without a network the operator is that Gaussian
+force with its memory, g = ρ(n) g₋₁ + √(1 − ρ²) g₀: what a learned one has to beat.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+from torch import nn
+
+from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels
+
+TIME = 4  # sin and cos of πt/2 and of πt, as maps
+
+
+class DayFlow(nn.Module):
+    """v_θ(g_t, z_t, t | c). ``to_grid`` [M, H·W] and ``to_modes`` [H·W, M]; ``unit`` [P, N + 1]: the force's rms per
+    row and degree (0 where it has none); ``deg`` [M]. The force is seen whitened by row, the velocity is given in
+    units of the force's rms per degree, so the loss counts every row and degree by its own variance if asked to."""
+
+    def __init__(self, to_grid, to_modes, deg, row_rms, n_board: int, n_cond: int, shape, width: int = 64, blocks: int = 1, drop: float = 0.0):
+        super().__init__()
+        self.register_buffer("to_grid", torch.as_tensor(to_grid).float(), persistent=False)
+        self.register_buffer("to_modes", torch.as_tensor(to_modes).float(), persistent=False)
+        self.register_buffer("row_rms", torch.as_tensor(row_rms).float())  # [P]: rms of a row of the force on the sphere
+        self.register_buffer("on", (torch.as_tensor(deg) > 0).float(), persistent=False)
+        self.P, self.K, self.shape = len(row_rms), int(n_board), tuple(shape)
+        self.net = UNet(self.P + self.K + n_cond + TIME, self.P + self.K, width, blocks, drop)
+
+    def forward(self, g, z, t, c):
+        """g [B, P, M] (physical), z [B, K, H, W], t [B], c [B, C, H, W] → their velocities."""
+        B = g.shape[0]
+        H, W = self.shape
+        th = 0.5 * math.pi * t
+        tf = torch.stack([th.sin(), th.cos(), (2 * th).sin(), (2 * th).cos()], 1)[:, :, None, None].expand(B, TIME, H, W)
+        gg = ((g @ self.to_grid) / self.row_rms[None, :, None]).view(B, self.P, H, W)
+        o = self.net(torch.cat([gg, z, c, tf], 1))
+        vg = (o[:, :self.P].flatten(2) @ self.to_modes) * self.on * self.row_rms[None, :, None]
+        return vg, o[:, self.P:]
+
+
+def path(x0, x1, t):
+    """(x_t, dx_t/dt) of the trigonometric path; t [B]."""
+    th = (0.5 * math.pi * t).view(-1, *[1] * (x0.dim() - 1))
+    return th.cos() * x0 + th.sin() * x1, 0.5 * math.pi * (th.cos() * x1 - th.sin() * x0)
+
+
+@torch.no_grad()
+def carry(flow: DayFlow, g, z, c, steps: int = 8):
+    """The base draws (g, z) along the learned flow (Heun's method)."""
+    h = 1.0 / steps
+    for i in range(steps):
+        t = torch.full((g.shape[0],), i * h)
+        a, b = flow(g, z, t, c)
+        a1, b1 = flow(g + h * a, z + h * b, t + h, c)
+        g, z = g + 0.5 * h * (a + a1), z + 0.5 * h * (b + b1)
+    return g, z
+
+
+class DayOperator(nn.Module):
+    """The operator inside the core: ``forward(x, doy)`` → (force, offset) of the day [B, P, V], per day, a draw for every
+    member, from the state the day starts from (the offset is None for an operator without one); the board of the
+    refined field's pairs moves on to the end of the day.
+
+    ``pi``: the Π field that carries the force (``PiField.push``); its random generator and its number of members are the
+    operator's. ``file``: what ``scripts/topo/day_operator.py fit`` keeps, or ``day_noise.py`` for the Gaussian force.
+    ``begin(board, force)`` gives the first day its past: the board of the refined analysis [n, K, H, W] as
+    ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
+    forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
+    to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
+    ``mean``: one on that mean."""
+
+    def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None):
+        super().__init__()
+        from ncore.stochastic.response import cholesky
+        ck = torch.load(file, map_location="cpu", weights_only=False)
+        self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
+        self.scale, self.mean, self.silent = float(scale), float(mean), False
+        self.deg = np.asarray(ck["deg"])
+        at = [np.where(self.deg == n)[0] for n in range(int(self.deg.max()) + 1)]
+        self.modes = [slice(i[0], i[-1] + 1) for i in at]
+        self.L = cholesky(np.asarray(ck["S"]))
+        self.P, self.rows = pi.P, self.L.shape[-1]
+        if self.rows not in (self.P, 2 * self.P):
+            raise ValueError(f"a force of {self.rows} rows for a field of {self.P}")
+        inv = np.asarray(ck["inv"], np.float64)
+        self.register_buffer("inv", torch.tensor(inv), persistent=False)
+        self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
+        self._first = (None, None)
+        self.z = self.z_before = self.g = self.flow = None
+        self.sets, self.K = [], 0
+        lag = np.zeros((self.rows, len(self.modes))) if ck.get("lag1") is None else np.repeat(np.atleast_2d(np.asarray(ck["lag1"], float)), self.P, 0)[:self.rows]
+        self.lag = torch.tensor(lag, dtype=torch.float32)[:, self.deg][None]  # [1, rows, M], of the Gaussian force
+        if ck.get("state") is None:
+            return
+        self.sets = [s.strip() for s in ck["sets"].split("+")]
+        known = {"start", "pairs", "pairs-24", "force"}
+        if set(self.sets) - known:
+            raise ValueError(f"the operator reads {sorted(set(self.sets) - known)}: not known in the core")
+        self.keep, self.levels = ck["keep"], [int(x) for x in levels_hpa]
+        self.K, self.shape = int(ck["K"]), (len(ck["lat"]), len(ck["lon"]))
+        self.steps = int(steps or ck["steps"])
+        lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
+        self.flow = DayFlow(ck["to_grid"], ck["to_modes"], self.deg, ck["row_rms"], self.K, ck["n_c"], self.shape, ck["width"], ck["blocks"])
+        self.flow.load_state_dict(ck["state"], strict=False)
+        self.flow.eval()
+        for q in self.flow.parameters():
+            q.requires_grad_(False)
+        self.register_buffer("fixed", torch.tensor(fixed_channels(ck["land"], ck["height"], lat, len(lon)))[None], persistent=False)
+        self.zsd, self.zclim = torch.as_tensor(np.asarray(ck["zsd"])).float()[None, :, None, None], np.asarray(ck["zclim"], np.float32)
+        self.rms = torch.as_tensor(np.asarray(ck["row_rms"])).float()[None, :, None]
+
+    @property
+    def members(self) -> int:
+        return int(self.pi[0].members)
+
+    def begin(self, board: torch.Tensor | None, force: torch.Tensor | None):
+        self._first = (board, force)
+
+    def reset(self):
+        """A new forecast: its first day has the past that ``begin`` gave."""
+        z, g = self._first
+        self.z = None if z is None else torch.as_tensor(z).float().repeat_interleave(self.members, 0)
+        self.z_before = self.z
+        self.g = None if g is None else (torch.as_tensor(g).double() @ self.fwd).float()
+
+    def _centred(self, x):
+        """Draws whose sum over the members of an initial state is zero, each with the variance it had."""
+        M, B = self.members, x.shape[0]
+        if M == 1 or B % M:
+            return x
+        y = x.view(B // M, M, *x.shape[1:])
+        return ((y - y.mean(1, keepdim=True)) * math.sqrt(M / (M - 1))).view_as(x)
+
+    def _base(self, B: int):
+        h = self._centred(torch.randn(B, self.rows, len(self.deg), generator=self.pi[0].generator))
+        g = torch.zeros_like(h)
+        for n in range(1, len(self.modes)):
+            s = self.modes[n]
+            g[..., s] = torch.matmul(self.L[n], h[..., s])
+        return g
+
+    def _conditions(self, x, S, z, before):
+        B, (H, W), c = len(S), self.shape, []
+        for name in self.sets:
+            if name == "start":
+                c.append(torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep[name], self.levels)))
+            elif name in ("pairs", "pairs-24"):
+                k = self.keep[name]
+                b = z if name == "pairs" else before
+                c.append((b - torch.as_tensor(k["mean"])[None, :, None, None]) / torch.as_tensor(k["sd"])[None, :, None, None])
+        c += [self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)]
+        if "force" in self.sets:
+            g1 = torch.zeros(B, self.rows, len(self.deg)) if self.g is None else self.g
+            c.append(((g1 @ self.flow.to_grid) / self.rms).view(B, self.rows, H, W))
+        return torch.cat([q.float() for q in c], 1)
+
+    @torch.no_grad()
+    def forward(self, x: dict, doy: torch.Tensor):
+        S = season(doy.cpu().numpy())
+        B = len(S)
+        g = self._base(B)
+        if self.flow is None:
+            g = g if self.g is None else self.lag * self.g + (1 - self.lag**2).sqrt() * g
+        else:
+            clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
+            z = clim if self.z is None else self.z
+            z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))
+            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before), self.steps)
+            self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
+        self.g = g
+        M = self.members
+        if (self.scale, self.mean) != (1.0, 1.0) and B % M == 0:
+            m = g.view(B // M, M, *g.shape[1:]).mean(1, keepdim=True)
+            g = (self.mean * m + self.scale * (g.view(B // M, M, *g.shape[1:]) - m)).view_as(g)
+        g = (g.double() @ self.inv).to(self.pi[0].inv.dtype)
+        return g[:, :self.P], g[:, self.P:] if self.rows > self.P else None

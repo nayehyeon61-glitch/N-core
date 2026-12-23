@@ -1,0 +1,362 @@
+"""Fit and test the operator of the day (ncore/stochastic/day_operator.py, design.md §65.32): conditional flow matching of
+the force and the offset g that a day needs and of the board z′ of the refined field's pairs when the day is over.
+
+    g    the draws of ``day_noise.py --keep`` (the force and the offset behind the errors of every day, 2 × 27 rows in the modes)
+    z′   ``refined_board.py`` at the day's end: depth (ln(1 + d)) of the deepest high and low per cell, 6 rows, about the
+         season's mean of the place
+    c    ``--sets`` as in ``day_net.py`` (start, pairs, pairs-24 …) and ``force``: yesterday's g
+
+The four years 2013–2016 are the training unit; 2017 is unseen. The loss is given relative to a velocity of zero, which is
+the best one for the Gaussian force with nothing known (a share ρ² of the force known beforehand brings it to √(1 − ρ²)).
+
+``test`` asks the drawn distributions what a forecast would: for days of the unseen year, ``--members`` draws of the force
+are sent through the core's response, the part no constant force says is added, and the errors they give are scored
+against the errors the day really had (fair CRPS of the fields after 6 and 24 h, by row and band of degrees), beside the
+Gaussian force with its memory; the board they give, against the season's mean and spread of the place and the board as
+it was; and whether the draws know where the day will create much and where little (the correlation in place of the
+members' variance with the squared error, the mean of every place removed).
+
+    python scripts/topo/day_operator.py fit  --force runs/topo/frame/f2/force_n2.npy --sets "start + pairs + force" --name o1
+    python scripts/topo/day_operator.py test --name o1
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import day_frame as df  # noqa: E402
+import day_net as dn  # noqa: E402
+from ncore.stochastic.panel import Mirror, fixed_channels, grid_to_cells, season  # noqa: E402
+
+ROOT = df.ROOT
+BANDS = dn.BANDS
+
+
+def turned_modes(to_grid, to_modes, deg, n_lat):
+    """The turning over in latitude as an orthogonal matrix within every degree: c ↦ c @ m."""
+    M = len(deg)
+    grid = to_grid.reshape(M, n_lat, -1)[:, ::-1].reshape(M, -1) @ to_modes
+    m = np.zeros((M, M))
+    for n in range(int(deg.max()) + 1):
+        s = np.where(deg == n)[0]
+        u, _, v = np.linalg.svd(grid[np.ix_(s, s)])
+        m[np.ix_(s, s)] = u @ v
+    return m
+
+
+def prepare(a):
+    import torch
+    from ncore.stochastic.response import cholesky
+    st = np.load(os.path.join(ROOT, a.starts, "static.npz"))
+    lat, lon = st["lat"].astype(float), st["lon"].astype(float)
+    f = np.load(os.path.join(ROOT, a.force.replace(".npy", ".npz")), allow_pickle=True)
+    g = np.load(os.path.join(ROOT, a.force))
+    b = [np.load(os.path.join(p, "basis.npz"), allow_pickle=True) for p in df.parts(os.path.dirname(a.force))]
+    all_dates = [dt.date.fromisoformat(str(d)) for x in b for d in x["dates"]][: len(g)]
+    order = {d: i for i, d in enumerate(all_dates)}
+    # a day needs a yesterday (its force) and a tomorrow (the board at its end)
+    ok = [i for i, d in enumerate(all_dates) if d - dt.timedelta(days=1) in order and d + dt.timedelta(days=1) <= dt.date(max(a.train + [a.year]), 12, 31)]
+    dates = [all_dates[i] for i in ok]
+    deg, S = f["deg"], f["S"]
+    area = float(f["inv"][deg == 0].astype(np.float64).mean() ** -2)  # of the sphere [m²]: the modes are normalised with it
+    sd = np.sqrt((g[ok][:, :, deg > 0].astype(np.float64) ** 2).sum(-1).mean(0) / area)  # [P]: rms on the sphere
+    xyz, faces = dn.sphere(f["inv"].shape[1])
+    to_grid = f["inv"] @ dn.cells_to_grid(xyz, faces, lat, lon).T
+    to_modes = grid_to_cells(lat, lon, xyz).T @ np.linalg.pinv(f["inv"].astype(np.float64))
+    train, test = np.array([d.year in a.train for d in dates]), np.array([d.year == a.year for d in dates])
+    doy = np.array([d.timetuple().tm_yday - 1 for d in dates])
+    a.sets, sets = "+".join(s for s in (x.strip() for x in a.sets.split("+")) if s != "force" and s), [x.strip() for x in a.sets.split("+")]
+    C, keep = dn.inputs(a, dates, train, st) if a.sets else (np.zeros((len(dates), 0, len(lat), len(lon)), np.float32), {})
+    z1 = dn.board_channels(a, dates, -24, ("high", "low"))
+    clim = dn.seasonal_fit(z1[train], doy[train])
+    z1 = z1 - np.tensordot(season(doy), clim, 1)
+    w = np.cos(np.deg2rad(lat)).astype(np.float32)[:, None] * np.ones((1, len(lon)), np.float32)
+    zsd = np.sqrt((z1[train] ** 2 * w).mean((0, 2, 3)) / w.mean())
+    zsd = np.sqrt(0.5 * (zsd**2 + zsd[dn.mirror_of("pairs")[0]] ** 2))  # one unit for a kind of pair and what it is in the mirrored world
+    t = lambda x: torch.tensor(np.asarray(x), dtype=torch.float32)  # noqa: E731
+    fixed = fixed_channels(st["land_sea_mask"], st["geopotential_at_surface"] / 9.81e3, lat, len(lon))
+    return {"dates": dates, "g": g[ok], "before": g[[order[d - dt.timedelta(days=1)] for d in dates]] if "force" in sets else None,
+            "z": z1 / zsd[None, :, None, None], "zsd": zsd, "zclim": clim, "C": C, "keep": keep, "ang": season(doy)[:, 1:], "fixed": t(fixed)[None],
+            "area": area, "train": train, "test": test, "deg": deg, "L": cholesky(S), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
+            "cond sets": a.sets, "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
+
+
+def fit(a):
+    import torch
+    from ncore.stochastic.day_operator import DayFlow, path
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    out = os.path.join(ROOT, a.out_dir)
+    os.makedirs(out, exist_ok=True)
+    asked = a.sets
+    D = prepare(a)
+    P, M = D["g"].shape[1:]
+    K, H, W = D["z"].shape[1:]
+    deg = torch.tensor(D["deg"])
+    N = int(deg.max())
+    modes = [torch.where(deg == n)[0] for n in range(N + 1)]
+    n_c = D["C"].shape[1] + 6 + (P if D["before"] is not None else 0)
+    torch.manual_seed(a.seed)
+    flow = DayFlow(D["to_grid"], D["to_modes"], deg, D["row_rms"], K, n_c, (H, W), a.width, a.blocks, a.drop)
+    rms = torch.tensor(D["row_rms"], dtype=torch.float32)[None, :, None]
+    turn = D["turn"]
+    row_signs = np.tile(dn.mirror_of("force")[1], P // 27)
+    force_signs = torch.tensor(row_signs, dtype=torch.float32)[None, :, None]
+    board_order = torch.as_tensor(dn.mirror_of("pairs")[0])
+    n_before = P if D["before"] is not None else 0
+    order, sign = dn.mirror_of(D["cond sets"]) if D["cond sets"] else (np.arange(0), np.zeros(0))
+    order, sign = np.concatenate([order, len(order) + np.arange(n_before)]), np.concatenate([sign, row_signs[:n_before]])
+
+    def turned(gt, zt, vg, vz, c):
+        """The same step of the flow in the world with its hemispheres exchanged (``panel.Mirror``)."""
+        # the conditions come as (sets, land, height, sin φ, cos φ, season, yesterday's force): the force to the front
+        k = c.shape[1] - n_before
+        x = torch.cat([c[:, : k - 6], c[:, k:], c[:, k - 6:k]], 1)
+        x = Mirror(sign, np.ones(1), order).into(x)
+        n = x.shape[1] - 6
+        c = torch.cat([x[:, : n - n_before], x[:, n:], x[:, n - n_before:n]], 1)
+        return (gt * force_signs) @ turn, zt[:, board_order].flip(-2), (vg * force_signs) @ turn, vz[:, board_order].flip(-2), c
+
+    def cond(i):
+        n = len(i)
+        x = [torch.from_numpy(D["C"][i].astype(np.float32)), D["fixed"].expand(n, -1, -1, -1), torch.tensor(D["ang"][i])[:, :, None, None].expand(n, 2, H, W)]
+        if D["before"] is not None:
+            x.append(((torch.tensor(D["before"][i]) @ D["to_grid"]) / rms).view(n, P, H, W))
+        return torch.cat(x, 1)
+
+    def base(n, gen=None):
+        h = torch.randn(n, P, M, generator=gen)
+        g = torch.zeros(n, P, M)
+        for k in range(1, N + 1):
+            g[..., modes[k]] = torch.matmul(D["L"][k], h[..., modes[k]])
+        return g, torch.randn(n, K, H, W, generator=gen)
+
+    on = (deg > 0).float()
+
+    def loss(i, gen=None, t=None, mirrored=False):
+        n = len(i)
+        t = torch.rand(n, generator=gen) if t is None else t
+        g0, z0 = base(n, gen)
+        gt, vg = path(g0, torch.tensor(D["g"][i]) * on, t)
+        zt, vz = path(z0, torch.tensor(D["z"][i]), t)
+        c = cond(i)
+        if mirrored:
+            gt, zt, vg, vz, c = turned(gt, zt, vg, vz, c)
+        pg, pz = flow(gt, zt, t, c)
+        # per row, in units of the row's own rms on the sphere; (π/2)² · 1 is what a velocity of zero costs a Gaussian
+        eg = ((pg - vg) / rms).square().sum(-1).mean(1) / D["area"] / (math.pi / 2) ** 2
+        ez = ((pz - vz).square() * D["w"]).mean((1, 2, 3)) / (math.pi / 2) ** 2
+        return eg, ez
+
+    opt = torch.optim.AdamW(flow.net.parameters(), a.lr, weight_decay=a.decay)
+    T = len(D["dates"])
+    block = (np.arange(T) // 12) % 8 == 7
+    tr, held, te = np.where(D["train"] & ~block)[0], np.where(D["train"] & block)[0], np.where(D["test"])[0]
+    steps = a.epochs * -(-len(tr) // a.batch)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.15)
+    rng = np.random.default_rng(a.seed)
+
+    def score(ix, rounds=2):  # the same noises and times every time it is asked
+        flow.eval()
+        gen = torch.Generator().manual_seed(1234)
+        s = np.zeros(2)
+        with torch.no_grad():
+            for r in range(rounds):
+                for j in range(0, len(ix), 32):
+                    i = ix[j:j + 32]
+                    t = (torch.arange(len(i)) + 0.5 * (r + torch.rand(len(i), generator=gen))) / len(i)
+                    eg, ez = loss(i, gen, t.clamp(0, 1))
+                    s += float(eg.sum()), float(ez.sum())
+        flow.train()
+        return s / len(ix) / rounds
+
+    t0 = time.time()
+    zero = score(held)
+    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); untrained: force {zero[0]:.4f}, board {zero[1]:.4f}", flush=True)
+    best, state, seen = 1e9, None, 0.0
+    for ep in range(a.epochs):
+        perm, seen = rng.permutation(tr), np.zeros(2)
+        for j in range(0, len(perm), a.batch):
+            i = perm[j:j + a.batch]
+            opt.zero_grad()
+            eg, ez = loss(i, mirrored=a.mirror and bool(rng.integers(2)))
+            (eg.mean() + a.board_weight * ez.mean()).backward()
+            torch.nn.utils.clip_grad_norm_(flow.net.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            seen += float(eg.detach().sum()), float(ez.detach().sum())
+        if ep % a.say == a.say - 1 or ep == a.epochs - 1:
+            v = score(held)
+            m = v[0] + a.board_weight * v[1]
+            if m < best:
+                best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
+            print(f"  epoch {ep + 1}: fitted force {seen[0] / len(tr):.4f} board {seen[1] / len(tr):.4f} | held out {v[0]:.4f} {v[1]:.4f} ({time.time() - t0:.0f} s)", flush=True)
+    flow.load_state_dict(state)
+    v = score(te)
+    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "untrained": zero.tolist(), "test loss": v.tolist()}
+    print(f"{a.year}, unseen: loss of the flow, force {v[0]:.4f} (nothing known {zero[0]:.4f}), board {v[1]:.4f}", flush=True)
+    torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
+                "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
+                "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"],
+                "steps": a.steps}, os.path.join(out, f"{a.name}.pt"))
+    json.dump(result, open(os.path.join(out, f"{a.name}.json"), "w"), indent=1)
+
+
+def fair_crps(x, y):
+    """Fair CRPS of members x [m, …] against y […]."""
+    m = len(x)
+    srt = np.sort(x, 0)
+    w = (2 * np.arange(1, m + 1) - m - 1).reshape(-1, *[1] * y.ndim)
+    return np.abs(x - y).mean(0) - (srt * w).sum(0) / (m * (m - 1))
+
+
+def test(a):
+    import torch
+    from ncore.stochastic.day_operator import DayFlow, carry
+    from ncore.stochastic.response import DayResponse, cholesky
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    out = os.path.join(ROOT, a.out_dir)
+    ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
+    a.sets, a.force = ck["sets"], ck["force"]
+    D = prepare(a)
+    Q, K, (H, W) = int(ck["P"]), ck["K"], D["z"].shape[2:]  # Q: the rows of a draw (the force, and the offset)
+    deg = torch.tensor(D["deg"])
+    M, N = len(deg), int(deg.max())
+    modes = [torch.where(deg == n)[0] for n in range(N + 1)]
+    flow = DayFlow(D["to_grid"], D["to_modes"], deg, ck["row_rms"], K, ck["n_c"], (H, W), ck["width"], ck["blocks"])
+    flow.load_state_dict(ck["state"], strict=False)
+    flow.eval()
+    f = np.load(os.path.join(ROOT, a.force.replace(".npy", ".npz")), allow_pickle=True)
+    R = DayResponse(os.path.join(ROOT, a.response), D["inv"])
+    winds = [np.load(os.path.join(ROOT, a.collection, f"flow_{k}.npy"), mmap_mode="r") for k in ("corners", "weights")] if R.moving else None
+    sd_eta = torch.tensor(np.sqrt(np.where(np.isfinite(f["noise"]), f["noise"], 0)), dtype=torch.float32)[:, deg]
+    lag = torch.tensor(np.repeat(f["lag1"], int(f["P"]), 0), dtype=torch.float32)[:, deg]
+    L = cholesky(D["S"])
+    # the errors of the days, without their yearly part
+    z = df.load(os.path.dirname(a.force), ("err",), handed=True)
+    dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+    tr = np.array([d.year in a.train for d in dates])
+    from day_noise import residual
+    P = z["err"].shape[2]
+    y, _ = residual(a, z, dates, tr)
+    at = {d: i for i, d in enumerate(dates)}
+    te = [i for i in np.where(D["test"])[0]][:: a.every]
+    before = np.load(os.path.join(ROOT, a.force))
+    m, rows = a.members, z["rows"]
+    gen = torch.Generator().manual_seed(a.seed)
+    rms = torch.tensor(ck["row_rms"], dtype=torch.float32)[None, :, None]
+    hours, names = {"6 h": 0, "24 h": 3}, ("Gaussian", "operator")
+    mesh = torch.tensor(D["inv"], dtype=torch.float32)
+    crps = {h: np.zeros((2, P, len(BANDS) + 1)) for h in hours}
+    var, sq = {k: [] for k in names}, []
+    zs = []
+    t0 = time.time()
+    for i in te:
+        d = D["dates"][i]
+        j = at[d]
+        g1 = torch.tensor(before[at[d - dt.timedelta(days=1)]])
+        h = torch.randn(m, Q, M, generator=gen)
+        h = (h - h.mean(0)) * math.sqrt(m / (m - 1))
+        g0 = torch.zeros(m, Q, M)
+        for n in range(1, N + 1):
+            g0[..., modes[n]] = torch.matmul(L[n], h[..., modes[n]])
+        c = [torch.from_numpy(D["C"][i].astype(np.float32))[None], D["fixed"], torch.tensor(D["ang"][i])[None, :, None, None].expand(1, 2, H, W)]
+        if D["before"] is not None:
+            c.append(((g1 @ D["to_grid"])[None] / rms).view(1, Q, H, W))
+        with torch.no_grad():
+            go, zo = carry(flow, g0, torch.randn(m, K, H, W, generator=gen), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps)
+        eta = torch.randn(m, 4 * P, M, generator=gen)
+        eta = (eta - eta.mean(0)) * math.sqrt(m / (m - 1)) * sd_eta
+        wind = None if winds is None else tuple(torch.from_numpy(np.array(x[j])).expand(m, *x[j].shape) for x in winds)
+        for k, g in enumerate((lag * g1 + (1 - lag**2).sqrt() * g0, go)):
+            e = (R.errors(g, wind) + eta).view(m, 4, P, M)
+            for hn, hi in hours.items():
+                for b, (lo, hi_) in enumerate([*BANDS.values(), (1, N)]):
+                    s = (deg >= lo) & (deg <= hi_)
+                    X = (e[:, hi][..., s] @ mesh[s]).numpy()
+                    Y = torch.tensor(y[j].reshape(4, P, M)[hi][:, s.numpy()]) @ mesh[s]
+                    crps[hn][k, :, b] += fair_crps(X, Y.numpy()).mean(-1) / len(te)
+                    if hi == 3 and b == 2:
+                        var[names[k]].append(X.var(0, ddof=1).astype(np.float32))
+                        if k == 0:
+                            sq.append((Y.numpy() ** 2).astype(np.float32))
+        zs.append(np.stack([zo.numpy()[: a.members], ]))
+    print(f"{len(te)} days of {a.year}, {m} members ({time.time() - t0:.0f} s): fair CRPS of the operator's errors over the Gaussian force's (with memory)")
+    result = {"name": a.name, "sets": ck["sets"], "days": len(te), "members": m, "crps ratio": {}}
+    for hn in hours:
+        for r, (r0, r1) in rows.items():
+            for part, q in ([("", np.arange(r0, r1))] if r1 - r0 == 1 else zip((" top", " mid", " low"), np.array_split(np.arange(r0, r1), 3))):
+                v = (crps[hn][1, q] / crps[hn][0, q]).mean(0)
+                result["crps ratio"][f"{hn} {r}{part}"] = v.tolist()
+                print(f"  {hn:4s} {r + part:9s} " + "  ".join(f"{b} {x:.3f}" for b, x in zip([*BANDS, "all"], v)))
+    # where much is made: the members' variance against the squared error in place, n13–20 after 24 h
+    sq = np.stack(sq)
+    sq -= sq.mean(0)
+    result["place"] = {}
+    for k in names:
+        v = np.stack(var[k])
+        v -= v.mean(0)
+        c = (v * sq).sum((0, 2)) / np.sqrt((v**2).sum((0, 2)) * (sq**2).sum((0, 2)))
+        result["place"][k] = c.tolist()
+        print(f"  correlation of the members' variance with the squared error, n13–20, 24 h, {k}: " + " ".join(f"{r} {c[r0:r1].mean():+.3f}" for r, (r0, r1) in rows.items()))
+    # the board at the day's end
+    zt = D["z"][te]
+    zo = np.concatenate(zs)  # [days, members, K, H, W]
+    now = dn.board_channels(a, [D["dates"][i] for i in te], 0, ("high", "low"))
+    doy = np.array([D["dates"][i].timetuple().tm_yday - 1 for i in te])
+    nowa = (now - np.tensordot(season(doy), D["zclim"], 1)) / D["zsd"][None, :, None, None]
+    w = D["w"].numpy()
+    past = D["z"][D["train"]]
+    rng = np.random.default_rng(0)
+    clim = past[rng.choice(len(past), (len(te), m))]
+    score = lambda x: np.stack([(fair_crps(x[i], zt[i]) * w).mean((1, 2)) for i in range(len(te))]).mean(0)  # noqa: E731
+    s_op, s_cl = score(zo), score(clim)
+    rho = (zt * nowa * w).mean((0, 2, 3)) / (nowa**2 * w).mean((0, 2, 3))
+    s_pe = (np.abs(zt - rho[None, :, None, None] * nowa) * w).mean((0, 2, 3))
+    bn = [f"{r} {k}" for r in ("vo250", "vo500", "vo850", "t250", "t500", "t850") for k in ("high", "low")]
+    result["board"] = {n: [float(x) for x in v] for n, *v in zip(bn, s_op / s_cl, s_pe / s_cl)}
+    print("  the board a day on, CRPS over that of other years' days (all seasons' anomalies): operator / the board as it was (one value)")
+    print("   " + "  ".join(f"{n} {v[0]:.2f} {v[1]:.2f}" for n, v in result["board"].items()), flush=True)
+    json.dump(result, open(os.path.join(out, f"{a.name}_test.json"), "w"), indent=1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["fit", "test"])
+    ap.add_argument("--force", default="runs/topo/frame/it0/force_n1.npy")
+    ap.add_argument("--collection", default="runs/topo/frame/it0")
+    ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
+    ap.add_argument("--board", default="runs/topo/board")
+    ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--sets", default="start + pairs + force")
+    ap.add_argument("--name", default="o1")
+    ap.add_argument("--out-dir", default="runs/topo/day_operator")
+    ap.add_argument("--width", type=int, default=64)
+    ap.add_argument("--blocks", type=int, default=1)
+    ap.add_argument("--drop", type=float, default=0.05)
+    ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--board-weight", type=float, default=0.5)
+    ap.add_argument("--no-mirror", dest="mirror", action="store_false", help="do not fit in the world with exchanged hemispheres too")
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--members", type=int, default=8)
+    ap.add_argument("--every", type=int, default=6)
+    ap.add_argument("--response", default="runs/topo/frame/it0/response_moving.npz")
+    ap.add_argument("--say", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    {"fit": fit, "test": test}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()

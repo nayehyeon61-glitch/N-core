@@ -1,0 +1,168 @@
+"""The operator of the day: flow matching of the day's force and the refined field's board (design.md §65.32)."""
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from ncore.stochastic.day_operator import DayFlow, DayOperator, carry, path
+from ncore.stochastic.panel import FULL, season
+
+H, W, P, K, N = 8, 16, 3, 4, 3
+LEVELS = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)
+
+
+def harmonics():
+    """Orthonormal functions on the grid, 'degrees' 0 … 3, and their inverse there."""
+    rng = np.random.default_rng(0)
+    deg = np.concatenate([np.full(2 * n + 1, n) for n in range(N + 1)])
+    q, _ = np.linalg.qr(rng.normal(size=(H * W, len(deg))))
+    return deg, q.T, q
+
+
+def checkpoint(tmp_path, sets, seed=0):
+    deg, to_grid, to_modes = harmonics()
+    n_c = {"start": 66 + 20, "pairs": K, "pairs-24": K, "force": P}
+    c = sum(n_c[s.strip()] for s in sets.split("+")) + 6
+    rms = np.array([1e-5, 1.0, 1e-3])
+    torch.manual_seed(seed)
+    flow = DayFlow(to_grid, to_modes, deg, rms, K, c, (H, W), 8)
+    keep = {"start": {v: {"clim": np.zeros((3, 1 if v == "sp" else 13, H, W), np.float32), "sd": np.ones(1 if v == "sp" else 13),
+                          "full_mean": np.zeros(5), "full_sd": np.ones(5)} for v in ("u", "v", "t", "q", "z", "sp")}}
+    for s in ("pairs", "pairs-24"):
+        keep[s] = {"mean": np.zeros(K), "sd": np.ones(K)}
+    S = np.stack([np.diag(rms**2) * 0.5 ** n for n in range(N + 1)])
+    ck = {"state": flow.state_dict(), "sets": sets, "width": 8, "blocks": 1, "n_c": c, "K": K, "P": P, "row_rms": rms, "S": S, "zsd": np.ones(K),
+          "zclim": np.stack([np.full((K, H, W), 1.0)] + [np.zeros((K, H, W))] * 2), "keep": keep, "lat": np.linspace(-78.75, 78.75, H), "lon": np.arange(W) * 22.5,
+          "inv": to_grid, "deg": deg, "to_grid": to_grid, "to_modes": to_modes, "land": np.zeros((H, W)), "height": np.zeros((H, W)), "steps": 4}
+    torch.save(ck, tmp_path / "op.pt")
+    return str(tmp_path / "op.pt"), ck
+
+
+def field(members, seed=0):
+    """What the operator asks of the Π field."""
+    return SimpleNamespace(members=members, generator=torch.Generator().manual_seed(seed), P=P, inv=torch.zeros(1, dtype=torch.float32))
+
+
+def state(B):
+    x = {v: torch.randn(B, 13, H, W) for v in ("u", "v", "t", "q", "z")}
+    return {**x, "sp": torch.randn(B, H, W)}
+
+
+def test_path_ends_at_the_data():
+    x0, x1 = torch.randn(3, 2, 5), torch.randn(3, 2, 5)
+    a, _ = path(x0, x1, torch.zeros(3))
+    b, _ = path(x0, x1, torch.ones(3))
+    assert torch.allclose(a, x0) and torch.allclose(b, x1, atol=1e-6)
+    t = torch.full((3,), 0.3, dtype=torch.float64)
+    lo, hi, v = path(x0.double(), x1.double(), t - 1e-6)[0], path(x0.double(), x1.double(), t + 1e-6)[0], path(x0.double(), x1.double(), t)[1]
+    assert torch.allclose((hi - lo) / 2e-6, v, atol=1e-6)
+
+
+def test_an_untrained_flow_is_the_gaussian_force(tmp_path):
+    f, ck = checkpoint(tmp_path, "start + pairs + force")
+    op = DayOperator(field(4), f, LEVELS)
+    op.begin(None, None)
+    op.reset()
+    days = [op(state(400), torch.full((400,), 10)) for _ in range(4)]
+    assert all(b is None for _, b in days)  # an operator of the force alone
+    out = torch.cat([g for g, _ in days])
+    assert out.shape == (1600, P, H * W)
+    c = out.numpy() @ ck["to_modes"]
+    for n in range(1, N + 1):
+        v = (c[..., ck["deg"] == n] ** 2).mean((0, 2)) / np.diag(ck["S"][n])
+        assert np.allclose(v, 1.0, atol=0.12)  # the covariance of the force, after the members are centred
+    assert float(out.view(400, 4, P, -1).mean(1).abs().max() / out.abs().max()) < 1e-4
+    # and the board stays about the season's mean, 1 here, with the unit it was fitted in
+    assert abs(float(op.z.mean()) - 1.08) < 0.03  # E max(0, 1 + N(0, 1))
+
+
+def test_the_past_is_read_and_the_board_moves_on(tmp_path):
+    f, ck = checkpoint(tmp_path, "start + pairs + pairs-24 + force")
+    ck["state"]["net.last.weight"] = torch.randn_like(ck["state"]["net.last.weight"]) * 0.2
+    torch.save(ck, f)
+    pi = field(2)
+    op = DayOperator(pi, f, LEVELS)
+    x, doy = state(2), torch.tensor([100, 100])
+    x = {k: v[:1].repeat_interleave(2, 0) for k, v in x.items()}
+    board, force = torch.rand(1, K, H, W), torch.tensor(np.random.default_rng(1).normal(size=(2, P, H * W)) * ck["row_rms"][None, :, None])
+    got = []
+    for z, g in ((board, force), (board + 1, force), (board, 2 * force), (board, force)):
+        pi.generator.manual_seed(5)
+        op.begin(z, g)
+        op.reset()
+        assert torch.equal(op.z, z.repeat_interleave(2, 0))
+        got.append((op(x, doy)[0], op.z.clone(), op.z_before.clone()))
+    assert torch.equal(got[0][0], got[3][0]) and torch.equal(got[0][1], got[3][1])
+    assert not torch.allclose(got[0][0], got[1][0]) and not torch.allclose(got[0][0], got[2][0])
+    assert torch.equal(got[1][2], (board + 1).repeat_interleave(2, 0))
+    second, _ = op(x, doy)  # the next day reads the force and the board the first one gave
+    assert torch.isfinite(second).all() and not torch.allclose(second, got[3][0])
+    assert (op.z >= 0).all()
+
+
+def test_without_a_network_it_is_a_force_and_an_offset_with_memory(tmp_path):
+    deg, to_grid, to_modes = harmonics()
+    sd = np.array([1e-5, 1.0, 1e-3, 5e-6, 2.0, 1e-3])
+    C = np.diag(sd**2)
+    C[1, 4] = C[4, 1] = 0.8 * sd[1] * sd[4]  # the force on the second row and its offset go together
+    torch.save({"S": np.stack([C] * (N + 1)), "lag1": np.stack([np.full(N + 1, 0.6), np.full(N + 1, 0.2)]), "inv": to_grid, "deg": deg}, tmp_path / "gauss.pt")
+    op = DayOperator(field(4), str(tmp_path / "gauss.pt"), LEVELS)
+    op.reset()
+    x, doy = state(800), torch.full((800,), 10)
+    days = [torch.cat(op(x, doy), 1).numpy() @ to_modes for _ in range(6)]
+    a, b = days[4][..., deg > 0] / sd[None, :, None], days[5][..., deg > 0] / sd[None, :, None]
+    assert np.allclose((b**2).mean((0, 2)), 1.0, atol=0.08)
+    assert np.allclose((a * b).mean((0, 2)), [0.6] * 3 + [0.2] * 3, atol=0.05)
+    assert abs((b[:, 1] * b[:, 4]).mean() - 0.8 * (0.12 + (0.64 * 0.96) ** 0.5) / 1.0) < 0.12  # what two memories leave of it
+    op.begin(None, torch.tensor((3 * sd[None, :, None] * np.ones((4, 6, len(deg)))) @ to_grid))
+    op.reset()
+    g, _ = op(state(4), doy[:4])
+    assert abs(float((g.numpy() @ to_modes)[:, 1, 1:].mean()) - 0.6 * 3) < 1e-3  # yesterday's, less what is forgotten
+
+
+def test_unknown_conditions_are_refused(tmp_path):
+    f, ck = checkpoint(tmp_path, "start + force")
+    ck["sets"] = "start + moments + force"
+    torch.save(ck, f)
+    with pytest.raises(ValueError, match="moments"):
+        DayOperator(field(1), f, LEVELS)
+
+
+def test_the_flow_learns_a_conditional_mean_and_variance():
+    """One mode's force is known from the condition, another one's size: a small flow gets both."""
+    deg, to_grid, to_modes = harmonics()
+    torch.manual_seed(0)
+    gen = torch.Generator().manual_seed(1)
+    flow = DayFlow(to_grid, to_modes, deg, np.ones(1) * (len(deg) - 1) ** 0.5 / (H * W) ** 0.5, 1, 7, (H, W), 24)
+    g2 = torch.tensor(to_grid, dtype=torch.float32)
+    opt = torch.optim.Adam(flow.net.parameters(), 3e-3)
+
+    def batch(B):
+        a = torch.randn(B, 1, len(deg), generator=gen) * torch.tensor(deg > 0)
+        c = (a @ g2).view(B, 1, H, W) * 4
+        g = 0.9 * a + math.sqrt(1 - 0.81) * torch.randn(B, 1, len(deg), generator=gen) * torch.tensor(deg > 0)
+        return g, torch.randn(B, 1, H, W, generator=gen), torch.cat([c, torch.zeros(B, 6, H, W)], 1), a
+
+    for _ in range(250):
+        g1, z1, c, _ = batch(32)
+        g0, z0 = torch.randn(g1.shape, generator=gen) * torch.tensor(deg > 0), torch.randn(z1.shape, generator=gen)
+        t = torch.rand(32, generator=gen)
+        gt, vg = path(g0, g1, t)
+        zt, vz = path(z0, z1, t)
+        pg, pz = flow(gt, zt, t, c)
+        loss = (pg - vg).square().mean() + 0.1 * (pz - vz).square().mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    g1, z1, c, a = batch(256)
+    on = torch.tensor(deg > 0)
+    with torch.no_grad():
+        x, _ = carry(flow, torch.randn(g1.shape, generator=gen) * on, z1, c, 8)
+    r = torch.corrcoef(torch.stack([x[..., on].flatten(), a[..., on].flatten()]))[0, 1]
+    assert r > 0.75 and 0.75 < float(x[..., on].std()) < 1.2
+
+
+def test_season_and_levels():
+    assert set(FULL) <= set(LEVELS) and season([0]).shape == (1, 3)

@@ -349,6 +349,8 @@ class Forecaster:
             clim_years = [int(y) for y in os.environ.get("NCORE_CLIM_YEARS", "2015 2016 2017").replace(",", " ").split()]
         self.data, self.clim_years = data, list(clim_years)
         self.starts = starts or os.environ.get("NCORE_STARTS") or data
+        self._tides = None
+        self.six = os.environ.get("NCORE_SIX")  # 6-hourly analyses: yesterday's four, for the past of the random force
         st = np.load(os.path.join(data, "static.npz"))
         self.lat, self.lon, self.levels = st["lat"], st["lon"], [int(p) for p in st["levels"]]
         self.orog, self.lsm = st["geopotential_at_surface"], st["land_sea_mask"]
@@ -570,12 +572,17 @@ class Forecaster:
             out.append(np.stack(seq))
         return np.stack(out)
 
+    @staticmethod
+    def _draws(m) -> bool:
+        """Does the world's Π field carry a random force (its own, or the operator's of the day)?"""
+        return m.pi.noise > 0 or getattr(m, "operator", None) is not None
+
     def members_of(self, name: str) -> int:
         """Members per initial state of a world: M of its centred random forces (Π field, Itô exchange), else 1."""
         m = self.models.get(name)
         if m is None:
             return 1
-        ks = [int(getattr(m.pi, "members", 1)) if getattr(m, "pi", None) is not None and m.pi.noise > 0 else 1,
+        ks = [int(getattr(m.pi, "members", 1)) if getattr(m, "pi", None) is not None and self._draws(m) else 1,
               int(getattr(m.exchange, "members", 1)) if getattr(m, "exchange", None) is not None else 1]
         return max(ks)
 
@@ -609,7 +616,7 @@ class Forecaster:
         from ncore.stochastic.pifield import past_momentum
         models = {n: m for n, m in self.models.items()
                   if getattr(m, "pi", None) is not None and m.pi.evolution == "flow"
-                  and ((m.pi.noise > 0 and random_force) or m.pi.momentum)}
+                  and ((self._draws(m) and random_force) or m.pi.momentum)}
         started = []
         doy0 = torch.tensor([day_of_year(t) for t in t0.tolist()])
         for name, m in models.items():
@@ -620,7 +627,7 @@ class Forecaster:
             pi = m.pi
             x_now = pi.pack_state(m.encode(x0))
             past = {}
-            if pi.momentum or (pi.noise > 0 and random_force):
+            if pi.momentum or (self._draws(m) and random_force):
                 for b in range(1, 5 if pi.momentum else 2):
                     past[b] = self._packed_past(m, t0, b)
 
@@ -646,7 +653,7 @@ class Forecaster:
                 return v, idx
 
             warm = False
-            if pi.noise > 0 and random_force and past[1][0] is not None:
+            if self._draws(m) and random_force and past[1][0] is not None:
                 sel = [k for k, h in enumerate(past[1][1]) if h]
                 xp, tp = past[1][2], past[1][3]
                 keep = (pi.noise, pi.ledger_every, m.exchange)
@@ -654,9 +661,10 @@ class Forecaster:
                 op = getattr(pi, "flow_op", None)
                 if op is not None:  # the operator's innovation is the random force of its degrees: off as well, or
                     op.silent = True  # the residual would hold a random draw that every member then shares (§65.27)
-                heat = getattr(m, "inferred", None)
-                if heat is not None:  # the inferred heating keeps its mean (it is part of the law) and draws nothing
-                    heat.silent = True
+                day_op = getattr(m, "operator", None)
+                quiet = [q for q in (getattr(m, "inferred", None), day_op) if q is not None]
+                for q in quiet:  # the inferred heating keeps its mean (it is part of the law); neither draws anything
+                    q.silent = True
                 pi.reset()
                 if pi.momentum:
                     v1, _ = momentum_at(1, list(range(len(t0))))
@@ -667,14 +675,24 @@ class Forecaster:
                     pi.noise, pi.ledger_every, m.exchange = keep
                     if op is not None:
                         op.silent = False
-                    if heat is not None:
-                        heat.silent = False
-                y = torch.zeros_like(x_now)
-                # continuous_mesh worlds read yesterday's forecast on the mesh itself (as the next day would)
-                fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
-                y[sel] = x_now[sel] - pi.pack_state(fy)
-                pi.reset()
-                pi.warm_start(y.repeat_interleave(M, 0))
+                    for q in quiet:
+                        q.silent = False
+                if getattr(pi, "response", None) is not None and getattr(m, "day_means", 0) == 4 and self.six:
+                    y = self._yesterdays_force(m, tp, x_now[sel], M)  # [n·M, P, V], a draw for every member
+                    pi.reset()
+                    full = torch.zeros(len(t0) * M, *y.shape[1:], dtype=x_now.dtype)
+                    full[[k * M + j for k in sel for j in range(M)]] = y.to(full)
+                    if day_op is not None:
+                        day_op.begin(self._board(day_op, t0), full)
+                    else:
+                        pi.warm_start(full)
+                else:
+                    y = torch.zeros_like(x_now)
+                    # continuous_mesh worlds read yesterday's forecast on the mesh itself (as the next day would)
+                    fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
+                    y[sel] = x_now[sel] - pi.pack_state(fy)
+                    pi.reset()
+                    pi.warm_start(y.repeat_interleave(M, 0))
                 warm = True
             if pi.momentum:
                 v0, idx = momentum_at(0, list(range(len(t0))))
@@ -683,6 +701,41 @@ class Forecaster:
             if warm:
                 started.append(name)
         return started
+
+    @staticmethod
+    def _board(op, t0: torch.Tensor):
+        """The board of the refined analysis at the starts (18 UTC of the days ``t0``): ln(1 + depth) of the deepest high and
+        low of the 1.5° field per cell and row (``scripts/topo/refined_board.py``), [n, 12, lat, lon]; None without one."""
+        if op.board_dir is None:
+            return None
+        root = op.board_dir if os.path.isabs(op.board_dir) else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), op.board_dir)
+        out = []
+        for t in t0.tolist():
+            d = dt.datetime.fromtimestamp(t, dt.timezone.utc)
+            x = np.load(os.path.join(root, f"{d.year}.npy"), mmap_mode="r")[(d.timetuple().tm_yday - 1) * 4 + 3][:, :2]
+            out.append(np.log1p(np.abs(np.asarray(x, np.float32))).reshape(-1, *x.shape[-2:]))
+        return torch.from_numpy(np.stack(out))
+
+    def _yesterdays_force(self, m, tp: torch.Tensor, now: torch.Tensor, members: int) -> torch.Tensor:
+        """The force that made yesterday's errors (design.md §65.30): the deterministic forecast that has just run from
+        the days ``tp`` is compared with the four analyses of its day (the last one is ``now``, the packed start), and
+        the core's response is inverted for the source that explains the four errors of what the core hands out (its own
+        state with what the balance took from the start put back). For one member the answer itself, for more a draw
+        each from its posterior, centred on it. [n · members, P, V], per day."""
+        from ncore.data.hours import calm, snapshots, tides
+        pi, r = m.pi, m.pi.response
+        if self._tides is None:
+            self._tides = tides(self.starts)
+        day0 = [dt.datetime.fromtimestamp(t, dt.timezone.utc).replace(tzinfo=None, hour=0, minute=0) for t in tp.tolist()]
+        e = []
+        for k, h in enumerate((6, 12, 18)):
+            when = [d + dt.timedelta(hours=18 + h) for d in day0]
+            x = calm(snapshots(self.six, when), when, self._tides[when[0].hour])
+            e.append(pi.pack_state(m.encode(x)) - pi.pack_state(m.passed[k]))
+        e.append(now - pi.pack_state(m.passed[3]))
+        start = pi.pack_state(m.began[0])
+        doy = torch.tensor([day_of_year(t) for t in tp.tolist()])
+        return r.force(torch.stack(e, 1) - (start - pi.pack_state(m.began[1]))[:, None], doy, members, pi.generator, 0.5 * (start + now)[:, pi.rows["zeta"]])
 
     # ------------------------------------------------------------------ run
     @torch.no_grad()

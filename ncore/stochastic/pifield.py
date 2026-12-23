@@ -348,7 +348,18 @@ class PiField(nn.Module):
             reg("src_after", tables["src_after"])
         else:
             self.src_after = None
-        self.push = None  # [B, P, V]: added to the day's source of every sample (scripts/topo/day_frame.py)
+        # nature's state less the core's own, [3, P, V] over the year: read off, never put in (``RiemannianGCM.day_means``)
+        self.offset = None if tables.get("offset") is None else torch.as_tensor(tables["offset"]).to(dtype)
+        # what turns a day's errors into the force that made them (design.md §65.30), for ``Forecaster.pi_warm_start``
+        self.response = None
+        if tables.get("response") is not None:
+            spec = dict(tables["response"])
+            if not os.path.isabs(spec["file"]) and not os.path.exists(spec["file"]):
+                spec["file"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), spec["file"])
+            from ncore.stochastic.response import PastForce
+            self.response = PastForce(spec)
+        # a source of every sample's own for the day, [B, P, V] and [B, L, V] (vapour), per day: ``day_frame.py``'s random
+        self.push = self.push_q = None  # pushes, or what panel 1's network infers (``ncore.stochastic.panel.DayPanel``)
         # the standing source of water vapour [3, L, V]: the world's largest standing error is its moisture's, and the
         # law holds no moisture component (design.md §65.22 (13))
         self.source_q = float(source_q)
@@ -1333,6 +1344,9 @@ class PiForcing:
             self.src_after = pi.push if self.src_after is None else self.src_after + pi.push
         # water vapour's standing source as a rate [B, L, V] (kg/kg per second)
         self.src_q = None if pi.src_q is None else pi.source_q * pi.seasonal(pi.src_q, doy) / self.seconds
+        if pi.push_q is not None:
+            own = pi.push_q / 86400.0
+            self.src_q = own if self.src_q is None else self.src_q + own
         self.k = 0
         self.fresh = True
         self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
