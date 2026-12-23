@@ -18,8 +18,10 @@ network is asked to make that inference, this script measures what there is to i
              against the one-day residual of the law (a collection of scripts/topo/residual_memory.py)
     heating  the column's latent and sensible heating of the data against the temperature residual of the law
     amplitude  whether the fine grid's precision (sub-grid variance) tells where the law's residual is LARGE
-    inject   that heating put into the core: one-day forecasts of the law with and without it (an upper bound of
-             what an inferred heating can give)
+    inject   a heating put into the core: forecasts of the law with and without it, one day or several: the data's
+             own (an upper bound), what a network infers from the data's state, and what the core's module infers
+             from the forecast's own state every day
+    inject-score  the errors of one or more pieces of ``inject`` read together, with a paired test over the dates
 
     python scripts/topo/subgrid_highres.py prep --year 2017
 """
@@ -702,7 +704,7 @@ def inject(a):
     deep = deep / (deep * ds).sum()
     shallow = torch.exp(-(1 - sig) / 0.1)
     shallow = shallow / (shallow * ds).sum()
-    valid = [(first + dt.timedelta(days=i)).isoformat() for i in range(2, days - a.days + 1, a.every)]
+    valid = [(first + dt.timedelta(days=i)).isoformat() for i in range(2 + a.offset, days - a.days + 1, a.every)]
     modules = {}
     for v, spec in variants.items():
         if spec and spec["heat"] == "module":
@@ -719,10 +721,10 @@ def inject(a):
     belt = {"globe": torch.ones_like(wlat), "tropics": (torch.as_tensor(np.abs(np.asarray(fc.lat, float))) < 20).double(),
             "extratropics": (torch.as_tensor(np.abs(np.asarray(fc.lat, float))) >= 20).double()}
     R = {v: [] for v in variants}
-    G = {v: {g: {b: np.zeros(a.days) for b in belt} for g in grid} for v in variants}
-    # what the module infers on the forecast's own state, per day: mean and rms of the latent anomaly, its pattern
-    # against the data's of the same window (W/m², mesh cells)
-    seen = {v: {k: np.zeros(a.days) for k in ("mean", "square", "cross", "true_square")} for v in modules}
+    E = {v: {g: {b: np.zeros((len(valid), a.days)) for b in belt} for g in grid} for v in variants}  # squared errors
+    # what the module infers on the forecast's own state, per date and day: mean and square of the latent anomaly,
+    # its product with the data's of the same window and the data's square (W/m², mesh cells)
+    seen = {v: {k: np.zeros((len(valid), a.days)) for k in ("mean", "square", "cross", "true_square")} for v in modules}
     keep = (pi.noise, pi.ledger_every, m.exchange)
     t0 = time.time()
     try:
@@ -764,7 +766,7 @@ def inject(a):
                     if v in modules and "own" in on_mesh[lead]:
                         got, true = modules[v].last["applied"][:, 0].double().cpu(), on_mesh[lead]["own"]["latent"].double()
                         for k, x in (("mean", got), ("square", got * got), ("cross", got * true), ("true_square", true * true)):
-                            seen[v][k][lead] += float(x.mean(1).sum())
+                            seen[v][k][i0:i0 + len(ds_valid), lead] = x.mean(1).numpy()
                     if lead == 0:
                         fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
                         R[v].append(((now - pi.pack_state(fy).double()) @ fwd).float())
@@ -772,12 +774,21 @@ def inject(a):
                         e = (yp[f] - truth[lead][f].to(yp[f])).double().cpu()
                         e = (e if k is None else e[:, k]) ** 2  # [B, lat, lon]
                         for b, on in belt.items():
-                            G[v][g][b][lead] += float((e.mean(-1) * (wlat * on)).sum() / (wlat * on).sum())
+                            E[v][g][b][i0:i0 + len(ds_valid), lead] = ((e.mean(-1) * (wlat * on)).sum(-1) / (wlat * on).sum()).numpy()
                     state = yp
             print(f"{min(i0 + a.batch, len(valid))}/{len(valid)} days ({time.time() - t0:.0f} s)", flush=True)
     finally:
         pi.noise, pi.ledger_every, m.exchange = keep
         m.physics, m.inferred = None, None
+    tag = f"_{a.tag}" if a.tag else ""
+    # the squared errors of every date [variant, field, belt, date, day] (and what the module inferred), for a
+    # paired test over the dates and for runs made in pieces (``--offset``): mode inject-score
+    np.savez(os.path.join(a.out, f"inject_{a.year}{tag}_errors.npz"), dates=np.array(valid), variants=np.array(list(variants)),
+             fields=np.array(list(grid)), belts=np.array(list(belt)),
+             err=np.array([[[E[v][g][b] for b in belt] for g in grid] for v in variants]),
+             **{f"seen {v}": np.array([seen[v][k] for k in ("mean", "square", "cross", "true_square")]) for v in seen})
+    G = {v: {g: {b: E[v][g][b].sum(0) for b in belt} for g in grid} for v in variants}
+    seen = {v: {k: x.sum(0) for k, x in d.items()} for v, d in seen.items()}
     R = {v: torch.cat(x).double() for v, x in R.items()}
     out = {"days": len(valid), "variants": {}}
     base = R["none"] - R["none"].mean(0, keepdim=True)
@@ -819,13 +830,54 @@ def inject(a):
                       + "   tropics: " + " ".join(f"{x:.3f}" for x in byday[g]["tropics"]))
     out["grid_rmse_none"] = {g: {b: float(np.sqrt(G["none"][g][b][0] / len(valid))) for b in belt} for g in grid}
     out["grid_rmse_none_by_day"] = {g: {b: np.sqrt(G["none"][g][b] / len(valid)).tolist() for b in belt} for g in grid}
-    tag = f"_{a.tag}" if a.tag else ""
     json.dump(out, open(os.path.join(a.out, f"inject_{a.year}{tag}.json"), "w"), indent=1)
+
+
+def inject_score(a):
+    """The runs of ``inject`` named by ``--tag T1,T2,…`` (pieces of one experiment, or one run) read together: rmse
+    ratios to the run without heating per day with a paired bootstrap over the dates (* = the 95 % interval of the
+    ratio leaves 1), and what the core's module inferred by day."""
+    runs = [np.load(os.path.join(a.out, f"inject_{a.year}_{t}_errors.npz")) for t in a.tag.split(",")]
+    names = [v for v in runs[0]["variants"] if all(v in r["variants"] for r in runs)]
+    fields, belts = list(runs[0]["fields"]), list(runs[0]["belts"])
+    pick = lambda r: r["err"][[list(r["variants"]).index(v) for v in names]]  # noqa: E731
+    err, dates = np.concatenate([pick(r) for r in runs], 3), np.concatenate([r["dates"] for r in runs])
+    assert len(set(dates)) == len(dates), "a date is in two of the runs"
+    n, base = len(dates), names.index("none")
+    idx = np.random.default_rng(0).integers(0, n, (2000, n))
+    print(f"{n} dates; rmse without heating (globe, by day): " + "  ".join(
+        f"{g} " + " ".join(f"{x:.4g}" for x in np.sqrt(err[base, i, 0].mean(0))) for i, g in enumerate(fields)))
+    out = {"dates": dates.tolist(), "variants": {}}
+    for j, v in enumerate(names):
+        if j == base:
+            continue
+        print(f"== {v}: rmse / without heating, by day (* significant)")
+        out["variants"][v] = {}
+        for i, g in enumerate(fields):
+            line = []
+            for k, b in enumerate(belts):
+                x, y = err[j, i, k], err[base, i, k]
+                ratio = np.sqrt(x.mean(0) / y.mean(0))
+                bs = np.sqrt(x[idx].mean(1) / y[idx].mean(1))
+                lo, hi = np.percentile(bs, [2.5, 97.5], axis=0)
+                star = (lo > 1) | (hi < 1)
+                out["variants"][v][f"{g} {b}"] = {"ratio": ratio.tolist(), "low": lo.tolist(), "high": hi.tolist()}
+                line.append(f"{b} " + " ".join(f"{q:.3f}{'*' if t else ' '}" for q, t in zip(ratio, star)))
+            print(f"   {g:5s} " + "  ".join(line))
+        if all(f"seen {v}" in r for r in runs):
+            m, sq, cr, tr = np.concatenate([r[f"seen {v}"] for r in runs], 1).mean(1)
+            print("   latent anomaly the module infers: mean " + " ".join(f"{x:+.1f}" for x in m) + "  rms " + " ".join(
+                f"{x:.0f}" for x in np.sqrt(sq)) + "  (the data's " + " ".join(f"{x:.0f}" for x in np.sqrt(tr)) + ")  pattern corr "
+                + " ".join(f"{x:.2f}" for x in cr / np.sqrt(sq * tr)))
+            out["variants"][v]["module"] = {"mean": m.tolist(), "rms": np.sqrt(sq).tolist(), "true rms": np.sqrt(tr).tolist(),
+                                            "corr": (cr / np.sqrt(sq * tr)).tolist()}
+    json.dump(out, open(os.path.join(a.out, f"inject_{a.year}_{a.tag.replace(',', '+')}_score.json"), "w"), indent=1)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["prep", "hours", "check", "infer", "explain", "heatfields", "heating", "inject",
+                                     "inject-score",
                                      "amplitude"])
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--fine", default=os.path.join(ROOT, "data/era5_1p5_6h"))
@@ -852,10 +904,12 @@ def main():
     ap.add_argument("--net", default=os.path.join(ROOT, "runs/topo/subgrid/heating_net.pt"), help="inject: the network "
                     "of the core's module (variants \"module …\")")
     ap.add_argument("--days", type=int, default=1, help="inject: the days every forecast is carried on")
+    ap.add_argument("--offset", type=int, default=0, help="inject: days added to the first date (an experiment run in "
+                    "pieces side by side; inject-score reads their tags together)")
     ap.add_argument("--tag", default="", help="inject: a name for the result file")
     a = ap.parse_args()
     {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heatfields": heatfields, "heating": heating,
-     "inject": inject, "amplitude": amplitude}[a.mode](a)
+     "inject": inject, "inject-score": inject_score, "amplitude": amplitude}[a.mode](a)
 
 
 if __name__ == "__main__":
