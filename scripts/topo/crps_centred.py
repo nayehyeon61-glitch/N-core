@@ -1,0 +1,123 @@
+"""The adoption rule on the saved member fields of two runs of the same dates, under BOTH estimates of the CRPS
+(design.md §28.8, §65.27 (7)).
+
+    fair     mean_k |x_k − y| − pair                       right for independent members
+    centred  mean_k |x_k − y| − sqrt((M − 1)/M) pair       right while the members answer their random forces linearly
+
+with pair = Σ_{k≠l} |x_k − x_l| / (2 M (M − 1)). The random forces of the members of an initial state are centred
+(``PiField._z``: they sum to zero and are rescaled by sqrt(M/(M − 1))), so two members stand sqrt(M/(M − 1)) further
+apart than two independent draws of the same law. The fair estimate takes that distance for spread of the law: it is too
+low by (1 − sqrt((M − 1)/M)) × pair, which is a BONUS THAT GROWS WITH THE SPREAD. Two worlds of the same spread compare
+alike under both estimates; a world that adds spread must be judged by the centred one (an upper bound once the
+members have lost the centring at long leads, where the fair one is the lower bound).
+
+    python -I scripts/topo/crps_centred.py NEW_DIR[:world] REF_DIR[:world] [--leads 1 2 3 5 7 10] [--centring FILE]
+
+``--centring``: the pair factor c per day and variable that ``member_centring.py`` measured from two independent
+groups of members (sqrt((M − 1)/M) while centred, 1 once independent); adds the estimate "measured CRPS" =
+mean_k |x_k − y| − c pair, the one to go by.
+
+Reads ``<world>.fields.npy`` [dates, members, days, variables, lat, lon] and ``truth.fields.npy`` (``ito_exchange.py
+--save-fields``; the variables in the order they were saved). Prints the relative change per variable and lead with a
+paired bootstrap over the dates (90 %), the rule's sum and the cells that are significantly worse by more than 1 %,
+and the same for the rmse of the mean and the spread.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+
+import numpy as np
+
+
+def load(spec: str):
+    d, _, w = spec.partition(":")
+    w = w or d.rstrip("/").split("/")[-1].split(".")[0]
+    return np.load(f"{d}/{w}.fields.npy"), np.load(f"{d}/truth.fields.npy"), w
+
+
+def terms(f: np.ndarray, t: np.ndarray) -> dict:
+    """Area means per date, day and variable: |x − y| over the members, the pair term, error² of the mean, variance."""
+    f, t = f.astype(np.float64), t.astype(np.float64)
+    m = f.shape[1]
+    lat = np.deg2rad(-90.0 + 180.0 * (np.arange(f.shape[-2]) + 0.5) / f.shape[-2])
+    w = np.cos(lat)[:, None] / np.cos(lat).mean()
+    area = lambda x: (x * w).mean((-2, -1))  # noqa: E731
+    pair = np.zeros(t.shape)
+    for k in range(m):
+        for j in range(k + 1, m):
+            pair += np.abs(f[:, k] - f[:, j])
+    return {
+        "abs": area(np.abs(f - t[:, None]).mean(1)), "pair": area(pair / (m * (m - 1))),
+        "err2": area((f.mean(1) - t) ** 2), "var": area(f.var(1, ddof=1)), "m": m,
+    }
+
+
+def change(x: np.ndarray, y: np.ndarray, root: bool, rng) -> tuple[float, bool]:
+    """Relative change of the date mean (of its root), and whether the 90 % interval of a paired bootstrap is off 0."""
+    g = np.sqrt if root else (lambda v: v)
+    idx = rng.integers(0, len(x), (4000, len(x)))
+    d = g(x[idx].mean(1)) / g(y[idx].mean(1)) - 1.0
+    lo, hi = np.percentile(d, [5, 95])
+    return float(g(x.mean()) / g(y.mean()) - 1.0), bool(lo * hi > 0)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("new")
+    ap.add_argument("ref")
+    ap.add_argument("--leads", type=int, nargs="+", default=[1, 2, 3, 5, 7, 10])
+    ap.add_argument("--vars", nargs="+", default=["z500", "t850", "u250", "q700", "sp"])
+    ap.add_argument("--centring", default=None, help="json of member_centring.py: the measured pair factor")
+    a = ap.parse_args()
+    (fn, tn, wn), (fr, tr, wr) = load(a.new), load(a.ref)
+    if tn.shape != tr.shape or not np.allclose(tn, tr):
+        raise SystemExit("the two runs are not on the same dates")
+    n, r = terms(fn, tn), terms(fr, tr)
+    m = n["m"]
+    if r["m"] != m:
+        raise SystemExit("the two runs have different numbers of members")
+    leads = [L for L in a.leads if L <= tn.shape[1]]
+    c = np.sqrt((m - 1) / m)
+    score = {"fair CRPS": lambda s: s["abs"] - s["pair"], "centred CRPS": lambda s: s["abs"] - c * s["pair"]}
+    if a.centring:
+        cj = json.load(open(a.centring))
+        if cj["members"] != m:
+            raise SystemExit("the centring was measured with another number of members")
+        days = tn.shape[1]
+        cm = np.ones((days, tn.shape[2]))  # [days, variables]; beyond the measured days the members count as independent
+        for vi, v in enumerate(a.vars[: tn.shape[2]]):
+            col = np.asarray(cj["c"][v], float)[:days]
+            cm[: len(col), vi] = col
+        score["measured CRPS"] = lambda s: s["abs"] - cm * s["pair"]
+    score.update({"rmse(mean)": lambda s: s["err2"], "spread": lambda s: s["var"]})
+    print(f"{wn} against {wr}: {tn.shape[0]} dates × {m} members, leads {leads} | * = 90 % interval off 0")
+    for name, fun in score.items():
+        rng = np.random.default_rng(0)
+        x, y = fun(n), fun(r)
+        root = name in ("rmse(mean)", "spread")
+        total, bad = 0.0, []
+        for vi, v in enumerate(a.vars[: tn.shape[2]]):
+            cells = [change(x[:, L - 1, vi], y[:, L - 1, vi], root, rng) for L in leads]
+            total += sum(ch for ch, _ in cells)
+            bad += [f"{v} d{L}" for L, (ch, sig) in zip(leads, cells) if sig and ch > 0.01]
+            ref1 = np.sqrt(y[:, leads[0] - 1, vi].mean()) if root else y[:, leads[0] - 1, vi].mean()
+            print(f"{name:12s} {v:5s} " + " | ".join(f"{100 * ch:+5.1f}%{'*' if sig else ' '}" for ch, sig in cells)
+                  + f"   (ref d{leads[0]} {ref1:.4g})")
+        if "CRPS" in name:
+            verdict = "PASSES" if total < 0 and not bad else "FAILS"
+            print(f"  rule under the {name}: sum {100 * total:+.1f}, significantly worse by > 1 %: {bad or 'none'}"
+                  f" -> {verdict}")
+    # a member's variance about the centre of its law against the error² of the mean: centred members have their
+    # mean on that centre, so the variance is (M − 1)/M of the sample variance and the reliable ratio is 1;
+    # independent members would be reliable at (M − 1)/(M + 1)
+    for name, s in ((wr, r), (wn, n)):
+        ratio = (m - 1) / m * (s["var"].mean(0) / s["err2"].mean(0))[[L - 1 for L in leads]]  # [leads, variables]
+        print(f"member variance / error² of the mean, {name} (reliable: 1 while the members are centred, "
+              f"{(m - 1) / (m + 1):.2f} once they are independent):")
+        for vi, v in enumerate(a.vars[: tn.shape[2]]):
+            print(f"  {v:5s} " + " ".join(f"{x:5.2f}" for x in ratio[:, vi]))
+
+
+if __name__ == "__main__":
+    main()

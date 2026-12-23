@@ -325,3 +325,147 @@ def test_gate_in_the_forcing_and_the_random_force(setup):
         assert float(pi.book[f"gate_open_zeta_{part}_n3-6"].min()) > 0
         assert float(pi.book[f"gate_open_temp_{part}_n3-6"].abs().max()) == 0
         assert float(pi.book[f"gate_excess_temp_{part}_n3-6"].max()) < 0
+
+
+def test_precision_gate_reads_the_members_width_against_the_leads_error(setup):
+    """The gate of the measure's width (§65.28): at the end of a forecast day the differences among the members of an
+    initial state are read per row and band against the width the lead should hold. Too close: the random force of
+    the next day grows; too wide: it shrinks and the tie takes the excess back. Closed during the first day."""
+    core, state, tb, tie, L, P = setup
+    g = torch.Generator().manual_seed(11)
+    width = 0.5 + torch.rand(2, P, N_MAX + 1, generator=g, dtype=F64)  # leads of 1 and 2 days
+    bands = [[3, 4], [5, 6]]
+    gate = {"precision": {"width": width, "rows": list(range(2 * L))}, "bands": bands, "open": 0.1, "creation": 1.0,
+            "creation_max": 4.0, "relax_days": 2.0}
+    pi = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={"gate": gate}, members=2)
+    assert pi.tie_about == "members" and pi.tie_left is None
+    assert torch.allclose(pi.tie_rate, torch.full_like(pi.tie_rate, 0.25))  # 1 / (2 relax_days) per day and unit of e
+    M = pi.deg.shape[0]
+    in_band = [(pi.deg >= lo) & (pi.deg <= hi) for lo, hi in bands]
+    rest = ~(in_band[0] | in_band[1])
+    doy = torch.tensor([100, 100, 200, 200])
+
+    def members(scale):  # two initial states × two members that differ by ±d, d of another size per state and band
+        mean = torch.randn(2, P, M, generator=g, dtype=F64).repeat_interleave(2, 0)
+        d = torch.randn(2, P, M, generator=g, dtype=F64)
+        for i in range(2):
+            for j in range(2):
+                d[i][:, in_band[j]] *= scale[i][j]
+        d = d.repeat_interleave(2, 0)
+        d[1::2] *= -1
+        return mean + d
+
+    def reading(cx, lead):
+        dev = cx.view(2, 2, P, M) - cx.view(2, 2, P, M).mean(1, keepdim=True)
+        u = torch.stack([torch.log((dev[..., in_band[j]] ** 2).sum(-1).mean(1) / width[lead - 1][:, lo:hi + 1].sum(-1))
+                         for j, (lo, hi) in enumerate(bands)], -1)  # [G, P, bands]
+        u[:, 2 * L:] = 0  # the pressure row is not read
+        return u, torch.sign(u) * (u.abs() - 0.1).clamp_min(0)
+
+    cx = members([[3.0, 0.05], [0.02, 1.0]])  # a band of 16–24 modes against a width of 1–3
+    st = pi.gate_refresh(cx, doy, dt_days=1 / 16)
+    assert st["e"].abs().max() == 0 and pi.tied(cx).abs().max() == 0 and pi.gate_creation(4) is None  # the first day
+    for _ in range(15):
+        st = pi.gate_refresh(cx, doy, dt_days=1 / 16)
+    assert st["days"] == 1.0 and st["day"] == 0 and pi.tied(cx).abs().max() == 0
+    st = pi.gate_refresh(cx, doy, dt_days=1 / 16)  # the first sub-step of the second day reads the end of the first
+    u, e = reading(cx, 1)
+    assert st["day"] == 1 and torch.allclose(st["u"], u) and torch.allclose(st["e"], e)
+    assert float(e[0, :2 * L, 0].min()) > 0 and float(e[0, :2 * L, 1].max()) < 0  # too wide, too close
+    dev = (cx.view(2, 2, P, M) - cx.view(2, 2, P, M).mean(1, keepdim=True)).reshape(4, P, M)
+    got = pi.tied(cx)
+    for j in range(2):
+        want = dev[..., in_band[j]] * e[:, :, j].clamp_min(0).repeat_interleave(2, 0)[..., None]
+        assert torch.allclose(got[..., in_band[j]], want, rtol=1e-12, atol=1e-14)
+    assert got[..., rest].abs().max() == 0 and got[:, 2 * L:].abs().max() == 0  # only where the gate reads
+    assert got[:2][:, :2 * L][..., in_band[0]].abs().max() > 0 and got[:2][..., in_band[1]].abs().max() == 0
+    create = pi.gate_creation(4)
+    c = torch.exp(-0.5 * e).clamp(0.5, 2.0)  # amplitude: within [1/√4, √4]
+    for j in range(2):
+        assert torch.allclose(create[..., in_band[j]], c[:, :, j].repeat_interleave(2, 0)[..., None].expand(4, P, -1))
+    assert (create[..., rest] == 1).all() and (create[:, 2 * L:] == 1).all()
+    assert float(create[:2, :2 * L][..., in_band[0]].max()) < 1 < float(create[:2, :2 * L][..., in_band[1]].min())
+    assert float(create[2:, :2 * L][..., in_band[0]].max()) == pytest.approx(2.0)  # far too close: at the cap
+    # the reading holds through the day, whatever the members do meanwhile
+    cx2 = members([[0.5, 0.5], [2.0, 2.0]])
+    for _ in range(15):
+        st = pi.gate_refresh(cx2, doy, dt_days=1 / 16)
+    assert st["day"] == 1 and torch.allclose(st["e"], e)
+    st = pi.gate_refresh(cx2, doy, dt_days=1 / 16)  # the end of the second day, against the width of that lead
+    assert st["day"] == 2 and torch.allclose(st["e"], reading(cx2, 2)[1])
+    for _ in range(15):
+        pi.gate_refresh(cx2, doy, dt_days=1 / 16)
+    st = pi.gate_refresh(cx2, doy, dt_days=1 / 16)  # past the table: its last lead
+    assert st["day"] == 3 and torch.allclose(st["e"], reading(cx2, 2)[1])
+    # another batch starts anew; a single member has no width to read
+    st = pi.gate_refresh(cx[:2], doy[:2], dt_days=1.0)
+    assert st["shape"] == (1, 2) and st["days"] == 1.0 and st["e"].abs().max() == 0
+    one = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={"gate": gate}, members=1)
+    one.gate_refresh(cx[:1], doy[:1], dt_days=1.0)
+    st = one.gate_refresh(cx[:1], doy[:1], dt_days=1.0)
+    assert st["e"].abs().max() == 0 and one.tied(cx[:1]).abs().max() == 0
+    pi.reset()
+    assert pi._gate_state is None
+    with pytest.raises(ValueError, match="width must be"):
+        PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={"gate": {"precision": width[:, :, :-1]}})
+    with pytest.raises(ValueError, match="overlap"):
+        PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0,
+                tie={"gate": {**gate, "bands": [[3, 5], [5, 6]]}})
+    with pytest.raises(ValueError, match="differences among the members"):
+        PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={"about": "anomaly", "gate": gate})
+
+
+def test_precision_gate_in_the_forcing_widens_only_what_the_members_do_not_share(setup):
+    """Through the forcing: the first day runs as without a gate; the first sub-step of the second day reads the
+    members, the tie is the excess times their differences, and the random force changes only in what the members
+    do not share (their common part is the force's past: a forecast)."""
+    core, state, tb, tie, L, P = setup
+    width = torch.ones(3, P, N_MAX + 1, dtype=F64)
+    gate = {"precision": width, "bands": [[3, 6]], "rows": list(range(2 * L)), "open": 0.0, "creation": 1.0,
+            "relax_days": 1.0}
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, tie={"gate": gate}, members=2,
+                 tau_h=24.0)  # a random force with a memory: its past can be shared
+    pi.generator = torch.Generator().manual_seed(5)
+    s = state(2, seed=3)
+    for x in (s.zeta, s.temp, s.lnps):
+        x[1] = x[0]
+    doy = torch.tensor([100, 100])
+    f = pi.forcing(core, s, doy, 86400.0, 16)
+    assert pi._gate_state["day"] == 0 and pi.gate_creation(2) is None and f.det.abs().max() == 0
+    # by the end of the day the members have parted: far in the vorticity, hardly in the temperature
+    s2 = state(2, seed=3)
+    g = torch.Generator().manual_seed(8)
+    bump = 2e-5 * torch.randn(L, s.zeta.shape[-1], generator=g, dtype=F64)
+    s2.zeta[1] = s2.zeta[0] - bump
+    s2.zeta[0] = s2.zeta[0] + bump
+    tb2 = 1e-9 * torch.randn(L, s.zeta.shape[-1], generator=g, dtype=F64)
+    s2.temp[1] = s2.temp[0] - tb2
+    s2.temp[0] = s2.temp[0] + tb2
+    s2.lnps[1] = s2.lnps[0]
+    for _ in range(16):  # the first sub-step was read when the forcing was made
+        f.begin_step(core, s, 5400.0)
+    assert pi._gate_state["days"] == 1.0 and pi._gate_state["day"] == 0
+    pi.ar = pi.ar + torch.randn(1, P, pi.deg.shape[0], generator=g, dtype=F64)  # a past the members share
+    f2 = pi.forcing(core, s2, doy, 86400.0, 16)  # the second day
+    st = pi._gate_state
+    assert st["day"] == 1
+    cx = PiField.pack(s2) @ pi.fwd
+    dev = cx - cx.mean(0, keepdim=True)
+    on = (pi.deg >= 3) & (pi.deg <= 6)
+    S = (dev[..., on] ** 2).sum(-1).mean(0)
+    u = torch.log(S / width[0][:, 3:7].sum(-1))
+    u[2 * L:] = 0
+    assert torch.allclose(st["e"][0, :, 0], u)
+    assert float(u[:L].min()) > 0 and float(u[L:2 * L].max()) < 0  # vorticity too wide, temperature too close
+    want = -(pi.tie_rate * dev * st["gate"]) @ pi.inv  # no law and no source in the test's tables
+    assert torch.allclose(f2.det, want, rtol=1e-9, atol=1e-25) and f2.det[:, :L].abs().max() > 0
+    assert f2.det[:, L:].abs().max() == 0
+    create = pi.gate_creation(2)
+    assert float(create[:, :L][..., on].max()) < 1 < float(create[:, L:2 * L][..., on].min())
+    y = pi.ar
+    common = y.mean(0, keepdim=True)
+    assert float(common.abs().max()) > 1e-3
+    assert torch.allclose(f2.rand, pi.noise * ((common + create * (y - common)) @ pi.inv), rtol=1e-10, atol=1e-30)
+    got = f2.rand @ pi.fwd
+    assert torch.allclose(got.mean(0), pi.noise * common[0], rtol=1e-8, atol=1e-12)  # the shared part as it was
+    assert not torch.allclose(got, pi.noise * y, rtol=1e-3, atol=1e-12)  # the rest is rescaled

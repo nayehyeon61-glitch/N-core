@@ -705,7 +705,20 @@ class PiField(nn.Module):
         row and band grows by exp(creation · (−e − open)), at most ``creation_max``. Keys: ``level`` (the file or
         its content: ``level`` [3 or 1, P, N + 1] and optionally ``rows``), ``bands``, ``rows`` (the rows that are
         read; the others keep the tie and the random force as they are), ``open``, ``width``, ``return_days``,
-        ``creation``, ``creation_max``. Before its first reading a gate is closed."""
+        ``creation``, ``creation_max``. Before its first reading a gate is closed.
+
+        ``gate`` with ``precision`` (§65.28) is the gate of the probability measure itself: it reads how wide the
+        members of an initial state stand, S = mean over the members of Σ_modes (x′ − ⟨x′⟩)² per row and band, at
+        the end of every forecast day, against the width the measure should have at that lead (``precision``: the
+        file or content of ``scripts/topo/precision_table.py``, ``width`` [days, P, N + 1]: the error the world's
+        own ensemble mean showed at that lead, times the share a reliable set of members shows of it). With
+        e = ln(S / width) beyond a dead band (``open``): where the members stand too close (e < 0) the variance
+        of the random force of the next day grows by exp(−``creation`` · e), where they stand too wide it shrinks
+        by the same law (within [1 / ``creation_max``, ``creation_max``]) and the tie takes the excess back, the
+        variance of the differences among the members e-folding in ``relax_days`` per unit of e. Creation and
+        annihilation are then one pair on one reading. Such a gate needs no tables of its own (``about`` is
+        "members", the rate 1 / (2 ``relax_days``) per day and unit of excess, the random force's share left
+        whole); it is closed during the first day and for a single member."""
         self.tie_gate = self._gate_state = None
         if spec is None:
             self.tie_rate = self.tie_left = None
@@ -713,6 +726,16 @@ class PiField(nn.Module):
             return
         if isinstance(spec, str):
             spec = {"tables": spec}
+        gate = spec.get("gate")
+        if isinstance(gate, dict) and gate.get("precision") is not None and "tables" not in spec and "rate" not in spec:
+            if spec.get("about", "members") != "members":
+                raise ValueError("tie: a precision gate reads and ties the differences among the members")
+            relax = float(gate.get("relax_days", 1.0))
+            if relax <= 0:
+                raise ValueError("tie gate: relax_days must be positive")
+            spec = {**spec, "about": "members", "noise": False,
+                    "tables": {"rate": torch.full((self.P, self.n_max + 1), 0.5 / relax),
+                               "left": torch.ones(self.P, self.n_max + 1)}}
         t = spec.get("tables", spec)
         if isinstance(t, str):
             if not os.path.exists(t):  # a path relative to the repository (as the forecast specs give it)
@@ -741,6 +764,8 @@ class PiField(nn.Module):
     def _gate_setup(self, g) -> dict:
         if not isinstance(g, dict):
             g = {"level": g}
+        if g.get("precision") is not None:
+            return self._precision_gate_setup(g)
         t = g.get("level")
         if isinstance(t, str):
             if not os.path.exists(t):
@@ -770,12 +795,77 @@ class PiField(nn.Module):
                 "return_days": float(g.get("return_days", 2.0)), "creation": float(g.get("creation", 0.0)),
                 "creation_max": float(g.get("creation_max", 4.0))}
 
+    def _precision_gate_setup(self, g: dict) -> dict:
+        """The gate of the measure's width (``set_tie``): ``precision`` [days, P, N + 1] summed over the bands."""
+        t = g["precision"]
+        if isinstance(t, str):
+            if not os.path.exists(t):
+                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                t = os.path.join(root, t)
+            t = torch.load(t, map_location="cpu", weights_only=False)
+        rows = g.get("rows", t.get("rows") if isinstance(t, dict) else None)
+        wid = torch.as_tensor(t["width"] if isinstance(t, dict) else t).double()
+        if wid.dim() != 3 or wid.shape[1:] != (self.P, self.n_max + 1):
+            raise ValueError(f"precision gate: width must be [days, {self.P}, {self.n_max + 1}], got {tuple(wid.shape)}")
+        bands = [(int(lo), int(hi)) for lo, hi in g.get("bands", ((1, 5), (6, 12), (13, 20), (21, 25)))]
+        deg = self.deg.cpu()
+        sel = torch.stack([((deg >= lo) & (deg <= hi)).double() for lo, hi in bands], 1)  # [M, bands]
+        if bool((sel.sum(1) > 1).any()):
+            raise ValueError(f"precision gate: the bands {bands} overlap")
+        read = torch.zeros(self.P, dtype=torch.bool)
+        read[list(range(self.P)) if rows is None else [int(r) for r in rows]] = True
+        width = torch.stack([wid[:, :, lo:hi + 1].sum(-1) for lo, hi in bands], -1)  # [days, P, bands]
+        if bool((width[:, read] <= 0).any()):
+            raise ValueError("precision gate: the width of a row that is read is not positive")
+        cmax = float(g.get("creation_max", 4.0))
+        if cmax < 1:
+            raise ValueError("precision gate: creation_max must be ≥ 1")
+        like = self.inv
+        return {"sel": sel.to(like), "precision": width.to(like), "read": read.to(like.device), "bands": bands,
+                "open": float(g.get("open", 0.15)), "creation": float(g.get("creation", 1.0)), "creation_max": cmax,
+                "relax_days": float(g.get("relax_days", 1.0))}
+
+    def _precision_refresh(self, cx: torch.Tensor, dt_days: float) -> dict:
+        """The precision gate's reading (``set_tie``): at the end of a forecast day, the members' width per row
+        and band against the table's; what follows from it holds for the next day."""
+        g = self.tie_gate
+        B, K = cx.shape[0], self.members
+        k = K if K > 1 and B % K == 0 else 1
+        G = B // k
+        nb = g["sel"].shape[1]
+        st = self._gate_state
+        if st is None or st.get("shape") != (G, k):
+            zero = cx.new_zeros(G, self.P, nb)
+            st = self._gate_state = {"shape": (G, k), "days": 0.0, "day": 0, "e": zero, "a": zero.clone(),
+                                     "gate": None, "create": None}
+        day = int(round(st["days"]))
+        if k > 1 and day >= 1 and day != st["day"] and abs(st["days"] - day) < 1e-6:
+            dev = cx.view(G, k, self.P, -1)
+            dev = dev - dev.mean(1, keepdim=True)
+            S = ((dev * dev) @ g["sel"]).mean(1)  # [G, P, bands]
+            W = g["precision"][min(day, g["precision"].shape[0]) - 1]
+            read = g["read"][:, None]
+            u = torch.where(read, torch.log(S.clamp_min(1e-300) / W.clamp_min(1e-300)), torch.zeros_like(S))
+            e = torch.sign(u) * (u.abs() - g["open"]).clamp_min(0.0)  # beyond the dead band
+            st["day"], st["u"], st["e"] = day, u, e
+            st["a"] = e.clamp_min(0.0)  # the excess the tie takes back
+            st["gate"] = (st["a"] @ g["sel"].T).repeat_interleave(k, 0)
+            st["create"] = None
+            if g["creation"] > 0:  # amplitude: the square root of the factor on the variance
+                hi = math.sqrt(g["creation_max"])
+                c = torch.exp(-0.5 * g["creation"] * e).clamp(1.0 / hi, hi)
+                st["create"] = (1.0 + (c - 1.0) @ g["sel"].T).repeat_interleave(k, 0)
+        st["days"] += float(dt_days)
+        return st
+
     def gate_refresh(self, cx: torch.Tensor, doy, dt_days: float = 0.0):
         """Read the members' level of every row and band against the atmosphere's (``set_tie``, ``gate``) and keep
         what follows from it until the next reading: the excess e and the gate's opening [G, P, bands] for the G
         initial states, the factor on the tie [B, P, M] and (``creation``) on the random force's amplitude.
         ``dt_days``: the time this reading stands for (it ages the level the forecast started from)."""
         g = self.tie_gate
+        if "precision" in g:
+            return self._precision_refresh(cx, dt_days)
         B, K = cx.shape[0], self.members
         k = K if K > 1 and B % K == 0 else 1
         G = B // k
@@ -1295,7 +1385,14 @@ class PiForcing:
                     y = y * pi.tie_left
                 create = pi.gate_creation(y.shape[0])  # more creation where the members hold less than the level
                 if create is not None:
-                    y = y * create
+                    Kc = pi.members
+                    if "precision" in pi.tie_gate and Kc > 1 and y.shape[0] % Kc == 0:
+                        # the precision gate widens or narrows the measure: what the members do not share of the
+                        # force. What they share (its past, the warm start) is a forecast and stays as it is
+                        g = y.view(-1, Kc, *y.shape[1:]).mean(1, keepdim=True).expand(-1, Kc, -1, -1).reshape(y.shape)
+                        y = g + create * (y - g)
+                    else:
+                        y = y * create
                 if pi.drive is not None:  # the random force's two sources (design.md §54)
                     y = y * pi.drive_scale(cx, self.reg)[:, None, :]
                 if pi.noise_project:  # onto the conservation laws' manifold (§56.6)
