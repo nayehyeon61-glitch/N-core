@@ -621,7 +621,10 @@ VARIANTS = {"none": None,
             "true + sink q": _HEAT("own", sink="q"), "true + sink q deep": _HEAT("own", sink="q deep"),
             "true (clim)": _HEAT("clim"), "true (clim) + sink q": _HEAT("clim", sink="q"),
             "true (clim) + sink q deep": _HEAT("clim", sink="q deep"),
-            "net": _HEAT("net"), "net + sink q": _HEAT("net", sink="q"), "net + sink q deep": _HEAT("net", sink="q deep")}
+            "net": _HEAT("net"), "net + sink q": _HEAT("net", sink="q"), "net + sink q deep": _HEAT("net", sink="q deep"),
+            "module": _HEAT("module"), "module + sink q": _HEAT("module", sink="q"),
+            "module + sink q deep": _HEAT("module", sink="q deep"),
+            "module + sink q, n >= 6": {**_HEAT("module", sink="q"), "min_degree": 6}}
 
 
 def inject(a):
@@ -637,11 +640,15 @@ def inject(a):
            "clim"  the data's heating less the mean and annual cycle of other years (``--clim``, as a network
                    that never saw this year must count it)
            "net"   the anomaly a network infers from the start state (``--net-pred``, ``precision_net.py heat``)
+           "module" the core's own module (``ncore.physics.inferred_heating``, the network of ``--net``) reading
+                   the state every forecast day starts from: on the first day the analysis, afterwards the
+                   forecast's own state. This is what a world with ``inferred_heating`` runs
       sink         the vapour the rain takes: −Q′/L_v out of the column, shared over the layers in proportion to
                    their vapour ("q") or to vapour × the heating's profile ("q deep"); a layer gives at most nine
                    tenths of its vapour in the day
-    Printed per variant: the residual's energy in the Π field's rows and bands and the grid's errors, as ratios to
-    the run without heating."""
+    ``--days`` > 1 carries every forecast on from its own state (the data's heating and the network's file then give
+    the window of every day; only "module" is a forecast). Printed per variant: the residual's energy of the first
+    day in the Π field's rows and bands and the grid's errors of every day, as ratios to the run without heating."""
     import torch
     sys.path.insert(0, os.path.join(ROOT, "scripts", "topo"))
     import residual_memory as rm
@@ -654,6 +661,8 @@ def inject(a):
     variants = {v.strip(): VARIANTS[v.strip()] for v in a.variants.split(",")}
     assert "none" in variants, "the run without heating is what every ratio is taken to"
     need = {spec["heat"] for spec in variants.values() if spec}
+    if "module" in need:  # the data's heating beside what the module infers
+        need = (need - {"module"}) | {"own"}
     heat = {}
     if "own" in need:
         heat["own"] = {k: seasonal_anomaly(h[k].astype(float), doy) for k in ("latent", "sensible")}
@@ -676,7 +685,14 @@ def inject(a):
     deep = deep / (deep * ds).sum()
     shallow = torch.exp(-(1 - sig) / 0.1)
     shallow = shallow / (shallow * ds).sum()
-    valid = [(first + dt.timedelta(days=i)).isoformat() for i in range(2, days, a.every)]
+    valid = [(first + dt.timedelta(days=i)).isoformat() for i in range(2, days - a.days + 1, a.every)]
+    modules = {}
+    for v, spec in variants.items():
+        if spec and spec["heat"] == "module":
+            from ncore.physics.inferred_heating import InferredHeating
+            modules[v] = InferredHeating(core, mesh.lat, mesh.lon, fc.levels, fc.lat, fc.lon, a.net, latent=spec["latent"],
+                                         sensible=spec["sensible"], sink=spec["sink"], min_degree=spec.get("min_degree", 0))
+            modules[v].set_modes(pi.fwd, pi.inv, pi.deg)
     fwd, deg = pi.fwd.double(), pi.deg.cpu()
     lev = [int(x) for x in fc.levels]
     grid = {"z500": ("z", lev.index(500)), "t850": ("t", lev.index(850)), "t500": ("t", lev.index(500)),
@@ -685,7 +701,10 @@ def inject(a):
     belt = {"globe": torch.ones_like(wlat), "tropics": (torch.as_tensor(np.abs(np.asarray(fc.lat, float))) < 20).double(),
             "extratropics": (torch.as_tensor(np.abs(np.asarray(fc.lat, float))) >= 20).double()}
     R = {v: [] for v in variants}
-    G = {v: {g: {b: 0.0 for b in belt} for g in grid} for v in variants}
+    G = {v: {g: {b: np.zeros(a.days) for b in belt} for g in grid} for v in variants}
+    # what the module infers on the forecast's own state, per day: mean and rms of the latent anomaly, its pattern
+    # against the data's of the same window (W/m², mesh cells)
+    seen = {v: {k: np.zeros(a.days) for k in ("mean", "square", "cross", "true_square")} for v in modules}
     keep = (pi.noise, pi.ledger_every, m.exchange)
     t0 = time.time()
     try:
@@ -693,19 +712,20 @@ def inject(a):
         for i0 in range(0, len(valid), a.batch):
             ds_valid = valid[i0:i0 + a.batch]
             start = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in ds_valid]
-            x_now, _ = fc.initial_state(ds_valid)
+            later = lambda k: [(dt.date.fromisoformat(d) + dt.timedelta(days=k)).isoformat() for d in ds_valid]  # noqa: E731
+            truth = [fc.initial_state(later(k))[0] for k in range(a.days)]
             xp, tp = fc.initial_state(start)
-            now = pi.pack_state(m.encode(x_now)).double()
-            idx = [(dt.date.fromisoformat(d) - first).days for d in ds_valid]
-            on_mesh = {s: {k: torch.as_tensor(to_cells(x[idx], lat_c, lon_c, lat_v, lon_v)) for k, x in d.items()}
-                       for s, d in heat.items()}  # W/m² [B, V]
+            now = pi.pack_state(m.encode(truth[0])).double()
+            idx = np.array([(dt.date.fromisoformat(d) - first).days for d in ds_valid])
+            on_mesh = [{s: {k: torch.as_tensor(to_cells(x[idx + lead], lat_c, lon_c, lat_v, lon_v)) for k, x in d.items()}
+                        for s, d in heat.items()} for lead in range(a.days)]  # W/m² [B, V] of every day's window
             for v, spec in variants.items():
                 def physics(s0, model, forcings, spec=spec):
                     z = s0.map(torch.zeros_like)
                     ps = torch.exp(s0.lnps.double())
                     rate = 9.81 / (1004.0 * ps)  # K/s per W/m² of a layer of unit Δσ weight
-                    q_lat = spec["latent"] * on_mesh[spec["heat"]]["latent"].to(rate)
-                    q_sen = spec["sensible"] * on_mesh[spec["heat"]]["sensible"].to(rate)
+                    q_lat = spec["latent"] * today[spec["heat"]]["latent"].to(rate)
+                    q_sen = spec["sensible"] * today[spec["heat"]]["sensible"].to(rate)
                     col = q_lat[:, None] * deep[None, :, None] + q_sen[:, None] * shallow[None, :, None]
                     dq = z.q
                     if spec.get("sink"):
@@ -716,20 +736,30 @@ def inject(a):
                         dq = torch.maximum(dq, -0.9 * vap / 86400.0).to(s0.q)
                     return SigmaDualState(z.u, (rate[:, None] * col).to(s0.temp), dq, z.lnps)
 
-                m.physics = None if spec is None else physics
+                m.physics = None if spec is None or spec["heat"] == "module" else physics
+                m.inferred = modules.get(v)
                 pi.reset()
-                yp = m(xp, {"time": tp, "cosz_offsets_h": fc.cosz})
-                fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
-                R[v].append(((now - pi.pack_state(fy).double()) @ fwd).float())
-                for g, (f, k) in grid.items():
-                    e = (yp[f] - x_now[f].to(yp[f])).double().cpu()
-                    e = (e if k is None else e[:, k]) ** 2  # [B, lat, lon]
-                    for b, on in belt.items():
-                        G[v][g][b] += float((e.mean(-1) * (wlat * on)).sum() / (wlat * on).sum())
+                state = xp
+                for lead in range(a.days):
+                    today = on_mesh[lead]
+                    yp = m(state, {"time": tp + 86400.0 * lead, "cosz_offsets_h": fc.cosz})
+                    if v in modules and "own" in on_mesh[lead]:
+                        got, true = modules[v].last["applied"][:, 0].double().cpu(), on_mesh[lead]["own"]["latent"].double()
+                        for k, x in (("mean", got), ("square", got * got), ("cross", got * true), ("true_square", true * true)):
+                            seen[v][k][lead] += float(x.mean(1).sum())
+                    if lead == 0:
+                        fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
+                        R[v].append(((now - pi.pack_state(fy).double()) @ fwd).float())
+                    for g, (f, k) in grid.items():
+                        e = (yp[f] - truth[lead][f].to(yp[f])).double().cpu()
+                        e = (e if k is None else e[:, k]) ** 2  # [B, lat, lon]
+                        for b, on in belt.items():
+                            G[v][g][b][lead] += float((e.mean(-1) * (wlat * on)).sum() / (wlat * on).sum())
+                    state = yp
             print(f"{min(i0 + a.batch, len(valid))}/{len(valid)} days ({time.time() - t0:.0f} s)", flush=True)
     finally:
         pi.noise, pi.ledger_every, m.exchange = keep
-        m.physics = None
+        m.physics, m.inferred = None, None
     R = {v: torch.cat(x).double() for v, x in R.items()}
     out = {"days": len(valid), "variants": {}}
     base = R["none"] - R["none"].mean(0, keepdim=True)
@@ -746,16 +776,31 @@ def inject(a):
                     on = (deg >= lo) & (deg <= hi)
                     rows[f"{f} {g} {b}"] = {"total": float((R[v][:, gi][..., on] ** 2).sum() / (R["none"][:, gi][..., on] ** 2).sum()),
                                             "anomaly": float((ra[:, gi][..., on] ** 2).sum() / (base[:, gi][..., on] ** 2).sum())}
-        gridr = {g: {b: math.sqrt(G[v][g][b] / G["none"][g][b]) for b in belt} for g in grid}
-        out["variants"][v] = {"rows": rows, "grid_rmse_ratio": gridr}
-        print(f"== {v}: residual energy / the run without heating (anomaly from the sample's mean)")
+        byday = {g: {b: np.sqrt(G[v][g][b] / G["none"][g][b]).tolist() for b in belt} for g in grid}
+        gridr = {g: {b: byday[g][b][0] for b in belt} for g in grid}
+        out["variants"][v] = {"rows": rows, "grid_rmse_ratio": gridr, "grid_rmse_ratio_by_day": byday}
+        print(f"== {v}: residual energy of day 1 / the run without heating (anomaly from the sample's mean)")
         for k, r in rows.items():
             if k.endswith("n1-5"):
                 name = k[:-5]
                 print(f"   {name:10s} " + "  ".join(f"{b} {rows[f'{name} {b}']['anomaly']:.3f}" for b in BANDS))
-        print("   grid rmse ratio (globe / tropics / extratropics): " + "  ".join(
+        print("   grid rmse ratio, day 1 (globe / tropics / extratropics): " + "  ".join(
             f"{g} {gridr[g]['globe']:.3f}/{gridr[g]['tropics']:.3f}/{gridr[g]['extratropics']:.3f}" for g in grid))
-    out["grid_rmse_none"] = {g: {b: math.sqrt(G["none"][g][b] / len(valid)) for b in belt} for g in grid}
+        if v in seen and seen[v]["true_square"].any():
+            n = len(valid)
+            mod = {"mean": (seen[v]["mean"] / n).tolist(), "rms": np.sqrt(seen[v]["square"] / n).tolist(),
+                   "true rms": np.sqrt(seen[v]["true_square"] / n).tolist(),
+                   "corr": (seen[v]["cross"] / np.sqrt(seen[v]["square"] * seen[v]["true_square"])).tolist()}
+            out["variants"][v]["inferred latent anomaly by day (W/m²)"] = mod
+            print("   the module's latent anomaly by day: mean " + " ".join(f"{x:+.1f}" for x in mod["mean"]) + "   rms "
+                  + " ".join(f"{x:.0f}" for x in mod["rms"]) + f"   (the data's {mod['true rms'][0]:.0f})   pattern corr "
+                  + " ".join(f"{x:.2f}" for x in mod["corr"]))
+        if a.days > 1:
+            for g in grid:
+                print(f"   {g:5s} by day, globe: " + " ".join(f"{x:.3f}" for x in byday[g]["globe"])
+                      + "   tropics: " + " ".join(f"{x:.3f}" for x in byday[g]["tropics"]))
+    out["grid_rmse_none"] = {g: {b: float(np.sqrt(G["none"][g][b][0] / len(valid))) for b in belt} for g in grid}
+    out["grid_rmse_none_by_day"] = {g: {b: np.sqrt(G["none"][g][b] / len(valid)).tolist() for b in belt} for g in grid}
     tag = f"_{a.tag}" if a.tag else ""
     json.dump(out, open(os.path.join(a.out, f"inject_{a.year}{tag}.json"), "w"), indent=1)
 
@@ -783,6 +828,9 @@ def main():
     ap.add_argument("--clim", default=os.path.join(ROOT, "runs/topo/subgrid/heating_clim.npz"), help="inject: the "
                     "heating's mean and annual cycle of other years (precision_net.py heat writes it)")
     ap.add_argument("--net-pred", default=None, help="inject: the heating a network infers for the year")
+    ap.add_argument("--net", default=os.path.join(ROOT, "runs/topo/subgrid/heating_net.pt"), help="inject: the network "
+                    "of the core's module (variants \"module …\")")
+    ap.add_argument("--days", type=int, default=1, help="inject: the days every forecast is carried on")
     ap.add_argument("--tag", default="", help="inject: a name for the result file")
     a = ap.parse_args()
     {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heatfields": heatfields, "heating": heating,

@@ -92,6 +92,7 @@ class RiemannianGCM(nn.Module):
         heat_field: dict | None = None,
         commutator: dict | None = None,
         condensation: dict | None = None,
+        inferred_heating: dict | None = None,
         partition: str | None = None,
         partition_nu: str = "physical",
         continuous_mesh: bool = False,
@@ -388,6 +389,22 @@ class RiemannianGCM(nn.Module):
                 ckw["omega_sd"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                                "docs", "results", "moist", "sigma_omega_2017.npz")
             self.condensation = CondensationField(self.core, mesh_lat=self.mesh.lat, **ckw)
+        # panel 1's heating (design.md §65.29): the anomaly of the fine grid's latent and sensible heating that a
+        # network infers from the coarse state at the start of every forecast day, held over the day as a temperature
+        # rate with the vapour the rain takes (kwargs of ncore.physics.inferred_heating.InferredHeating)
+        self.inferred = None
+        if inferred_heating is not None:
+            if vertical != "sigma":
+                raise ValueError("inferred_heating is implemented for the σ core")
+            from ncore.physics.inferred_heating import InferredHeating
+            ikw = dict(inferred_heating)
+            if not os.path.isabs(ikw["file"]) and not os.path.exists(ikw["file"]):
+                ikw["file"] = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                           ikw["file"])
+            self.inferred = InferredHeating(self.core, self.mesh.lat, self.mesh.lon, levels_hpa, lat_deg, lon_deg, **ikw)
+            pi = getattr(self.core, "pi", None)
+            if pi is not None:  # the mesh's harmonics, for min_degree and the random part
+                self.inferred.set_modes(pi.fwd, pi.inv, pi.deg)
         self.dual_variables = bool(dual_variables)
         if dual_variables:
             bad = {"transport_correction": transport_correction, "poisson_correction": poisson_correction,
@@ -625,10 +642,17 @@ class RiemannianGCM(nn.Module):
             s0 = self.encode(x)
             if hasattr(self.core, "reset_partner"):
                 self.core.reset_partner()  # a new forecast: the partners start empty
+            if self.inferred is not None:
+                self.inferred.reset()
             s0 = self.balance(s0, self._diabatic_forcing(bc, forcings) if self.init_diabatic else None)
         tend = None
         if self.physics is not None:
             tend = self.physics(s0, self, forcings)
+        if self.inferred is not None:
+            if forcings is None or "time" not in forcings:
+                raise ValueError("inferred_heating needs forcings['time'] (the season of its climate)")
+            extra = self.inferred(x, s0, day_of_year(forcings["time"]))
+            tend = extra if tend is None else tend + extra
         doy = None
         if self.pi is not None:
             if forcings is None or "time" not in forcings:

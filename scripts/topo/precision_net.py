@@ -36,27 +36,13 @@ import numpy as np
 import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
+from ncore.physics import inferred_heating as ih  # noqa: E402
+from ncore.physics.inferred_heating import HEAT, HEAT_LEVELS, Net  # noqa: E402
+
 NAMES = ("T 850", "T 500", "wind 250", "wind 500", "wind 850", "q 700", "omega 500")
 INFER_KEY = {"T 850": "tt850", "T 500": "tt500", "wind 250": "ke250", "wind 500": "ke500", "wind 850": "ke850",
              "q 700": "qq700", "omega 500": "ww500"}
-
-
-class Net(torch.nn.Module):
-    def __init__(self, cin: int, cout: int, width: int = 48):
-        super().__init__()
-        self.c = torch.nn.ModuleList([torch.nn.Conv2d(cin, width, 3), torch.nn.Conv2d(width, width, 3),
-                                      torch.nn.Conv2d(width, width, 3)])
-        self.o = torch.nn.Conv2d(width, cout, 1)
-
-    @staticmethod
-    def pad(x):  # periodic in longitude, the edge rows repeated in latitude
-        x = torch.cat([x[..., -1:], x, x[..., :1]], -1)
-        return torch.cat([x[..., :1, :], x, x[..., -1:, :]], -2)
-
-    def forward(self, x):
-        for c in self.c:
-            x = torch.nn.functional.gelu(c(self.pad(x)))
-        return self.o(x)
 
 
 def true_variances(z, days, key="day"):
@@ -204,29 +190,14 @@ def amplitude(a):
     json.dump(out, open(os.path.join(a.out, f"amplitude_net_{a.year}.json"), "w"), indent=1)
 
 
-HEAT_LEVELS = (250, 500, 700, 850, 925)
-HEAT = ("latent", "sensible")
-
-
 def heat_channels(state, static, doy, clim):
-    """The network's channels [days, C, lat, lon] of a coarse daily state: ``state`` {u, v, t, q, z [days, levels,
-    lat, lon], sp, t2m [days, lat, lon]} on the store's levels, ``doy`` the day of the year of every row (0 = 1
-    January), ``clim`` the climate of the two heatings on those days [days, 2, lat, lon] (W/m²)."""
-    lev = [int(x) for x in static["levels"]]
-    k = [lev.index(p) for p in HEAT_LEVELS]
-    f = {v: np.asarray(state[v][:, k], np.float32) for v in ("u", "v", "t", "q", "z")}
-    p = 100.0 * np.asarray(HEAT_LEVELS, np.float32)[None, :, None, None]
-    es = 611.2 * np.exp(17.67 * (f["t"] - 273.15) / (f["t"] - 29.65))
-    rh = f["q"] / (0.622 * es / np.maximum(p - 0.378 * es, 1.0))
-    n, lat = len(doy), np.deg2rad(np.asarray(static["lat"], np.float32))
-    shape = (n, 1, len(lat), f["u"].shape[-1])
-    ang = 2 * np.pi * np.asarray(doy, np.float32) / 365.25
-    flat = [np.asarray(state["sp"], np.float32)[:, None] / 1e5, np.asarray(state["t2m"], np.float32)[:, None],
-            np.broadcast_to(np.asarray(static["land_sea_mask"], np.float32)[None, None], shape),
-            np.broadcast_to(np.asarray(static["geopotential_at_surface"], np.float32)[None, None] / 9.81e3, shape),
-            np.broadcast_to(np.sin(lat)[None, None, :, None], shape), np.broadcast_to(np.cos(lat)[None, None, :, None], shape),
-            np.broadcast_to(np.cos(ang)[:, None, None, None], shape), np.broadcast_to(np.sin(ang)[:, None, None, None], shape)]
-    return np.concatenate([*f.values(), rh, *flat, np.asarray(clim, np.float32)], 1)
+    """``ncore.physics.inferred_heating.heat_channels`` (the one the core uses) on arrays of the store: ``state``
+    {u, v, t, q, z [days, levels, lat, lon], sp, t2m [days, lat, lon]}, ``doy`` the day of the year of every row
+    (0 = 1 January), ``clim`` the climate of the two heatings of the day after [days, 2, lat, lon] (W/m²)."""
+    rows = {v: torch.as_tensor(np.ascontiguousarray(x)) for v, x in state.items()}
+    return ih.heat_channels(rows, static["levels"], static["lat"], static["land_sea_mask"],
+                            static["geopotential_at_surface"] / 9.81e3, torch.as_tensor(np.asarray(doy)),
+                            torch.as_tensor(np.asarray(clim))).numpy()
 
 
 def heat(a):
@@ -294,7 +265,10 @@ def heat(a):
     net.load_state_dict(state)
     net.eval()
     torch.save({"state": state, "mu": mu, "sd": sd, "scale": scale, "clim": coef, "levels": HEAT_LEVELS, "width": a.width,
-                "train": a.train}, os.path.join(a.out, "heating_net.pt"))
+                "train": a.train, "land": static["land_sea_mask"].astype(np.float32),
+                "height_km": (static["geopotential_at_surface"] / 9.81e3).astype(np.float32),
+                "lat": static["lat"].astype(float), "lon": static["lon"].astype(float)},
+               os.path.join(a.out, "heating_net.pt"))  # what ncore.physics.inferred_heating.InferredHeating reads
 
     def predict(y):
         with torch.no_grad():

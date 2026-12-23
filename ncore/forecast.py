@@ -648,6 +648,9 @@ class Forecaster:
                 op = getattr(pi, "flow_op", None)
                 if op is not None:  # the operator's innovation is the random force of its degrees: off as well, or
                     op.silent = True  # the residual would hold a random draw that every member then shares (§65.27)
+                heat = getattr(m, "inferred", None)
+                if heat is not None:  # the inferred heating keeps its mean (it is part of the law) and draws nothing
+                    heat.silent = True
                 pi.reset()
                 if pi.momentum:
                     v1, _ = momentum_at(1, list(range(len(t0))))
@@ -658,6 +661,8 @@ class Forecaster:
                     pi.noise, pi.ledger_every, m.exchange = keep
                     if op is not None:
                         op.silent = False
+                    if heat is not None:
+                        heat.silent = False
                 y = torch.zeros_like(x_now)
                 # continuous_mesh worlds read yesterday's forecast on the mesh itself (as the next day would)
                 fy = m._last[1] if getattr(m, "continuous_mesh", False) and m._last is not None else m.encode(yp)
