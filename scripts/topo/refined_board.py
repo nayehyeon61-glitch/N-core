@@ -10,7 +10,8 @@ the 0-dimensional persistent homology on the grid closed over the poles. A pair'
 departure's own rms at that latitude. Per 5.625° cell and row it keeps
 
     high, low    the depth of the deepest high / low whose centre lies in the cell (0: none)
-    owner        the depth of the pair whose basin holds most of the cell, highs positive, lows negative
+    owner        every point lies in the basin of one high and of one low: the depth of the deeper one, a high's positive,
+                 a low's negative, in the mean of the cell
     east, north, variance    moments of the refined field about its cell mean: its slopes and its variance (what a
                              refinement holds apart from the topology)
 
