@@ -259,6 +259,10 @@ def creation(a):
     file = f"runs/topo/day_operator/{a.name}.pt"
     os.makedirs(os.path.join(ROOT, "runs/topo/day_operator"), exist_ok=True)
     torch.save({"S": S, "lag1": lag.clip(0, 0.95), "inv": z["inv"], "deg": D.deg, "when": "end"}, os.path.join(ROOT, file))
+    if a.keep:  # for the operator's fit (day_operator.py --force)
+        f = os.path.join(ROOT, a.collection, f"force_{a.name}")
+        np.save(f + ".npy", w)
+        np.savez(f + ".npz", S=S, lag1=lag.clip(0, 0.95), inv=z["inv"], deg=D.deg, P=P, train=a.train, when="end")
     _, js = tables_of(a.world)
     js["pi_field"]["noise"] = 0.0
     js["pi_field"].pop("creation_map", None)
@@ -291,6 +295,7 @@ def main():
     ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
     ap.add_argument("--world", default="runs/topo/f4.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
+    ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     {"fit": fit, "predict": predict, "creation": creation}[a.mode](a)
