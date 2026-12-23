@@ -333,9 +333,12 @@ class DayOperator(nn.Module):
         S = season(doy.cpu().numpy())
         B = len(S)
         g = self._base(B, grown)
-        if self.flow is None:
-            g = g if self.g is None else self.lag * self.g + (1 - self.lag**2).sqrt() * g
-        else:
+        if self.g is not None:  # the Gaussian force remembers the day before; what the flow draws knows of it from its conditions
+            lag = self.lag
+            if self.flow is not None:
+                lag = lag * self.flow.spread(torch.tensor([[float(k not in self.order) for k in range(self.flow.parts)]]))[0]
+            g = lag * self.g + (1 - lag**2).sqrt() * g
+        if self.flow is not None:
             clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
             z = clim if self.z is None else self.z
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))

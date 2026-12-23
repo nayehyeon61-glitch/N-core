@@ -272,3 +272,15 @@ def test_the_times_of_the_parts():
     m, z = flow.spread(torch.tensor([[0.2, 0.5, 0.9]]))
     assert torch.allclose(m[0, 0, deg == 12], torch.tensor(0.2)) and torch.allclose(m[0, 0, deg == 13], torch.tensor(0.5))
     assert float(z) == pytest.approx(0.9) and float(m[0, 0, 0]) == 0.0
+
+
+def test_a_part_left_to_the_gaussian_remembers_the_day_before(tmp_path):
+    f, ck = checkpoint(tmp_path, "start + pairs")
+    torch.save({**ck, "lag1": np.full((1, N + 1), 0.6)}, f)
+    for order, lag in (((2,), 0.6), ((0, 2, 1), 0.0)):  # only the board from the flow; all of it
+        op = DayOperator(field(4), f, LEVELS, order=order)
+        op.begin(None, None)
+        op.reset()
+        a, b = (op(state(400), torch.full((400,), 10))[0] for _ in range(2))
+        assert abs(float((a * b).sum() / (a**2).sum()) - lag) < 0.03
+        assert abs(float((b**2).sum() / (a**2).sum()) - 1) < 0.05

@@ -257,7 +257,7 @@ def fit(a):
     torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
                 "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"], "when": "end",
-                **({k: D["f"][k] for k in ("tie", "lead")} if "tie" in D["f"] else {}),
+                **({k: D["f"][k] for k in ("tie", "lead")} if "tie" in D["f"] else {}), "lag1": D["f"]["lag1"],
                 "steps": a.steps}, os.path.join(out, f"{a.name}.pt"))
     v = as_drawn(te)
     result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "order": ORDER, "test loss": v.tolist(), "given": {}}
