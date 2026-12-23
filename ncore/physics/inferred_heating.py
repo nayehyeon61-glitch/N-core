@@ -34,6 +34,10 @@ from ncore.dynamics.primitive import CP_DRY, GRAVITY
 HEAT_LEVELS = (250, 500, 700, 850, 925)
 HEAT = ("latent", "sensible")
 YEAR_DAYS = 365.25
+# the names of the network's channels, in the order ``heat_channels`` gives them (a network may leave some out: the
+# file's "keep" holds 0 for those)
+CHANNELS = tuple([f"{v}{p}" for v in ("u", "v", "t", "q", "z", "rh") for p in HEAT_LEVELS]
+                 + ["sp", "t2m", "land", "height", "sinlat", "coslat", "cosday", "sinday", "clim_latent", "clim_sensible"])
 
 
 class Net(nn.Module):
@@ -117,6 +121,8 @@ class InferredHeating(nn.Module):
         self.register_buffer("sd", t(blob["sd"]))
         self.register_buffer("scale", t(blob["scale"]))
         self.register_buffer("clim", t(blob["clim"]))  # [3, 2, lat, lon]
+        keep = blob.get("keep")  # [C] of 0 / 1: the channels the network was fitted with (all of them if absent)
+        self.register_buffer("keep", torch.ones(len(CHANNELS)) if keep is None else t(keep))
         self.register_buffer("land", t(blob["land"]))
         self.register_buffer("height", t(blob["height_km"]))
         self.net = Net(self.mu.shape[1], 4, int(blob["width"]))
@@ -171,7 +177,7 @@ class InferredHeating(nn.Module):
         doy = torch.as_tensor(doy).reshape(-1)
         clim = seasonal_eval(self.clim, doy + 1)
         ch = heat_channels(x, self.levels, self.lat_deg, self.land, self.height, doy, clim)
-        o = self.net((ch - self.mu) / self.sd)
+        o = self.net((ch - self.mu) / self.sd * self.keep[None, :, None, None])
         return o[:, :2] * self.scale, torch.exp(0.5 * o[:, 2:].clamp(-8, 8)) * self.scale
 
     def _random(self, shape, like):

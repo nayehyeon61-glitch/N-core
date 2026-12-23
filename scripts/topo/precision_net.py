@@ -205,6 +205,7 @@ def heat(a):
     import subgrid_highres as sh
 
     torch.manual_seed(a.seed)
+    tag = f"_{a.tag}" if a.tag else ""
     static = np.load(os.path.join(a.coarse, "static.npz"))
     lat = np.deg2rad(static["lat"].astype(float))
     years = sorted({*a.train, a.year, *a.predict})
@@ -230,7 +231,10 @@ def heat(a):
     mu, sd = X[~block].mean((0, 2, 3), keepdims=True), X[~block].std((0, 2, 3), keepdims=True) + 1e-12
     w_np = np.cos(lat)[None, None, :, None] + 0 * Y[:1]
     scale = np.sqrt((w_np * Y[~block] ** 2).sum((0, 2, 3), keepdims=True) / (w_np.sum((0, 2, 3), keepdims=True) * (~block).sum()))
-    norm = lambda x: torch.as_tensor((x - mu) / sd, dtype=torch.float32)  # noqa: E731
+    unknown = [c for c in a.drop if c not in ih.CHANNELS]
+    assert not unknown, f"--drop {unknown}: not among {ih.CHANNELS}"
+    keep = np.array([0.0 if c in a.drop else 1.0 for c in ih.CHANNELS], np.float32)
+    norm = lambda x: torch.as_tensor((x - mu) / sd * keep[None, :, None, None], dtype=torch.float32)  # noqa: E731
     Xn, Yn = norm(X), torch.as_tensor(Y / scale, dtype=torch.float32)
     w = torch.as_tensor(w_np / w_np.sum(), dtype=torch.float32)
     net = Net(Xn.shape[1], 4, a.width)
@@ -265,10 +269,10 @@ def heat(a):
     net.load_state_dict(state)
     net.eval()
     torch.save({"state": state, "mu": mu, "sd": sd, "scale": scale, "clim": coef, "levels": HEAT_LEVELS, "width": a.width,
-                "train": a.train, "land": static["land_sea_mask"].astype(np.float32),
+                "train": a.train, "keep": keep, "land": static["land_sea_mask"].astype(np.float32),
                 "height_km": (static["geopotential_at_surface"] / 9.81e3).astype(np.float32),
                 "lat": static["lat"].astype(float), "lon": static["lon"].astype(float)},
-               os.path.join(a.out, "heating_net.pt"))  # what ncore.physics.inferred_heating.InferredHeating reads
+               os.path.join(a.out, f"heating_net{tag}.pt"))  # what ncore.physics.inferred_heating.InferredHeating reads
 
     def predict(y):
         with torch.no_grad():
@@ -279,7 +283,8 @@ def heat(a):
              "extratropics": (np.abs(np.rad2deg(lat)) >= 20).astype(float)}
     m, s = predict(a.year)
     yt = XY[a.year][1]
-    out = {"train": a.train, "year": a.year, "days": len(yt), "channels": int(Xn.shape[1]), "scale_wm2": scale.ravel().tolist()}
+    out = {"train": a.train, "year": a.year, "days": len(yt), "channels": int(keep.sum()), "dropped": list(a.drop),
+           "scale_wm2": scale.ravel().tolist()}
     kept = "yesterday's anomaly kept"
     for j, n in enumerate(HEAT):
         for b, on in belts.items():
@@ -301,11 +306,11 @@ def heat(a):
                for lo, hi in zip(edges[:-1], edges[1:])]
         out[f"{n} spread given → rms error"] = rel
         print(f"{n:9s} spread given → rms error (W/m²): " + "  ".join(f"{x:.0f} → {y:.0f}" for x, y in rel))
-    json.dump(out, open(os.path.join(a.out, f"heating_net_{a.year}.json"), "w"), indent=1)
+    json.dump(out, open(os.path.join(a.out, f"heating_net{tag}_{a.year}.json"), "w"), indent=1)
     for y in a.predict:
         m, s = predict(y)
         full = lambda x: np.concatenate([np.full((1, *x.shape[1:]), np.nan), x]).astype(np.float32)  # noqa: E731
-        np.savez(os.path.join(a.out, f"heating_net_pred_{y}.npz"), latent=full(m[:, 0]), sensible=full(m[:, 1]),
+        np.savez(os.path.join(a.out, f"heating_net{tag}_pred_{y}.npz"), latent=full(m[:, 0]), sensible=full(m[:, 1]),
                  sd_latent=full(s[:, 0]), sd_sensible=full(s[:, 1]), lat=static["lat"].astype(float), lon=static["lon"].astype(float))
 
 
@@ -314,6 +319,9 @@ def main():
     ap.add_argument("mode", choices=["fit", "amplitude", "heat"])
     ap.add_argument("--train", type=int, nargs="+", default=[2015, 2016], help="heat: the years the network is fitted on")
     ap.add_argument("--predict", type=int, nargs="+", default=[2017], help="heat: the years whose heating is kept")
+    ap.add_argument("--drop", nargs="*", default=[], help="heat: channels the network does not read (names of "
+                    "ncore.physics.inferred_heating.CHANNELS, e.g. u250 v250 t250 q250 rh250)")
+    ap.add_argument("--tag", default="", help="heat: a name for this network's files")
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--out", default=os.path.join(ROOT, "runs", "topo", "subgrid"))
     ap.add_argument("--coarse", default=os.path.join(ROOT, "data", "era5_5p625_daily"))
