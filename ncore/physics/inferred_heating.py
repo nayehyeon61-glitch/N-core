@@ -18,7 +18,9 @@ The mean is a function of the state alone, so every member gets the heating of i
 the part the coarse state does not fix: the network's own spread times a random field per member that is smooth in
 space (degrees ≤ ``spread_degree``) and remembered over ``spread_days``. With ``members`` = K > 1 the fields of the
 K members of an initial state (consecutive rows) sum to zero, as the Π field's random force does: the draw then
-moves the members apart and not their mean.
+moves the members apart and not their mean. The defaults are what the network's standardised error of the unseen
+year 2017 shows: correlation 0.43 with the next cell to the east (0.17 to the north), 0.42 with the next day, rms
+1.03 (latent; the sensible one is smoother, 0.57 and 0.64); its skewness (+0.8) is not modelled.
 """
 from __future__ import annotations
 
@@ -104,7 +106,7 @@ class InferredHeating(nn.Module):
 
     def __init__(self, core, mesh_lat, mesh_lon, levels_hpa, lat_deg, lon_deg, file: str, latent: float = 1.0,
                  sensible: float = 1.0, sink: str | None = "q", top: float = 0.15, depth: float = 0.1,
-                 spread: float = 0.0, spread_degree: int = 12, spread_days: float = 1.0, min_degree: int = 0,
+                 spread: float = 0.0, spread_degree: int = 24, spread_days: float = 1.2, min_degree: int = 0,
                  members: int = 1, seed: int = 0):
         super().__init__()
         blob = torch.load(file, map_location="cpu", weights_only=False)
