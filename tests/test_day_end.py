@@ -23,11 +23,12 @@ def collection(d, rng, weights, T=40):
     to_grid = np.eye(HW, dtype=np.float32)
     inv = np.linalg.qr(rng.normal(size=(HW, M)))[0].T.astype(np.float32)  # the "vertices" are the grid's cells
     os.makedirs(d / "p0")
-    err = rng.normal(size=(T, 4, P, M)).astype(np.float32)
+    err, taken = rng.normal(size=(T, 4, P, M)).astype(np.float32), rng.normal(size=(T, P, M)).astype(np.float32)  # taken: by the balance, from the start
     g = np.zeros((T, len(df.FIELDS), len(LAT), len(LON)), np.float32)
-    x = err.mean(1)[:, 2:] @ inv
+    x = (err.mean(1) - taken)[:, 2:] @ inv
     g[:, list(df.FIELDS).index("z500")] = (np.tensordot(weights, x, (0, 1)) + 0.01 * rng.normal(size=(T, HW))).reshape(T, len(LAT), len(LON))
     np.save(d / "p0" / "err.npy", err)
+    np.save(d / "p0" / "balance.npy", taken)
     np.save(d / "p0" / "err_grid.npy", g)
     json.dump({"done": T}, open(d / "p0" / "state.json", "w"))
     np.savez(d / "p0" / "basis.npz", inv=inv, fwd=inv.T, deg=DEG, dates=np.array([f"2013-01-{i % 28 + 1:02d}" for i in range(T)]), rows=json.dumps(ROWS),
@@ -62,3 +63,27 @@ def test_the_loss_counts_what_forecasts_are_judged_by(tmp_path):
     e = torch.zeros(2, 10, len(DEG))
     e[0, 0, 1] = e[1, 0, 4] = 1.0
     assert np.isclose(float(count.left(e[:1])["wind"]) / float(count.left(e[1:])["wind"]), 3.0, rtol=1e-4)
+
+
+def test_the_loss_on_the_grid_is_the_loss_in_the_modes(tmp_path):
+    """On a grid whose cells carry the modes exactly the maps give what the modes give; the network's answer may hold more than
+    the modes can, which counts as an error."""
+    rng = np.random.default_rng(1)
+    D = collection(tmp_path, rng, np.array([20.0, 7.0, 300.0]))
+    a = argparse.Namespace(collection=str(tmp_path))
+    HW = len(LAT) * len(LON)
+    cosw = np.repeat(np.cos(np.deg2rad(LAT)), len(LON))
+    aw = cosw / cosw.sum()
+    D.area = 4.0
+    # modes that are orthonormal with the grid's areas
+    q = np.linalg.qr((np.concatenate([np.ones((HW, 1)), rng.normal(size=(HW, len(DEG) - 1))], 1)) * np.sqrt(aw)[:, None])[0]
+    D.to_grid = (q / np.sqrt(aw)[:, None] / np.sqrt(D.area)).T.astype(np.float32)
+    D.to_modes = (q * np.sqrt(aw)[:, None] * np.sqrt(D.area)).astype(np.float32)
+    assert np.allclose(D.to_grid @ D.to_modes, np.eye(len(DEG)), atol=1e-5)
+    size = np.sqrt((D.w[D.train].astype(np.float64) ** 2).sum(-1).mean(0))
+    unit = torch.tensor(size / D.area**0.5, dtype=torch.float32)
+    r = torch.from_numpy(D.w[30:]) * torch.rand(1, 10, 1)
+    for share in de.COUNTS.values():
+        there = de.Counted(a, D, share)
+        want = there(r)
+        assert torch.allclose(there.on_grid(D, unit)(r @ torch.tensor(D.to_grid) / unit[:, None]), want, rtol=1e-4)

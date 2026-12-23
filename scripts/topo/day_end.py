@@ -101,9 +101,10 @@ def height(a, D, lev=500.0, days=120):
     x, y = [], []
     for p in df.parts(a.collection):
         done = json.load(open(os.path.join(p, "state.json")))["done"]
-        (e, unit), (g, _) = (df.stored(p, k) for k in ("err", "err_grid"))
+        (e, unit), (g, _), (c, less) = (df.stored(p, k) for k in ("err", "err_grid", "balance"))
         b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
-        x.append((take(e[:done]).mean(1) * np.float32(unit)) @ (b["inv"] @ D.cells_to_grid.T).astype(np.float32))
+        # of what the core hands out, as the grid's: without what the balance took from the start
+        x.append((take(e[:done]).mean(1) * np.float32(unit) - take(c[:done]) * np.float32(less)) @ (b["inv"] @ D.cells_to_grid.T).astype(np.float32))
         y.append(take(g[:done, list(df.FIELDS).index(f"z{lev:.0f}")]))
     x, y = np.concatenate(x), np.concatenate(y)
     k = [i for f in ("temp", "lnps") for i in range(*z["rows"][f])]
@@ -144,9 +145,33 @@ class Counted:
         """{quantity: its share that ``r`` leaves, the mean over days, rows and the day's end and mean}"""
         return {k: ((((self.what[k][0] @ r) * self.what[k][1]).square().sum(-1)) / self.size[k]).mean() for k in names or self.what}
 
+    def on_grid(self, D, unit):
+        """From here on ``self(r)`` takes maps r [B, 2P, H · W] in units of the rows ``unit`` [2P] instead of modes. The
+        projection on the modes took two thirds of the time of a fit."""
+        import torch
+        cosw = np.cos(np.deg2rad(D.lat))
+        self.area = torch.tensor(np.repeat(cosw / cosw.sum() / len(D.lon), len(D.lon)), dtype=torch.float32)  # [H · W], sums to 1
+        self.maps = {}
+        for k in self.share:
+            C, f = self.what[k]
+            rows = torch.where(C.abs().sum(0) > 0)[0]
+            one = C.shape[0] == len(rows) and bool((C[:, rows] == torch.eye(len(rows))).all())  # nothing but some of the rows
+            K = None if bool((f == 1).all()) else torch.tensor((D.to_modes * f.numpy()) @ D.to_grid)
+            size = self.size[k] / D.area
+            self.maps[k] = (rows, unit[rows] / size.sqrt() if one else C[:, rows] * unit[rows] / size.sqrt()[:, None], one, K)
+        return self
+
     def __call__(self, r):
-        q = self.left(r, self.share)
-        return sum(w * q[k] for k, w in self.share.items())
+        if not hasattr(self, "maps"):
+            q = self.left(r, self.share)
+            return sum(w * q[k] for k, w in self.share.items())
+        total = 0.0
+        for k, w in self.share.items():
+            rows, C, one, K = self.maps[k]
+            x = r if len(rows) == r.shape[1] else r[:, rows]
+            x = x * C[:, None] if one else C @ x
+            total = total + w * ((x if K is None else x @ K).square() @ self.area).mean()
+        return total
 
 
 class Net:
@@ -167,9 +192,10 @@ class Net:
         self.mirror = Mirror(self.sign, self.out) if mirror else None
         self.unit = torch.tensor(D.size / D.area**0.5, dtype=torch.float32)[None, :, None]  # a row's rms on the sphere
         self.on = torch.tensor(D.deg > 0, dtype=torch.float32)
-        self.to_modes = torch.tensor(D.to_modes)
+        self.to_modes, self.to_grid = torch.tensor(D.to_modes), torch.tensor(D.to_grid)
 
-    def ask(self, i, turned=None):
+    def maps(self, i, turned=None):
+        """The network's answer on the grid in units of the rows: the mean and ln σ² [B, 2P, H · W]."""
         t, (H, W), n = self.t, (len(self.D.lat), len(self.D.lon)), len(i)
         x = t.cat([t.from_numpy(self.X[i].astype(np.float32)), self.fixed.expand(n, -1, -1, -1), t.tensor(self.ang[i])[:, :, None, None].expand(n, 2, H, W)], 1)
         if self.mirror is None or turned is False:
@@ -177,7 +203,10 @@ class Net:
         else:
             o = self.mirror.back(self.net(self.mirror.into(x)))
             o = o if turned else 0.5 * (o + self.net(x))
-        m, s = o.flatten(2).split([2 * self.D.P, 2 * self.D.P], 1)
+        return o.flatten(2).split([2 * self.D.P, 2 * self.D.P], 1)
+
+    def ask(self, i, turned=None):
+        m, s = self.maps(i, turned)
         return (m @ self.to_modes) * self.on * self.unit, s
 
 
@@ -192,18 +221,18 @@ def fit(a):
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
     N = Net(D, X, a.width, a.blocks, a.drop)
-    W = torch.from_numpy(D.w)
-    count = Counted(a, D, COUNTS[a.counts])
-    to_grid = torch.tensor(D.to_grid)
-    cosw = np.cos(np.deg2rad(D.lat))
-    aw = torch.tensor(np.repeat(cosw / cosw.sum() / len(D.lon), len(D.lon)), dtype=torch.float32)  # [H · W], sums to 1
+    unit = N.unit[0, :, 0]
+    count = Counted(a, D, COUNTS[a.counts]).on_grid(D, unit)
+    aw = count.area
+    target = np.empty((len(D.w), 2 * P, len(aw)), np.float16)  # what is left, on the grid in units of its rows
+    for i in np.array_split(np.arange(len(target)), -(-len(target) // 32)):
+        target[i] = (torch.from_numpy(D.w[i]) @ N.to_grid / N.unit).numpy()
 
     def loss(i, turned=None):
-        m, s = N.ask(i, turned)
-        r = W[i] - m
+        m, s = N.maps(i, turned)
+        r = torch.from_numpy(target[i].astype(np.float32)) - (m - (m @ aw)[..., None])
         share = count(r)  # 1: nothing known
-        q = ((r.detach() @ to_grid) / N.unit).square()
-        nll = 0.5 * ((s + q * (-s).exp()) * aw).sum(-1).mean()  # 0.5: every cell and day the same size
+        nll = 0.5 * ((s + r.detach().square() * (-s).exp()) @ aw).mean()  # 0.5: every cell and day the same size
         return share, nll
 
     block = (np.arange(len(year)) // 12) % 8 == 7
