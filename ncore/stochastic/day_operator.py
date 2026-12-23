@@ -116,7 +116,7 @@ class DayOperator(nn.Module):
 
     ``pi``: the Π field that carries the force (``PiField.push``); its random generator and its number of members are the
     operator's. ``file``: what ``scripts/topo/day_operator.py fit`` keeps, or ``day_noise.py`` for the Gaussian force.
-    ``begin(board, force)`` gives the first day its past: the board of the refined analysis [n, K, H, W] as
+    ``begin(board, force, before)`` gives the first day its past: the board of the refined analysis [n, K, H, W] as
     ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
@@ -141,7 +141,7 @@ class DayOperator(nn.Module):
         inv = np.asarray(ck["inv"], np.float64)
         self.register_buffer("inv", torch.tensor(inv), persistent=False)
         self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
-        self._first = (None, None)
+        self._first = (None, None, None)
         self.z = self.z_before = self.g = self.flow = self.record = None
         self.sets, self.K = [], 0
         lag = np.zeros((self.rows, len(self.modes))) if ck.get("lag1") is None else np.repeat(np.atleast_2d(np.asarray(ck["lag1"], float)), self.P, 0)[:self.rows]
@@ -169,14 +169,13 @@ class DayOperator(nn.Module):
     def members(self) -> int:
         return int(self.pi[0].members)
 
-    def begin(self, board: torch.Tensor | None, force: torch.Tensor | None):
-        self._first = (board, force)
+    def begin(self, board: torch.Tensor | None, force: torch.Tensor | None, before: torch.Tensor | None = None):
+        self._first = (board, force, board if before is None else before)
 
     def reset(self):
         """A new forecast: its first day has the past that ``begin`` gave."""
-        z, g = self._first
-        self.z = None if z is None else torch.as_tensor(z).float().repeat_interleave(self.members, 0)
-        self.z_before = self.z
+        z, g, before = self._first
+        self.z, self.z_before = (None if b is None else torch.as_tensor(b).float().repeat_interleave(self.members, 0) for b in (z, before))
         self.g = None if g is None else (torch.as_tensor(g).double() @ self.fwd).float()
 
     def _centred(self, x):

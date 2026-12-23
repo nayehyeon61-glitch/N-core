@@ -689,7 +689,7 @@ class Forecaster:
                     full = torch.zeros(len(t0) * M, *y.shape[1:], dtype=x_now.dtype)
                     full[[k * M + j for k in sel for j in range(M)]] = y.to(full)
                     if day_op is not None:
-                        day_op.begin(self._board(day_op, t0), full)
+                        day_op.begin(self._board(day_op, t0), full, self._board(day_op, t0, 1))
                     else:
                         pi.warm_start(full)
                 else:
@@ -734,20 +734,24 @@ class Forecaster:
         m.yesterday = need.repeat_interleave(members, 0)
         m.pi.reset()
         if op is not None:
-            op.begin(self._board(op, t0), None)
+            op.begin(self._board(op, t0), None, self._board(op, t0, 1))
         return bool(sel)
 
     @staticmethod
-    def _board(op, t0: torch.Tensor):
-        """The board of the refined analysis at the starts (18 UTC of the days ``t0``): ln(1 + depth) of the deepest high and
-        low of the 1.5° field per cell and row (``scripts/topo/refined_board.py``), [n, 12, lat, lon]; None without one."""
+    def _board(op, t0: torch.Tensor, back: int = 0):
+        """The board of the refined analysis at the starts (18 UTC of the days ``t0``) or ``back`` days earlier: ln(1 + depth)
+        of the deepest high and low of the 1.5° field per cell and row (``scripts/topo/refined_board.py``), [n, 12, lat, lon];
+        None without one, and when the days before a start are not there."""
         if op.board_dir is None:
             return None
         root = op.board_dir if os.path.isabs(op.board_dir) else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), op.board_dir)
         out = []
         for t in t0.tolist():
-            d = dt.datetime.fromtimestamp(t, dt.timezone.utc)
-            x = np.load(os.path.join(root, f"{d.year}.npy"), mmap_mode="r")[(d.timetuple().tm_yday - 1) * 4 + 3][:, :2]
+            d = dt.datetime.fromtimestamp(t, dt.timezone.utc) - dt.timedelta(days=back)
+            path = os.path.join(root, f"{d.year}.npy")
+            if back and not os.path.exists(path):
+                return None
+            x = np.load(path, mmap_mode="r")[(d.timetuple().tm_yday - 1) * 4 + 3][:, :2]
             out.append(np.log1p(np.abs(np.asarray(x, np.float32))).reshape(-1, *x.shape[-2:]))
         return torch.from_numpy(np.stack(out))
 

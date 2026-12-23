@@ -88,19 +88,20 @@ def test_the_past_is_read_and_the_board_moves_on(tmp_path):
     x = {k: v[:1].repeat_interleave(2, 0) for k, v in x.items()}
     board, force = torch.rand(1, K, H, W), torch.tensor(np.random.default_rng(1).normal(size=(2, P, H * W)) * ck["row_rms"][None, :, None])
     got = []
-    for z, g in ((board, force), (board + 1, force), (board, 2 * force), (board, force)):
+    for z, g, before in ((board, force, None), (board + 1, force, None), (board, 2 * force, None), (board, force, None), (board, force, board + 1)):
         pi.generator.manual_seed(5)
-        op.begin(z, g)
+        op.begin(z, g, before)
         op.reset()
         assert torch.equal(op.z, z.repeat_interleave(2, 0))
         got.append((op(x, doy)[0], op.z.clone(), op.z_before.clone()))
     assert torch.equal(got[0][0], got[3][0]) and torch.equal(got[0][1], got[3][1])
     assert not torch.allclose(got[0][0], got[1][0]) and not torch.allclose(got[0][0], got[2][0])
+    assert not torch.allclose(got[0][0], got[4][0])  # the board of the day before the start says how the pairs were moving
     assert torch.equal(got[1][2], (board + 1).repeat_interleave(2, 0))
     op.record = []
     second, _ = op(x, doy)  # the next day reads the force and the board the first one gave
     assert len(op.record) == 1 and np.array_equal(op.record[0], op.z.half().numpy())
-    assert torch.isfinite(second).all() and not torch.allclose(second, got[3][0])
+    assert torch.isfinite(second).all() and not torch.allclose(second, got[4][0])
     assert (op.z >= 0).all()
 
 
