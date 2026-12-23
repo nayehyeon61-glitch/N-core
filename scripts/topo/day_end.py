@@ -243,8 +243,9 @@ def fit(a):
 
     block = (np.arange(len(year)) // 12) % 8 == 7
     tr, held, te = np.where(D.train & ~block)[0], np.where(D.train & block)[0], np.where(year == a.year)[0]
-    opt = torch.optim.AdamW(N.net.parameters(), a.lr, weight_decay=a.decay)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
+    lr = a.lr or 2e-3 * 64 / a.width
+    opt = torch.optim.AdamW(N.net.parameters(), lr, weight_decay=a.decay)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
     print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels", flush=True)
 
     def mean(ix):
@@ -263,13 +264,17 @@ def fit(a):
             opt.zero_grad()
             share, nll = loss(i, bool(rng.integers(2)))
             (share + a.precision * nll).backward()
-            torch.nn.utils.clip_grad_norm_(N.net.parameters(), 1.0)
-            opt.step()
+            if torch.isfinite(torch.nn.utils.clip_grad_norm_(N.net.parameters(), 1.0)):
+                opt.step()
+                seen += np.array([share.item(), nll.item()]) * len(i)
+            else:  # taken, this step would make every weight NaN
+                print(f"  epoch {ep + 1}, step {j // a.batch}: a gradient that is not finite, left out (share {share.item():.3g}, precision {nll.item():.3g})", flush=True)
             sched.step()
-            seen += np.array([float(share), float(nll)]) * len(i)
         N.net.eval()
         N.net.half = False
         val = mean(held)
+        if not np.isfinite(val).all():
+            raise FloatingPointError(f"the fit is lost in epoch {ep + 1}: held out {val}")
         if val[0] + a.precision * val[1] < best:
             best, state = val[0] + a.precision * val[1], {n: q.clone() for n, q in N.net.state_dict().items()}
         if ep % 3 == 2 or ep == 0:
@@ -522,7 +527,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=24)
     ap.add_argument("--balanced", action="store_true", help="creation: the temperature and pressure that go with the created vorticity are drawn with it")
     ap.add_argument("--batch", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--lr", type=float, help="fit: the largest step (default 2e-3 · 64 / width: without normalisation layers the largest stable one falls with the width)")
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--full", action="store_true", help="fit: single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
