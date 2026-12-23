@@ -107,6 +107,42 @@ def carry(flow: DayFlow, g, z, c, steps: int = 4, together: bool = False, order=
     return g, z
 
 
+class Creation:
+    """White draws [B, rows, M] → draws of the Gaussian force: one covariance ``S`` [N + 1, rows, rows] for every degree and,
+    with ``tie`` [N + 1, rows, 6 · len(lead)], what of the other rows goes with the drawn rows ``lead`` (the vorticity): with
+    their value and their eastward derivative, times 1, sin φ and sin² φ (``annihilation.Blocks``).
+
+    A covariance per degree knows no hemispheres. A cyclone has low pressure and a cold core on both sides of the equator, but
+    vorticity of opposite signs, so the balance of mass and wind averages out of S: without the tie the wind and the mass
+    that are created have nothing to do with each other, and the core turns what does not fit into gravity waves."""
+
+    def __init__(self, S, deg, inv=None, fwd=None, tie=None, lead=()):
+        from ncore.stochastic.response import cholesky
+        self.L, deg = cholesky(np.asarray(S)), np.asarray(deg)
+        at = [np.where(deg == n)[0] for n in range(int(deg.max()) + 1)]
+        self.modes, self.tie, self.lead = [slice(i[0], i[-1] + 1) for i in at], None, [int(k) for k in lead]
+        if tie is not None:
+            from ncore.stochastic.annihilation import Blocks
+            self.tie, self.blocks = torch.as_tensor(np.asarray(tie)).float(), Blocks(inv, fwd, deg)
+
+    @classmethod
+    def of(cls, ck, fwd=None):
+        """From what ``day_end.py creation`` or ``day_noise.py`` keeps."""
+        inv = np.asarray(ck["inv"], np.float64)
+        has = "tie" in ck and ck["tie"] is not None
+        return cls(ck["S"], ck["deg"], inv, np.linalg.pinv(inv) if fwd is None else fwd, ck["tie"] if has else None, ck["lead"] if has else ())
+
+    def __call__(self, h: torch.Tensor) -> torch.Tensor:
+        g = torch.zeros_like(h)
+        for n in range(1, len(self.modes)):
+            g[..., self.modes[n]] = torch.matmul(self.L[n], h[..., self.modes[n]])
+        if self.tie is not None:
+            b = self.blocks(g[:, self.lead])
+            for n in range(1, len(self.modes)):
+                g[..., self.modes[n]] += torch.matmul(self.tie[n], b[..., self.modes[n]])
+        return g
+
+
 class DayOperator(nn.Module):
     """The operator inside the core: ``forward(x, doy)`` → (force, offset) of the day [B, P, V], per day, a draw for every
     member, from the state the day starts from (the offset is None for an operator without one); the board of the
@@ -116,7 +152,7 @@ class DayOperator(nn.Module):
 
     ``pi``: the Π field that carries the force (``PiField.push``); its random generator and its number of members are the
     operator's. ``file``: what ``scripts/topo/day_operator.py fit`` keeps, or ``day_noise.py`` for the Gaussian force.
-    ``begin(board, force)`` gives the first day its past: the board of the refined analysis [n, K, H, W] as
+    ``begin(board, force, before)`` gives the first day its past: the board of the refined analysis [n, K, H, W] as
     ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
@@ -126,26 +162,24 @@ class DayOperator(nn.Module):
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER):
         super().__init__()
-        from ncore.stochastic.response import cholesky
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
         self.scale, self.mean, self.together, self.silent, self.order = float(scale), float(mean), bool(together), False, tuple(order)
         self.at_end = ck.get("when") == "end"  # what it draws belongs to the day's end and mean, not to its force and offset
         self.deg = np.asarray(ck["deg"])
-        at = [np.where(self.deg == n)[0] for n in range(int(self.deg.max()) + 1)]
-        self.modes = [slice(i[0], i[-1] + 1) for i in at]
-        self.L = cholesky(np.asarray(ck["S"]))
         law = getattr(pi, "annihilation", None)
-        self.P, self.rows = pi.P if law is None or not self.at_end else law.P, self.L.shape[-1]  # with the vapour's rows, if the law has them
+        self.P = pi.P if law is None or not self.at_end else law.P  # with the vapour's rows, if the law has them
+        self.rows = np.asarray(ck["S"]).shape[-1]
         if self.rows not in (self.P, 2 * self.P):
             raise ValueError(f"a force of {self.rows} rows for a field of {self.P}")
         inv = np.asarray(ck["inv"], np.float64)
         self.register_buffer("inv", torch.tensor(inv), persistent=False)
         self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
-        self._first = (None, None)
+        self.creation = Creation.of(ck, self.fwd)
+        self._first = (None, None, None)
         self.z = self.z_before = self.g = self.flow = self.record = None
         self.sets, self.K = [], 0
-        lag = np.zeros((self.rows, len(self.modes))) if ck.get("lag1") is None else np.repeat(np.atleast_2d(np.asarray(ck["lag1"], float)), self.P, 0)[:self.rows]
+        lag = np.zeros((self.rows, int(self.deg.max()) + 1)) if ck.get("lag1") is None else np.repeat(np.atleast_2d(np.asarray(ck["lag1"], float)), self.P, 0)[:self.rows]
         self.lag = torch.tensor(lag, dtype=torch.float32)[:, self.deg][None]  # [1, rows, M], of the Gaussian force
         if ck.get("state") is None:
             return
@@ -170,14 +204,13 @@ class DayOperator(nn.Module):
     def members(self) -> int:
         return int(self.pi[0].members)
 
-    def begin(self, board: torch.Tensor | None, force: torch.Tensor | None):
-        self._first = (board, force)
+    def begin(self, board: torch.Tensor | None, force: torch.Tensor | None, before: torch.Tensor | None = None):
+        self._first = (board, force, board if before is None else before)
 
     def reset(self):
         """A new forecast: its first day has the past that ``begin`` gave."""
-        z, g = self._first
-        self.z = None if z is None else torch.as_tensor(z).float().repeat_interleave(self.members, 0)
-        self.z_before = self.z
+        z, g, before = self._first
+        self.z, self.z_before = (None if b is None else torch.as_tensor(b).float().repeat_interleave(self.members, 0) for b in (z, before))
         self.g = None if g is None else (torch.as_tensor(g).double() @ self.fwd).float()
 
     def _centred(self, x):
@@ -189,12 +222,7 @@ class DayOperator(nn.Module):
         return ((y - y.mean(1, keepdim=True)) * math.sqrt(M / (M - 1))).view_as(x)
 
     def _base(self, B: int):
-        h = self._centred(torch.randn(B, self.rows, len(self.deg), generator=self.pi[0].generator))
-        g = torch.zeros_like(h)
-        for n in range(1, len(self.modes)):
-            s = self.modes[n]
-            g[..., s] = torch.matmul(self.L[n], h[..., s])
-        return g
+        return self.creation(self._centred(torch.randn(B, self.rows, len(self.deg), generator=self.pi[0].generator)))
 
     def _conditions(self, x, S, z, before, rows):
         B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}

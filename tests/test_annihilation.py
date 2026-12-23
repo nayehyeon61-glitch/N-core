@@ -53,6 +53,32 @@ def test_what_goes_with_the_state_is_taken_off_and_the_rest_keeps_the_variance(r
     assert np.abs((got[3] @ pi.fwd.float()).numpy() - (e - r)[:2]).max() < 0.02
 
 
+def test_the_mass_is_created_with_the_wind_on_both_hemispheres(rows):  # noqa: F811
+    """Low pressure where the vorticity is cyclonic, which has opposite signs on the two sides of the equator: a covariance per
+    degree does not see it, ``Creation`` with its tie draws it."""
+    import day_end as de
+    from ncore.stochastic.day_operator import Creation
+    pi, deg = field(rows)
+    at, T, P = slices(deg), 800, 3  # vorticity, temperature, ln p_s; for the end and for the mean of the day
+    blocks = Blocks(pi.inv, pi.fwd, deg)
+    w = np.random.default_rng(0).normal(size=(T, 2 * P, len(deg))).astype(np.float32)
+    w[..., deg == 0] = 0  # nothing is created in the mean of the sphere
+    signed = lambda c: blocks(torch.as_tensor(c[:, [0, P]])).numpy()[:, 4:8]  # noqa: E731  sin φ × and sin φ ∂_λ of the two vorticities
+    b = signed(w)
+    w[:, 2], w[:, 4] = -1.2 * b[:, 0] + 0.5 * w[:, 2], 0.4 * b[:, 3] + 0.8 * w[:, 4]
+    S0 = np.stack([np.zeros((2 * P, 2 * P))] + [np.einsum("tpm,tqm->pq", w[..., s], w[..., s]) / (T * (s.stop - s.start)) for s in at[1:]])
+    assert np.abs(S0[2:, 2, 0]).max() < 0.05
+    S, tie, lead = de.balanced(w, np.arange(T) < 600, at, {"zeta": (0, 1)}, {"inv": pi.inv, "fwd": pi.fwd, "deg": deg}, S0)
+    assert lead == [0, P] and np.allclose(S[1:, 2, 2], 0.25, atol=0.03) and not S[:, 0, 1:3].any()
+    x = Creation(S, deg, pi.inv, pi.fwd, tie, lead)(torch.randn(T, 2 * P, len(deg), generator=torch.Generator().manual_seed(1))).numpy()
+    corr = lambda c, p, q: (c[:, p] * signed(c)[:, q]).sum() / np.sqrt((c[:, p] ** 2).sum() * (signed(c)[:, q] ** 2).sum())  # noqa: E731
+    for p, q in ((2, 0), (4, 3), (1, 0), (5, 1)):
+        assert abs(corr(x, p, q) - corr(w, p, q)) < 0.03
+    assert corr(x, 2, 0) < -0.7
+    size = lambda c: np.stack([(c[..., s] ** 2).mean((0, 2)) for s in at[1:]])  # noqa: E731
+    assert np.abs(size(x) / size(w) - 1).max() < 0.12
+
+
 def test_the_next_day_sets_out_from_what_is_left(rows, tmp_path):  # noqa: F811
     plain, _, P, L = rows
     t = torch.load(plain, weights_only=False)
