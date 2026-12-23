@@ -100,7 +100,7 @@ def collect(a):
         shapes.update(truth=(len(days), 4, P, M), q_start=(len(days), n, M), q_truth=(len(days), 4, n, M), q_err=(len(days), 4, n, M))
     if a.compact:
         del shapes["err_q"]
-        shapes["start"] = (len(days), 1, P, M)
+        shapes.update(start=(len(days), 1, P, M), d_start=(len(days), L, M), d_balance=(len(days), L, M), d_truth=(len(days), 4, L, M), d_err=(len(days), 4, L, M))
     if a.push:
         shapes["push"] = (len(days), P, M)
         ref = np.load(os.path.join(ROOT, a.push_size), allow_pickle=True)
@@ -146,6 +146,7 @@ def collect(a):
             mean = {v: 0.0 for v in ("z", "t", "u", "q", "sp")}
             doy = torch.tensor([day_of_year(t) for t in t0.tolist()])
             humid = lambda s: law.pack(view(s).q, doy).to(pi.fwd)  # noqa: E731
+            div = lambda s: view(s).div @ pi.fwd.to(view(s).div)  # noqa: E731
             for k, h in enumerate(HOURS):
                 times = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=h) for d in ds]
                 x = calm(hr.snapshots(six, times), times, tides[times[0].hour])
@@ -156,6 +157,9 @@ def collect(a):
                     put("truth", (now, k), (pi.pack_state(enc) - pi.seasonal(pi.xbar, doy)) @ pi.fwd)
                     put("q_truth", (now, k), o @ pi.fwd)
                     put("q_err", (now, k), (o - humid(m.passed[k])) @ pi.fwd)
+                if a.compact:
+                    put("d_truth", (now, k), div(enc))
+                    put("d_err", (now, k), div(enc) - div(m.passed[k]))
                 mean = {v: mean[v] + x[v] / 4 for v in mean}
             if "err_q" in A:
                 put("err_q", now, view(enc).q - view(m.passed[3]).q)
@@ -163,6 +167,9 @@ def collect(a):
                 e = mean[v] - y[v]
                 put("err_grid", (now, j), e if lev is None else e[:, levels.index(lev)])
             enc, set_out = m.began
+            if a.compact:
+                put("d_start", now, div(enc))
+                put("d_balance", now, div(enc) - div(set_out))
             if law is not None:
                 put("q_start", now, humid(enc) @ pi.fwd)
             put("balance", now, (pi.pack_state(enc) - pi.pack_state(set_out)) @ pi.fwd)
@@ -218,7 +225,7 @@ def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
                 taken, unit = stored(p, "balance")
                 taken = taken[:done[k]] * np.float32(unit)
                 x -= taken if x.ndim == taken.ndim else taken[:, None]
-            if n in ("err", "start", "push", "truth", "q_start", "q_truth", "q_err") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
+            if n not in ("err_q", "err_grid") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
                 turn = (b["inv"] @ b0["fwd"]).astype(dtype)
                 for i in range(0, len(x), 32):
                     x[i:i + 32] = x[i:i + 32] @ turn
@@ -575,7 +582,7 @@ def main():
     ap.add_argument("--push-size", default="runs/topo/memory_all/residual.npz", help="the residual that gives the pushes their size")
     ap.add_argument("--vapour-units", help="collect: the units of the humidity's rows (vapour --units); keeps what ``truth`` and ``vapour`` add too")
     ap.add_argument("--compact", action="store_true", help="collect: only what the closure of the day is fitted on, in half precision, every row in units of "
-                    "its size on the first days (0.6 instead of 1.3 GB a year)")
+                    "its size on the first days (0.7 instead of 1.3 GB a year), and the divergence of the wind as rows beside (d_…)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare, "level": level, "truth": truth, "vapour": vapour}[a.mode](a)
