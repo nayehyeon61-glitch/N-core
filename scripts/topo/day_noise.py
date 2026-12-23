@@ -60,6 +60,36 @@ def residual(a, z, dates, train):
     return y, C
 
 
+def memory(y, pair, S, R, wind, modes, size2, draws=48, seed=0):
+    """How much of a day's force and offset is there again a day later, [2 (or 1), N + 1]. The draws of two days share
+    only what their errors say of each, so their own correlation is too low; the errors do not have that problem: their
+    covariance from one day to the next is ρ_g(n) of what the force makes of their variance and ρ_b(n) of what the offset
+    makes of it (what neither says is taken to have no memory). Least squares over the rows and hours of a degree."""
+    import torch
+    from ncore.stochastic.response import cholesky
+    P, N = R.P, R.N
+    both = S.shape[1] > P
+    lag = 0.0  # [4P, N + 1]
+    for c in np.array_split(pair, -(-len(pair) // 48)):
+        x = y[c[:, 1]] * y[c[:, 0]]
+        lag = lag + np.stack([x[..., s].mean(2, dtype=np.float64).sum(0) for s in modes], 1) / len(pair)
+    gen, L = torch.Generator().manual_seed(seed), cholesky(S)
+    i = np.linspace(0, len(pair) - 1, draws).astype(int)
+    u = R.shape(L, torch.randn(draws, S.shape[1], y.shape[2], generator=gen))
+    e = R.forward(u[:, :P], wind(pair[i, 1]))
+    power = lambda a, b: np.stack([(a[..., s].double() * b[..., s].double()).mean((0, 2)).numpy() for s in modes], 1)  # noqa: E731
+    G = [power(e, e)]
+    if both:
+        b = u[:, P:].repeat(1, 4, 1)
+        x = power(e, b)
+        G = [G[0] + x, power(b, b) + x]
+    out = np.zeros((len(G), N + 1))
+    for n in range(1, N + 1):
+        A = np.stack([g[:, n] for g in G], 1) / size2[:, n, None]
+        out[:, n] = np.linalg.lstsq(A, lag[:, n] / size2[:, n], rcond=None)[0]
+    return out
+
+
 def tables_of(world):
     """The tables of the Π field of a world's .arg file, and the world."""
     import torch
@@ -79,14 +109,18 @@ def main():
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--response", default="runs/topo/frame/it0/response_moving.npz")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--panel", help="what panel 1 infers for the collection's days (day_net.py predict): what it leaves is what is random")
+    ap.add_argument("--on", type=int, nargs="+", help="the years S and N are fitted on (default --train); with --panel one the network has not seen")
     ap.add_argument("--world", help="the world that takes the new force")
     ap.add_argument("--name", default="n1", help="runs/topo/<name>.arg, runs/topo/frame/pi_<name>.pt, runs/topo/day_operator/<name>.pt")
     ap.add_argument("--no-offset", action="store_true", help="the force alone, as a control")
-    ap.add_argument("--rounds", type=int, default=8)
-    ap.add_argument("--sample", type=int, default=192, help="days per round")
+    ap.add_argument("--rounds", type=int, default=9)
+    ap.add_argument("--sample", type=int, default=96, help="days per round")
+    ap.add_argument("--settle", type=int, default=3, help="after this many rounds the estimates are means over the rounds since")
     ap.add_argument("--steps", type=int, default=40)
-    ap.add_argument("--tol", type=float, default=0.01)
+    ap.add_argument("--tol", type=float, default=0.04, help="of the solver; what it leaves is what a day says little of, where a draw stays the prior's")
     ap.add_argument("--start-noise", type=float, default=0.2, help="N of the first round, in units of the error's variance")
+    ap.add_argument("--start", help="start from the covariances of another fit (<collection>/force_<name>.npz)")
     ap.add_argument("--keep", action="store_true", help="keep the draws of all days (<collection>/force_<name>.npy)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -102,19 +136,34 @@ def main():
     R = DayResponse(os.path.join(ROOT, a.response), z["inv"])
     wind = Winds(a.response, dates) if R.moving else (lambda i: None)
     deg, P, N, rows = R.deg, R.P, R.N, z["rows"]
+    on = np.array([d.year in (a.on or a.train) for d in dates])
+    if a.panel:
+        u = np.load(os.path.join(ROOT, a.panel), mmap_mode="r")
+        days, sel = {"fitted": np.where(train)[0], "unseen": np.where(~train)[0]}, {b: (deg >= lo) & (deg <= hi) for b, (lo, hi) in BANDS.items()}
+        power = lambda: {(g, b): (y[k, 3 * P:][..., s].astype(np.float64) ** 2).sum((0, 2)) for g, k in days.items() for b, s in sel.items()}  # noqa: E731
+        was = power()
+        for i in np.array_split(np.arange(len(y)), -(-len(y) // 48)):
+            y[i] -= R.errors(torch.tensor(np.asarray(u[i])), wind(i)).numpy()
+        now = power()
+        print("what panel 1 leaves of the errors' variance after 24 h (mean over the rows): " + "; ".join(
+            f"{g} days " + " ".join(f"{b} {(now[g, b] / was[g, b]).mean():.3f}" for b in sel) for g in days if len(days[g])), flush=True)
     halves = {"force": slice(0, P)} if a.no_offset else {"force": slice(0, P), "offset": slice(P, 2 * P)}
-    size2 = np.stack([(y[train][:, :, deg == n].astype(np.float64) ** 2).mean((0, 2)) for n in range(N + 1)], 1)  # [4P, N + 1]
+    size2 = np.stack([(y[on][:, :, deg == n].astype(np.float64) ** 2).mean((0, 2)) for n in range(N + 1)], 1)  # [4P, N + 1]
     unit = np.concatenate([R.amp, np.sqrt(size2[:P])])[: P * len(halves)]  # [p, N + 1]: a push's size, the error after 6 h
     size2[:, 0] = np.inf
     S = np.stack([np.diag(unit[:, n] ** 2) * (1.0 if a.no_offset else np.repeat([1.0, 0.25], P)) for n in range(N + 1)])
     noise = torch.tensor(a.start_noise * size2)
+    if a.start:  # from another fit's covariances
+        f = np.load(os.path.join(ROOT, a.start))
+        S, noise = f["S"][:, : len(unit), : len(unit)], torch.tensor(np.maximum(f["noise"], 1e-4 * size2))
     gen = torch.Generator().manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
-    tr = np.where(train)[0]
+    tr = np.where(on)[0]
     t0 = time.time()
     count = np.array([(deg == n).sum() for n in range(N + 1)])
     at = [slice(np.where(deg == n)[0][0], np.where(deg == n)[0][-1] + 1) for n in range(N + 1)]
 
+    rest = None
     for k in range(a.rounds):
         L = cholesky(S)
         G, E, cnt = 0.0, 0.0, 0
@@ -126,11 +175,15 @@ def main():
             G = G + np.stack([torch.einsum("bpm,bqm->pq", u[..., s], u[..., s]).numpy() for s in at])
             E = E + np.stack([r[..., s].square().sum((0, 2)).numpy() for s in at], 1)
             cnt += len(i)
-        new = G / (count * cnt)[:, None, None]
+        new, left = G / (count * cnt)[:, None, None], E / (count * cnt)
+        if k >= a.settle:  # stochastic approximation (Delyon, Lavielle & Moulines 1999): the rounds since then count alike
+            g = 1.0 / (k - a.settle + 2)
+            new, left = S + g * (new - S), rest + g * (left - rest)
         tr_ = lambda c, n, h: (np.diag(c[n])[h] / unit[h, n] ** 2).sum()  # noqa: E731
         move = {g: max(abs(np.log(tr_(new, n, h) / tr_(S, n, h))) for n in range(1, N + 1)) for g, h in halves.items()}
-        S, noise = new, torch.tensor(np.maximum(E / (count * cnt), 1e-4 * size2))
+        S, rest, noise = new, left, torch.tensor(np.maximum(left, 1e-4 * size2))
         noise[:, 0] = np.inf
+        np.savez(os.path.join(ROOT, a.collection, f"force_{a.name}.npz"), S=S, noise=noise.numpy(), deg=deg, P=P, rounds=k + 1)
         print(f"round {k + 1}: {R.info['steps']} steps, largest change of a degree's variance (ln) " + ", ".join(f"{g} {v:.3f}" for g, v in move.items())
               + f" ({time.time() - t0:.0f} s)", flush=True)
     # what they are, and what they leave unsaid
@@ -148,27 +201,20 @@ def main():
                 c.append(f"{b} {ratio(amp[q], size[3 * P + q]):.2f} | " + ("" if a.no_offset else f"{ratio(amp[P + q], size[q]):.2f} | ")
                          + f"{(nz[q][:, n] * w).sum(1).mean() / w.sum():.2f} {(nz[3 * P + q][:, n] * w).sum(1).mean() / w.sum():.2f}")
             print(f"  {f + part:9s} " + "   ".join(c))
-    # the draws of all days and their memory
     L = cholesky(S)
-    take = np.arange(len(y)) if a.keep else tr
-    g = np.zeros((len(y), S.shape[1], len(deg)), np.float32)
-    for i in np.array_split(take, max(1, len(take) // 48)):
-        g[i] = R.invert(torch.tensor(y[i]), L, noise, a.steps, a.tol, draw=gen, flow=wind(i)).numpy()
     order = {d: i for i, d in enumerate(dates)}
-    pair = np.array([(order[d - dt.timedelta(days=1)], i) for i, d in enumerate(dates) if d - dt.timedelta(days=1) in order and train[i]]).reshape(-1, 2)
-    lag = np.zeros((len(halves), N + 1))
-    if len(pair) > 20:
-        for j, h in enumerate(halves.values()):
-            for n in range(1, N + 1):
-                x, w = (g[pair[:, c]][:, h, at[n]].astype(np.float64) / unit[h, n][None, :, None] for c in (0, 1))
-                lag[j, n] = (x * w).sum() / np.sqrt((x**2).sum() * (w**2).sum())
-        for j, h in enumerate(halves):
-            print(f"correlation of the {h} from one day to the next, degree 1 …: " + " ".join(f"{v:.2f}" for v in lag[j, 1:]))
+    pair = np.array([(order[d - dt.timedelta(days=1)], i) for i, d in enumerate(dates) if d - dt.timedelta(days=1) in order and on[i]])
+    lag = memory(y, pair, S, R, wind, at, size2)
+    for h, v in zip(halves, lag):
+        print(f"correlation of the {h} from one day to the next, degree 1 …: " + " ".join(f"{x:.2f}" for x in v[1:]))
     lag = lag.clip(0, 0.95)
     out = os.path.join(ROOT, a.collection)
     np.savez(os.path.join(out, f"force_{a.name}.npz"), S=S, noise=noise.numpy(), lag1=lag, inv=z["inv"], deg=deg, P=P, train=a.train, response=a.response)
-    if a.keep:
-        np.save(os.path.join(out, f"force_{a.name}.npy"), g)
+    if a.keep:  # a draw of every day's force and offset
+        g = np.lib.format.open_memmap(os.path.join(out, f"force_{a.name}.npy"), "w+", np.float32, (len(y), S.shape[1], len(deg)))
+        for i in np.array_split(np.arange(len(y)), -(-len(y) // 48)):
+            g[i] = R.invert(torch.tensor(y[i]), L, noise, a.steps, a.tol, draw=gen, flow=wind(i)).numpy()
+        g.flush()
     if a.world:
         op = f"runs/topo/day_operator/{a.name}.pt"
         os.makedirs(os.path.join(ROOT, "runs/topo/day_operator"), exist_ok=True)

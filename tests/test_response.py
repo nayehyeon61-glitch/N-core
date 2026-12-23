@@ -1,9 +1,14 @@
 """The core's day as a linear map and its inverse (ncore/stochastic/response.py, design.md §65.30)."""
+import os
+import sys
+
 import numpy as np
 import pytest
 import torch
 
 from ncore.stochastic.response import BLOCKS, Banded, DayResponse, cholesky
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
 
 
 @pytest.fixture(scope="module")
@@ -138,3 +143,21 @@ def test_the_moving_transpose(moving):
     out.backward()
     assert torch.allclose(f.grad, R.transpose(y, flow))
     assert float((f.detach() * f.grad).sum()) == pytest.approx(float(out.detach()), rel=1e-4)
+
+
+def test_memory_of_force_and_offset_is_read_off_the_errors(world):
+    import day_noise
+    R, sd, _ = world
+    P, T = R.P, 1500
+    S = np.stack([np.diag(np.concatenate([sd, 0.7 * sd])) ** 2] * (R.N + 1))
+    L, gen, rho = cholesky(S), torch.Generator().manual_seed(3), torch.tensor([0.6] * P + [0.2] * P)[:, None]
+    u = R.shape(L, torch.randn(T, 2 * P, R.M, generator=gen))
+    for t in range(1, T):
+        u[t] = rho * u[t - 1] + (1 - rho**2).sqrt() * u[t]
+    y = R.errors(u)
+    y = (y + 0.5 * y.std((0, 2), keepdim=True) * torch.randn(y.shape, generator=gen)).numpy()
+    at = [slice(*np.where(R.deg == n)[0][[0, -1]] + np.array([0, 1])) for n in range(R.N + 1)]
+    size2 = np.stack([(y[..., s] ** 2).mean((0, 2)) for s in at], 1)
+    pair = np.stack([np.arange(T - 1), np.arange(1, T)], 1)
+    lag = day_noise.memory(y, pair, S, R, lambda i: None, at, size2, draws=400)
+    assert np.abs(lag[0, 1:] - 0.6).max() < 0.1 and np.abs(lag[1, 1:] - 0.2).max() < 0.1

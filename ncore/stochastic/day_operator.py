@@ -13,11 +13,17 @@ of the deepest high and low of the persistent homology in every 5.625° cell, 6 
 So the topology is a variable of the forecast: it starts from the refined analysis, it conditions what the day creates,
 and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses.
 
+The parts are drawn one after the other, each knowing those before it (``STAGES``): the force and offset of the large
+scales first, then those of the small ones that go with them, then the board that goes with both. So the first choice is
+a probable one, and the panel that is turned next is the conditional panel of that choice.
+
 The flow carries a Gaussian draw to a draw of the data along the trigonometric path x_t = cos(πt/2) x₀ + sin(πt/2) x₁
-(Lipman et al. 2023, arXiv:2210.02747; Albergo & Vanden-Eijnden 2023, arXiv:2209.15571). For g the base has the force's
-own covariance per degree (``day_noise.py``), so a network that has learned nothing is the Gaussian random force; for z′
-it is white. g lives in the modes, the network on the data's grid. Without a network the operator is that Gaussian
-force with its memory, g = ρ(n) g₋₁ + √(1 − ρ²) g₀: what a learned one has to beat.
+(Lipman et al. 2023, arXiv:2210.02747; Albergo & Vanden-Eijnden 2023, arXiv:2209.15571). Every part has a time of its
+own: at 1 it is given, at 0 nothing is known of it, and one network fitted with all times apart holds every conditional
+law (independent times per part: Chen et al. 2024, arXiv:2407.01392). For g the base has the force's own covariance per
+degree (``day_noise.py``), so a network that has learned nothing is the Gaussian random force; for z′ it is white. g
+lives in the modes, the network on the data's grid. Without a network the operator is that Gaussian force with its
+memory, g = ρ(n) g₋₁ + √(1 − ρ²) g₀: what a learned one has to beat.
 """
 from __future__ import annotations
 
@@ -29,50 +35,71 @@ from torch import nn
 
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels
 
-TIME = 4  # sin and cos of πt/2 and of πt, as maps
+TIME = 4  # sin and cos of πt/2 and of πt, as maps, for every part
+STAGES = ((1, 12), (13, 999))  # the degrees of the force that are drawn first and second; the board comes last
 
 
 class DayFlow(nn.Module):
-    """v_θ(g_t, z_t, t | c). ``to_grid`` [M, H·W] and ``to_modes`` [H·W, M]; ``unit`` [P, N + 1]: the force's rms per
-    row and degree (0 where it has none); ``deg`` [M]. The force is seen whitened by row, the velocity is given in
-    units of the force's rms per degree, so the loss counts every row and degree by its own variance if asked to."""
+    """v_θ(g_t, z_t, t | c). ``to_grid`` [M, H·W] and ``to_modes`` [H·W, M]; ``deg`` [M], in rising order; ``row_rms`` [P]:
+    the force's rms on the sphere per row. The network sees the parts of the force as maps of their own, in units of it,
+    and so is the velocity it gives."""
 
     def __init__(self, to_grid, to_modes, deg, row_rms, n_board: int, n_cond: int, shape, width: int = 64, blocks: int = 1, drop: float = 0.0):
         super().__init__()
         self.register_buffer("to_grid", torch.as_tensor(to_grid).float(), persistent=False)
         self.register_buffer("to_modes", torch.as_tensor(to_modes).float(), persistent=False)
-        self.register_buffer("row_rms", torch.as_tensor(row_rms).float())  # [P]: rms of a row of the force on the sphere
-        self.register_buffer("on", (torch.as_tensor(deg) > 0).float(), persistent=False)
+        self.register_buffer("row_rms", torch.as_tensor(row_rms).float())
+        deg = np.asarray(deg)
+        if (np.diff(deg) < 0).any():
+            raise ValueError("the modes have to be sorted by degree")
+        self.register_buffer("on", torch.tensor(deg > 0).float(), persistent=False)
+        at = [np.where((deg >= lo) & (deg <= hi))[0] for lo, hi in STAGES]
+        self.at = [slice(int(i[0]), int(i[-1]) + 1) if len(i) else slice(0, 0) for i in at]
+        self.parts = len(STAGES) + 1
         self.P, self.K, self.shape = len(row_rms), int(n_board), tuple(shape)
-        self.net = UNet(self.P + self.K + n_cond + TIME, self.P + self.K, width, blocks, drop)
+        self.net = UNet(len(STAGES) * self.P + self.K + n_cond + TIME * self.parts, self.P + self.K, width, blocks, drop)
+
+    def spread(self, t):
+        """The times of the parts [B, parts] as the times of the modes [B, 1, M] and of the board [B]."""
+        m = torch.zeros(t.shape[0], 1, self.on.shape[0], dtype=t.dtype)
+        for k, s in enumerate(self.at):
+            m[..., s] = t[:, k, None, None]
+        return m, t[:, -1]
 
     def forward(self, g, z, t, c):
-        """g [B, P, M] (physical), z [B, K, H, W], t [B], c [B, C, H, W] → their velocities."""
+        """g [B, P, M] (physical), z [B, K, H, W], t [B, parts] (or [B]: one time for all), c [B, C, H, W] → their velocities."""
         B = g.shape[0]
         H, W = self.shape
+        t = t[:, None].expand(B, self.parts) if t.dim() == 1 else t
         th = 0.5 * math.pi * t
-        tf = torch.stack([th.sin(), th.cos(), (2 * th).sin(), (2 * th).cos()], 1)[:, :, None, None].expand(B, TIME, H, W)
-        gg = ((g @ self.to_grid) / self.row_rms[None, :, None]).view(B, self.P, H, W)
-        o = self.net(torch.cat([gg, z, c, tf], 1))
+        tf = torch.cat([th.sin(), th.cos(), (2 * th).sin(), (2 * th).cos()], 1)[:, :, None, None].expand(B, TIME * self.parts, H, W)
+        maps = [((g[..., s] @ self.to_grid[s]) / self.row_rms[None, :, None]).view(B, self.P, H, W) for s in self.at]
+        o = self.net(torch.cat([*maps, z, c, tf], 1))
         vg = (o[:, :self.P].flatten(2) @ self.to_modes) * self.on * self.row_rms[None, :, None]
         return vg, o[:, self.P:]
 
 
 def path(x0, x1, t):
-    """(x_t, dx_t/dt) of the trigonometric path; t [B]."""
-    th = (0.5 * math.pi * t).view(-1, *[1] * (x0.dim() - 1))
+    """(x_t, dx_t/dt) of the trigonometric path; t [B], or of a shape that goes with x."""
+    th = 0.5 * math.pi * (t.view(-1, *[1] * (x0.dim() - 1)) if t.dim() == 1 else t)
     return th.cos() * x0 + th.sin() * x1, 0.5 * math.pi * (th.cos() * x1 - th.sin() * x0)
 
 
 @torch.no_grad()
-def carry(flow: DayFlow, g, z, c, steps: int = 8):
-    """The base draws (g, z) along the learned flow (Heun's method)."""
-    h = 1.0 / steps
-    for i in range(steps):
-        t = torch.full((g.shape[0],), i * h)
-        a, b = flow(g, z, t, c)
-        a1, b1 = flow(g + h * a, z + h * b, t + h, c)
-        g, z = g + 0.5 * h * (a + a1), z + 0.5 * h * (b + b1)
+def carry(flow: DayFlow, g, z, c, steps: int = 4, together: bool = False):
+    """The base draws (g, z) along the learned flow (Heun's method, ``steps`` for every part): one part after the other,
+    or all of them ``together``."""
+    h, t = 1.0 / steps, torch.zeros(g.shape[0], flow.parts)
+    for parts in [list(range(flow.parts))] if together else [[k] for k in range(flow.parts)]:
+        move = torch.zeros(1, flow.parts)
+        move[:, parts] = 1.0
+        on, last = flow.spread(move)
+        for i in range(steps):
+            t[:, parts] = i * h
+            a, b = flow(g, z, t, c)
+            t[:, parts] = (i + 1) * h
+            a1, b1 = flow(g + h * on * a, z + h * last * b, t, c)
+            g, z = g + 0.5 * h * on * (a + a1), z + 0.5 * h * last * (b + b1)
     return g, z
 
 
@@ -87,14 +114,15 @@ class DayOperator(nn.Module):
     ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
-    ``mean``: one on that mean."""
+    ``mean``: one on that mean. ``steps``: of the flow for every part; ``together``: all parts at once."""
 
-    def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None):
+    def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
+                 together: bool = False):
         super().__init__()
         from ncore.stochastic.response import cholesky
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
-        self.scale, self.mean, self.silent = float(scale), float(mean), False
+        self.scale, self.mean, self.together, self.silent = float(scale), float(mean), bool(together), False
         self.deg = np.asarray(ck["deg"])
         at = [np.where(self.deg == n)[0] for n in range(int(self.deg.max()) + 1)]
         self.modes = [slice(i[0], i[-1] + 1) for i in at]
@@ -185,7 +213,7 @@ class DayOperator(nn.Module):
             clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
             z = clim if self.z is None else self.z
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))
-            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before), self.steps)
+            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before), self.steps, self.together)
             self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
         self.g = g
         M = self.members

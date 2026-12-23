@@ -6,8 +6,10 @@ the force and the offset g that a day needs and of the board z′ of the refined
          season's mean of the place
     c    ``--sets`` as in ``day_net.py`` (start, pairs, pairs-24 …) and ``force``: yesterday's g
 
-The four years 2013–2016 are the training unit; 2017 is unseen. The loss is given relative to a velocity of zero, which is
-the best one for the Gaussian force with nothing known (a share ρ² of the force known beforehand brings it to √(1 − ρ²)).
+The four years 2013–2016 are the training unit; 2017 is unseen. The parts are drawn one after the other (large scales of the
+force, small scales, board), so every part has its own time in the fit and its own loss, relative to a velocity of zero,
+which is the best one for a Gaussian with nothing known (a share ρ² of it known beforehand brings it to √(1 − ρ²)); how
+much less it is with the parts before it given is what the first choice says about the second.
 
 ``test`` asks the drawn distributions what a forecast would: for days of the unseen year, ``--members`` draws of the force
 are sent through the core's response, the part no constant force says is added, and the errors they give are scored
@@ -34,6 +36,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
+from ncore.stochastic.day_operator import STAGES, DayFlow, carry, path  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, grid_to_cells, season  # noqa: E402
 
 ROOT = df.ROOT
@@ -68,6 +71,7 @@ def prepare(a):
     deg, S = f["deg"], f["S"]
     area = float(f["inv"][deg == 0].astype(np.float64).mean() ** -2)  # of the sphere [m²]: the modes are normalised with it
     sd = np.sqrt((g[ok][:, :, deg > 0].astype(np.float64) ** 2).sum(-1).mean(0) / area)  # [P]: rms on the sphere
+    size = np.stack([(g[ok][:, :, (deg >= lo) & (deg <= hi)].astype(np.float64) ** 2).sum(-1).mean(0) for lo, hi in STAGES])  # [parts, P]
     xyz, faces = dn.sphere(f["inv"].shape[1])
     to_grid = f["inv"] @ dn.cells_to_grid(xyz, faces, lat, lon).T
     to_modes = grid_to_cells(lat, lon, xyz).T @ np.linalg.pinv(f["inv"].astype(np.float64))
@@ -85,13 +89,12 @@ def prepare(a):
     fixed = fixed_channels(st["land_sea_mask"], st["geopotential_at_surface"] / 9.81e3, lat, len(lon))
     return {"dates": dates, "g": g[ok], "before": g[[order[d - dt.timedelta(days=1)] for d in dates]] if "force" in sets else None,
             "z": z1 / zsd[None, :, None, None], "zsd": zsd, "zclim": clim, "C": C, "keep": keep, "ang": season(doy)[:, 1:], "fixed": t(fixed)[None],
-            "area": area, "train": train, "test": test, "deg": deg, "L": cholesky(S), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
+            "size": t(size), "train": train, "test": test, "deg": deg, "L": cholesky(S), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
             "cond sets": a.sets, "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
 
 
 def fit(a):
     import torch
-    from ncore.stochastic.day_operator import DayFlow, path
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
     os.makedirs(out, exist_ok=True)
@@ -140,20 +143,25 @@ def fit(a):
 
     on = (deg > 0).float()
 
+    parts, names = flow.parts, ("large scales", "small scales", "board")
+
     def loss(i, gen=None, t=None, mirrored=False):
+        """[n, parts]: the error of the velocity of every part, in units of what a velocity of zero costs a Gaussian of
+        its size (rows alike); a part that is given (time 1) costs nothing."""
         n = len(i)
-        t = torch.rand(n, generator=gen) if t is None else t
+        if t is None:  # every part at a time of its own, a sixth of them not begun and a sixth of them given
+            t = (1.5 * torch.rand(n, parts, generator=gen) - 0.25).clamp(0, 1)
+        tg, tz = flow.spread(t)
         g0, z0 = base(n, gen)
-        gt, vg = path(g0, torch.tensor(D["g"][i]) * on, t)
-        zt, vz = path(z0, torch.tensor(D["z"][i]), t)
+        gt, vg = path(g0, torch.tensor(D["g"][i]) * on, tg)
+        zt, vz = path(z0, torch.tensor(D["z"][i]), tz)
         c = cond(i)
         if mirrored:
             gt, zt, vg, vz, c = turned(gt, zt, vg, vz, c)
         pg, pz = flow(gt, zt, t, c)
-        # per row, in units of the row's own rms on the sphere; (π/2)² · 1 is what a velocity of zero costs a Gaussian
-        eg = ((pg - vg) / rms).square().sum(-1).mean(1) / D["area"] / (math.pi / 2) ** 2
-        ez = ((pz - vz).square() * D["w"]).mean((1, 2, 3)) / (math.pi / 2) ** 2
-        return eg, ez
+        e = [((pg - vg)[..., s].square().sum(-1) / D["size"][k]).mean(1) for k, s in enumerate(flow.at)]
+        e.append(((pz - vz).square() * D["w"]).mean((1, 2, 3)))
+        return torch.stack(e, 1) * (t < 1) / (math.pi / 2) ** 2
 
     opt = torch.optim.AdamW(flow.net.parameters(), a.lr, weight_decay=a.decay)
     T = len(D["dates"])
@@ -163,45 +171,49 @@ def fit(a):
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.15)
     rng = np.random.default_rng(a.seed)
 
-    def score(ix, rounds=2):  # the same noises and times every time it is asked
+    def score(ix, alone=False):
+        """[parts]: the loss of every part as it is drawn, with the parts before it given (``alone``: not given) and those
+        after it not begun; the same noises and times every time it is asked."""
         flow.eval()
         gen = torch.Generator().manual_seed(1234)
-        s = np.zeros(2)
+        s = np.zeros(parts)
         with torch.no_grad():
-            for r in range(rounds):
+            for k in range(parts):
                 for j in range(0, len(ix), 32):
                     i = ix[j:j + 32]
-                    t = (torch.arange(len(i)) + 0.5 * (r + torch.rand(len(i), generator=gen))) / len(i)
-                    eg, ez = loss(i, gen, t.clamp(0, 1))
-                    s += float(eg.sum()), float(ez.sum())
+                    t = torch.zeros(len(i), parts)
+                    t[:, :k] = 0.0 if alone else 1.0
+                    t[:, k] = (torch.arange(len(i)) + torch.rand(len(i), generator=gen)) / len(i)
+                    s[k] += float(loss(i, gen, t)[:, k].sum())
         flow.train()
-        return s / len(ix) / rounds
+        return s / len(ix)
 
+    say = lambda v: " ".join(f"{n} {x:.4f}" for n, x in zip(names, v))  # noqa: E731
+    weight = torch.tensor([1.0] * len(STAGES) + [a.board_weight])
     t0 = time.time()
-    zero = score(held)
-    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); untrained: force {zero[0]:.4f}, board {zero[1]:.4f}", flush=True)
-    best, state, seen = 1e9, None, 0.0
+    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); 1 = nothing known", flush=True)
+    best, state = 1e9, None
     for ep in range(a.epochs):
-        perm, seen = rng.permutation(tr), np.zeros(2)
+        perm, seen = rng.permutation(tr), np.zeros(parts)
         for j in range(0, len(perm), a.batch):
             i = perm[j:j + a.batch]
             opt.zero_grad()
-            eg, ez = loss(i, mirrored=a.mirror and bool(rng.integers(2)))
-            (eg.mean() + a.board_weight * ez.mean()).backward()
+            e = loss(i, mirrored=a.mirror and bool(rng.integers(2)))
+            (e * weight).sum(1).mean().backward()
             torch.nn.utils.clip_grad_norm_(flow.net.parameters(), 1.0)
             opt.step()
             sched.step()
-            seen += float(eg.detach().sum()), float(ez.detach().sum())
+            seen += e.detach().sum(0).numpy()
         if ep % a.say == a.say - 1 or ep == a.epochs - 1:
             v = score(held)
-            m = v[0] + a.board_weight * v[1]
+            m = float(v @ weight.numpy())
             if m < best:
                 best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
-            print(f"  epoch {ep + 1}: fitted force {seen[0] / len(tr):.4f} board {seen[1] / len(tr):.4f} | held out {v[0]:.4f} {v[1]:.4f} ({time.time() - t0:.0f} s)", flush=True)
+            print(f"  epoch {ep + 1}: fitted {say(seen / len(tr) / (5 / 6))} | held out, one after the other: {say(v)} ({time.time() - t0:.0f} s)", flush=True)
     flow.load_state_dict(state)
-    v = score(te)
-    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "untrained": zero.tolist(), "test loss": v.tolist()}
-    print(f"{a.year}, unseen: loss of the flow, force {v[0]:.4f} (nothing known {zero[0]:.4f}), board {v[1]:.4f}", flush=True)
+    v, u = score(te), score(te, alone=True)
+    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "test loss": v.tolist(), "alone": u.tolist()}
+    print(f"{a.year}, unseen, loss of the flow (1 = nothing known): {say(v)}; every part without the ones before it: {say(u)}", flush=True)
     torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
                 "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"],
@@ -219,7 +231,6 @@ def fair_crps(x, y):
 
 def test(a):
     import torch
-    from ncore.stochastic.day_operator import DayFlow, carry
     from ncore.stochastic.response import DayResponse, cholesky
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
@@ -271,7 +282,7 @@ def test(a):
         if D["before"] is not None:
             c.append(((g1 @ D["to_grid"])[None] / rms).view(1, Q, H, W))
         with torch.no_grad():
-            go, zo = carry(flow, g0, torch.randn(m, K, H, W, generator=gen), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps)
+            go, zo = carry(flow, g0, torch.randn(m, K, H, W, generator=gen), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together)
         eta = torch.randn(m, 4 * P, M, generator=gen)
         eta = (eta - eta.mean(0)) * math.sqrt(m / (m - 1)) * sd_eta
         wind = None if winds is None else tuple(torch.from_numpy(np.array(x[j])).expand(m, *x[j].shape) for x in winds)
@@ -348,7 +359,8 @@ def main():
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--board-weight", type=float, default=0.5)
     ap.add_argument("--no-mirror", dest="mirror", action="store_false", help="do not fit in the world with exchanged hemispheres too")
-    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--steps", type=int, default=4, help="of the flow, for every part")
+    ap.add_argument("--together", action="store_true", help="test: all parts at once")
     ap.add_argument("--members", type=int, default=8)
     ap.add_argument("--every", type=int, default=6)
     ap.add_argument("--response", default="runs/topo/frame/it0/response_moving.npz")

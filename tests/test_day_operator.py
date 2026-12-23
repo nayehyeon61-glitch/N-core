@@ -159,10 +159,48 @@ def test_the_flow_learns_a_conditional_mean_and_variance():
     g1, z1, c, a = batch(256)
     on = torch.tensor(deg > 0)
     with torch.no_grad():
-        x, _ = carry(flow, torch.randn(g1.shape, generator=gen) * on, z1, c, 8)
+        x, _ = carry(flow, torch.randn(g1.shape, generator=gen) * on, z1, c, 8, together=True)
     r = torch.corrcoef(torch.stack([x[..., on].flatten(), a[..., on].flatten()]))[0, 1]
     assert r > 0.75 and 0.75 < float(x[..., on].std()) < 1.2
 
 
 def test_season_and_levels():
     assert set(FULL) <= set(LEVELS) and season([0]).shape == (1, 3)
+
+
+def test_the_second_part_is_drawn_for_the_first_one():
+    """The board of the data is the map of the day's force and a little more: drawn one after the other it goes with the
+    force that was drawn, and with nothing else."""
+    deg, to_grid, to_modes = harmonics()
+    torch.manual_seed(0)
+    gen = torch.Generator().manual_seed(1)
+    on, g2 = torch.tensor(deg > 0), torch.tensor(to_grid, dtype=torch.float32)
+    flow = DayFlow(to_grid, to_modes, deg, np.ones(1) * (len(deg) - 1) ** 0.5 / (H * W) ** 0.5, 1, 1, (H, W), 24)
+    unit = float((torch.randn(200, 1, len(deg), generator=gen) * on @ g2).std())
+    opt = torch.optim.Adam(flow.net.parameters(), 4e-3)
+    noise = lambda B: torch.randn(B, 1, len(deg), generator=gen) * on  # noqa: E731
+    c = torch.zeros(1, 1, H, W)
+    for _ in range(300):
+        g1 = noise(32)
+        z1 = 0.9 * (g1 @ g2).view(32, 1, H, W) / unit + math.sqrt(1 - 0.81) * torch.randn(32, 1, H, W, generator=gen)
+        t = (1.5 * torch.rand(32, flow.parts, generator=gen) - 0.25).clamp(0, 1)
+        tg, tz = flow.spread(t)
+        gt, vg = path(noise(32), g1, tg)
+        zt, vz = path(torch.randn(z1.shape, generator=gen), z1, tz)
+        pg, pz = flow(gt, zt, t, c.expand(32, -1, -1, -1))
+        loss = ((pg - vg).square().mean((1, 2)) * (t[:, 0] < 1)).mean() + ((pz - vz).square().mean((1, 2, 3)) * (t[:, -1] < 1)).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    g, z = carry(flow, noise(256), torch.randn(256, 1, H, W, generator=gen), c.expand(256, -1, -1, -1), 6)
+    m = (g @ g2).view(256, 1, H, W) / unit
+    r = torch.corrcoef(torch.stack([m.flatten(), z.flatten()]))[0, 1]
+    assert r > 0.7 and 0.8 < float(z.std()) < 1.2 and 0.8 < float(g[..., on].std()) < 1.2
+
+
+def test_the_times_of_the_parts():
+    deg = np.repeat(np.arange(16), 2 * np.arange(16) + 1)
+    flow = DayFlow(np.zeros((len(deg), 8)), np.zeros((8, len(deg))), deg, np.ones(2), 3, 1, (2, 4), 8)
+    m, z = flow.spread(torch.tensor([[0.2, 0.5, 0.9]]))
+    assert torch.allclose(m[0, 0, deg == 12], torch.tensor(0.2)) and torch.allclose(m[0, 0, deg == 13], torch.tensor(0.5))
+    assert float(z) == pytest.approx(0.9) and float(m[0, 0, 0]) == 0.0

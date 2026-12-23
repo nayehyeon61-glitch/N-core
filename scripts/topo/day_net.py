@@ -25,7 +25,8 @@ beyond a pole taken from the other side). Inputs (``--sets``, joined by +):
     moments   what else the refined field has inside a cell: its slopes and its variance
     arrival   the core's own forecast of the end of the day (known in the core after a first pass)
 
-    python scripts/topo/day_net.py fit --sets start --out-dir runs/topo/day_net
+    python scripts/topo/day_net.py fit --sets start --name start
+    python scripts/topo/day_net.py predict --name start
 """
 from __future__ import annotations
 
@@ -446,9 +447,33 @@ def dynamics(a):
     json.dump(result, open(os.path.join(out, f"{name}_{a.year}.json"), "w"), indent=1)
 
 
+def predict(a):
+    """What the fitted network ``--name`` infers for every day of the collection, through the module the core runs: the
+    source and the offset on the modes, <name>_all.npy [T, 2P, M] in the order of the collection's days."""
+    from types import SimpleNamespace
+
+    import torch
+    from ncore.stochastic.panel import DayPanel
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    z = df.load(a.collection, ())
+    P, t = z["rows"]["lnps"][1], lambda x: torch.as_tensor(np.asarray(x)).float()  # noqa: E731
+    pi = SimpleNamespace(P=P, deg=torch.as_tensor(z["deg"]), inv=t(z["inv"]), fwd=t(z["fwd"]))
+    net = DayPanel(pi, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"), z["levels"])
+    dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+    doy = np.array([d.timetuple().tm_yday - 1 for d in dates])
+    maps = {(y, v): np.load(os.path.join(ROOT, a.starts, str(y), f"{v}.npy"), mmap_mode="r") for y in sorted({d.year for d in dates}) for v in ("u", "v", "t", "q", "z", "sp")}
+    out = np.lib.format.open_memmap(os.path.join(ROOT, a.out_dir, f"{a.name}_all.npy"), "w+", np.float32, (len(dates), 2 * P, len(z["deg"])))
+    for i in np.array_split(np.arange(len(dates)), -(-len(dates) // 32)):
+        x = {v: t(np.stack([maps[dates[k].year, v][doy[k]] for k in i])) for v in ("u", "v", "t", "q", "z", "sp")}
+        f, _, b = net(x, torch.tensor(doy[i]))
+        out[i] = (torch.cat([f, b], 1) @ pi.fwd).numpy()
+    out.flush()
+    print(f"{len(dates)} days → {a.out_dir}/{a.name}_all.npy", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["fit", "dynamics"])
+    ap.add_argument("mode", choices=["fit", "predict", "dynamics"])
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--response", default="runs/topo/frame/it0/response_moving.npz")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
@@ -474,7 +499,7 @@ def main():
     ap.add_argument("--ahead", type=int, nargs="+", default=[6, 24], help="dynamics: hours")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"fit": fit, "dynamics": dynamics}[a.mode](a)
+    {"fit": fit, "predict": predict, "dynamics": dynamics}[a.mode](a)
 
 
 if __name__ == "__main__":
