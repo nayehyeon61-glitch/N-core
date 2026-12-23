@@ -30,6 +30,7 @@ squares with the truth's, the mean of every vertex removed).
 
   python scripts/topo/flow_noise.py fit --left-out 2 --name fm17
   python scripts/topo/flow_noise.py test --left-out 2 --name fm17
+  python scripts/topo/flow_noise.py export --left-out 2 --name fm17     (→ fm17.op.pt, for the core: §65.27)
 """
 from __future__ import annotations
 
@@ -50,70 +51,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dual_structure as ds  # noqa: E402
 import pair_target as pt  # noqa: E402
 from ncore.stochastic.combination import tables  # noqa: E402
-
-T_FEATURES = 4  # sin and cos of πt/2 and of πt
-
-
-class Block(nn.Module):
-    """Attention among a vertex and its neighbours, then a feed-forward step; the flow's time enters every block."""
-
-    def __init__(self, d: int):
-        super().__init__()
-        self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
-        self.q, self.k, self.v = nn.Linear(d, d), nn.Linear(d, d), nn.Linear(d, d)
-        self.ff = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
-        self.time = nn.Linear(T_FEATURES, d)
-        self.scale = d ** -0.5
-
-    def forward(self, x, tf, nb, mask):  # x [B, V, d]; tf [B, T_FEATURES]; nb, mask [V, 7]
-        h = self.n1(x + self.time(tf)[:, None])
-        k, v = self.k(h)[:, nb], self.v(h)[:, nb]  # [B, V, 7, d]
-        att = (self.q(h).unsqueeze(2) * k).sum(-1) * self.scale
-        att = att.masked_fill(~mask, float("-inf")).softmax(-1)
-        x = x + (att.unsqueeze(-1) * v).sum(2)
-        return x + self.ff(self.n2(x))
-
-
-class FlowNet(nn.Module):
-    """v_θ(x_t, t | c): x [B, V, n_x], t [B], c [B, V, n_c] → [B, V, n_x]. The output layer starts at zero."""
-
-    def __init__(self, n_x: int, n_c: int, tab: dict, n_vertices: int, d: int = 48, blocks: int = 3, place: int = 8):
-        super().__init__()
-        self.register_buffer("nb", tab["vnb"][0], persistent=False)
-        self.register_buffer("mask", tab["vnb"][1], persistent=False)
-        self.place = nn.Parameter(torch.zeros(n_vertices, place))
-        self.embed = nn.Linear(n_x + n_c + place, d)
-        self.blocks = nn.ModuleList([Block(d) for _ in range(blocks)])
-        self.norm = nn.LayerNorm(d)
-        self.out = nn.Linear(d, n_x)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, x, t, c):
-        th = 0.5 * math.pi * t
-        tf = torch.stack([th.sin(), th.cos(), (2 * th).sin(), (2 * th).cos()], -1).to(x)
-        h = self.embed(torch.cat([x, c, self.place[None].expand(x.shape[0], -1, -1)], -1))
-        for b in self.blocks:
-            h = b(h, tf, self.nb, self.mask)
-        return self.out(self.norm(h))
-
+from ncore.stochastic.flow_operator import FlowNet, sample  # noqa: E402
 
 def interpolant(x0, x1, t):
     """(x_t, dx_t/dt) of the trigonometric path; t [B]."""
     th = (0.5 * math.pi * t).view(-1, 1, 1)
     return th.cos() * x0 + th.sin() * x1, 0.5 * math.pi * (th.cos() * x1 - th.sin() * x0)
-
-
-@torch.no_grad()
-def sample(net, x0, c, steps: int = 8):
-    """Carry the base draws x0 [B, V, n_x] along the learned flow (Heun's method)."""
-    x, h = x0, 1.0 / steps
-    for i in range(steps):
-        t0 = torch.full((x.shape[0],), i * h)
-        v0 = net(x, t0, c)
-        v1 = net(x + h * v0, t0 + h, c)
-        x = x + 0.5 * h * (v0 + v1)
-    return x
 
 
 def load(a):
@@ -201,8 +144,8 @@ def prepare(a):
         return torch.cat([(fs[ii] / s_s[:, None]).transpose(1, 2), (fl[ii] / s_l[:, None]).transpose(1, 2),
                           geo[None].expand(len(ii), V, 3), sea], -1)  # [B, V, 2R + 5]
 
-    return dict(g=g, pc=pc, R=R, V=V, data=data, deg=deg, part=part, beta=beta, chol=chol, F=F, s_e=s_e, w=w.float(),
-                train=train, cond=cond, n_c=2 * R + 5)
+    return dict(g=g, pc=pc, R=R, V=V, data=data, deg=deg, part=part, beta=beta, chol=chol, F=F, s_e=s_e, s_s=s_s,
+                s_l=s_l, xyz=xyz, w=w.float(), train=train, cond=cond, n_c=2 * R + 5)
 
 
 def fit(a):
@@ -269,6 +212,31 @@ def fit(a):
         torch.save({"state": net.state_dict(), "width": a.width, "blocks": a.blocks, "cut": a.cut, "top": a.top,
                     "left_out": a.left_out, "collections": a.collections, "epoch": ep + 1,
                     "held": eh / zh, "train": tot / base}, os.path.join(out, a.name + ".pt"))
+
+
+def export(a):
+    """Write the one file the core's operator reads (``ncore.stochastic.flow_operator.FlowOperator``): the network
+    and what it was trained with, on the vertices or per degree label, free of any basis of the modes (the core has
+    its own)."""
+    torch.set_num_threads(a.threads)
+    p = prepare(a)
+    ck = torch.load(os.path.join(ROOT, a.out, a.name + ".pt"), weights_only=False)
+    g, pc, R, deg = p["g"], p["pc"], p["R"], p["deg"]
+    n = int(deg.max()) + 1
+    beta = torch.zeros(R, n, dtype=torch.float64)
+    for k in range(n):
+        m = (deg == k).nonzero()
+        if len(m):
+            beta[:, k] = p["beta"][:, m[0, 0]]  # the same for every mode of a label (zero outside cut … top)
+    out = {"state": ck["state"], "width": ck["width"], "blocks": ck["blocks"], "cut": ck["cut"], "top": ck["top"],
+           "big": 12, "beta": beta, "chol": p["chol"], "s_e": p["s_e"], "s_s": p["s_s"], "s_l": p["s_l"],
+           "stand": torch.as_tensor(pt.standing(a, R)), "rows": pc.row_idx.tolist(), "xyz": p["xyz"],
+           "edges": np.asarray(g["edges"]), "faces": np.asarray(g["faces"]), "steps": a.steps,
+           "collections": ck["collections"], "left_out": ck["left_out"], "held": ck["held"]}
+    path = os.path.join(ROOT, a.out, a.name + ".op.pt")
+    torch.save(out, path)
+    print(f"{path}: rows {len(out['rows'])}, degrees {out['cut']}–{out['top']}, loss of the left-out year "
+          f"{out['held']:.4f}", flush=True)
 
 
 def local_energy(x, nb, mask, rounds: int = 3):
@@ -360,7 +328,7 @@ def test(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["fit", "test"])
+    ap.add_argument("cmd", choices=["fit", "test", "export"])
     ap.add_argument("--out", default="runs/topo/flow_noise")
     ap.add_argument("--name", default="fm")
     ap.add_argument("--collections", nargs="+", default=pt.COLLECTIONS)
@@ -383,7 +351,7 @@ def main():
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
-    {"fit": fit, "test": test}[a.cmd](a)
+    {"fit": fit, "test": test, "export": export}[a.cmd](a)
 
 
 if __name__ == "__main__":

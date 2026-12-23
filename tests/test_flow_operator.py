@@ -1,0 +1,153 @@
+"""The flow-matching operator of the small scales' innovation inside the core (design.md §65.27): what it draws at
+the end of a forecast day, how the increment enters, and what it switches off."""
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
+from ncore.manifold import ManifoldOperators, SphereMesh
+from ncore.stochastic.combination import tables
+from ncore.stochastic.flow_operator import FlowNet, FlowOperator
+from ncore.stochastic.pifield import PiField, season_basis
+
+F64 = torch.float64
+N_MAX, CUT, TOP = 6, 3, 5
+
+
+@pytest.fixture(scope="module")
+def setup():
+    mesh = SphereMesh.icosahedral(3)
+    ops = ManifoldOperators(mesh, dtype=F64)
+    ops.coboundary_form = True
+    lat = torch.tensor(mesh.lat, dtype=F64)
+    core = SigmaPrimitiveEquations(ops, torch.zeros(ops.mass.shape[0], dtype=F64))
+    core.flux_continuity = core.exact_harmonic = True
+    L, V = len(core.sigma), ops.mass.shape[0]
+    P, R = 2 * L + 1, 2 * L
+
+    def state(batch, seed=3):
+        g = torch.Generator().manual_seed(seed)
+
+        def smooth():
+            x = ops.inverse_laplacian(torch.randn(batch, L, V, generator=g, dtype=F64))
+            return x / x.std()
+
+        zeta = 3e-5 * torch.sin(2 * lat)[None, None] + 1e-5 * smooth()
+        temp = core.t_ref[:, None] + 15 * torch.cos(lat)[None, None] + 2 * smooth()
+        z = torch.zeros(batch, L, V, dtype=F64)
+        return SigmaState(zeta, z, temp, z.clone(), torch.full((batch, V), math.log(1e5), dtype=F64))
+
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(N_MAX + 1, P, P, generator=g, dtype=F64)
+    tb = {"n_max": N_MAX, "xbar": torch.zeros(3, P, V, dtype=F64), "src": torch.zeros(3, P, V, dtype=F64),
+          "B": torch.zeros(N_MAX + 1, P, P, dtype=F64), "Q": A @ A.transpose(1, 2) / P + 0.1 * torch.eye(P, dtype=F64),
+          "sx": torch.ones(P, dtype=F64), "sd": torch.ones(P, dtype=F64)}
+    plain = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2)
+    xyz = ops.unit_xyz.double()
+    geo = {"xyz": xyz.numpy(), "edges": np.asarray(mesh.edges), "faces": np.asarray(mesh.faces)}
+    torch.manual_seed(1)
+    net = FlowNet(R, 2 * R + 5, tables(geo), V, d=8, blocks=1)  # its last layer is zero: the flow is the identity
+    beta = torch.zeros(R, N_MAX + 1, dtype=F64)
+    beta[:, CUT:TOP + 1] = torch.rand(R, TOP + 1 - CUT, generator=g, dtype=F64) * 0.5
+    chol = torch.zeros(N_MAX + 1, R, R, dtype=F64)
+    for n in range(N_MAX + 1):  # the base's factor: the rows' block of the random force's own
+        chol[n] = plain.Cm[(plain.deg == n).nonzero()[0, 0], :R, :R]
+    file = {"state": net.state_dict(), "width": 8, "blocks": 1, "cut": CUT, "top": TOP, "big": 2, "beta": beta,
+            "chol": chol, "s_e": torch.full((R,), 2.0), "s_s": torch.full((R,), 3.0), "s_l": torch.full((R,), 5.0),
+            "stand": 1e-6 * torch.randn(3, R, V, generator=g, dtype=F64), "rows": list(range(R)), "xyz": xyz,
+            "edges": geo["edges"], "faces": geo["faces"], "steps": 2}
+    return core, state, tb, file, L, P, R
+
+
+def test_identity_flow_draws_the_random_forces_own_gaussian_and_its_pressure(setup):
+    core, state, tb, file, L, P, R = setup
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2,
+                 flow_op={"file": file, "tie": 0.0})
+    op = pi.flow_op
+    part = (pi.deg >= CUT) & (pi.deg <= TOP)
+    assert op.sel.tolist() == part.nonzero()[:, 0].tolist() and op.keep.shape == (P, pi.deg.shape[0])
+    assert (op.keep[:, ~part] == 1).all() and (op.keep[:, part] == 0).all()  # ζ, T and ln pₛ of its degrees
+    cx = (pi.pack_state(state(4)) - pi.seasonal(pi.xbar, [10.0])) @ pi.fwd
+    z = torch.randn(4, P, pi.deg.shape[0], generator=torch.Generator().manual_seed(5), dtype=F64)
+    inc = op.draw(pi, cx, [10.0], z=z)
+    want = torch.einsum("mpq,bqm->bpm", pi.Cm, z) * part  # with a zero tie and velocity: the Π field's own draw
+    scale = want.abs().max()
+    assert float((inc - want).abs().max() / scale) < 1e-4  # the network works in single precision
+    assert inc[..., ~part].abs().max() == 0
+    assert float((op.last["innovation"] - op.last["base"]).abs().max() / scale) < 1e-4
+
+
+def test_tie_takes_back_the_share_of_the_forecasts_own_small_scales(setup):
+    core, state, tb, file, L, P, R = setup
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2,
+                 flow_op={"file": file, "strength": 0.0, "tie": 2.0})
+    op = pi.flow_op
+    doy = [40.0, 40.0, 200.0, 200.0]
+    cx = (pi.pack_state(state(4)) - pi.seasonal(pi.xbar, doy)) @ pi.fwd
+    inc = op.draw(pi, cx, doy)
+    stand = torch.einsum("ns,srv->nrv", season_basis(doy), file["stand"]) @ pi.fwd
+    f = cx[:, :R] - stand  # the forecast as the operator's data held it: without the residual's standing part
+    part = ((pi.deg >= CUT) & (pi.deg <= TOP)).to(F64)
+    assert torch.allclose(inc[:, :R], -2.0 * file["beta"][:, pi.deg] * part * f, rtol=1e-10, atol=1e-30)
+    assert inc[:, R].abs().max() == 0  # no innovation: no pressure either
+    # what the network sees: the small and the large scales of that forecast in its units, the place, the season
+    f2, c = op.condition(pi, cx, doy)
+    assert torch.allclose(f2, f)
+    small, large = (f * part) @ pi.inv, (f * (pi.deg <= 2)) @ pi.inv
+    assert torch.allclose(c[..., :R], (small / 3.0).transpose(1, 2).float(), atol=1e-6)
+    assert torch.allclose(c[..., R:2 * R], (large / 5.0).transpose(1, 2).float(), atol=1e-6)
+    lat = torch.asin(core.ops.unit_xyz[:, 2]).float()
+    assert torch.allclose(c[0, :, 2 * R:2 * R + 3], torch.stack([lat.sin(), lat.cos(), lat.sin() ** 2], -1), atol=1e-6)
+    ang = torch.tensor(2 * math.pi * 200.0 / 365.25)
+    assert torch.allclose(c[2, :, 2 * R + 3:], torch.stack([ang.cos(), ang.sin()]).float().expand(c.shape[1], 2), atol=1e-6)
+
+
+def test_increment_enters_over_the_days_last_sub_steps_and_the_random_force_is_off_there(setup):
+    core, state, tb, file, L, P, R = setup
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=1, members=2,
+                 flow_op={"file": file, "window": 2})
+    op = pi.flow_op
+    part = (pi.deg >= CUT) & (pi.deg <= TOP)
+    s, n, dt = state(4), 8, 10800.0
+    pi.reset()
+    f = pi.forcing(core, s, [10.0], 86400.0, n_steps=n)
+    seen = []
+    for k in range(n):
+        f.begin_step(core, s, dt)
+        rand = f.rand @ pi.fwd
+        assert float(rand[..., part].abs().max()) < 1e-12 * float(rand.abs().max())  # its degrees are the operator's
+        assert float(rand[..., ~part].abs().max()) > 0
+        if k < n - 2:
+            assert f.op is None
+        else:
+            seen.append(f.op)
+            base = f._rates(core, s, f.det + f.rand)
+            assert torch.allclose(f.f["zeta"] - base["zeta"], f.op[:, :L] / 86400.0, rtol=1e-9, atol=1e-30)
+            assert torch.allclose(f.f["temp"] - base["temp"], f.op[:, L:2 * L] / 86400.0, rtol=1e-9, atol=1e-30)
+    assert seen[0] is seen[1]  # one draw, held over the window
+    total = (seen[0] * (2 * dt / 86400.0)) @ pi.fwd  # what the two sub-steps add
+    want = op.last["tie"] + op.last["innovation"]
+    size = want.abs().amax((0, 2))  # per row: ζ and T have different units
+    assert ((total[:, :R] - want).abs().amax((0, 2)) < 1e-8 * size).all() and (size > 0).all()
+    assert float(total[:, R][:, part].abs().max()) > 0
+    assert (total[:, :R][..., ~part].abs().amax((0, 2)) < 1e-8 * size).all()
+    # the ledger: the tie takes energy from the anomaly's small scales (β < 1), the innovation is booked beside it
+    assert (pi.book["op_tie_n13+"] < 0).all() and pi.book["op_new_n13+"].shape == (4,)
+    with pytest.raises(ValueError, match="one day"):
+        pi.forcing(core, s, [10.0], 21600.0, n_steps=4)
+
+
+def test_other_mesh_or_rows_are_refused(setup):
+    core, state, tb, file, L, P, R = setup
+    turned = dict(file, xyz=file["xyz"].flip(0))
+    with pytest.raises(ValueError, match="another mesh"):
+        PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, flow_op={"file": turned})
+    with pytest.raises(ValueError, match="evolution='flow'"):
+        PiField(core, tb, noise=1.0, evolution="day", ledger_every=0, flow_op={"file": file})
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, flow_op={"file": file, "lnps": False})
+    assert pi.flow_op.lrow is None and (pi.flow_op.keep[R] == 1).all()  # ln pₛ keeps the Π field's own force
+    assert isinstance(pi.flow_op, FlowOperator)
+    pi.set_flow_op(core, None)
+    assert pi.flow_op is None

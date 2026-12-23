@@ -232,8 +232,11 @@ class PiField(nn.Module):
                  noise_gain: str | dict | None = None,
                  transfer: str | dict | None = None, topo_gate: str | dict | None = None,
                  creation_map: str | dict | None = None, latitude: float = 1.0, source_q: float = 1.0,
-                 attractor: str | dict | None = None, tie: str | dict | None = None):
+                 attractor: str | dict | None = None, tie: str | dict | None = None,
+                 flow_op: str | dict | None = None):
         """``tie`` (design.md §65.26, "flow" only): the state tie of the small scales, ``set_tie``.
+        ``flow_op`` (design.md §65.27, "flow" only): the flow-matching operator of the small scales' innovation at
+        the end of every forecast day, ``set_flow_op``.
         ``attractor`` (design.md §65.23, "flow" only): the controller that holds the members at the level of
         the attractor, the spec of ``ncore.stochastic.attractor.AttractorControl`` with ``tables`` (the level table
         and reference model of scripts/topo/attractor_level.py): it folds back the bands of ζ and T in which the
@@ -508,6 +511,8 @@ class PiField(nn.Module):
         self.tie_gate: dict | None = None  # the level gate of the tie (``set_tie``): what it reads, where it opens
         self._gate_state: dict | None = None  # its memory of a forecast: the level at the start, the days, the factors
         self._tie_spec = tie
+        self.flow_op = None  # the operator of the small scales' innovation (``set_flow_op``)
+        self._flow_op_spec = flow_op
         self.transfer = None
         if transfer is not None:
             if evolution != "flow":
@@ -620,6 +625,10 @@ class PiField(nn.Module):
             if evolution != "flow":
                 raise ValueError("tie is implemented for evolution='flow'")
             self.set_tie(self._tie_spec)
+        if self._flow_op_spec is not None:
+            if evolution != "flow":
+                raise ValueError("flow_op is implemented for evolution='flow'")
+            self.set_flow_op(core, self._flow_op_spec)
         self.to(core.ops.mass.device)  # built beside a world already on a GPU (design.md §64): follow its device
 
     # ------------------------------------------------------------------ the state as the fit sees it
@@ -648,6 +657,19 @@ class PiField(nn.Module):
                 json.load(open(spec))
         self.creation_map = CreationMap(core, self, spec)
         return self.creation_map
+
+    def set_flow_op(self, core, spec):
+        """Attach (or with None remove) the flow-matching operator of the small scales' innovation
+        (``ncore.stochastic.flow_operator.FlowOperator``, design.md §65.27): at the end of every forecast day it
+        draws, member by member and given the member's state, what the day creates in its degrees, takes back the
+        share of the member's own structure the day annihilates, and the Π field's random force of those degrees
+        is off."""
+        if spec is None:
+            self.flow_op = None
+            return None
+        from ncore.stochastic.flow_operator import FlowOperator
+        self.flow_op = FlowOperator(core, self, spec)
+        return self.flow_op
 
     def set_tie(self, spec):
         """Attach (or with None remove) the state tie (design.md §65.26): what a day takes back of the forecast's own
@@ -1187,6 +1209,8 @@ class PiForcing:
         self.fresh = True
         self._dt = self.seconds / self.n_steps  # the sub-step the next refresh stands for
         self.rand = None
+        self.op = None  # the operator's increment while it enters (one-day-increment units [B, P, V]; §65.27)
+        self._op_v = self._op_m = None  # the same held over its window, on the vertices and in the modes
         self.reg = None  # the regressors of the law in mode space [B, R, M] (flow form)
         self.lat = None  # those of its latitude part [B, R_l, M]
         self.xbar_m = self.src_m = self.d_m = None
@@ -1272,7 +1296,11 @@ class PiForcing:
                     y = y * pi.drive_scale(cx, self.reg)[:, None, :]
                 if pi.noise_project:  # onto the conservation laws' manifold (§56.6)
                     y = pi.project_noise(cx, y)
-                if pi.drive is not None or pi.noise_project or pi.tie_left is not None or create is not None:
+                op = pi.flow_op
+                if op is not None:  # the operator draws those degrees at the day's end (§65.27)
+                    y = y * op.keep
+                if (pi.drive is not None or pi.noise_project or pi.tie_left is not None or create is not None
+                        or op is not None):
                     self.rand = pi.noise * (y @ pi.inv)
                 if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
@@ -1282,8 +1310,28 @@ class PiForcing:
                 self.rand = pi.attractor.scale_noise(self.rand)
             if self.rand is not None and getattr(pi, "topo_gate", None) is not None:  # creation moved to seeds (§65.7)
                 self.rand = pi.topo_gate.apply_noise(core, xa + self.xbar, self.rand)
+            self.op = None
+            if pi.flow_op is not None:  # the small scales' innovation of the day, given the day's forecast (§65.27)
+                op = pi.flow_op
+                if abs(self.seconds - 86400.0) > 1.0:
+                    raise ValueError("the operator's statistics are a day's: its forcing must span one day")
+                w = min(op.window, self.n_steps)
+                if self.k == self.n_steps - w:  # the state now is the day's forecast; the increment enters over the
+                    inc = op.draw(pi, cx, self.doy)  # rest of the day as a constant rate
+                    self._op_m = inc * (self.n_steps / w)
+                    self._op_v = self._op_m @ pi.inv
+                    if pi.ledger_every:  # the energy the two parts give the anomaly (J/m², metric of the law)
+                        w2 = (pi.hm**2)[None, op.rows]
+                        x0, t, e = cx[:, op.rows], op.last["tie"], op.last["innovation"]
+                        for key, v in (("op_tie_n13+", w2 * (x0 * t + 0.5 * t**2)),
+                                       ("op_new_n13+", w2 * ((x0 + t) * e + 0.5 * e**2))):
+                            pi.book[key] = pi.book.get(key, 0.0) + v.sum((-2, -1)).double() / pi.area
+                if self.k >= self.n_steps - w:
+                    self.op = self._op_v
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
                 d = det_m + self.src_m + (pi.noise * y if pi.noise > 0 else 0)  # the written fields)
+                if self.op is not None:
+                    d = d + self._op_m
                 if set(pi.write) != set(pi.fields):
                     keep = torch.zeros(pi.P, dtype=d.dtype, device=d.device)
                     for f in pi.write:
@@ -1292,7 +1340,8 @@ class PiForcing:
                 self.d_m = d
                 if pi.momentum:
                     pi._d_last = d
-        self.f = self._rates(core, s, self.det if self.rand is None else self.det + self.rand)
+        d = self.det if self.rand is None else self.det + self.rand
+        self.f = self._rates(core, s, d if self.op is None else d + self.op)
         if self.src_q is not None:
             self.f["q"] = self.src_q + self.f["q"] if "q" in self.f else self.src_q
         self.f_rand = None if self.rand is None else self._rates(core, s, self.rand)
