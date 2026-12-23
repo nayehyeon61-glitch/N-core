@@ -104,6 +104,17 @@ class FlowOperator(nn.Module):
     ``tie``       factor on the share β taken back of the forecast's own small scales (1)
     ``lnps``      ln pₛ follows the drawn rows by the random force's covariance (True); False leaves the Π field's
                   own random force of ln pₛ as it is in those degrees
+    ``mean_draws``  draws per member. 1: the member's one draw is its innovation. More: the innovation is split
+                  into what the state fixes (the mean of the member's draws) and the member's random part (its first
+                  draw's deviation from that mean, at the conditional variance)
+    ``antithetic``  with two draws: the second mirrors the first (base −z); their mean keeps what is even in the
+                  base draw and the random part is the odd half (False)
+    ``centre``    the members' random parts sum to zero over the members of an initial state, as the Π field's own
+                  random force does, so the ensemble mean moves only by what the state fixes (True when split)
+
+    Why the split: a member's innovation is one draw of p(ε | f), and K members' draws do not cancel in their mean
+    as the Π field's centred Gaussian force does: the mean would carry a noise of variance var ε / K into the
+    scales it draws (measured: the error² of the ensemble mean in the degrees 13–20 up by a tenth, §65.27).
     """
 
     def __init__(self, core, pi, spec: dict | str):
@@ -127,6 +138,12 @@ class FlowOperator(nn.Module):
         self.steps = int(spec.get("steps", ck.get("steps", 8)))
         self.strength, self.tie = float(spec.get("strength", 1.0)), float(spec.get("tie", 1.0))
         self.lnps = bool(spec.get("lnps", True))
+        self.mean_draws = int(spec.get("mean_draws", 1))
+        self.antithetic = bool(spec.get("antithetic", False))
+        self.centre = bool(spec.get("centre", self.mean_draws > 1))
+        if self.mean_draws < 1 or (self.antithetic and self.mean_draws != 2):
+            raise ValueError("mean_draws must be at least 1, and 2 with antithetic draws")
+        self.members = int(getattr(pi, "members", 1))
         beta = torch.as_tensor(ck["beta"]).double()  # [R, labels]
         chol = torch.as_tensor(ck["chol"]).double()  # [labels, R, R]
         if int(deg.max()) >= beta.shape[1]:
@@ -187,11 +204,27 @@ class FlowOperator(nn.Module):
         B, R = cx.shape[0], len(self.rows)
         f, c = self.condition(pi, cx, doy)
         z = pi._z(B) if z is None else z
-        e0 = torch.zeros(B, R, cx.shape[-1], dtype=cx.dtype, device=cx.device)
-        e0[..., self.sel] = torch.einsum("mrs,bsm->brm", self.chol, z[:, self.rows][..., self.sel])
-        x0 = ((e0 @ pi.inv).float() / self.s_e[:, None]).transpose(1, 2)
-        x1 = sample(self.net, x0, c, self.steps)
-        eps = self.strength * ((x1.transpose(1, 2) * self.s_e[:, None]).to(cx.dtype) @ pi.fwd) * self.part
+
+        def carry(zb):  # base coefficients [B, R, m] → (the base draw, the innovation) in the modes [B, R, M]
+            e0 = torch.zeros(B, R, cx.shape[-1], dtype=cx.dtype, device=cx.device)
+            e0[..., self.sel] = torch.einsum("mrs,bsm->brm", self.chol, zb)
+            x1 = sample(self.net, ((e0 @ pi.inv).float() / self.s_e[:, None]).transpose(1, 2), c, self.steps)
+            return e0, ((x1.transpose(1, 2) * self.s_e[:, None]).to(cx.dtype) @ pi.fwd) * self.part
+
+        zb = z[:, self.rows][..., self.sel]
+        e0, first = carry(zb)
+        mean = rand = None
+        if self.mean_draws > 1:  # what the state fixes, and the member's own random part
+            J, K = self.mean_draws, self.members
+            rest = [carry(-zb)[1]] if self.antithetic else [carry(pi._z(B)[:, self.rows][..., self.sel])[1]
+                                                            for _ in range(J - 1)]
+            mean = (first + sum(rest)) / J
+            rand = (first - mean) * (1.0 if self.antithetic else (J / (J - 1)) ** 0.5)
+            if self.centre and K > 1 and B % K == 0:
+                g = rand.view(B // K, K, *rand.shape[1:])
+                rand = ((g - g.mean(1, keepdim=True)) * (K / (K - 1)) ** 0.5).reshape(rand.shape)
+            first = mean + rand
+        eps = self.strength * first
         tie = -self.beta * f
         out = torch.zeros_like(cx)
         out[:, self.rows] = tie + eps
@@ -199,5 +232,5 @@ class FlowOperator(nn.Module):
             zr = torch.linalg.solve_triangular(self.c_rr, eps[..., self.sel].permute(2, 1, 0), upper=False)  # [m, R, B]
             out[:, self.lrow, self.sel] = (torch.einsum("mr,mrb->bm", self.c_lr, zr)
                                            + self.strength * self.c_ll * z[:, self.lrow][:, self.sel])
-        self.last = {"f": f, "base": e0, "innovation": eps, "tie": tie}
+        self.last = {"f": f, "base": e0, "innovation": eps, "tie": tie, "mean": mean, "random": rand}
         return out

@@ -151,3 +151,47 @@ def test_other_mesh_or_rows_are_refused(setup):
     assert isinstance(pi.flow_op, FlowOperator)
     pi.set_flow_op(core, None)
     assert pi.flow_op is None
+
+
+def test_split_into_what_the_state_fixes_and_a_centred_random_part(setup):
+    core, state, tb, file, L, P, R = setup
+    V = file["xyz"].shape[0]
+    geo = {"xyz": file["xyz"].numpy(), "edges": file["edges"], "faces": file["faces"]}
+    torch.manual_seed(2)
+    net = FlowNet(R, 2 * R + 5, tables(geo), V, d=8, blocks=1)
+    torch.nn.init.normal_(net.out.weight, std=0.3)  # a flow that moves the base draw, differently for z and −z
+    torch.nn.init.normal_(net.out.bias, std=0.3)
+    moving = dict(file, state=net.state_dict())
+
+    def field(**kw):
+        return PiField(core, tb, noise=1.0, evolution="flow", ledger_every=0, members=2,
+                       flow_op={"file": moving, "tie": 0.0, "lnps": False, **kw})
+
+    doy = [10.0]
+    plain = field()
+    cx = (plain.pack_state(state(4)) - plain.seasonal(plain.xbar, doy)) @ plain.fwd
+    z = torch.randn(4, P, plain.deg.shape[0], generator=torch.Generator().manual_seed(7), dtype=F64)
+    one = plain.flow_op.draw(plain, cx, doy, z=z)[:, :R]
+    assert plain.flow_op.last["mean"] is None
+    assert float((one - plain.flow_op.last["base"]).abs().max()) > 1e-3 * float(one.abs().max())  # the flow moved it
+    size = one.abs().amax((0, 2))
+
+    # the mirrored pair without centring: mean + odd half is the member's first draw again
+    pi = field(mean_draws=2, antithetic=True, centre=False)
+    both = pi.flow_op.draw(pi, cx, doy, z=z)[:, :R]
+    last = pi.flow_op.last
+    assert ((both - one).abs().amax((0, 2)) < 1e-5 * size).all()
+    assert torch.allclose(last["mean"] + last["random"], last["innovation"])
+    assert float(last["mean"].abs().max()) > 0  # what is even in the base draw: the state's part and the rest
+
+    # centred: the random parts of the members of an initial state sum to zero, so their mean is the fixed parts'
+    for kw in ({"mean_draws": 2, "antithetic": True}, {"mean_draws": 3}):
+        pi = field(**kw)
+        assert pi.flow_op.centre
+        inc = pi.flow_op.draw(pi, cx, doy, z=z)[:, :R]
+        last = pi.flow_op.last
+        pairs = last["random"].view(2, 2, R, -1)
+        assert (pairs.sum(1).abs().amax((0, 2)) < 1e-9 * size).all()
+        assert ((inc.view(2, 2, R, -1).mean(1) - last["mean"].view(2, 2, R, -1).mean(1)).abs().amax((0, 2)) < 1e-9 * size).all()
+    with pytest.raises(ValueError, match="mean_draws"):
+        field(mean_draws=3, antithetic=True)
