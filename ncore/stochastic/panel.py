@@ -211,8 +211,8 @@ class EndPanel(nn.Module):
     day before needed, ``last`` [B, P, V]. The mean is to be added; the size, in units of the row's rms on the sphere, is the
     precision with which the rest is to be drawn.
 
-    ``file``: what ``scripts/topo/day_end.py fit`` keeps. ``scale``: a factor on the mean; ``precision``: False, the same
-    size everywhere."""
+    ``file``: what ``scripts/topo/day_end.py fit`` keeps; its "gain" [2P, N + 1] is what of the mean is right for every row and
+    degree (``predict``). ``scale``: a factor on the mean; ``precision``: False, the same size everywhere."""
 
     def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True):
         super().__init__()
@@ -232,9 +232,13 @@ class EndPanel(nn.Module):
         self.shape = (len(lat), len(lon))
         reg = lambda k, v: self.register_buffer(k, torch.as_tensor(v).float(), persistent=False)  # noqa: E731
         reg("fixed", fixed_channels(ck["land"], ck["height"], lat, len(lon))[None])
-        modes = (pi.fwd.double() * (pi.deg >= 1).double()) @ pi.inv.double()  # [V, V]: what the modes hold of a field
+        fwd = pi.fwd.double() * (pi.deg >= 1).double()
+        modes = fwd @ pi.inv.double()  # [V, V]: what the modes hold of a field
         W = torch.tensor(grid_to_cells(lat, lon, np.asarray(ck["xyz"], float)))
-        reg("to_cells", W.T @ modes)  # [H · W, V]
+        reg("to_modes", W.T @ fwd)  # [H · W, M]
+        gain = np.ones((2 * self.P, int(pi.deg.max()) + 1)) if ck.get("gain") is None else np.asarray(ck["gain"])
+        reg("gain", torch.as_tensor(gain)[:, pi.deg.long()])
+        reg("inv", pi.inv)
         reg("size_to_cells", W.T)
         reg("to_grid", modes @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)  # [V, H · W]
         reg("unit", torch.as_tensor(ck["unit"])[None, :, None])
@@ -252,4 +256,4 @@ class EndPanel(nn.Module):
         o = 0.5 * (self.net(c) + self.mirror.back(self.net(self.mirror.into(c))))
         m, s = o.flatten(2).split([2 * self.P, 2 * self.P], 1)
         size = (0.5 * (s @ self.size_to_cells)).exp() if self.precision else torch.ones(B, 2 * self.P, self.size_to_cells.shape[1])
-        return (self.scale * (m @ self.to_cells) * self.unit).to(self.dtype), size.to(self.dtype)
+        return (self.scale * ((m @ self.to_modes) * self.gain @ self.inv) * self.unit).to(self.dtype), size.to(self.dtype)
