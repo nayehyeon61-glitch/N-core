@@ -650,10 +650,12 @@ class PiField(nn.Module):
         measure = spec.get("measure", "energy")
         if measure == "persistence":  # the pairs of the persistence diagrams (design.md §65.24)
             from ncore.stochastic.persistence_control import PersistenceControl as Control
+        elif measure == "board":  # the pairs as the knobs of a board, turned by a generative operator (§65.25)
+            from ncore.stochastic.topology_board import TopologyBoard as Control
         elif measure == "energy":  # the energy of the bands (§65.23)
             from ncore.stochastic.attractor import AttractorControl as Control
         else:
-            raise ValueError(f"attractor measure {measure!r}: 'energy' or 'persistence'")
+            raise ValueError(f"attractor measure {measure!r}: 'energy', 'persistence' or 'board'")
         self.attractor = Control(core, self, spec)
         return self.attractor
 

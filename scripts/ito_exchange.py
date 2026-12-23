@@ -63,6 +63,9 @@ def main():
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--ic-batch", type=int, default=12)
     ap.add_argument("--ic-stride", type=int, default=1, help="keep every k-th of the --n-ics dates (a subset of the same dates)")
+    ap.add_argument("--ic-offset", type=int, default=0,
+                    help="the first of the --n-ics dates to keep: with --ic-stride k, the offsets 0 … k−1 split a run "
+                         "into pieces that scripts/topo/merge_pieces.py puts together again")
     ap.add_argument("--dates-of", type=int, default=None, metavar="DAYS",
                     help="take the start dates of a run of this many days (the dates depend on the length: a shorter "
                          "run is paired with a longer one's dates only with this)")
@@ -115,7 +118,7 @@ def main():
     n_days = 365 - max(a.days, a.dates_of or 0)
     ics = np.linspace(0, n_days - 1, a.n_ics).astype(int)
     dates = [(dt.date(a.year, 1, 1) + dt.timedelta(days=int(i))).isoformat() for i in ics]
-    dates = dates[::a.ic_stride]
+    dates = dates[a.ic_offset::a.ic_stride]
     ref = next(iter(fc.models.values()))
     spec = ModalSpectrum(ref.ops)
     deg = spec.degree

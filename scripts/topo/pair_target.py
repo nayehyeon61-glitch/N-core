@@ -41,17 +41,15 @@ import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
+from ncore.stochastic.topology_board import FEATURES  # noqa: E402
 COLLECTIONS = ["runs/topo/memory_15", "runs/topo/memory_16", "runs/topo/memory_all"]
-SMOOTH = 8  # the local energy of the small scales: their square under a heat kernel of this degree
-# one line per pair; the first block says where and what it is, the second is what the operator may look at
-COLUMNS = ["day", "row", "sign", "vertex", "alive",
-           "depth", "height", "parent_depth", "parent_step", "basin", "area", "log_ratio", "large", "small",
-           "above", "below", "other", "direct", "fitted"]
+# one line per pair: where and what it is, what the day asked of it; "X" holds what the operator may look at
+COLUMNS = ["day", "row", "sign", "vertex", "alive", "depth", "direct", "fitted", "X"]
 
 
 def board(a):
-    """The mesh and the measurement of ``PersistenceControl`` without a core: (geometry, the control)."""
-    from ncore.stochastic.persistence_control import PersistenceControl
+    """The mesh and the board without a core and without an operator: (geometry, the board)."""
+    from ncore.stochastic.topology_board import TopologyBoard
     g = dict(np.load(os.path.join(ROOT, a.geo), allow_pickle=True))
     fwd, inv = torch.as_tensor(g["fwd"]).double(), torch.as_tensor(g["inv"]).double()
     P = 2 * len(g["sigma"]) + 1
@@ -63,8 +61,7 @@ def board(a):
     pi = types.SimpleNamespace(inv=inv, fwd=fwd, deg=torch.as_tensor(g["deg"]).long(), P=P,
                                rows={"zeta": slice(0, L), "temp": slice(L, 2 * L), "lnps": slice(2 * L, P)})
     table = torch.load(os.path.join(ROOT, a.tables), weights_only=False)
-    pc = PersistenceControl(core, pi, {"measure": "persistence", "tables": table, "reference": "level",
-                                       "chunk": 10 ** 9})
+    pc = TopologyBoard(core, pi, {"tables": table, "reference": "level", "chunk": 10 ** 9})
     return g, pc
 
 
@@ -94,6 +91,28 @@ def standing(a, R):
         S += b.T @ b
         rhs = np.einsum("ts,trv->srv", b, yv) + (0 if rhs is None else rhs)
     return np.linalg.solve(S, rhs.reshape(3, -1)).reshape(rhs.shape)
+
+
+def batches(a, c, pc, stand, every=1):
+    """The days of a collection in batches: (their indices, the forecast in the modes of the board [B, P, M], the
+    residual without its standing part on the vertices [B, R, V], the 0-based day of the year of every day)."""
+    R = len(pc.row_idx)
+    y, X, inv_c, days, ok = collection(c)
+    doy, basis = season(days)
+    stop = len(ok) if a.limit <= 0 else min(len(ok), a.limit * a.days * every)
+    for i0 in range(0, stop, a.days * every):
+        ii = ok[i0:i0 + a.days]
+        fc = torch.as_tensor((np.asarray(X[ii + 1, 0], dtype=np.float64) - y[ii].astype(np.float64)) @ inv_c)
+        dl = torch.as_tensor(y[ii, :R].astype(np.float64) @ inv_c - np.einsum("ts,srv->trv", basis[ii], stand))
+        yield ii, fc @ pc.fwd, (dl @ pc.fwd) @ pc.inv, doy[ii]
+
+
+def direct_turn(t, s, dl, V):
+    """The change of every pair's persistence that the residual ``dl`` [B, R, V] makes to first order (not yet in
+    depths): at the saddle minus at the minimum for a low, at the maximum minus at the saddle for a high."""
+    flat = ((1.0 if s == 0 else -1.0) * dl).reshape(-1)
+    fV = t.field * V
+    return torch.where(~t.alive, flat[fV + t.saddles().clamp_min(0)] - flat[fV + t.vertex], torch.zeros_like(t.pers))
 
 
 def fit_fields(lo, hi, dg_lo, V, w, ridge, shift):
@@ -154,71 +173,32 @@ def fit_fields(lo, hi, dg_lo, V, w, ridge, shift):
 def build(a):
     torch.set_num_threads(a.threads)
     g, pc = board(a)
-    fwd, inv, deg = pc.fwd, pc.inv, torch.as_tensor(g["deg"]).long()
-    V, K, C = inv.shape[1], pc.W.shape[0], pc.C
+    V = pc.inv.shape[1]
     rows = pc.row_idx
     R = len(rows)
     if not torch.equal(rows, torch.arange(R)):
         raise SystemExit("the rows of the board are expected to be the first rows of the state")
-    L = R // 2
     w = g["area"] / g["area"].sum()
-    large = (deg <= 12).double()
-    small = (deg >= 13).double()
-    heat = torch.exp(-(deg * (deg + 1)).double() / (SMOOTH * (SMOOTH + 1)))
-    lat = np.arcsin(np.clip(g["xyz"][:, 2] / np.linalg.norm(g["xyz"], axis=1), -1, 1))
-    north = torch.as_tensor(np.where(lat >= 0, 1.0, -1.0))
     stand = standing(a, R)
     os.makedirs(os.path.join(ROOT, a.out), exist_ok=True)
-    Wt = pc.W.t()
-    area_t = torch.as_tensor(w)
     for c in a.collections:
         t0 = time.time()
-        y, X, inv_c, days, ok = collection(c)
-        doy, basis = season(days)
+        _, _, _, days, ok = collection(c)
+        doy_all, _ = season(days)
         cols = {k: [] for k in COLUMNS}
         stats = []
-        for i0 in range(0, len(ok) if a.limit <= 0 else min(len(ok), a.limit * a.days), a.days):
-            ii = ok[i0:i0 + a.days]
+        for ii, cx, dl, doy in batches(a, c, pc, stand):
             B = len(ii)
-            fc = torch.as_tensor((np.asarray(X[ii + 1, 0], dtype=np.float64) - y[ii].astype(np.float64)) @ inv_c)
-            dl = torch.as_tensor(y[ii, :R].astype(np.float64) @ inv_c - np.einsum("ts,srv->trv", basis[ii], stand))
-            cx = fc @ fwd                      # the forecast in the modes of the board [B, P, M]
-            x = cx @ inv                       # … and as the board sees it on the vertices
-            dl = (dl @ fwd) @ inv              # the residual, in the same modes
             num, parts = pc.measure(cx)
-            u = pc.log_ratio(num, doy[ii])     # [B, G, P, K]
-            xl = (cx * large) @ inv
-            es = ((((cx * small) @ inv) ** 2 @ fwd) * heat) @ inv
-            es = 0.5 * torch.log(es.clamp_min(1e-300)) - torch.log(pc.scale)
-            xn = x / pc.scale                  # every row in units of its own local standard deviation
+            ctx = pc.context(cx, doy, pc.log_ratio(num, doy))
             both = []
-            for t, q, b, p, depth, s, _ in parts:
-                sgn = 1.0 if s == 0 else -1.0
-                fin = ~t.alive
-                flat = (sgn * dl).reshape(-1)
-                sv = t.saddles()
-                fV = t.field * V
-                d_dir = torch.where(fin, flat[fV + sv.clamp_min(0)] - flat[fV + t.vertex], torch.zeros_like(t.pers))
+            for part in parts:
+                t, q, b, p, depth, s, _ = part
+                d_dir = direct_turn(t, s, dl, V)
                 both.append((t, d_dir))
-                scale = pc.scale[p, t.vertex]
-                par = t.parent
-                a_, v_, dep = t.ownership()
-                comp = torch.zeros(len(t), dtype=torch.float64).index_add_(0, a_, area_t[v_ % V])
-                basin = torch.bincount(t.node, minlength=len(t))
-                ua = torch.einsum("nc,nck,nk->n", q, u[b, s * C:(s + 1) * C, p], Wt[t.vertex])
-                layer = p % L
-                same = lambda dl_: torch.where((layer + dl_ >= 0) & (layer + dl_ < L),  # noqa: E731
-                                               -sgn * xn[b, (p + dl_).clamp(0, R - 1), t.vertex], torch.zeros_like(scale))
-                is_zeta = p < L
-                other = torch.where(is_zeta, xn[b, (p + L).clamp_max(R - 1), t.vertex],
-                                    xn[b, (p - L).clamp_min(0), t.vertex] * north[t.vertex])
                 new = {"day": ii[b.numpy()], "row": p.numpy(), "sign": np.full(len(t), s), "vertex": t.vertex.numpy(),
-                       "alive": t.alive.numpy(), "depth": depth.numpy(), "height": (-t.birth / scale).numpy(),
-                       "parent_depth": torch.where(t.alive[par], torch.full_like(depth, float("inf")), depth[par]).numpy(),
-                       "parent_step": ((t.death[par] - t.death) / scale).numpy(), "basin": basin.numpy(),
-                       "area": comp.numpy(), "log_ratio": ua.numpy(), "large": (-sgn * xl[b, p, t.vertex] / scale).numpy(),
-                       "small": es[b, p, t.vertex].numpy(), "above": same(-1).numpy(), "below": same(1).numpy(),
-                       "other": other.numpy(), "direct": (d_dir / scale).numpy(), "fitted": np.zeros(len(t))}
+                       "alive": t.alive.numpy(), "depth": depth.numpy(), "direct": (d_dir / pc.scale[p, t.vertex]).numpy(),
+                       "fitted": np.zeros(len(t)), "X": pc.features(part, ctx).numpy()}
                 for k in COLUMNS:
                     cols[k].append(new[k])
             f_lo, f_hi, ids, r2, r2_0, cos2, gain = fit_fields(both[0], both[1], dl.reshape(B * R, V).numpy(), V, w,
@@ -228,15 +208,15 @@ def build(a):
                 cols["fitted"][block][idx] = fit / pc.scale[p, t.vertex].numpy()[idx]
             stats.append(np.stack([np.repeat(ii, R), np.tile(np.arange(R), B), r2, r2_0, cos2, gain], 1))
             if a.verbose:
-                print(f"{c} {i0 + B}/{len(ok)} days {time.time() - t0:.0f} s  share fitted {r2.mean():.3f} "
+                print(f"{c} to day {ii[-1] + 1}/{len(ok)}: {time.time() - t0:.0f} s  share fitted {r2.mean():.3f} "
                       f"another day {r2_0.mean():.3f}", flush=True)
         out = {k: np.concatenate(v) for k, v in cols.items()}
-        small_int = {"day": np.int16, "row": np.int8, "sign": np.int8, "vertex": np.int16, "alive": np.bool_,
-                     "basin": np.int16}
+        small_int = {"day": np.int16, "row": np.int8, "sign": np.int8, "vertex": np.int16, "alive": np.bool_}
         out = {k: v.astype(small_int.get(k, np.float32)) for k, v in out.items()}
         name = os.path.basename(c.rstrip("/"))
         np.savez(os.path.join(ROOT, a.out, f"pairs_{name}.npz"), fields=np.concatenate(stats).astype(np.float32),
-                 dates=np.array([str(d) for d in days]), doy=doy.astype(np.float32), **out)
+                 dates=np.array([str(d) for d in days]), doy=doy_all.astype(np.float32), features=np.array(FEATURES),
+                 **out)
         print(f"{name}: {len(out['day'])} pairs of {len(ok)} days in {time.time() - t0:.0f} s", flush=True)
 
 
