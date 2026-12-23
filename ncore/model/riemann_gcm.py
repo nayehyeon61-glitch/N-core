@@ -865,11 +865,20 @@ class RiemannianGCM(nn.Module):
             if op is not None and grown is not None:
                 grown = op.departures(grown) / (1.0 if size is None else size)
         if op is not None:
-            w = torch.cat(op(x, doy, arrival, before, grown), 1)
-            if size is not None:
-                w = ((w * size) @ self.pi.fwd) @ self.pi.inv
-            if op.inside is not None:
-                w = op.grown_inside(w, lived(w[:, :op.P], round(op.inside * self.day_means)))
+            sized = lambda w: w if size is None else ((w * size) @ self.pi.fwd) @ self.pi.inv  # noqa: E731
+            if op.inside is None:
+                w = sized(torch.cat(op(x, doy, arrival, before, grown), 1))
+            else:
+                w = None
+
+                def live(u):
+                    nonlocal w
+                    w = sized(u)
+                    w = op.grown_inside(w, lived(w[:, :op.P], round(op.inside * self.day_means)))
+                    return w if size is None else w / size
+
+                moved = torch.cat(op(x, doy, arrival, before, grown, live), 1)
+                w = w + sized(moved)
             self.created, made = w, w if made is None else made + w
         return made
 

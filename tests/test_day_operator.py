@@ -284,3 +284,106 @@ def test_a_part_left_to_the_gaussian_remembers_the_day_before(tmp_path):
         a, b = (op(state(400), torch.full((400,), 10))[0] for _ in range(2))
         assert abs(float((a * b).sum() / (a**2).sum()) - lag) < 0.03
         assert abs(float((b**2).sum() / (a**2).sum()) - 1) < 0.05
+
+
+def test_a_flow_is_followed_as_far_as_it_is_trusted(tmp_path):
+    f, ck = checkpoint(tmp_path, "start + pairs")
+    ck["state"]["net.last.weight"] = torch.randn_like(ck["state"]["net.last.weight"]) * 0.2
+    got = {}
+    first = np.ones((P, N + 1)) * np.array([1.0, 0.0, 0.0])[:, None]
+    for name, trust in (("bare", None), ("all", (np.ones((P, N + 1)), np.ones(K))), ("none", (np.zeros((P, N + 1)), np.zeros(K))), ("first row", (first, np.zeros(K)))):
+        torch.save(ck if trust is None else {**ck, "trust": dict(zip(("force", "board"), trust))}, f)
+        op = DayOperator(field(4, 7), f, LEVELS)
+        op.begin(None, None)
+        op.reset()
+        base = op._base
+        op._base = lambda B, grown, base=base, name=name: got.setdefault(name + " draw", base(B, grown))
+        x = {k: v.clone() for k, v in got.setdefault("state", state(4)).items()}
+        got[name] = op(x, torch.full((4,), 10))[0], op.z.clone(), op.inv
+    draw = (got["none draw"].double() @ got["none"][2]).float()
+    assert torch.equal(got["bare"][0], got["all"][0]) and torch.equal(got["bare"][1], got["all"][1])
+    assert torch.equal(got["none"][0], draw) and not torch.allclose(got["bare"][0], draw)
+    assert torch.equal(got["first row"][0][:, 1:], draw[:, 1:]) and not torch.allclose(got["first row"][0][:, 0], draw[:, 0])
+    assert torch.equal(got["first row"][1], got["none"][1]) and not torch.allclose(got["bare"][1], got["none"][1])
+    # what the board draws leaves the force's draws alone: day after day those of the world without a network
+    worlds = []
+    for state_ in (None, ck["state"]):
+        torch.save({**ck, "state": state_, "lag1": np.zeros((1, N + 1)), "trust": {"force": np.zeros((P, N + 1)), "board": np.ones(K)}}, f)
+        op = DayOperator(field(4, 7), f, LEVELS)
+        op.begin(None, None)
+        op.reset()
+        worlds.append([(op(state(4), torch.full((4,), 10))[0], op.z) for _ in range(3)])
+    assert all(torch.allclose(a, b, atol=1e-6 * float(a.abs().max())) for (a, _), (b, _) in zip(*worlds))
+    assert not torch.allclose(worlds[1][0][1], worlds[1][1][1])  # the board's own noise is new every day
+
+
+def test_the_flow_sets_out_from_what_has_lived(tmp_path):
+    """The Gaussian draw first lives in the day; what is handed back is what the flow has moved it by from there."""
+    f, ck = checkpoint(tmp_path, "start + pairs")
+    to_modes, to_grid, deg = sphere(ck["lat"], ck["lon"], N)  # a turn of these leaves every degree its variance
+    ck.update(to_grid=to_grid.T, to_modes=to_modes.T, inv=to_grid.T, deg=deg)
+    turned = lambda u: 3 * u.view(-1, P, H, W).roll(5, -1).reshape(-1, P, H * W)  # noqa: E731
+    x, doy = state(400), torch.full((400,), 10)
+    for kind in ("flow", "untrained flow", "gaussian"):
+        c = {**ck, "state": dict(ck["state"]), "lag1": np.full((1, N + 1), 0.6)}
+        if kind == "flow":
+            c["state"]["net.last.weight"] = torch.randn_like(c["state"]["net.last.weight"]) * 0.2
+        if kind == "gaussian":
+            c["state"] = None
+        torch.save(c, f)
+        op = DayOperator(field(4, 7), f, LEVELS, inside={"after": 0.5, "share": 1.0})
+        op.begin(None, None)
+        op.reset()
+        fed, drawn = [], []
+        base, carried = op._base, op._power
+        op._base = lambda B, grown, base=base, drawn=drawn: drawn.append(base(B, grown)) or drawn[-1]
+        moved = op(x, doy, live=lambda u, fed=fed: fed.append(u) or turned(u))[0]
+        assert torch.allclose(fed[0], op._on_mesh(drawn[0]))
+        if kind == "flow":  # yesterday's is what was made in the end: a draw that has lived and been moved
+            lived = (turned(fed[0]).double() @ op.fwd).float()
+            lived = lived * (carried(drawn[0]) / carried(lived)).sqrt()[:, op.deg] * torch.as_tensor(op.deg > 0)
+            assert float(moved.abs().max()) > 0 and torch.allclose(op._on_mesh(op.g), op._on_mesh(lived) + moved, atol=1e-4 * float(moved.abs().max()))
+            assert torch.allclose(carried(lived), carried(drawn[0]), rtol=1e-3)
+        else:
+            assert float(moved.abs().max()) == 0
+        if kind == "gaussian":  # its memory is that of the draws, not of what the day has made of them
+            assert torch.equal(op.g, drawn[0])
+            op(x, doy, live=lambda u, fed=fed: fed.append(u) or turned(u))
+            assert abs(float((fed[0] * fed[1]).sum() / (fed[0] ** 2).sum()) - 0.6) < 0.03
+
+
+def test_how_far_a_fitted_flow_is_trusted(capsys):
+    """Velocities that are right, twice too large, only noise, and of the wrong sign on days the fit has not seen."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
+    import day_operator as script
+    deg = np.repeat(np.arange(31), 2 * np.arange(31) + 1)
+    T, rows, on = 200, {"zeta": [0, 1], "temp": [1, 2], "lnps": [2, 3]}, torch.tensor(deg > 0)
+    D = {"dates": range(T), "train": np.arange(T) < 192, "test": np.arange(T) >= 192, "deg": deg, "rows": rows, "g": np.zeros((T, 6, len(deg)), np.float32),
+         "z": np.zeros((T, 2, H, W), np.float32), "C": np.zeros((T, 1, H, W), np.float16), "fixed": torch.zeros(1, 4, H, W), "ang": np.zeros((T, 2), np.float32),
+         "before": None, "w": torch.ones(H, W), "creation": lambda x: x * on, "row_rms": np.ones(6)}
+    flow = DayFlow(np.zeros((len(deg), H * W)), np.zeros((H * W, len(deg))), deg, np.ones(6), 2, 7, (H, W), 8)
+    gen = torch.Generator().manual_seed(0)
+
+    def velocity(g, z, t, c):
+        """The data are zero: on the way there the velocity is known from the place, −π/2 tan(πt/2) x."""
+        tg, tz = flow.spread(t)
+        assert c.shape == (len(g), 7, H, W)
+        way = lambda x, t: -math.pi / 2 * torch.tan(math.pi / 2 * t.clamp(max=0.9999)) * x  # noqa: E731
+        vg, vz = way(g, tg), way(z, tz.view(-1, 1, 1, 1))
+        vg = vg * torch.tensor([1.0, 2.0, 0.0, -1.0, 1.25, 1.0])[:, None]
+        vg[:, 2] = torch.randn(vg[:, 2].shape, generator=gen)
+        return vg, vz * torch.tensor([1.0, 4.0])[:, None, None]
+
+    made = SimpleNamespace(trust=1, eval=lambda: None, spread=flow.spread, at=flow.at, parts=flow.parts)
+    call = type("Made", (), {"__call__": lambda self, *a: velocity(*a), "__getattr__": lambda self, k: getattr(made, k)})()
+    held = script.held_out(D)
+    assert held.sum() == 24 and held[84:96].all() and held[180:192].all()
+    t = script.trust(call, D, draws=1)
+    assert t["force"].shape == (6, 31) and np.all(t["force"][:, 0] == 0)
+    want = np.array([1.0, 0.5, 0.0, 0.0, 0.8, 1.0])
+    assert np.allclose(t["force"][:, 1:].mean(1), want, atol=0.02) and np.allclose(t["force"][[0, 1, 3, 4, 5], 1:], want[[0, 1, 3, 4, 5], None], atol=0.02)
+    assert np.allclose(t["board"], [1.0, 0.25], atol=0.02)
+    said = capsys.readouterr().out
+    assert "unseen year" in said and "zeta" in said

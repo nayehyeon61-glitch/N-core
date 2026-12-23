@@ -29,6 +29,7 @@ memory, g = ρ(n) g₋₁ + √(1 − ρ²) g₀: what a learned one has to beat
 from __future__ import annotations
 
 import math
+import zlib
 
 import numpy as np
 import torch
@@ -57,9 +58,16 @@ class DayFlow(nn.Module):
         self.register_buffer("on", torch.tensor(deg > 0).float(), persistent=False)
         at = [np.where((deg >= lo) & (deg <= hi))[0] for lo, hi in STAGES]
         self.at = [slice(int(i[0]), int(i[-1]) + 1) if len(i) else slice(0, 0) for i in at]
+        self.register_buffer("deg", torch.tensor(deg.astype(np.int64)), persistent=False)
+        self.trust = None
         self.parts = len(STAGES) + 1
         self.P, self.K, self.shape = len(row_rms), int(n_board), tuple(shape)
         self.net = UNet(len(STAGES) * self.P + self.K + n_cond + TIME * self.parts, self.P + self.K, width, blocks, drop)
+
+    def follow(self, force, board):
+        """Follow the velocities only as far as they have proved right on days that the fit had not seen: a factor (0: the part
+        stays the Gaussian draw) per row and degree of the force [P, N + 1] and per row of the board [K]."""
+        self.trust = torch.as_tensor(np.asarray(force)).float()[:, self.deg], torch.as_tensor(np.asarray(board)).float()[:, None, None]
 
     def spread(self, t):
         """The times of the parts [B, parts] as the times of the modes [B, 1, M] and of the board [B]."""
@@ -77,8 +85,8 @@ class DayFlow(nn.Module):
         tf = torch.cat([th.sin(), th.cos(), (2 * th).sin(), (2 * th).cos()], 1)[:, :, None, None].expand(B, TIME * self.parts, H, W)
         maps = [((g[..., s] @ self.to_grid[s]) / self.row_rms[None, :, None]).view(B, self.P, H, W) for s in self.at]
         o = self.net(torch.cat([*maps, z, c, tf], 1))
-        vg = (o[:, :self.P].flatten(2) @ self.to_modes) * self.on * self.row_rms[None, :, None]
-        return vg, o[:, self.P:]
+        vg, vz = (o[:, :self.P].flatten(2) @ self.to_modes) * self.on * self.row_rms[None, :, None], o[:, self.P:]
+        return (vg, vz) if self.trust is None else (vg * self.trust[0], vz * self.trust[1])
 
 
 def path(x0, x1, t):
@@ -169,11 +177,12 @@ class DayOperator(nn.Module):
     state: they are bred on the ``breed`` days before (``Forecaster._lived``). ``along``: the correlation of that share with
     what the member itself differs by already: a real forecast goes on erring a little in the direction in which it is wrong.
 
-    ``inside``: {"after": part of the day, "share": as ``lived``}: what is drawn enters the state after that part of the day, and
-    that share of the creation's variance is what the day's flow has made of it by the day's end (``grown_inside``). What a real
-    forecast lacks arises all day long and has followed the flow when the day ends; a draw at the end has not, and grows more
-    slowly on the next day. (Hamill & Whitaker 2011, MWR 139, 117: additive noise that knows nothing of the flow is what keeps
-    an ensemble's spread from growing, and evolving it before it is added helps.)"""
+    ``inside``: {"after": part of the day, "share": as ``lived``}: the Gaussian draw enters the state after that part of the day,
+    and that share of the creation's variance is what the day's flow has made of it by the day's end (``grown_inside``). What a
+    real forecast lacks arises all day long and has followed the flow when the day ends; a draw at the end has not, and grows
+    more slowly on the next day. The flow matching sets out from what has lived: its conditions tell of the day's end, and half a
+    day in the core leaves little of where a draw had put its small scales. (Hamill & Whitaker 2011, MWR 139, 117: additive noise
+    that knows nothing of the flow is what keeps an ensemble's spread from growing, and evolving it before it is added helps.)"""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0,
@@ -227,6 +236,8 @@ class DayOperator(nn.Module):
         lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
         self.flow = DayFlow(ck["to_grid"], ck["to_modes"], self.deg, ck["row_rms"], self.K, ck["n_c"], self.shape, ck["width"], ck["blocks"])
         self.flow.load_state_dict(ck["state"], strict=False)
+        if ck.get("trust") is not None:
+            self.flow.follow(**ck["trust"])
         self.flow.eval()
         for q in self.flow.parameters():
             q.requires_grad_(False)
@@ -264,16 +275,24 @@ class DayOperator(nn.Module):
         since they entered it. The flow changes their size too; what is created keeps the size it was drawn with: every row and
         degree the variance ``w`` has there (over the batch and the neighbouring degrees)."""
         w, d = ((v.double() @ self.fwd).float() for v in (w, d))
-        N, deg = len(self.share), torch.as_tensor(self.deg)
+        deg, size = torch.as_tensor(self.deg), self._power(w)
+        r = w * (1 - self.share).sqrt()[deg] + d * (self.share * size / self._power(d)).sqrt()[:, deg]
+        r = r * (size / self._power(r)).sqrt()[:, deg] * (deg > 0)
+        return self._on_mesh(r)
 
-        def power(v):
-            q = torch.zeros(v.shape[1], N).index_add_(1, deg, (v * (deg > 0)).square().sum(0))
-            return torch.nn.functional.avg_pool1d(torch.nn.functional.pad(q[None], (2, 2), mode="replicate"), 5, 1)[0].clamp_min(1e-30)
+    def _power(self, v):
+        """[rows, N + 1]: the variance of ``v`` [B, rows, M] in every degree (over the batch and the neighbouring degrees)."""
+        deg = torch.as_tensor(self.deg)
+        q = torch.zeros(v.shape[1], int(deg.max()) + 1).index_add_(1, deg, (v * (deg > 0)).square().sum(0))
+        return torch.nn.functional.avg_pool1d(torch.nn.functional.pad(q[None], (2, 2), mode="replicate"), 5, 1)[0].clamp_min(1e-30)
 
-        size = power(w)
-        r = w * (1 - self.share).sqrt()[deg] + d * (self.share * size / power(d)).sqrt()[:, deg]
-        r = r * (size / power(r)).sqrt()[:, deg] * (deg > 0)
-        return (r.double() @ self.inv).to(self.pi[0].inv.dtype)
+    def _aside(self):
+        """A generator that sets out from where the force's stands and does not move it: whatever the board draws, the force's
+        draws are those of the same world without an operator, and two such worlds can be compared pair by pair."""
+        return torch.Generator().manual_seed(zlib.crc32(self.pi[0].generator.get_state().numpy().tobytes()))
+
+    def _on_mesh(self, g):
+        return (g.double() @ self.inv).to(self.pi[0].inv.dtype)
 
     def alive(self, g, grown):
         """The creation ``g`` [B, rows, M] with a share ``lived`` of its variance taken from what a day in the core has left
@@ -329,7 +348,9 @@ class DayOperator(nn.Module):
         return (y - y.mean(1, keepdim=True)).view_as(x)
 
     @torch.no_grad()
-    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor | None = None, last: torch.Tensor | None = None, grown: torch.Tensor | None = None):
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor | None = None, last: torch.Tensor | None = None, grown: torch.Tensor | None = None, live=None):
+        """``live(u)``: what the day makes of the Gaussian draw u [B, rows, V], in the same units, for an operator with ``inside``.
+        Given then is what the flow matching has moved it by from there (zero without one)."""
         S = season(doy.cpu().numpy())
         B = len(S)
         g = self._base(B, grown)
@@ -338,18 +359,23 @@ class DayOperator(nn.Module):
             if self.flow is not None:
                 lag = lag * self.flow.spread(torch.tensor([[float(k not in self.order) for k in range(self.flow.parts)]]))[0]
             g = lag * self.g + (1 - lag**2).sqrt() * g
+        drawn = g
+        if live is not None:
+            v = (live(self._on_mesh(g)).double() @ self.fwd).float()
+            g = v * (self._power(g) / self._power(v)).sqrt()[:, self.deg] * torch.as_tensor(self.deg > 0)
+        base = g
         if self.flow is not None:
             clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
             z = clim if self.z is None else self.z
-            z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))
+            z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self._aside()))
             g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together, self.order)
             self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
             if self.record is not None:
                 self.record.append(self.z.half().numpy())
-        self.g = g
+        self.g = drawn if self.flow is None else g
         M = self.members
         if (self.scale, self.mean) != (1.0, 1.0) and B % M == 0:
             m = g.view(B // M, M, *g.shape[1:]).mean(1, keepdim=True)
             g = (self.mean * m + self.scale * (g.view(B // M, M, *g.shape[1:]) - m)).view_as(g)
-        g = (g.double() @ self.inv).to(self.pi[0].inv.dtype)
+        g = self._on_mesh(g if live is None else g - base)
         return g[:, :self.P], g[:, self.P:] if self.rows > self.P else None
