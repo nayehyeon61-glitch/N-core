@@ -95,6 +95,7 @@ class RiemannianGCM(nn.Module):
         inferred_heating: dict | None = None,
         panel: dict | None = None,
         end_panel: dict | None = None,
+        fine: dict | None = None,
         operator: dict | None = None,
         partition: str | None = None,
         partition_nu: str = "physical",
@@ -424,9 +425,12 @@ class RiemannianGCM(nn.Module):
         # and the operator of the day (§65.32): the flow-matching draw of the rest of that error, for every member, from
         # the state and the topology of the refined field, which it carries on (kwargs of ncore.stochastic.day_operator)
         # ``end_panel``: panel 1 at the day's end instead (kwargs of ncore.stochastic.panel.EndPanel), what the annihilation leaves
-        self.panel = self.end_panel = self.operator = None
-        if panel is not None or end_panel is not None or operator is not None:
+        # ``fine``: what the grid's fields hold beyond the mesh's state (kwargs of ncore.stochastic.fine.FinePart), inferred and
+        # drawn at the end of every day instead of carried along from the start
+        self.panel = self.end_panel = self.operator = self.fine = None
+        if panel is not None or end_panel is not None or operator is not None or fine is not None:
             from ncore.stochastic.day_operator import DayOperator
+            from ncore.stochastic.fine import FinePart
             from ncore.stochastic.panel import DayPanel, EndPanel
             pi = getattr(self.core, "pi", None)
             if pi is None or pi.evolution != "flow":
@@ -449,6 +453,10 @@ class RiemannianGCM(nn.Module):
                 self.operator = DayOperator(pi, levels_hpa=levels_hpa, **rooted(operator))
                 if self.operator.at_end and pi.annihilation is None:
                     raise ValueError("what the operator draws belongs to the day's end, after an annihilation: the tables have none")
+            if fine is not None:
+                if pi.annihilation is None:
+                    raise ValueError("the fine part is renewed at the end of a day that closes with an annihilation: the tables have none")
+                self.fine = FinePart(pi, **rooted(fine))
         self.restarts = getattr(getattr(self.core, "pi", None), "annihilation", None) is not None  # every day like the first
         if self.restarts and not self.day_means:
             raise ValueError("the annihilation of the day's end belongs to a core that hands out the mean of the day (day_means)")
@@ -642,6 +650,11 @@ class RiemannianGCM(nn.Module):
                 out[k] = rm.scalar_to_grid(d1[k] - d0[k])
         return out
 
+    def own_word(self, s) -> dict[str, torch.Tensor]:
+        """What the core's state ``s`` (or the state that fields on the grid are read into) says of the grid's fields."""
+        d = self.diagnose(self.encode(s) if isinstance(s, dict) else s)
+        return self.to_grid_increment({k: torch.zeros_like(v) for k, v in d.items() if isinstance(v, torch.Tensor)}, d)
+
     # ------------------------------------------------------------------ one step
     def balance(self, s, forcing=None):
         """Slow-manifold initialisation of a core state (identity unless ``initialization='nnmi'``); ``forcing``
@@ -811,7 +824,11 @@ class RiemannianGCM(nn.Module):
             passed = [self.shifted(s, made[:, P:]) for s in passed]
         states = [on_grid(s) for s in passed]
         y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
-        self._last = (y, s1, states[-1] if made is None else on_grid(end), self.shifted(end, held))
+        last = states[-1] if made is None else on_grid(end)
+        if self.fine is not None:
+            random = self.operator is not None and self.operator.at_end and not self.operator.silent
+            y, last = self.fine(x, self.own_word(e0), y, last, doy, random)
+        self._last = (y, s1, last, self.shifted(end, held))
         return y
 
     def _made(self, x, doy, end, before):
