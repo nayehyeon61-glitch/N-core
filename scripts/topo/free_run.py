@@ -49,6 +49,8 @@ def run(a):
                 pi.reset()
                 pi._warm = None
                 m._last = None
+                if getattr(m, "restarts", False):  # what the day before needed is a part of the start
+                    fc.pi_warm_start(x, t, members=1)
                 for d in range(a.days):
                     x = m(x, {"time": t + 86400.0 * d, "cosz_offsets_h": fc.cosz})
                     for j, (v, lev) in enumerate(FIELDS.values()):

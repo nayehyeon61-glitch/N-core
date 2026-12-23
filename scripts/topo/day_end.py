@@ -1,15 +1,15 @@
 """Panel 1 at the day's end: what the annihilation leaves, its mean and its precision as functions of the state (design.md §65.32).
 
-What the errors leave when the part linear in the forecast and its start is taken off (``day_annihilation.py --keep``) is what
-the coarse grid cannot say linearly. This network reads the state the day starts from and the one it arrives at and gives,
-for the 27 rows of the day's end (what the next day sets out from) and of the mean of the day (what is handed out),
+What the errors leave when the part linear in the forecast, its start and what the day before needed is taken off
+(``day_annihilation.py --last --keep``) is what the coarse grid cannot say linearly. This network reads the state the day starts
+from, the one it arrives at and what the day before needed and gives, for the 27 rows of the day's end (what the next day sets out from) and of the mean of the day (what is handed out),
 
     m(state): the mean of what is left, which is added, and
     σ(state): its size in every cell, the precision of the measure from which the operator draws the rest.
 
-    python scripts/topo/day_end.py fit --left f4 --name e1        # fitted on 2013–2016, read on 2017
-    python scripts/topo/day_end.py predict --left f4 --name e1    # m and σ for all days, for the operator's fit
-    python scripts/topo/day_end.py creation --left f4 --panel e1 --world runs/topo/f4.arg --name c1    # the Gaussian creation
+    python scripts/topo/day_end.py fit --left f5 --name e1        # fitted on 2013–2016, read on 2017
+    python scripts/topo/day_end.py predict --left f5 --name e1    # m and σ for all days, for the operator's fit
+    python scripts/topo/day_end.py creation --left f5 --panel e1 --world runs/topo/f5.arg --name c1    # the Gaussian creation
 """
 from __future__ import annotations
 
@@ -33,8 +33,9 @@ WHAT = ("day's end", "mean of the day")
 
 
 class Days:
-    """The days of a collection with what is left of them: ``w`` [T, 2P, M] (day's end, mean of the day) and the state the
-    day arrives at once the annihilation has acted, ``arrival`` [T, P, M], an anomaly from its yearly cycle."""
+    """The days of a collection with what is left of them: ``w`` [T, 2P, M] (day's end, mean of the day), the state the day
+    arrives at once the annihilation has acted, ``arrival`` [T, P, M], and what the day before needed at its end, ``last``
+    [T, P, M] (0 on days without one), both anomalies from their yearly cycles."""
 
     def __init__(self, a):
         self.z = z = df.load(a.collection, ())
@@ -50,6 +51,12 @@ class Days:
         o = df.load(a.collection, ("truth",), take=lambda v: v[:, 3])["truth"]
         df.yearly(o, season(self.doy).astype(np.float64), self.train)
         self.arrival = np.subtract(o, self.w[:, :P], out=o)
+        e = df.load(a.collection, ("err",), handed=True, take=lambda v: v[:, 3])["err"]
+        df.yearly(e, season(self.doy).astype(np.float64), self.train)
+        at = {d: i for i, d in enumerate(self.dates)}
+        before = np.array([at.get(d - dt.timedelta(days=1), -1) for d in self.dates])
+        self.last = e[before]
+        self.last[before < 0] = 0
         self.P, self.M, self.deg, self.rows = P, M, z["deg"], z["rows"]
         st = np.load(os.path.join(ROOT, a.starts, "static.npz"))
         self.st, self.lat, self.lon = st, st["lat"].astype(float), st["lon"].astype(float)
@@ -63,14 +70,21 @@ class Days:
 
 
 def channels(a, D):
-    """[T, C, H, W] (half precision): the start's channels and the arrival's rows in units of their size."""
+    """[T, C, H, W] (half precision): the start's channels, and the rows of the arrival and of what the day before needed in
+    units of their size."""
     x, keep = dn.start_set(a, D.dates, D.train, D.st)
     H, W = len(D.lat), len(D.lon)
-    s = np.sqrt((D.arrival[D.train].astype(np.float64) ** 2).sum(-1).mean(0) / D.area).astype(np.float32)
-    g = np.empty((len(D.dates), D.P, H, W), np.float16)
-    for i in np.array_split(np.arange(len(g)), -(-len(g) // 64)):
-        g[i] = ((D.arrival[i] @ D.to_grid) / s[None, :, None]).reshape(len(i), D.P, H, W)
-    return np.concatenate([x, g], 1), {"start": keep, "arrival": s}
+    out, keep = [x], {"start": keep}
+    for k in ("arrival", "last"):
+        v = getattr(D, k)
+        s = np.sqrt(np.einsum("tpm,tpm->tp", v, v)[D.train].astype(np.float64).mean(0) / D.area).astype(np.float32)
+        g = np.empty((len(D.dates), D.P, H, W), np.float16)
+        for i in np.array_split(np.arange(len(g)), -(-len(g) // 64)):
+            g[i] = ((v[i] @ D.to_grid) / s[None, :, None]).reshape(len(i), D.P, H, W)
+        out.append(g)
+        keep[k] = s
+        setattr(D, k, None)  # done with: a gigabyte's third
+    return np.concatenate(out, 1), keep
 
 
 def signs(rows, P):
@@ -90,7 +104,7 @@ class Net:
             self.net.load_state_dict(state)
         g = fixed_channels(D.st["land_sea_mask"], D.st["geopotential_at_surface"] / 9.81e3, D.st["lat"], len(D.lon))
         self.fixed, self.ang = torch.tensor(g)[None], season(D.doy)[:, 1:]
-        self.sign = np.concatenate([start_signs(), signs(D.rows, P)])
+        self.sign = np.concatenate([start_signs(), signs(D.rows, P), signs(D.rows, P)])
         self.out = np.concatenate([np.tile(signs(D.rows, P), 2), np.ones(2 * P)])
         self.mirror = Mirror(self.sign, self.out) if mirror else None
         self.unit = torch.tensor(D.size / D.area**0.5, dtype=torch.float32)[None, :, None]  # a row's rms on the sphere
@@ -262,7 +276,7 @@ def creation(a):
     if a.keep:  # for the operator's fit (day_operator.py --force)
         f = os.path.join(ROOT, a.collection, f"force_{a.name}")
         np.save(f + ".npy", w)
-        np.savez(f + ".npz", S=S, lag1=lag.clip(0, 0.95), inv=z["inv"], deg=D.deg, P=P, train=a.train, when="end")
+        np.savez(f + ".npz", S=S, lag1=lag.clip(0, 0.95), inv=z["inv"], deg=D.deg, P=P, train=a.train, when="end", left=a.left, panel=a.panel or "")
     _, js = tables_of(a.world)
     js["pi_field"]["noise"] = 0.0
     js["pi_field"].pop("creation_map", None)
@@ -279,7 +293,7 @@ def main():
     ap.add_argument("mode", choices=["fit", "predict", "creation"])
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
-    ap.add_argument("--left", default="f4")
+    ap.add_argument("--left", default="f5")
     ap.add_argument("--name", default="e1")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
@@ -293,7 +307,7 @@ def main():
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
-    ap.add_argument("--world", default="runs/topo/f4.arg", help="creation: the world that takes it")
+    ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
     ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)

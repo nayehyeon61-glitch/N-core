@@ -1,24 +1,25 @@
 """Fit and test the operator of the day (ncore/stochastic/day_operator.py, design.md §65.32): conditional flow matching of
-the force and the offset g that a day needs and of the board z′ of the refined field's pairs when the day is over.
+what is created at the end of a day and in its mean, ŵ, and of the board z′ of the refined field's pairs when the day is over.
 
-    g    the draws of ``day_noise.py --keep`` (the force and the offset behind the errors of every day, 2 × 27 rows in the modes)
+    ŵ    ``day_end.py creation --keep``: what the annihilation and panel 1's mean leave of every day in units of the size that
+         panel 1 gives it (2 × 27 rows in the modes: the state the next day sets out from, and the mean of the day)
     z′   ``refined_board.py`` at the day's end: depth (ln(1 + d)) of the deepest high and low per cell, 6 rows, about the
          season's mean of the place
-    c    ``--sets`` as in ``day_net.py`` (start, pairs, pairs-24 …) and ``force``: yesterday's g
+    c    ``--sets``: start, arrival (the state the day arrives at), last (what the day before needed), pairs (the board of the
+         refined field at the start), pairs-24 (a day earlier), force (yesterday's ŵ)
 
-The four years 2013–2016 are the training unit; 2017 is unseen. The parts are drawn one after the other (large scales of the
-force, small scales, board), so every part has its own time in the fit and its own loss, relative to a velocity of zero,
-which is the best one for a Gaussian with nothing known (a share ρ² of it known beforehand brings it to √(1 − ρ²)); how
-much less it is with the parts before it given is what the first choice says about the second.
+The four years 2013–2016 are the training unit; 2017 is unseen. The parts are drawn one after the other (large scales of ŵ,
+small scales, board), so every part has its own time in the fit and its own loss, relative to a velocity of zero, which is
+the best one for a Gaussian with nothing known (a share ρ² of it known beforehand brings it to √(1 − ρ²)); how much less it is
+with the parts before it given is what the first choice says about the second.
 
-``test`` asks the drawn distributions what a forecast would: for days of the unseen year, ``--members`` draws of the force
-are sent through the core's response, the part no constant force says is added, and the errors they give are scored
-against the errors the day really had (fair CRPS of the fields after 6 and 24 h, by row and band of degrees), beside the
-Gaussian force with its memory; the board they give, against the season's mean and spread of the place and the board as
-it was; and whether the draws know where the day will create much and where little (the correlation in place of the
-members' variance with the squared error, the mean of every place removed).
+``test`` scores the drawn distributions on days of the unseen year: ``--members`` draws, times panel 1's size, against what the
+days really left, beside the Gaussian creation with its memory (fair CRPS of the fields by row and band of degrees, and the
+variance of the draws over that of the truth, which keeps the forecast on ERA5's attractor or not); whether the draws know
+where much is created and where little (the correlation in place of the members' variance with the squared truth, the mean of
+every place removed); and the board they give, against the season's and against the board as it was.
 
-    python scripts/topo/day_operator.py fit  --force runs/topo/frame/f2/force_n2.npy --sets "start + pairs + force" --name o1
+    python scripts/topo/day_operator.py fit  --force runs/topo/frame/it0/force_c1.npy --sets "start + arrival + last + pairs" --name o1
     python scripts/topo/day_operator.py test --name o1
 """
 from __future__ import annotations
@@ -30,10 +31,12 @@ import math
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import day_end as de  # noqa: E402
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from ncore.stochastic.day_operator import STAGES, DayFlow, carry, path  # noqa: E402
@@ -53,6 +56,27 @@ def turned_modes(to_grid, to_modes, deg, n_lat):
         u, _, v = np.linalg.svd(grid[np.ix_(s, s)])
         m[np.ix_(s, s)] = u @ v
     return m
+
+
+def conditions(a, sets, f, dates, ok, train, st):
+    """[T, C, lat, lon] of ``sets`` in their order, and what is needed to make them again in the core."""
+    C, keep = [np.zeros((len(dates), 0, len(st["lat"]), len(st["lon"])), np.float16)], {}
+    if {"start", "arrival", "last"} & set(sets):
+        q = SimpleNamespace(collection=os.path.dirname(a.force), starts=a.starts, left=str(f["left"]), train=a.train)
+        D = de.Days(q)
+        P = D.P
+        x, k = de.channels(q, D)
+        n = x.shape[1] - 2 * P
+        x = {"start": x[ok, :n], "arrival": x[ok, n:n + P], "last": x[ok, n + P:]}
+        keep.update({s: k[s] for s in x if s in sets})
+    for s in sets:
+        if s in ("start", "arrival", "last"):
+            C.append(x.pop(s))
+        else:
+            c, k = dn.inputs(SimpleNamespace(**{**vars(a), "sets": s}), dates, train, st)
+            C.append(c)
+            keep.update(k)
+    return np.concatenate(C, 1), keep
 
 
 def prepare(a):
@@ -77,8 +101,8 @@ def prepare(a):
     to_modes = grid_to_cells(lat, lon, xyz).T @ np.linalg.pinv(f["inv"].astype(np.float64))
     train, test = np.array([d.year in a.train for d in dates]), np.array([d.year == a.year for d in dates])
     doy = np.array([d.timetuple().tm_yday - 1 for d in dates])
-    a.sets, sets = "+".join(s for s in (x.strip() for x in a.sets.split("+")) if s != "force" and s), [x.strip() for x in a.sets.split("+")]
-    C, keep = dn.inputs(a, dates, train, st) if a.sets else (np.zeros((len(dates), 0, len(lat), len(lon)), np.float32), {})
+    sets = [x.strip() for x in a.sets.split("+") if x.strip()]
+    C, keep = conditions(a, [s for s in sets if s != "force"], f, dates, ok, train, st)
     z1 = dn.board_channels(a, dates, -24, ("high", "low"))
     clim = dn.seasonal_fit(z1[train], doy[train])
     z1 = z1 - np.tensordot(season(doy), clim, 1)
@@ -90,7 +114,7 @@ def prepare(a):
     return {"dates": dates, "g": g[ok], "before": g[[order[d - dt.timedelta(days=1)] for d in dates]] if "force" in sets else None,
             "z": z1 / zsd[None, :, None, None], "zsd": zsd, "zclim": clim, "C": C, "keep": keep, "ang": season(doy)[:, 1:], "fixed": t(fixed)[None],
             "size": t(size), "train": train, "test": test, "deg": deg, "L": cholesky(S), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
-            "cond sets": a.sets, "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
+            "cond sets": "+".join(s for s in sets if s != "force"), "f": f, "days": np.array(ok), "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
 
 
 def fit(a):
@@ -216,7 +240,7 @@ def fit(a):
     print(f"{a.year}, unseen, loss of the flow (1 = nothing known): {say(v)}; every part without the ones before it: {say(u)}", flush=True)
     torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
-                "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"],
+                "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"], "when": "end",
                 "steps": a.steps}, os.path.join(out, f"{a.name}.pt"))
     json.dump(result, open(os.path.join(out, f"{a.name}.json"), "w"), indent=1)
 
@@ -231,83 +255,75 @@ def fair_crps(x, y):
 
 def test(a):
     import torch
-    from ncore.stochastic.response import DayResponse, cholesky
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
     ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
     a.sets, a.force = ck["sets"], ck["force"]
     D = prepare(a)
-    Q, K, (H, W) = int(ck["P"]), ck["K"], D["z"].shape[2:]  # Q: the rows of a draw (the force, and the offset)
+    f, Q, K, (H, W) = D["f"], int(ck["P"]), ck["K"], D["z"].shape[2:]
+    P = Q // 2
     deg = torch.tensor(D["deg"])
     M, N = len(deg), int(deg.max())
     modes = [torch.where(deg == n)[0] for n in range(N + 1)]
     flow = DayFlow(D["to_grid"], D["to_modes"], deg, ck["row_rms"], K, ck["n_c"], (H, W), ck["width"], ck["blocks"])
     flow.load_state_dict(ck["state"], strict=False)
     flow.eval()
-    f = np.load(os.path.join(ROOT, a.force.replace(".npy", ".npz")), allow_pickle=True)
-    R = DayResponse(os.path.join(ROOT, a.response), D["inv"])
-    winds = [np.load(os.path.join(ROOT, a.collection, f"flow_{k}.npy"), mmap_mode="r") for k in ("corners", "weights")] if R.moving else None
-    sd_eta = torch.tensor(np.sqrt(np.where(np.isfinite(f["noise"]), f["noise"], 0)), dtype=torch.float32)[:, deg]
-    lag = torch.tensor(np.repeat(f["lag1"], int(f["P"]), 0), dtype=torch.float32)[:, deg]
-    L = cholesky(D["S"])
-    # the errors of the days, without their yearly part
-    z = df.load(os.path.dirname(a.force), ("err",), handed=True)
-    dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
-    tr = np.array([d.year in a.train for d in dates])
-    from day_noise import residual
-    P = z["err"].shape[2]
-    y, _ = residual(a, z, dates, tr)
-    at = {d: i for i, d in enumerate(dates)}
-    te = [i for i in np.where(D["test"])[0]][:: a.every]
-    before = np.load(os.path.join(ROOT, a.force))
-    m, rows = a.members, z["rows"]
+    z = df.load(os.path.dirname(a.force), ())
+    rows, inv, fwd = z["rows"], torch.tensor(z["inv"], dtype=torch.float32), torch.tensor(z["fwd"], dtype=torch.float32)
+    lag = torch.tensor(np.repeat(f["lag1"], P, 0), dtype=torch.float32)[:, deg]
+    panel, W_ = str(f["panel"]), None
+    if panel:  # its size in every cell, by which the draws are multiplied
+        lnvar = np.load(os.path.join(ROOT, a.panel_dir, f"{panel}_lnvar.npy"), mmap_mode="r")
+        W_ = grid_to_cells(D["lat"], D["lon"], dn.sphere(inv.shape[1])[0]).astype(np.float32)
+    te = np.where(D["test"])[0][:: a.every]
+    before = np.load(os.path.join(ROOT, a.force), mmap_mode="r")
+    m = a.members
     gen = torch.Generator().manual_seed(a.seed)
     rms = torch.tensor(ck["row_rms"], dtype=torch.float32)[None, :, None]
-    hours, names = {"6 h": 0, "24 h": 3}, ("Gaussian", "operator")
-    mesh = torch.tensor(D["inv"], dtype=torch.float32)
-    crps = {h: np.zeros((2, P, len(BANDS) + 1)) for h in hours}
-    var, sq = {k: [] for k in names}, []
-    zs = []
+    names, bands = ("Gaussian", "operator"), [*BANDS.items(), ("all", (1, N))]
+    crps, power = np.zeros((2, Q, len(bands))), np.zeros((3, Q, len(bands)))
+    var, sq, zs = {k: [] for k in names}, [], []
     t0 = time.time()
+    centred = lambda h: (h - h.mean(0)) * math.sqrt(m / (m - 1))  # noqa: E731
     for i in te:
-        d = D["dates"][i]
-        j = at[d]
-        g1 = torch.tensor(before[at[d - dt.timedelta(days=1)]])
-        h = torch.randn(m, Q, M, generator=gen)
-        h = (h - h.mean(0)) * math.sqrt(m / (m - 1))
-        g0 = torch.zeros(m, Q, M)
+        h, g0 = centred(torch.randn(m, Q, M, generator=gen)), torch.zeros(m, Q, M)
         for n in range(1, N + 1):
-            g0[..., modes[n]] = torch.matmul(L[n], h[..., modes[n]])
+            g0[..., modes[n]] = torch.matmul(D["L"][n], h[..., modes[n]])
+        g1 = torch.tensor(np.array(before[D["days"][i] - 1]))  # yesterday's (the days follow one another)
         c = [torch.from_numpy(D["C"][i].astype(np.float32))[None], D["fixed"], torch.tensor(D["ang"][i])[None, :, None, None].expand(1, 2, H, W)]
         if D["before"] is not None:
             c.append(((g1 @ D["to_grid"])[None] / rms).view(1, Q, H, W))
         with torch.no_grad():
-            go, zo = carry(flow, g0, torch.randn(m, K, H, W, generator=gen), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together)
-        eta = torch.randn(m, 4 * P, M, generator=gen)
-        eta = (eta - eta.mean(0)) * math.sqrt(m / (m - 1)) * sd_eta
-        wind = None if winds is None else tuple(torch.from_numpy(np.array(x[j])).expand(m, *x[j].shape) for x in winds)
+            go, zo = carry(flow, g0, centred(torch.randn(m, K, H, W, generator=gen)), torch.cat(c, 1).expand(m, -1, -1, -1), a.steps, a.together)
+        size = 1.0
+        if panel:
+            size = torch.from_numpy(np.exp(0.5 * (np.asarray(lnvar[D["days"][i]], np.float32).reshape(Q, -1) @ W_.T)))
+        sized = lambda g: ((g @ inv) * size) @ fwd  # noqa: E731
+        true = sized(torch.tensor(D["g"][i]))
         for k, g in enumerate((lag * g1 + (1 - lag**2).sqrt() * g0, go)):
-            e = (R.errors(g, wind) + eta).view(m, 4, P, M)
-            for hn, hi in hours.items():
-                for b, (lo, hi_) in enumerate([*BANDS.values(), (1, N)]):
-                    s = (deg >= lo) & (deg <= hi_)
-                    X = (e[:, hi][..., s] @ mesh[s]).numpy()
-                    Y = torch.tensor(y[j].reshape(4, P, M)[hi][:, s.numpy()]) @ mesh[s]
-                    crps[hn][k, :, b] += fair_crps(X, Y.numpy()).mean(-1) / len(te)
-                    if hi == 3 and b == 2:
-                        var[names[k]].append(X.var(0, ddof=1).astype(np.float32))
-                        if k == 0:
-                            sq.append((Y.numpy() ** 2).astype(np.float32))
-        zs.append(np.stack([zo.numpy()[: a.members], ]))
-    print(f"{len(te)} days of {a.year}, {m} members ({time.time() - t0:.0f} s): fair CRPS of the operator's errors over the Gaussian force's (with memory)")
-    result = {"name": a.name, "sets": ck["sets"], "days": len(te), "members": m, "crps ratio": {}}
-    for hn in hours:
-        for r, (r0, r1) in rows.items():
-            for part, q in ([("", np.arange(r0, r1))] if r1 - r0 == 1 else zip((" top", " mid", " low"), np.array_split(np.arange(r0, r1), 3))):
-                v = (crps[hn][1, q] / crps[hn][0, q]).mean(0)
-                result["crps ratio"][f"{hn} {r}{part}"] = v.tolist()
-                print(f"  {hn:4s} {r + part:9s} " + "  ".join(f"{b} {x:.3f}" for b, x in zip([*BANDS, "all"], v)))
-    # where much is made: the members' variance against the squared error in place, n13–20 after 24 h
+            e = sized(g)
+            for b, (_, (lo, hi)) in enumerate(bands):
+                s = (deg >= lo) & (deg <= hi)
+                X, Y = (e[..., s] @ inv[s]).numpy(), (true[..., s] @ inv[s]).numpy()
+                crps[k, :, b] += fair_crps(X, Y).mean(-1) / len(te)
+                power[k, :, b] += (e[..., s] ** 2).sum(-1).mean(0).numpy() / len(te)
+                if k == 0:
+                    power[2, :, b] += (true[..., s] ** 2).sum(-1).numpy() / len(te)
+                if b == 2:
+                    var[names[k]].append(X[:, :P].var(0, ddof=1).astype(np.float32))
+                    if k == 0:
+                        sq.append((Y[:P] ** 2).astype(np.float32))
+        zs.append(zo.numpy())
+    print(f"{len(te)} days of {a.year}, {m} members ({time.time() - t0:.0f} s): fair CRPS of the operator's draws over the Gaussian's (with its memory) | variance of the "
+          "draws over the truth's, Gaussian, operator")
+    result = {"name": a.name, "sets": ck["sets"], "days": len(te), "members": m, "crps ratio": {}, "variance": {}}
+    for w, what in enumerate(de.WHAT):
+        for g, q in de.groups(rows):
+            q = w * P + np.asarray(q)
+            v, u = (crps[1, q] / crps[0, q]).mean(0), (power[:2, q] / power[2, q]).mean(1)
+            result["crps ratio"][f"{what} {g}"], result["variance"][f"{what} {g}"] = v.tolist(), u.tolist()
+            print(f"  {what:15s} {g:9s} " + "   ".join(f"{b[0]} {x:.3f} | {p0:.2f} {p1:.2f}" for b, x, p0, p1 in zip(bands, v, *u)))
+    # where much is made: the members' variance against the squared truth in place, n13–20 at the day's end
     sq = np.stack(sq)
     sq -= sq.mean(0)
     result["place"] = {}
@@ -316,10 +332,10 @@ def test(a):
         v -= v.mean(0)
         c = (v * sq).sum((0, 2)) / np.sqrt((v**2).sum((0, 2)) * (sq**2).sum((0, 2)))
         result["place"][k] = c.tolist()
-        print(f"  correlation of the members' variance with the squared error, n13–20, 24 h, {k}: " + " ".join(f"{r} {c[r0:r1].mean():+.3f}" for r, (r0, r1) in rows.items()))
+        print(f"  correlation of the members' variance with the squared truth, n13–20, day's end, {k}: " + " ".join(f"{r} {c[r0:r1].mean():+.3f}" for r, (r0, r1) in rows.items()))
     # the board at the day's end
     zt = D["z"][te]
-    zo = np.concatenate(zs)  # [days, members, K, H, W]
+    zo = np.stack(zs)  # [days, members, K, H, W]
     now = dn.board_channels(a, [D["dates"][i] for i in te], 0, ("high", "low"))
     doy = np.array([D["dates"][i].timetuple().tm_yday - 1 for i in te])
     nowa = (now - np.tensordot(season(doy), D["zclim"], 1)) / D["zsd"][None, :, None, None]
@@ -341,13 +357,13 @@ def test(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["fit", "test"])
-    ap.add_argument("--force", default="runs/topo/frame/it0/force_n1.npy")
-    ap.add_argument("--collection", default="runs/topo/frame/it0")
+    ap.add_argument("--force", default="runs/topo/frame/it0/force_c1.npy")
+    ap.add_argument("--panel-dir", default="runs/topo/day_end")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--board", default="runs/topo/board")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--year", type=int, default=2017)
-    ap.add_argument("--sets", default="start + pairs + force")
+    ap.add_argument("--sets", default="start + arrival + last + pairs")
     ap.add_argument("--name", default="o1")
     ap.add_argument("--out-dir", default="runs/topo/day_operator")
     ap.add_argument("--width", type=int, default=64)
@@ -363,7 +379,6 @@ def main():
     ap.add_argument("--together", action="store_true", help="test: all parts at once")
     ap.add_argument("--members", type=int, default=8)
     ap.add_argument("--every", type=int, default=6)
-    ap.add_argument("--response", default="runs/topo/frame/it0/response_moving.npz")
     ap.add_argument("--say", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()

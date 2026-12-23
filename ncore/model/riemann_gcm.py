@@ -452,6 +452,7 @@ class RiemannianGCM(nn.Module):
         self.restarts = getattr(getattr(self.core, "pi", None), "annihilation", None) is not None  # every day like the first
         if self.restarts and not self.day_means:
             raise ValueError("the annihilation of the day's end belongs to a core that hands out the mean of the day (day_means)")
+        self.yesterday = None  # what the day before a forecast needed [B, P, V] (``Forecaster.pi_warm_start``), read by the annihilation
         self.dual_variables = bool(dual_variables)
         if dual_variables:
             bad = {"transport_correction": transport_correction, "poisson_correction": poisson_correction,
@@ -798,19 +799,22 @@ class RiemannianGCM(nn.Module):
         # an analysis, balance and all: every day of a forecast is the day that they were fitted on.
         P, start = self.pi.P, self.pi.pack_state(e0)
         held = start - self.pi.pack_state(s0)
-        gone = self.pi.annihilation([self.pi.pack_state(s) + held for s in passed], start, doy)
-        passed = self.passed = [self.shifted(s, g) for s, g in zip(passed, gone)]
-        made = self._made(x, doy, self.pi.pack_state(passed[-1]) + held)
-        end = passed[-1]
+        own = self.handed = [self.pi.pack_state(s) + held for s in passed]
+        before = self.needed if follows else self.yesterday  # what the last day needed at its end
+        law = self.pi.annihilation
+        gone = law(own, start, doy, before)
+        passed = self.passed = [self.shifted(s, g + law.yearly(h, doy)) for h, (s, g) in enumerate(zip(passed, gone))]
+        made = self._made(x, doy, own[-1] + gone[-1], before)
+        end, self.needed = passed[-1], gone[-1]
         if made is not None:
-            end = self.shifted(end, made[:, :P])
+            end, self.needed = self.shifted(end, made[:, :P]), gone[-1] + made[:, :P]
             passed = [self.shifted(s, made[:, P:]) for s in passed]
         states = [on_grid(s) for s in passed]
         y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
         self._last = (y, s1, states[-1] if made is None else on_grid(end), self.shifted(end, held))
         return y
 
-    def _made(self, x, doy, end):
+    def _made(self, x, doy, end, before):
         """What the day's end is given beside the annihilation [B, 2P, V], for the rows of the state the next day sets out
         from and of the mean of the day: what panel 1 knows of the rest and the operator's draw of what nobody knows, with
         the size panel 1 gives it (design.md §65.32)."""
@@ -819,10 +823,11 @@ class RiemannianGCM(nn.Module):
             return None
         made = size = None
         arrival = end - self.pi.seasonal(self.pi.annihilation.forecast[-1].to(end), doy)
+        before = torch.zeros_like(end) if before is None else before
         if self.end_panel is not None:
-            made, size = self.end_panel(x, doy, arrival)
+            made, size = self.end_panel(x, doy, arrival, before)
         if op is not None:
-            w = torch.cat(op(x, doy), 1)
+            w = torch.cat(op(x, doy, arrival, before), 1)
             if size is not None:
                 w = ((w * size) @ self.pi.fwd) @ self.pi.inv
             made = w if made is None else made + w

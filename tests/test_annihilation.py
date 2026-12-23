@@ -97,6 +97,67 @@ def test_every_day_is_a_first_day(rows, tmp_path):  # noqa: F811
     assert all(torch.allclose(z[k], w[k]) for k in ("t", "u", "q", "sp"))
 
 
+def test_what_the_day_before_needed_is_read_and_carried_on(rows, tmp_path):  # noqa: F811
+    """The third input: given for the first day, afterwards what the core itself was given at the end of its last day. The
+    rest of the yearly error is added every day and is not part of it."""
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    V = t["xbar"].shape[-1]
+    D = torch.zeros(4, t["n_max"] + 1, P, 18 * P)
+    D[3, 1:, range(L, 2 * L), range(12 * P + L, 12 * P + 2 * L)] = 0.5
+    rest = torch.zeros(4, 3, P, V)
+    rest[3, 0, L:2 * L] = 0.25
+    torch.save({**t, "annihilation": {"D": D, "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V), "rest": rest}}, tmp_path / "a.pt")
+    m, m0 = model(str(tmp_path / "a.pt")), model(plain)
+    x, y_, _ = torch.tensor(np.asarray(xyz_of(2)), dtype=torch.float32).T
+    e = torch.zeros(2, P, V)
+    e[:, L:2 * L] = x**2 - y_**2  # a wave of degree 2
+    m.yesterday = e
+    T = slice(L, 2 * L)
+    with torch.no_grad():
+        y, _ = m(state(), FORCE), m0(state(), FORCE)
+        assert torch.allclose(m.needed[:, T], 0.5 * e[:, T], atol=0.02) and float(m.needed[:, :L].abs().max()) < 1e-6
+        assert torch.allclose(m._last[3].temp - m0.passed[-1].temp, m.needed[:, T].to(m._last[3].temp) + 0.25, atol=5e-3)
+        m(y, FORCE)
+        assert torch.allclose(m.needed[:, T], 0.25 * e[:, T], atol=0.02)
+        m(state(), FORCE)  # a new forecast: the given past again
+        assert torch.allclose(m.needed[:, T], 0.5 * e[:, T], atol=0.02)
+
+
+def xyz_of(level):
+    from ncore.manifold import ManifoldOperators, SphereMesh
+    return ManifoldOperators(SphereMesh.icosahedral(level)).unit_xyz
+
+
+def test_a_forecast_is_told_what_the_day_before_it_needed(rows, tmp_path):  # noqa: F811
+    from ncore.forecast import Forecaster
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    rest = torch.zeros(4, 3, P, V)
+    rest[3, 0] = 0.25
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 18 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V), "rest": rest}}, tmp_path / "a.pt")
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * P, 2 * P))
+    S[1:, range(2 * P), range(2 * P)] = 1.0
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / "op.pt")
+    m = model(str(tmp_path / "a.pt"), operator={"file": str(tmp_path / "op.pt")})
+    fc = Forecaster.__new__(Forecaster)
+    fc.models, fc.cosz = {"w": m}, None
+    today, yesterday = state(), {k: v * (1.01 if k == "t" else 1.0) for k, v in state().items()}
+    one = lambda x: {k: v[1:] for k, v in x.items()}  # noqa: E731
+    # the first of the two starts has no day before it
+    fc._packed_past = lambda m, t0, b: (None, [False, True], one(yesterday), t0[1:] - 86400.0)
+    assert fc.pi_warm_start(today, torch.tensor([86400.0 * 40, 86400.0 * 41]), members=2) == ["w"]
+    with torch.no_grad():
+        quiet = model(str(tmp_path / "a.pt"))
+        quiet(one(yesterday), {"time": torch.tensor([86400.0 * 40])})
+    want = m.pi.pack_state(m.encode(today))[1] - quiet.handed[-1][0] - 0.25
+    assert m.yesterday.shape == (4, P, V) and not m.operator.silent
+    assert float(m.yesterday[:2].abs().max()) == 0 and torch.allclose(m.yesterday[2], want, rtol=1e-3, atol=1e-3 * float(want.abs().max()))
+    assert torch.equal(m.yesterday[2], m.yesterday[3])
+
+
 def end_network(path, P, L, unit):
     from test_day_parts import LAT, LON
 
@@ -104,14 +165,15 @@ def end_network(path, P, L, unit):
     from ncore.stochastic.panel import FULL, UNet, grid_to_cells, start_signs
     torch.manual_seed(1)
     n, sg = len(start_signs()), np.where(np.arange(P) < L, -1.0, 1.0)
-    net = UNet(n + P + 6, 4 * P, 8)
+    cin = n + 2 * P + 6
+    net = UNet(cin, 4 * P, 8)
     torch.nn.init.normal_(net.last.weight, std=0.3)
     xyz = np.asarray(ManifoldOperators(SphereMesh.icosahedral(2)).unit_xyz, np.float64)
     W = grid_to_cells(LAT, LON, xyz)
     keep = {v: {"clim": np.zeros((3, 1 if v == "sp" else 13, 32, 64), np.float32), "sd": np.full(1 if v == "sp" else 13, 1e5 if v in ("z", "sp") else 300.0),
                 "full_mean": np.zeros(len(FULL)), "full_sd": np.full(len(FULL), 300.0)} for v in ("u", "v", "t", "q", "z", "sp")}
-    torch.save({"state": net.state_dict(), "cin": n + P + 6, "cout": 4 * P, "width": 8, "blocks": 1, "keep": {"start": keep, "arrival": np.full(P, 300.0)}, "xyz": xyz,
-                "unit": torch.full((2 * P,), unit), "cells_to_grid": (W / W.sum(0).clip(1e-9)).T, "sign": np.concatenate([start_signs(), sg]),
+    torch.save({"state": net.state_dict(), "cin": cin, "cout": 4 * P, "width": 8, "blocks": 1, "keep": {"start": keep, "arrival": np.full(P, 300.0), "last": np.full(P, 1.0)}, "xyz": xyz,
+                "unit": torch.full((2 * P,), unit), "cells_to_grid": (W / W.sum(0).clip(1e-9)).T, "sign": np.concatenate([start_signs(), sg, sg]),
                 "out_signs": np.concatenate([sg, sg, np.ones(2 * P)]), "lat": LAT, "lon": LON, "land": np.zeros((32, 64)), "height": np.zeros((32, 64))}, path)
     return str(path)
 
@@ -133,7 +195,7 @@ def test_panel_and_creation_act_on_the_end_and_the_mean_of_the_day(rows, tmp_pat
     with torch.no_grad():
         y = [m(state(), FORCE) for m in (m0, m1, m2, m3)]
         end = [m._last[3].temp for m in (m0, m1, m2, m3)]
-        mean, size = m1.end_panel(state(), torch.tensor([0, 0]), m1.pi.pack_state(m1.passed[-1]))
+        mean, size = m1.end_panel(state(), torch.tensor([0, 0]), m1.pi.pack_state(m1.passed[-1]), torch.zeros(2, P, V))
         assert torch.allclose(end[1] - end[0], mean[:, L:2 * L].to(end[0]), atol=2e-3) and float(mean.abs().max()) > 0.01
         w = end[2] - end[0]  # two members: the same field with the other sign
         assert torch.allclose(w[0], -w[1], atol=1e-3) and 0.05 < float(w.std()) < 0.2

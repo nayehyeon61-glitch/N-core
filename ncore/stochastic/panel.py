@@ -195,10 +195,11 @@ class DayPanel(nn.Module):
 
 
 class EndPanel(nn.Module):
-    """Panel 1 at the day's end: ``forward(x, doy, arrival)`` → (mean, size) [B, 2P, V] of what the annihilation leaves of the
-    rows at the day's end and of the mean of the day, as functions of the state ``x`` on the grid that the day set out from and of
-    the rows ``arrival`` [B, P, V] it arrived at (anomalies from their yearly cycle, the annihilation done). The mean is to be
-    added; the size, in units of the row's rms on the sphere, is the precision with which the rest is to be drawn.
+    """Panel 1 at the day's end: ``forward(x, doy, arrival, last)`` → (mean, size) [B, 2P, V] of what the annihilation leaves of
+    the rows at the day's end and of the mean of the day, as functions of the state ``x`` on the grid that the day set out from,
+    of the rows ``arrival`` [B, P, V] it arrived at (anomalies from their yearly cycle, the annihilation done) and of what the
+    day before needed, ``last`` [B, P, V]. The mean is to be added; the size, in units of the row's rms on the sphere, is the
+    precision with which the rest is to be drawn.
 
     ``file``: what ``scripts/topo/day_end.py fit`` keeps. ``scale``: a factor on the mean; ``precision``: False, the same
     size everywhere."""
@@ -227,15 +228,16 @@ class EndPanel(nn.Module):
         reg("to_grid", modes @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)  # [V, H · W]
         reg("unit", torch.as_tensor(ck["unit"])[None, :, None])
         reg("arrival", torch.as_tensor(np.asarray(ck["keep"]["arrival"]))[None, :, None])
+        reg("last", torch.as_tensor(np.asarray(ck["keep"]["last"]))[None, :, None])
 
     @torch.no_grad()
-    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor):
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
         S = season(doy.cpu().numpy())
         ch = torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels))
         B, (H, W) = len(S), self.shape
         ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
-        end = ((arrival.float() @ self.to_grid) / self.arrival).view(B, self.P, H, W)
-        c = torch.cat([ch, end, self.fixed.expand(B, -1, -1, -1), ang], 1)
+        rows = [((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for v, s in ((arrival, self.arrival), (last, self.last))]
+        c = torch.cat([ch, *rows, self.fixed.expand(B, -1, -1, -1), ang], 1)
         o = 0.5 * (self.net(c) + self.mirror.back(self.net(self.mirror.into(c))))
         m, s = o.flatten(2).split([2 * self.P, 2 * self.P], 1)
         size = (0.5 * (s @ self.size_to_cells)).exp() if self.precision else torch.ones(B, 2 * self.P, self.size_to_cells.shape[1])

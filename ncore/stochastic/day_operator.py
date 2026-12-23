@@ -106,7 +106,9 @@ def carry(flow: DayFlow, g, z, c, steps: int = 4, together: bool = False):
 class DayOperator(nn.Module):
     """The operator inside the core: ``forward(x, doy)`` → (force, offset) of the day [B, P, V], per day, a draw for every
     member, from the state the day starts from (the offset is None for an operator without one); the board of the
-    refined field's pairs moves on to the end of the day.
+    refined field's pairs moves on to the end of the day. An operator ``at_end`` (a file with "when": "end") gives what is
+    created at the day's end and in the mean of the day instead, in units of the size panel 1 gives it, and may read the state
+    the day arrived at and what the day before needed too (``arrival``, ``last`` [B, P, V]).
 
     ``pi``: the Π field that carries the force (``PiField.push``); its random generator and its number of members are the
     operator's. ``file``: what ``scripts/topo/day_operator.py fit`` keeps, or ``day_noise.py`` for the Gaussian force.
@@ -142,7 +144,7 @@ class DayOperator(nn.Module):
         if ck.get("state") is None:
             return
         self.sets = [s.strip() for s in ck["sets"].split("+")]
-        known = {"start", "pairs", "pairs-24", "force"}
+        known = {"start", "pairs", "pairs-24", "force"} | ({"arrival", "last"} if self.at_end else set())
         if set(self.sets) - known:
             raise ValueError(f"the operator reads {sorted(set(self.sets) - known)}: not known in the core")
         self.keep, self.levels = ck["keep"], [int(x) for x in levels_hpa]
@@ -188,7 +190,7 @@ class DayOperator(nn.Module):
             g[..., s] = torch.matmul(self.L[n], h[..., s])
         return g
 
-    def _conditions(self, x, S, z, before):
+    def _conditions(self, x, S, z, before, rows):
         B, (H, W), c = len(S), self.shape, []
         for name in self.sets:
             if name == "start":
@@ -197,6 +199,8 @@ class DayOperator(nn.Module):
                 k = self.keep[name]
                 b = z if name == "pairs" else before
                 c.append((b - torch.as_tensor(k["mean"])[None, :, None, None]) / torch.as_tensor(k["sd"])[None, :, None, None])
+            elif name in rows:  # rows of the Π field on the mesh: where the day arrived, what the day before needed
+                c.append((((rows[name].double() @ self.fwd).float() @ self.flow.to_grid) / torch.as_tensor(self.keep[name])[None, :, None]).view(B, -1, H, W))
         c += [self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)]
         if "force" in self.sets:
             g1 = torch.zeros(B, self.rows, len(self.deg)) if self.g is None else self.g
@@ -204,7 +208,7 @@ class DayOperator(nn.Module):
         return torch.cat([q.float() for q in c], 1)
 
     @torch.no_grad()
-    def forward(self, x: dict, doy: torch.Tensor):
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor | None = None, last: torch.Tensor | None = None):
         S = season(doy.cpu().numpy())
         B = len(S)
         g = self._base(B)
@@ -214,7 +218,7 @@ class DayOperator(nn.Module):
             clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
             z = clim if self.z is None else self.z
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self.pi[0].generator))
-            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before), self.steps, self.together)
+            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together)
             self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
         self.g = g
         M = self.members

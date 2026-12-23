@@ -610,13 +610,15 @@ class Forecaster:
         * the random force (design.md §22.3; worlds with noise, unless ``random_force`` is off): what the
           deterministic part of the law leaves unexplained of yesterday's one-day forecast;
         * the conjugate momentum Π (design.md §28; laws with the regressors v, dv): the leaky integral of the past
-          tendency, from the analyses of the three days before the start.
+          tendency, from the analyses of the three days before the start;
+        * what the day before needed (design.md §65.32; worlds with an annihilation at the day's end): the analysis less the
+          core's own forecast of it, for the annihilation, panel 1 and the operator.
 
-        Both need the days before each initial date in the data directory; a date without them starts cold."""
+        They need the days before each initial date in the data directory; a date without them starts cold."""
         from ncore.stochastic.pifield import past_momentum
         models = {n: m for n, m in self.models.items()
                   if getattr(m, "pi", None) is not None and m.pi.evolution == "flow"
-                  and ((self._draws(m) and random_force) or m.pi.momentum)}
+                  and ((self._draws(m) and random_force) or m.pi.momentum or getattr(m, "restarts", False))}
         started = []
         doy0 = torch.tensor([day_of_year(t) for t in t0.tolist()])
         for name, m in models.items():
@@ -625,6 +627,10 @@ class Forecaster:
                 continue
             M = int(members) if members is not None else (self.members_of(name) if ensemble else 1)
             pi = m.pi
+            if getattr(m, "restarts", False):
+                if self._last_day(m, x0, t0, M):
+                    started.append(name)
+                continue
             x_now = pi.pack_state(m.encode(x0))
             past = {}
             if pi.momentum or (self._draws(m) and random_force):
@@ -701,6 +707,32 @@ class Forecaster:
             if warm:
                 started.append(name)
         return started
+
+    def _last_day(self, m, x0: dict, t0: torch.Tensor, members: int) -> bool:
+        """The past of a world with an annihilation at the day's end (design.md §65.32): the core's own forecast of the start
+        from the analysis a day earlier, and what it needed to be right (its yearly cycle apart), ``m.yesterday``
+        [n · members, P, V]; zero for a start without a day before. The operator gets its first board. Is any start warm?"""
+        op = getattr(m, "operator", None)
+        now = m.pi.pack_state(m.encode(x0))
+        need, m.yesterday = torch.zeros_like(now), None
+        _, ok, xp, tp = self._packed_past(m, t0, 1)
+        sel = [k for k, h in enumerate(ok) if h]
+        if sel:
+            m.pi.reset()
+            if op is not None:
+                op.silent = True
+            try:
+                m(xp, {"time": tp, "cosz_offsets_h": self.cosz})
+            finally:
+                if op is not None:
+                    op.silent = False
+            doy = torch.tensor([day_of_year(t) for t in tp.tolist()])
+            need[sel] = now[sel] - m.handed[-1] - m.pi.annihilation.yearly(len(m.handed) - 1, doy)
+        m.yesterday = need.repeat_interleave(members, 0)
+        m.pi.reset()
+        if op is not None:
+            op.begin(self._board(op, t0), None)
+        return bool(sel)
 
     @staticmethod
     def _board(op, t0: torch.Tensor):

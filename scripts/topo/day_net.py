@@ -308,7 +308,7 @@ def mirror_of(sets):
         if s == "start":
             g = start_signs()
             o = np.arange(len(g))
-        elif s == "arrival" or s == "force":
+        elif s in ("arrival", "last", "force"):
             g = np.where(np.arange(27) < 13, -1.0, 1.0)
             o = np.arange(27)
         else:

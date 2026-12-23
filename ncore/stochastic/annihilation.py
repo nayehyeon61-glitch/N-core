@@ -14,6 +14,12 @@ size of the whole error on top of the forecast's own variance does not (degrees 
 after one day). The law of the Π field cannot do this: it reads the state at the start of the day, where the structures of a
 day later are not yet where they will be.
 
+What the last analysis says of the forecast that led to it is a third thing to read (``last``): the analysis less the core's
+own forecast of the day before, i.e. what that day needed. It is the assimilation of the past day into this one, and the
+memory of the model's error, which is one day long (the errors of two and three days ago add nothing). Within a forecast it is
+what the core was given at the end of its last day: annihilation, what panel 1 knows and creation together, which are to the
+forecast what the error was to the analysis.
+
 D_h acts on what the core hands out at the hour h, and D_24 on the state that the next day sets out from.
 """
 from __future__ import annotations
@@ -46,28 +52,40 @@ def slices(deg) -> list[slice]:
 
 
 class Annihilation:
-    """``tables``: "D" [4, N + 1, P, 12P] (physical units; the blocks of the forecast, then of the start), "forecast"
-    [4, 3, P, V] and "start" [3, P, V] the yearly cycles (mean, cosine, sine) that the anomalies are taken from. ``pi``: the
-    Π field (its modes and rows)."""
+    """``tables``: "D" [4, N + 1, P, 12P] or [4, N + 1, P, 18P] (physical units; the blocks of the forecast, then of the
+    start, then of what the last day needed), "forecast" [4, 3, P, V] and "start" [3, P, V] the yearly cycles (mean, cosine,
+    sine) that the anomalies are taken from, and "rest" [4, 3, P, V] that of the errors, what the world's offset leaves of
+    it: small in a day, but a forecast whose every day sets out from the last one's end adds it up. ``pi``: the Π field (its
+    modes and rows)."""
 
     def __init__(self, tables: dict, pi, dtype=torch.float32):
         self.pi, self.at = pi, slices(pi.deg)
         self.D, self.forecast, self.start = (torch.as_tensor(tables[k]).to(dtype) for k in ("D", "forecast", "start"))
+        self.rest = None if tables.get("rest") is None else torch.as_tensor(tables["rest"]).to(dtype)
         self.blocks = Blocks(pi.inv, pi.fwd, pi.deg)
-        if tuple(self.D.shape[1:]) != (len(self.at), pi.P, 2 * Blocks.n * pi.P):
+        self.reads_last = self.D.shape[-1] == 3 * Blocks.n * pi.P
+        if tuple(self.D.shape[1:3]) != (len(self.at), pi.P) or self.D.shape[-1] not in (2 * Blocks.n * pi.P, 3 * Blocks.n * pi.P):
             raise ValueError("annihilation fitted for other degrees or rows than this Π field has")
 
     def modes(self, x: torch.Tensor, cycle: torch.Tensor, doy) -> torch.Tensor:
         return (x - self.pi.seasonal(cycle.to(x), doy)) @ self.pi.fwd.to(x)
 
-    def __call__(self, states: list[torch.Tensor], start: torch.Tensor, doy) -> list[torch.Tensor]:
-        """``states``: the rows [B, P, V] of what the day hands out at its hours, ``start``: of what it set out from →
-        what is to be added to each."""
+    def yearly(self, h: int, doy):
+        """[B, P, V]: what the offset leaves of the errors' yearly cycle at the hour ``h`` (0.0 without one)."""
+        return 0.0 if self.rest is None else self.pi.seasonal(self.rest[h], doy)
+
+    def __call__(self, states: list[torch.Tensor], start: torch.Tensor, doy, last: torch.Tensor | None = None) -> list[torch.Tensor]:
+        """``states``: the rows [B, P, V] of what the day hands out at its hours, ``start``: of what it set out from,
+        ``last``: what the day before needed, its yearly cycle apart (None: not known, nothing) → what is to be added to
+        each beside ``yearly``."""
         dtype = states[0].dtype
         x = self.blocks(self.modes(start, self.start, doy).float())
+        if self.reads_last:
+            e = torch.zeros_like(start) if last is None else last
+            x = torch.cat([x, self.blocks((e @ self.pi.fwd.to(e)).float())], 1)
         out = []
         for h, s in enumerate(states):
-            c = torch.cat([self.blocks(self.modes(s, self.forecast[h], doy).float()), x], 1)  # [B, 12P, M]
+            c = torch.cat([self.blocks(self.modes(s, self.forecast[h], doy).float()), x], 1)  # [B, 12P or 18P, M]
             y = torch.zeros(len(c), self.pi.P, c.shape[-1])
             for n, m in enumerate(self.at):
                 y[..., m] = self.D[h, n] @ c[..., m]

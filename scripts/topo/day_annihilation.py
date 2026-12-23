@@ -1,11 +1,12 @@
 """The annihilation of the day's end from the collected days (ncore/stochastic/annihilation.py, design.md §65.32).
 
-e_h = D_h [f_h, x] + r_h: least squares per degree over the years ``--train`` with a ridge chosen by leaving one of them out in
-turn; the days of the other years are the test. Writes the world ``--name`` (the tables of ``--world`` and D) and with
-``--keep`` what is left, <collection>/left_<name>.npy [days, 4, P, M], which is what is to be created at random.
+e_h = D_h [f_h, x] + r_h, with ``--last`` D_h [f_h, x, e₋₁], e₋₁ what the day before needed at its end: least squares per
+degree over the years ``--train`` with a ridge chosen for every degree by leaving one of them out in turn; the days of the
+other years are the test. Writes the world ``--name`` (the tables of ``--world`` and D) and with ``--keep`` what is left,
+<collection>/left_<name>.npy [days, 4, P, M], which is what is to be created at random (zero on days without a day before).
 
     python scripts/topo/day_frame.py truth --out runs/topo/frame/it0        # once: the analyses of the four hours
-    python scripts/topo/day_annihilation.py --collection runs/topo/frame/it0 --world runs/topo/f2.arg --name f4 --keep
+    python scripts/topo/day_annihilation.py --collection runs/topo/frame/it0 --world runs/topo/f2.arg --last --name f5 --keep
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from day_noise import offset_of, tables_of  # noqa: E402
 
 ROOT = df.ROOT
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30)}
-RIDGES = (1e-4, 3e-4, 1e-3, 3e-3, 1e-2)
+RIDGES = (1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1)
 
 
 def solve(G, H, lam):
@@ -48,6 +49,7 @@ def main():
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--world", required=True)
     ap.add_argument("--name", default="f4")
+    ap.add_argument("--last", action="store_true", help="read what the day before needed too")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     import torch
@@ -64,29 +66,39 @@ def main():
     N, blocks = len(at) - 1, Blocks(z["inv"], z["fwd"], z["deg"])
     x = df.load(a.collection, ("start",), take=lambda v: v[:, 0])["start"]
     T, P, M = x.shape
-    Q = 2 * Blocks.n * P
+    n_read = 3 if a.last else 2
+    Q = n_read * Blocks.n * P
     Cx = df.yearly(x, S, train)
     sx = np.sqrt((x[train].astype(np.float64) ** 2).mean((0, 2)))[None, :, None].astype(np.float32)
     x /= sx
     b, js = tables_of(a.world)
     own = offset_of(b, z["fwd"]) - offset_of(tables_of(z["world"])[0], z["fwd"])  # what the world adds to what the collection's hands out
-    D, Cf = np.zeros((4, N + 1, P, Q), np.float32), np.zeros((4, 3, P, M))
+    D, Cf, Ce = np.zeros((4, N + 1, P, Q), np.float32), np.zeros((4, 3, P, M)), np.zeros((4, 3, P, M))
     keep = np.lib.format.open_memmap(os.path.join(ROOT, a.collection, f"left_{a.name}.npy"), "w+", np.float32, (T, 4, P, M)) if a.keep else None
-    unit = np.tile(sx[0, :, 0], 2 * Blocks.n)
-    parts = [np.where(year == y)[0] for y in a.train] + [np.where(~train)[0]]
+    unit = np.tile(sx[0, :, 0], n_read * Blocks.n)
+    before, ok = None, np.ones(T, bool)
+    if a.last:
+        at_date = {d: i for i, d in enumerate(dates)}
+        prev = np.array([at_date.get(d - dt.timedelta(days=1), -1) for d in dates])
+        ok = prev >= 0
+        last = df.load(a.collection, ("err",), handed=True, take=lambda v: v[:, 3])["err"]
+        df.yearly(last, S, train)
+        last /= sx
+        before = lambda i: torch.from_numpy(last[prev[i]] * ok[i][:, None, None])  # noqa: E731
+    parts = [np.where((year == y) & ok)[0] for y in a.train] + [np.where(~train & ok)[0]]
     for h in range(4):
         e = df.load(a.collection, ("err",), handed=True, take=lambda v: v[:, h])["err"]
         f = df.load(a.collection, ("truth",), take=lambda v: v[:, h])["truth"]
         f -= e
-        df.yearly(e, S, train)
+        Ce[h] = df.yearly(e, S, train) - own
         Cf[h] = df.yearly(f, S, train) + own
         f /= sx
         e /= sx
-        both = lambda i: torch.cat([blocks(torch.from_numpy(f[i])), blocks(torch.from_numpy(x[i]))], 1)  # noqa: E731
+        read = lambda i: torch.cat([blocks(v) for v in (torch.from_numpy(f[i]), torch.from_numpy(x[i]), *([before(i)] if a.last else []))], 1)  # noqa: E731
         G, H, E, O = (np.zeros((len(parts), N + 1, *s)) for s in ((Q, Q), (P, Q), (P,), (P,)))
         for k, days in enumerate(parts):
             for i in np.array_split(days, -(-len(days) // 64)):
-                c, y = both(i), torch.from_numpy(e[i])
+                c, y = read(i), torch.from_numpy(e[i])
                 for n in range(1, N + 1):
                     u, v = c[..., at[n]].transpose(0, 1).flatten(1), y[..., at[n]].transpose(0, 1).flatten(1)
                     G[k, n] += (u @ u.T).numpy()
@@ -94,15 +106,17 @@ def main():
                     E[k, n] += v.square().sum(1).numpy()
                     O[k, n] += (v + torch.from_numpy(f[i])[..., at[n]].transpose(0, 1).flatten(1)).square().sum(1).numpy()
         t, m = len(a.train), range(1, N + 1)
-        score = {}
-        for lam in RIDGES:
+        # the ridge of a degree: the best for it and its two neighbours, the rows by their share
+        share = np.zeros((len(RIDGES), N + 1))
+        for j, lam in enumerate(RIDGES):
             r = sum(np.stack([left(solve(G[o].sum(0)[n], H[o].sum(0)[n], lam), G[k, n], H[k, n], E[k, n]) for n in m])
-                    for k in range(t) for o in [[j for j in range(t) if j != k]])
-            score[lam] = float(np.mean([(r[lo - 1:hi].sum(0) / E[:t].sum(0)[lo:hi + 1].sum(0)).mean() for lo, hi in BANDS.values()]))
-        lam = min(score, key=score.get)
-        d = np.stack([np.zeros((P, Q))] + [solve(G[:t].sum(0)[n], H[:t].sum(0)[n], lam) for n in m])
+                    for k in range(t) for o in [[j_ for j_ in range(t) if j_ != k]])
+            share[j, 1:] = (r / E[:t].sum(0)[1:]).mean(1)
+        near = np.stack([share[:, [n for n in (q - 1, q, q + 1) if 1 <= n <= N]].mean(1) for q in m], 1)
+        lam = np.concatenate([[1.0], np.array(RIDGES)[near.argmin(0)]])
+        d = np.stack([np.zeros((P, Q))] + [solve(G[:t].sum(0)[n], H[:t].sum(0)[n], lam[n]) for n in m])
         D[h] = d * sx[0] / unit[None, None]
-        print(f"after {df.HOURS[h]} h: ridge {lam:g} ({', '.join(f'{v:.3f}' for v in score.values())}); {len(parts[-1])} unseen days: share of the error's square left | "
+        print(f"after {df.HOURS[h]} h: ridge by degree {' '.join(f'{v:g}' for v in lam[1:])}; {len(parts[-1])} unseen days: share of the error's square left | "
               f"variance of what is handed out + of what is left, over ERA5's   {'   '.join(BANDS)} ({time.time() - t0:.0f} s)")
         res = np.stack([np.zeros(P)] + [left(d[n], G[t, n], H[t, n], E[t, n]) for n in m])
         # var o = var(f + D c) + var r + 2 cov(f + D c, r): what the two add up to is told by the unseen days themselves
@@ -116,16 +130,16 @@ def main():
         if keep is not None:
             dd = torch.tensor(d, dtype=torch.float32)
             for i in np.array_split(np.arange(T), -(-T // 64)):
-                c, y = both(i), torch.from_numpy(e[i])
+                c, y = read(i), torch.from_numpy(e[i])
                 for n in range(N + 1):
                     y[..., at[n]] -= dd[n] @ c[..., at[n]]
-                keep[i, h] = y.numpy() * sx
+                keep[i, h] = y.numpy() * sx * ok[i][:, None, None]
     if keep is not None:
         keep.flush()
     inv = z["inv"].astype(np.float64)
     cycle = lambda C: torch.as_tensor(b["xbar"]).double() + torch.tensor(C @ inv)  # noqa: E731
     b["annihilation"] = {"D": torch.tensor(D), "forecast": torch.stack([cycle(c) for c in Cf]).float(), "start": cycle(Cx).float(),
-                         "train": a.train, "collection": a.collection}
+                         "rest": torch.tensor(Ce @ inv).float(), "train": a.train, "collection": a.collection}
     path = f"runs/topo/frame/pi_{a.name}.pt"
     torch.save(b, os.path.join(ROOT, path))
     js["pi_field"]["tables"] = path
