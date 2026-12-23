@@ -1,0 +1,484 @@
+"""What the finer grid holds that the core's grid cannot (design.md §65.29): ERA5 at 1.5° against its own box means
+on the core's 5.625° grid.
+
+The first layer of the dual structure is the inference of the finer scales from the state the core holds. Before a
+network is asked to make that inference, this script measures what there is to infer, with the data alone:
+
+    prep     a year of 6-hourly 1.5° fields → the conservative box mean P on the 5.625° grid of every field a and
+             the sub-grid moments τ_ab = P(ab) − P(a) P(b) (Germano's generalised central moments): what the fine
+             grid holds of the products that the coarse state cannot give. Kept per day: the mean of the day and the
+             mean over the window of a one-day forecast of daily means (the triangle of the two days)
+    hours    the same moments in TIME at the core's own grid: the covariance of the 6-hourly coarse fields inside the
+             day's window, what the daily mean loses (read by ``explain --moments hours``)
+    check    P of the 1.5° fields against the stored 5.625° data (the map that made them)
+    infer    how much of a sub-grid moment the coarse state fixes: the gradient model τ_ab ≈ (δ_λa δ_λb + δ_φa δ_φb)/12
+             (the first term of the box filter's expansion), the place and season alone, and both; for the variances
+             τ_aa this is the precision of the fine field given the coarse one
+    explain  the one-day tendency the sub-grid transport makes, in the core's own coordinates (through its encoder),
+             against the one-day residual of the law (a collection of scripts/topo/residual_memory.py)
+    heating  the column's latent and sensible heating of the data against the temperature residual of the law
+
+    python scripts/topo/subgrid_highres.py prep --year 2017
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
+FIELDS = ("u", "v", "t", "q", "w", "z")
+PAIRS = ("uu", "uv", "vv", "ut", "vt", "wt", "uq", "vq", "wq", "uw", "vw", "tt", "qq", "zz", "ww")
+BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-20": (13, 20), "n21-30": (21, 30)}
+RADIUS, KAPPA = 6.371e6, 0.2857
+# the window of a one-day forecast of daily means: mean(day d) − mean(day d − 1) is the integral of the tendency
+# with the weight 1/4 … 4/4 … 1/4 over the seven 6-hour intervals of the two days (trapezoid weights of the snapshots)
+WINDOW = np.array([0.125, 0.375, 0.625, 0.875, 0.875, 0.625, 0.375, 0.125]) / 4.0
+
+
+def box_weights(lat_f, lon_f, lat_c, lon_c):
+    """The conservative box mean from a fine equiangular grid to a coarse one as two matrices [coarse, fine]:
+    overlap of the cells in sin φ (the fine cells at the poles are half cells) and in longitude (periodic)."""
+    df, dc = float(lat_f[1] - lat_f[0]), float(lat_c[1] - lat_c[0])
+    s = lambda x: np.sin(np.deg2rad(x))  # noqa: E731
+    f_lo, f_hi = np.clip(lat_f - df / 2, -90, 90), np.clip(lat_f + df / 2, -90, 90)
+    lo = np.maximum(f_lo[None], (lat_c - dc / 2)[:, None])
+    hi = np.minimum(f_hi[None], (lat_c + dc / 2)[:, None])
+    w_lat = np.where(hi > lo, s(hi) - s(lo), 0.0)
+    dlf, dlc = float(lon_f[1] - lon_f[0]), float(lon_c[1] - lon_c[0])
+    w_lon = np.zeros((len(lon_c), len(lon_f)))
+    for shift in (-360.0, 0.0, 360.0):
+        lo = np.maximum((lon_f - dlf / 2 + shift)[None], (lon_c - dlc / 2)[:, None])
+        hi = np.minimum((lon_f + dlf / 2 + shift)[None], (lon_c + dlc / 2)[:, None])
+        w_lon += np.clip(hi - lo, 0.0, None)
+    return w_lat / w_lat.sum(1, keepdims=True), w_lon / w_lon.sum(1, keepdims=True)
+
+
+def grids(a):
+    f = np.load(os.path.join(a.fine, "static.npz"))
+    c = np.load(os.path.join(a.coarse, "static.npz"))
+    assert np.array_equal(f["levels"], c["levels"]), "the two stores hold other levels"
+    w_lat, w_lon = box_weights(f["lat"].astype(float), f["lon"].astype(float), c["lat"].astype(float),
+                               c["lon"].astype(float))
+    return f, c, w_lat, w_lon
+
+
+def prep(a):
+    f, c, w_lat, w_lon = grids(a)
+    P = lambda x: np.einsum("jf,...fg,kg->...jk", w_lat, x, w_lon, optimize=True)  # noqa: E731
+    src = {v: np.load(os.path.join(a.fine, str(a.year), f"{v}.npy"), mmap_mode="r") for v in (*FIELDS, "sp")}
+    n = src["u"].shape[0]
+    assert n % 4 == 0 and all(x.shape[0] == n for x in src.values())
+    days, L = n // 4, src["u"].shape[1]
+    shape = (days, L, len(c["lat"]), len(c["lon"]))
+    out = {f"mean_{v}": np.zeros(shape, np.float32) for v in FIELDS}
+    out["mean_sp"] = np.zeros((days, *shape[2:]), np.float32)
+    for p in PAIRS:
+        out[f"day_{p}"] = np.zeros(shape, np.float32)  # the day's mean of the instantaneous moment (space alone)
+        out[f"win_{p}"] = np.zeros(shape, np.float32)  # its mean over the window that ends with this day
+        out[f"tot_{p}"] = np.zeros(shape, np.float32)  # the moment of the day's means: space and the hours of the day
+    last = None  # the four snapshots' moments of the day before
+    t0 = time.time()
+    for d in range(days):
+        x = {v: np.asarray(src[v][4 * d:4 * d + 4], dtype=np.float64) for v in FIELDS}
+        m = {v: P(x[v]) for v in FIELDS}  # [4, L, lat, lon]
+        for v in FIELDS:
+            out[f"mean_{v}"][d] = m[v].mean(0)
+        out["mean_sp"][d] = P(np.asarray(src["sp"][4 * d:4 * d + 4], dtype=np.float64)).mean(0)
+        now = {}
+        for p in PAIRS:
+            pa, pb = p[0], p[1]
+            full = P(x[pa] * x[pb])
+            now[p] = full - m[pa] * m[pb]
+            out[f"day_{p}"][d] = now[p].mean(0)
+            out[f"tot_{p}"][d] = full.mean(0) - m[pa].mean(0) * m[pb].mean(0)
+            if last is not None:
+                out[f"win_{p}"][d] = np.tensordot(WINDOW, np.concatenate([last[p], now[p]]), 1)
+            else:
+                out[f"win_{p}"][d] = np.nan
+        last = now
+        if (d + 1) % 30 == 0 or d + 1 == days:
+            print(f"{d + 1}/{days} days ({time.time() - t0:.0f} s)", flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    first = dt.date(a.year, 1, 1)
+    np.savez(os.path.join(a.out, f"moments_{a.year}.npz"), **out, levels=c["levels"], lat=c["lat"], lon=c["lon"],
+             dates=np.array([(first + dt.timedelta(days=i)).isoformat() for i in range(days)]))
+    print("saved", os.path.join(a.out, f"moments_{a.year}.npz"))
+
+
+def hours(a):
+    """What the DAILY MEAN loses in time, at the core's own grid: the covariance of the 6-hourly coarse fields
+    inside the day's window, C_ab(t) = ⟨P a · P b⟩ − ⟨P a⟩⟨P b⟩ over the four snapshots around t. The daily-mean
+    state moves by the mean of the tendency, not by the tendency of the mean; for a quadratic term the difference is
+    the transport by this covariance. Stored as ``win_<pair>``: its mean over the day a forecast of daily means
+    runs (five windows, the first on the day before and the last on this day, trapezoid weights), so that
+    ``explain --moments hours`` reads it as it reads the moments in space."""
+    f, c, w_lat, w_lon = grids(a)
+    P = lambda x: np.einsum("jf,...fg,kg->...jk", w_lat, x, w_lon, optimize=True)  # noqa: E731
+    src = {v: np.load(os.path.join(a.fine, str(a.year), f"{v}.npy"), mmap_mode="r") for v in (*FIELDS, "sp")}
+    days, L = src["u"].shape[0] // 4, src["u"].shape[1]
+    shape = (days, L, len(c["lat"]), len(c["lon"]))
+    out = {f"win_{p}": np.full(shape, np.nan, np.float32) for p in PAIRS}
+    out["mean_sp"] = np.zeros((days, *shape[2:]), np.float32)
+    trap = np.array([1.0, 2.0, 2.0, 2.0, 1.0]) / 8.0
+    last, t0 = None, time.time()
+    for d in range(days):
+        now = {v: P(np.asarray(src[v][4 * d:4 * d + 4], dtype=np.float64)) for v in FIELDS}
+        out["mean_sp"][d] = P(np.asarray(src["sp"][4 * d:4 * d + 4], dtype=np.float64)).mean(0)
+        if last is not None:
+            x = {v: np.concatenate([last[v], now[v]]) for v in FIELDS}  # the eight snapshots of the two days
+            for p in PAIRS:
+                xa, xb = x[p[0]], x[p[1]]
+                out[f"win_{p}"][d] = sum(w * ((xa[k:k + 4] * xb[k:k + 4]).mean(0) - xa[k:k + 4].mean(0) * xb[k:k + 4].mean(0))
+                                         for k, w in enumerate(trap))
+        last = now
+        if (d + 1) % 60 == 0 or d + 1 == days:
+            print(f"{d + 1}/{days} days ({time.time() - t0:.0f} s)", flush=True)
+    first = dt.date(a.year, 1, 1)
+    np.savez(os.path.join(a.out, f"hours_{a.year}.npz"), **out, levels=c["levels"], lat=c["lat"], lon=c["lon"],
+             dates=np.array([(first + dt.timedelta(days=i)).isoformat() for i in range(days)]))
+    print("saved", os.path.join(a.out, f"hours_{a.year}.npz"))
+
+
+def check(a):
+    """P of the fine fields against the stored coarse data, 6-hourly: the relative rms difference and correlation
+    of the anomaly from the zonal mean, per field at three levels."""
+    f, c, w_lat, w_lon = grids(a)
+    P = lambda x: np.einsum("jf,...fg,kg->...jk", w_lat, x, w_lon, optimize=True)  # noqa: E731
+    lev = list(c["levels"])
+    steps = np.arange(0, 1460, 73)
+    rows = {}
+    for v in ("t", "u", "z", "q", "sp"):
+        fine = np.load(os.path.join(a.fine, str(a.year), f"{v}.npy"), mmap_mode="r")
+        coarse = np.load(os.path.join(a.coarse6h, str(a.year), f"{v}.npy"), mmap_mode="r")
+        for k in ([None] if v == "sp" else [lev.index(250), lev.index(500), lev.index(850)]):
+            x = P(np.stack([np.asarray(fine[s] if k is None else fine[s, k], dtype=np.float64) for s in steps]))
+            y = np.stack([np.asarray(coarse[s] if k is None else coarse[s, k], dtype=np.float64) for s in steps])
+            xa, ya = x - x.mean(-1, keepdims=True), y - y.mean(-1, keepdims=True)
+            name = v if k is None else f"{v}{lev[k]}"
+            rows[name] = {"rel_rms": float(np.sqrt(((x - y) ** 2).mean() / (ya ** 2).mean())),
+                          "corr": float((xa * ya).sum() / np.sqrt((xa ** 2).sum() * (ya ** 2).sum()))}
+            print(f"{name:6s} rms(P fine − coarse) / rms(coarse anomaly) = {rows[name]['rel_rms']:.4f}   "
+                  f"corr = {rows[name]['corr']:.5f}", flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    json.dump(rows, open(os.path.join(a.out, f"check_{a.year}.json"), "w"), indent=1)
+
+
+def ddx(x):
+    """Centred differences per cell of the coarse grid: along the longitude (periodic) and the latitude (one-sided
+    in the two rows at the poles)."""
+    dl = 0.5 * (np.roll(x, -1, -1) - np.roll(x, 1, -1))
+    dp = np.empty_like(x)
+    dp[..., 1:-1, :] = 0.5 * (x[..., 2:, :] - x[..., :-2, :])
+    dp[..., 0, :] = x[..., 1, :] - x[..., 0, :]
+    dp[..., -1, :] = x[..., -1, :] - x[..., -2, :]
+    return dl, dp
+
+
+def gradient_model(x, y):
+    """The sub-grid moment of two fields that their coarse values alone give: the first term of the box filter's
+    expansion, (δ_λx δ_λy + δ_φx δ_φy)/12 with the differences per cell."""
+    xl, xp = ddx(x)
+    yl, yp = ddx(y)
+    return (xl * yl + xp * yp) / 12.0
+
+
+TARGETS = (("tt", 850), ("tt", 500), ("ke", 250), ("ke", 500), ("ke", 850), ("qq", 700), ("zz", 500), ("ww", 500),
+           ("vt", 850), ("ut", 850), ("wt", 500), ("wt", 700), ("vq", 700), ("wq", 700), ("uv", 250), ("uw", 500))
+
+
+def infer(a):
+    """What the coarse state fixes of the sub-grid moments of the day (space alone). Three inferences, fitted on
+    the odd months and scored on the even ones: the place alone (the mean of the training days per cell), the
+    gradient model from the daily-mean state the core holds, the gradient model from the four coarse states of the
+    day; for the variances in the logarithm (the precision of the fine field given the coarse one), with a linear
+    fit of ln τ on ln(place) and ln(gradient model)."""
+    z = np.load(os.path.join(a.out, f"moments_{a.year}.npz"))
+    lev, lat = list(z["levels"]), np.deg2rad(z["lat"].astype(float))
+    dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+    train = np.array([d.month % 2 == 1 for d in dates])
+    w = np.broadcast_to(np.cos(lat)[:, None], z["mean_sp"].shape[1:])
+    six = {v: np.load(os.path.join(a.coarse6h, str(a.year), f"{v}.npy"), mmap_mode="r") for v in "uvtqz"}
+    sp = z["mean_sp"].astype(float)
+    rows = {}
+
+    def r2(y, yhat, ww):
+        ybar = (ww * y).sum() / ww.sum()
+        return float(1 - (ww * (y - yhat) ** 2).sum() / (ww * (y - ybar) ** 2).sum())
+
+    def corr(x, y, ww):
+        xm, ym = (ww * x).sum() / ww.sum(), (ww * y).sum() / ww.sum()
+        return float((ww * (x - xm) * (y - ym)).sum() / np.sqrt((ww * (x - xm) ** 2).sum() * (ww * (y - ym) ** 2).sum()))
+
+    for name, p in TARGETS:
+        k = lev.index(p)
+        pairs = (("uu", 0.5), ("vv", 0.5)) if name == "ke" else ((name, 1.0),)
+        tau = sum(c * z[f"day_{q}"][:, k].astype(float) for q, c in pairs)  # [days, lat, lon]
+        g_day = sum(c * gradient_model(z[f"mean_{q[0]}"][:, k].astype(float), z[f"mean_{q[1]}"][:, k].astype(float))
+                    for q, c in pairs)
+        if all(q[0] in six and q[1] in six for q, _ in pairs):  # the four coarse states of the day
+            g_six = sum(c * gradient_model(np.asarray(six[q[0]][:, k], float), np.asarray(six[q[1]][:, k], float))
+                        for q, c in pairs).reshape(len(dates), 4, *tau.shape[1:]).mean(1)
+        else:
+            g_six = None
+        ok = np.broadcast_to(sp.mean(0) > 100.0 * p + 2000.0, tau.shape)  # cells whose ground is below the level
+        ww = np.where(ok, w[None], 0.0)
+        tr, te = train[:, None, None] & ok, ~train[:, None, None] & ok
+        row = {"mean": float((ww * tau).sum() / ww.sum()), "grad_day/true": float((ww * g_day).sum() / (ww * tau).sum()),
+               "corr_day": corr(tau, g_day, ww)}
+        anom = lambda x: x - (x * train[:, None, None]).sum(0) / train.sum()  # noqa: E731
+        row["corr_day_anom"] = corr(anom(tau), anom(g_day), ww)
+        if g_six is not None:
+            row["grad_six/true"] = float((ww * g_six).sum() / (ww * tau).sum())
+            row["corr_six"] = corr(tau, g_six, ww)
+            row["corr_six_anom"] = corr(anom(tau), anom(g_six), ww)
+        if name in ("tt", "ke", "qq", "zz", "ww"):  # a variance: its logarithm, out of sample
+            y = np.log(np.maximum(tau, 1e-300))
+            place = np.log(np.maximum((tau * train[:, None, None]).sum(0) / train.sum(), 1e-300))[None] + 0 * y
+            feats = {"place": [place], "grad_day": [np.log(np.maximum(g_day, 1e-300))],
+                     "place+grad_day": [place, np.log(np.maximum(g_day, 1e-300))]}
+            if g_six is not None:
+                feats["grad_six"] = [np.log(np.maximum(g_six, 1e-300))]
+                feats["place+grad_six"] = [place, np.log(np.maximum(g_six, 1e-300))]
+            for fn, fs in feats.items():
+                X = np.stack([np.ones_like(y), *fs], -1)
+                sw = np.sqrt(w[None] + 0 * y)[tr]
+                coef = np.linalg.lstsq(X[tr] * sw[:, None], y[tr] * sw, rcond=None)[0]
+                row[f"r2log_{fn}"] = r2(y[te], X[te] @ coef, (w[None] + 0 * y)[te])
+            row["sd_log"] = float(np.sqrt((ww * (y - (ww * y).sum() / ww.sum()) ** 2).sum() / ww.sum()))
+        rows[f"{name}{p}"] = row
+        print(f"{name}{p}: " + "  ".join(f"{kk}={vv:.3g}" for kk, vv in row.items()), flush=True)
+    json.dump(rows, open(os.path.join(a.out, f"infer_{a.year}.json"), "w"), indent=1)
+
+
+def tendencies(z, key: str = "win", part: str = "all"):
+    """The one-day change the sub-grid transport makes on the coarse grid and the 13 levels, from the moments
+    ``key`` (win | day): temperature (K), the two wind components (m/s), moisture (kg/kg). In flux form, with
+    ∇·u + ∂_p ω = 0 on the fine grid:  R_T = −∇·(τ_uT, τ_vT) − ∂_p τ_ωT + (κ/p) τ_ωT, R_q alike without the last
+    term, R_u = −∇·(τ_uu, τ_uv) − ∂_p τ_uω + (tan φ/a) τ_uv, R_v = −∇·(τ_uv, τ_vv) − ∂_p τ_vω − (tan φ/a) τ_uu.
+    ``part``: all | horizontal | vertical. Zero where the level or the one below it is under the ground."""
+    lat, lon = np.deg2rad(z["lat"].astype(float)), np.deg2rad(z["lon"].astype(float))
+    p = 100.0 * z["levels"].astype(float)
+    cos, tan = np.cos(lat)[:, None], np.tan(lat)[:, None]
+    dlam, dphi = float(lon[1] - lon[0]), float(lat[1] - lat[0])
+    tau = lambda q: np.nan_to_num(z[f"{key}_{q}"].astype(float))  # noqa: E731
+    hor, ver = part in ("all", "horizontal"), part in ("all", "vertical")
+
+    def div(fl, fp):
+        dl = (np.roll(fl, -1, -1) - np.roll(fl, 1, -1)) / (2 * dlam)
+        fc = fp * cos
+        dp = np.empty_like(fc)
+        dp[..., 1:-1, :] = (fc[..., 2:, :] - fc[..., :-2, :]) / (2 * dphi)
+        dp[..., 0, :] = (fc[..., 1, :] - fc[..., 0, :]) / dphi
+        dp[..., -1, :] = (fc[..., -1, :] - fc[..., -2, :]) / dphi
+        return (dl + dp) / (RADIUS * cos)
+
+    ddp = lambda f: np.gradient(f, p, axis=1)  # noqa: E731
+    pl = p[None, :, None, None]
+    out = {}
+    for name, (fl, fp, fw) in {"t": ("ut", "vt", "wt"), "q": ("uq", "vq", "wq"), "u": ("uu", "uv", "uw"),
+                               "v": ("uv", "vv", "vw")}.items():
+        r = 0.0
+        if hor:
+            r = r - div(tau(fl), tau(fp))
+            if name == "u":
+                r = r + tan / RADIUS * tau("uv")
+            if name == "v":
+                r = r - tan / RADIUS * tau("uu")
+        if ver:
+            r = r - ddp(tau(fw))
+            if name == "t":
+                r = r + KAPPA * tau("wt") / pl
+        out[name] = 86400.0 * r
+    sp = z["mean_sp"].astype(float)[:, None]
+    below = np.concatenate([pl[:, 1:], pl[:, -1:] + 2500.0], 1) + 0 * sp > sp - 1000.0  # the level below is under ground
+    for name in out:
+        out[name] = np.where(below, 0.0, out[name])
+    return out
+
+
+def explain(a):
+    """The sub-grid transport's one-day change, through the core's own encoder into the rows and modes of the Π
+    field, against the law's one-day residual of the same day (``--collection``). Per field, third of the layers
+    and band of degrees, over the days and modes with each mode's mean of the year removed: the correlation, the
+    share of the residual's variance a factor of one explains (1 − |y − r|²/|y|²), the best factor, |r|²/|y|²."""
+    import torch
+    sys.path.insert(0, os.path.join(ROOT, "scripts", "topo"))
+    import residual_memory as rm
+
+    z = np.load(os.path.join(a.out, f"{a.moments}_{a.year}.npz"))
+    tag = a.key if a.moments == "moments" else f"{a.moments}_{a.key}"
+    col = np.load(os.path.join(ROOT, a.collection, "residual.npz"), allow_pickle=True)
+    day_index = {str(d): i for i, d in enumerate(z["dates"])}
+    keep = [i for i, d in enumerate(col["dates"]) if str(d) in day_index and day_index[str(d)] >= 1][::a.every]
+    dates = [str(col["dates"][i]) for i in keep]
+    parts = ("all", "horizontal", "vertical")
+    R = {pt: tendencies(z, a.key, pt) for pt in parts}
+    fc, pi, _ = rm.world(argparse.Namespace(world=os.path.join(ROOT, a.world), data=a.coarse))
+    m = fc.models["w"]
+    fwd = pi.fwd.double()
+    y = torch.as_tensor(col["y"][keep]).double() @ torch.as_tensor(col["inv"]).double() @ fwd  # into this basis
+    r = {pt: [] for pt in parts}
+    t0 = time.time()
+    for i0 in range(0, len(dates), a.batch):
+        ds = dates[i0:i0 + a.batch]
+        start = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in ds]  # the forecast's start
+        x0, _ = fc.initial_state(start)
+        idx = [day_index[d] for d in ds]
+        for pt in parts:
+            enc = []
+            for sign in (1.0, -1.0):
+                x = dict(x0)
+                for v in ("t", "u", "v"):
+                    x[v] = x0[v] + sign * torch.as_tensor(R[pt][v][idx]).to(x0[v])
+                enc.append(pi.pack_state(m.encode(x)).double())
+            r[pt].append(0.5 * (enc[0] - enc[1]) @ fwd)
+        print(f"{min(i0 + a.batch, len(dates))}/{len(dates)} days ({time.time() - t0:.0f} s)", flush=True)
+    r = {pt: torch.cat(v) for pt, v in r.items()}
+    deg = pi.deg.cpu()
+    rows = {}
+    ya = y - y.mean(0, keepdim=True)
+    for pt in parts:
+        ra = r[pt] - r[pt].mean(0, keepdim=True)
+        for f, rr in pi.rows.items():
+            idx = torch.arange(pi.P)[rr]
+            groups = [("all", idx)] if len(idx) == 1 else list(zip(("top", "mid", "low"), torch.tensor_split(idx, 3)))
+            for g, gi in groups:
+                for b, (lo, hi) in BANDS.items():
+                    on = (deg >= lo) & (deg <= hi)
+                    yy, rv = ya[:, gi][..., on], ra[:, gi][..., on]
+                    syy, srr, syr = float((yy * yy).sum()), float((rv * rv).sum()), float((yy * rv).sum())
+                    rows[f"{pt} {f} {g} {b}"] = {
+                        "corr": syr / max(math.sqrt(syy * srr), 1e-300), "explained_at_1": 1 - float(((yy - rv) ** 2).sum()) / syy,
+                        "factor": syr / max(srr, 1e-300), "size": srr / syy,
+                        "standing_corr": float(torch.nn.functional.cosine_similarity(
+                            y.mean(0)[gi][..., on].flatten(), r[pt].mean(0)[gi][..., on].flatten(), dim=0))}
+    for k, v in rows.items():
+        print(f"{k:34s} " + "  ".join(f"{kk}={vv:+.3f}" for kk, vv in v.items()), flush=True)
+    json.dump({"dates": [dates[0], dates[-1], len(dates)], "key": a.key, "collection": a.collection, "rows": rows},
+              open(os.path.join(a.out, f"explain_{a.year}_{tag}.json"), "w"), indent=1)
+    np.savez(os.path.join(a.out, f"explain_{a.year}_{tag}.npz"), y=y.float().numpy(), deg=deg.numpy(),
+             dates=np.array(dates), fwd=fwd.float().numpy(), **{f"r_{pt}": v.float().numpy() for pt, v in r.items()})
+
+
+def to_cells(field, lat_c, lon_c, lat_v, lon_v):
+    """A field on the coarse grid [..., lat, lon] at the mesh's cells [..., V]: bilinear in latitude (held beyond
+    the first and last row) and longitude (periodic). Angles in degrees."""
+    fi = np.clip((lat_v - lat_c[0]) / (lat_c[1] - lat_c[0]), 0, len(lat_c) - 1)
+    i0 = np.minimum(fi.astype(int), len(lat_c) - 2)
+    wi = fi - i0
+    fj = ((lon_v - lon_c[0]) % 360.0) / (lon_c[1] - lon_c[0])
+    j0 = fj.astype(int) % len(lon_c)
+    j1, wj = (j0 + 1) % len(lon_c), fj - np.floor(fj)
+    return ((1 - wi) * (1 - wj) * field[..., i0, j0] + (1 - wi) * wj * field[..., i0, j1]
+            + wi * (1 - wj) * field[..., i0 + 1, j0] + wi * wj * field[..., i0 + 1, j1])
+
+
+def heating(a):
+    """The column's diabatic heating that the data give (the latent heat of the precipitation and the sensible heat
+    from the ground, over the window of the one-day forecast; the store's radiation fluxes are empty), box means on
+    the coarse grid, against the temperature residual of the law in the same units: (c_p p_s/g) Σ_k Δσ_k δT_k per
+    day, in W/m². Per band of degrees over the days and modes, each mode's mean of the year removed: correlation,
+    the best factor (1 if the residual were this heating), |heating|²/|residual|²; and per third of the layers the
+    correlation of that part of the temperature residual with the column's heating."""
+    import torch
+    sys.path.insert(0, os.path.join(ROOT, "scripts", "topo"))
+    import residual_memory as rm
+
+    f, c, w_lat, w_lon = grids(a)
+    P = lambda x: np.einsum("jf,...fg,kg->...jk", w_lat, x, w_lon, optimize=True)  # noqa: E731
+    src = {v: np.load(os.path.join(a.fine, str(a.year), f"{v}.npy"), mmap_mode="r") for v in ("tp6", "sshf")}
+    tp, sh = P(np.asarray(src["tp6"], np.float64)), P(np.asarray(src["sshf"], np.float64))  # [steps, lat, lon]
+    days = tp.shape[0] // 4
+    first = dt.date(a.year, 1, 1)
+    day_index = {(first + dt.timedelta(days=i)).isoformat(): i for i in range(days)}
+    ramp = np.array([1, 2, 3, 4, 3, 2, 1]) / 16.0  # the seven 6-hour sums that end at 06 of the day before … 18
+    lat_heat = np.full((days, *tp.shape[1:]), np.nan)
+    sen_heat = np.full_like(lat_heat, np.nan)
+    for i in range(1, days):
+        lat_heat[i] = 2.5e6 * 1000.0 / 21600.0 * np.tensordot(ramp, tp[4 * i - 3:4 * i + 4], 1)  # W/m²
+        sen_heat[i] = -np.tensordot(WINDOW, sh[4 * i - 4:4 * i + 4], 1)  # upward: the store counts downward
+    col = np.load(os.path.join(ROOT, a.collection, "residual.npz"), allow_pickle=True)
+    keep = [i for i, d in enumerate(col["dates"]) if str(d) in day_index and day_index[str(d)] >= 1]
+    idx = [day_index[str(col["dates"][i])] for i in keep]
+    fc, pi, _ = rm.world(argparse.Namespace(world=os.path.join(ROOT, a.world), data=a.coarse))
+    core = fc.models["w"].core
+    mesh = core.ops.mesh
+    lat_v, lon_v = np.rad2deg(np.asarray(mesh.lat, float)), np.rad2deg(np.asarray(mesh.lon, float)) % 360.0
+    fwd, deg = pi.fwd.double(), pi.deg.cpu()
+    assert fwd.shape[0] == len(lat_v), "the Π field's cells are not the mesh's vertices"
+    lat_c, lon_c = c["lat"].astype(float), c["lon"].astype(float)
+    cells = lambda x: torch.as_tensor(to_cells(x, lat_c, lon_c, lat_v, lon_v))  # noqa: E731
+    z = np.load(os.path.join(a.out, f"moments_{a.year}.npz"))
+    ps = cells(z["mean_sp"].astype(float)[[i - 1 for i in idx]])  # the forecast's start [days, V]
+    y = torch.as_tensor(col["y"][keep]).double() @ torch.as_tensor(col["inv"]).double()  # [days, P, V]
+    rows_t = torch.arange(pi.P)[pi.rows["temp"]]
+    ds = core.dsigma.double().cpu()
+    to_wm2 = 1004.0 / 9.81 / 86400.0 * ps  # K per day of a layer → W/m² per unit of Δσ
+    resid = {"column": (y[:, rows_t] * ds[:, None]).sum(1) * to_wm2}
+    for g, gi in zip(("top", "mid", "low"), torch.tensor_split(torch.arange(len(rows_t)), 3)):
+        resid[g] = (y[:, rows_t[gi]] * ds[gi, None]).sum(1) * to_wm2
+    heat = {"latent": cells(lat_heat[idx]), "sensible": cells(sen_heat[idx])}
+    heat["both"] = heat["latent"] + heat["sensible"]
+    # the vorticity's side of the same heating: the ascent it holds up stretches the planetary vorticity, f D, with
+    # outflow above the heating and inflow below it. The heating times sin(latitude) is that pattern, to a factor
+    rows_z = torch.arange(pi.P)[pi.rows["zeta"]]
+    spin = torch.as_tensor(np.sin(np.deg2rad(lat_v))) * heat["latent"]
+    for g, gi in zip(("top", "mid", "low"), torch.tensor_split(torch.arange(len(rows_z)), 3)):
+        resid[f"zeta {g}"] = (y[:, rows_z[gi]] * ds[gi, None]).sum(1) / ds[gi].sum()
+    heat["latent × sin(lat)"] = spin
+    modes = lambda x: (x - x.mean(0, keepdim=True)) @ fwd  # noqa: E731
+    rows = {}
+    for rn, rv in resid.items():
+        ym = modes(rv)
+        for hn, hv in heat.items():
+            if rn.startswith("zeta") != hn.endswith("sin(lat)"):
+                continue
+            hm = modes(hv)
+            for b, (lo, hi) in {**BANDS, "n1-30": (1, 30)}.items():
+                on = (deg >= lo) & (deg <= hi)
+                yy, hh = ym[:, on], hm[:, on]
+                syy, shh, syh = float((yy * yy).sum()), float((hh * hh).sum()), float((yy * hh).sum())
+                rows[f"{rn} | {hn} | {b}"] = {"corr": syh / math.sqrt(syy * shh), "factor": syh / shh, "size": shh / syy,
+                                               "rms_resid": math.sqrt(syy / yy.shape[0]), "rms_heat": math.sqrt(shh / hh.shape[0])}
+    for k, v in rows.items():
+        print(f"{k:32s} " + "  ".join(f"{kk}={vv:+.3f}" for kk, vv in v.items()), flush=True)
+    area = np.cos(np.deg2rad(lat_c))[:, None] + 0 * lat_heat[1]
+    print(f"mean heating of the year (W/m²): latent {np.nansum(lat_heat[1:] * area) / (area.sum() * (days - 1)):.1f}, "
+          f"sensible {np.nansum(sen_heat[1:] * area) / (area.sum() * (days - 1)):.1f}")
+    json.dump({"days": len(keep), "collection": a.collection, "rows": rows},
+              open(os.path.join(a.out, f"heating_{a.year}.json"), "w"), indent=1)
+    np.savez(os.path.join(a.out, f"heating_{a.year}.npz"), latent=lat_heat.astype(np.float32),
+             sensible=sen_heat.astype(np.float32), lat=lat_c, lon=lon_c)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["prep", "hours", "check", "infer", "explain", "heating"])
+    ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--fine", default=os.path.join(ROOT, "data/era5_1p5_6h"))
+    ap.add_argument("--coarse", default=os.path.join(ROOT, "data/era5_5p625_daily"))
+    ap.add_argument("--coarse6h", default=os.path.join(ROOT, "data/era5_5p625_6h"))
+    ap.add_argument("--out", default=os.path.join(ROOT, "runs/topo/subgrid"))
+    ap.add_argument("--key", default="win", choices=["win", "day"], help="explain: the moments of the forecast's "
+                    "window (win) or of the valid day (day)")
+    ap.add_argument("--moments", default="moments", choices=["moments", "hours"], help="explain: the moments in "
+                    "space inside a coarse cell (moments) or in time inside the day, at the coarse grid (hours)")
+    ap.add_argument("--collection", default="runs/topo/memory_all", help="explain: the law's one-day residuals")
+    ap.add_argument("--world", default="runs/topo/subgrid/world.arg", help="explain: the world whose encoder and "
+                    "modes are used")
+    ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--batch", type=int, default=12)
+    a = ap.parse_args()
+    {"prep": prep, "hours": hours, "check": check, "infer": infer, "explain": explain, "heating": heating}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()
