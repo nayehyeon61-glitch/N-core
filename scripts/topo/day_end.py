@@ -46,8 +46,8 @@ class Days:
         T, _, P, M = left.shape
         self.w = np.empty((T, 2 * P, M), np.float32)
         for i in np.array_split(np.arange(T), -(-T // 64)):
-            x = np.asarray(left[i])
-            self.w[i, :P], self.w[i, P:] = x[:, 3], x.mean(1)
+            x = np.asarray(left[i])  # day's end, mean of the day (or, from before that was all that is kept, the four hours)
+            self.w[i, :P], self.w[i, P:] = (x[:, 0], x[:, 1]) if x.shape[1] == 2 else (x[:, 3], x.mean(1))
         vapour = P > z["rows"]["lnps"][1]  # the annihilation had rows for the humidity
         o, self.rows = df.rows_of(a.collection, "truth", 3, vapour)
         df.yearly(o, season(self.doy).astype(np.float64), self.train)
@@ -101,10 +101,10 @@ def height(a, D, lev=500.0, days=120):
     x, y = [], []
     for p in df.parts(a.collection):
         done = json.load(open(os.path.join(p, "state.json")))["done"]
-        e, g = (np.load(os.path.join(p, f"{k}.npy"), mmap_mode="r")[:done] for k in ("err", "err_grid"))
+        (e, unit), (g, _) = (df.stored(p, k) for k in ("err", "err_grid"))
         b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
-        x.append(take(e).mean(1) @ (b["inv"] @ D.cells_to_grid.T).astype(np.float32))
-        y.append(take(g[:, list(df.FIELDS).index(f"z{lev:.0f}")]))
+        x.append((take(e[:done]).mean(1) * np.float32(unit)) @ (b["inv"] @ D.cells_to_grid.T).astype(np.float32))
+        y.append(take(g[:done, list(df.FIELDS).index(f"z{lev:.0f}")]))
     x, y = np.concatenate(x), np.concatenate(y)
     k = [i for f in ("temp", "lnps") for i in range(*z["rows"][f])]
     w = np.repeat(np.cos(np.deg2rad(D.lat)), len(D.lon))

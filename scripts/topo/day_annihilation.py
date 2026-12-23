@@ -2,8 +2,9 @@
 
 e_h = D_h [f_h, x] + r_h, with ``--last`` D_h [f_h, x, e₋₁], e₋₁ what the day before needed at its end: least squares per
 degree over the years ``--train`` with a ridge chosen for every degree by leaving one of them out in turn; the days of the
-other years are the test. Writes the world ``--name`` (the tables of ``--world`` and D) and with ``--keep`` what is left,
-<collection>/left_<name>.npy [days, 4, P, M], which is what is to be created at random (zero on days without a day before).
+other years are the test. Writes the world ``--name`` (the tables of ``--world`` and D) and with ``--keep`` what is left at the
+day's end and of the mean of the day, <collection>/left_<name>.npy [days, 2, P, M], which is what is to be created at random
+(zero on days without a day before).
 
 ``--vapour`` takes the specific humidity in as rows of its own (``day_frame.py vapour``): 40 instead of 27, all read for all.
 
@@ -78,7 +79,7 @@ def main():
     own = offset_of(b, z["fwd"]) - offset_of(tables_of(z["world"])[0], z["fwd"])  # what the world adds to what the collection's hands out
     own = np.concatenate([own, np.zeros((3, P - own.shape[1], M))], 1)
     D, Cf, Ce = np.zeros((4, N + 1, P, Q), np.float32), np.zeros((4, 3, P, M)), np.zeros((4, 3, P, M))
-    keep = np.lib.format.open_memmap(os.path.join(ROOT, a.collection, f"left_{a.name}.npy"), "w+", np.float32, (T, 4, P, M)) if a.keep else None
+    keep = np.lib.format.open_memmap(os.path.join(ROOT, a.collection, f"left_{a.name}.npy"), "w+", np.float32, (T, 2, P, M)) if a.keep else None
     unit = np.tile(sx[0, :, 0], n_read * Blocks.n)
     before, ok = None, np.ones(T, bool)
     if a.last:
@@ -137,7 +138,10 @@ def main():
                 c, y = read(i), torch.from_numpy(e[i])
                 for n in range(N + 1):
                     y[..., at[n]] -= dd[n] @ c[..., at[n]]
-                keep[i, h] = y.numpy() * sx * ok[i][:, None, None]
+                y = y.numpy() * sx * ok[i][:, None, None]
+                if h == 3:
+                    keep[i, 0] = y
+                keep[i, 1] += y / 4
     if keep is not None:
         keep.flush()
     inv = z["inv"].astype(np.float64)

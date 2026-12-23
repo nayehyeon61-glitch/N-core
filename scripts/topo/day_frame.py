@@ -98,6 +98,9 @@ def collect(a):
         law = Vapour(np.load(os.path.join(ROOT, a.vapour_units))["variance"], pi)
         n = law.variance.shape[1]
         shapes.update(truth=(len(days), 4, P, M), q_start=(len(days), n, M), q_truth=(len(days), 4, n, M), q_err=(len(days), 4, n, M))
+    if a.compact:
+        del shapes["err_q"]
+        shapes["start"] = (len(days), 1, P, M)
     if a.push:
         shapes["push"] = (len(days), P, M)
         ref = np.load(os.path.join(ROOT, a.push_size), allow_pickle=True)
@@ -106,8 +109,20 @@ def collect(a):
         size[:, 0] = 0
     state = os.path.join(out, "state.json")
     done = json.load(open(state))["done"] if os.path.exists(state) else 0
-    A = {k: np.lib.format.open_memmap(os.path.join(out, f"{k}.npy"), mode="r+" if done else "w+", dtype=np.float32, shape=s)
+    half = lambda k: a.compact and k != "err_grid"  # noqa: E731
+    A = {k: np.lib.format.open_memmap(os.path.join(out, f"{k}.npy"), mode="r+" if done else "w+", dtype=np.float16 if half(k) else np.float32, shape=s)
          for k, s in shapes.items()}
+    units = os.path.join(out, "units.npz")
+    unit = dict(np.load(units)) if a.compact and done else {}
+
+    def put(k, days, x):
+        x = x.float().numpy()
+        if half(k):
+            if k not in unit:
+                unit[k] = np.maximum(np.sqrt((x.astype(np.float64) ** 2).mean(tuple(i for i in range(x.ndim) if i != x.ndim - 2))), 1e-30).astype(np.float32)
+            x = x / unit[k][:, None]
+        A[k][days] = x
+
     basis = os.path.join(out, "basis.npz")
     if done and np.abs(np.load(basis)["inv"] - pi.inv.numpy()).max() > 1e-6 * float(pi.inv.abs().max()):
         raise SystemExit("another mode basis than in the first run of this part (another number of threads?)")
@@ -118,6 +133,7 @@ def collect(a):
     with torch.no_grad():
         for i0 in range(done, len(days), a.batch):
             ds = days[i0:i0 + a.batch]
+            now = slice(i0, i0 + len(ds))
             x0, t0 = fc.initial_state([d.isoformat() for d in ds])
             pi.reset()
             pi._warm = None
@@ -125,7 +141,7 @@ def collect(a):
             if a.push:
                 f = torch.stack([torch.randn(P, M, generator=torch.Generator().manual_seed(a.seed + d.toordinal())) for d in ds]) * size[:, pi.deg]
                 pi.push = f @ pi.inv
-                A["push"][i0:i0 + len(ds)] = f.numpy()
+                put("push", now, f)
             y = m(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
             mean = {v: 0.0 for v in ("z", "t", "u", "q", "sp")}
             doy = torch.tensor([day_of_year(t) for t in t0.tolist()])
@@ -134,25 +150,28 @@ def collect(a):
                 times = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=h) for d in ds]
                 x = calm(hr.snapshots(six, times), times, tides[times[0].hour])
                 enc = m.encode(x)
-                A["err"][i0:i0 + len(ds), k] = ((pi.pack_state(enc) - pi.pack_state(m.passed[k])) @ pi.fwd).numpy()
+                put("err", (now, k), (pi.pack_state(enc) - pi.pack_state(m.passed[k])) @ pi.fwd)
                 if law is not None:
                     o = humid(enc)
-                    A["truth"][i0:i0 + len(ds), k] = ((pi.pack_state(enc) - pi.seasonal(pi.xbar, doy)) @ pi.fwd).float().numpy()
-                    A["q_truth"][i0:i0 + len(ds), k] = (o @ pi.fwd).float().numpy()
-                    A["q_err"][i0:i0 + len(ds), k] = ((o - humid(m.passed[k])) @ pi.fwd).float().numpy()
+                    put("truth", (now, k), (pi.pack_state(enc) - pi.seasonal(pi.xbar, doy)) @ pi.fwd)
+                    put("q_truth", (now, k), o @ pi.fwd)
+                    put("q_err", (now, k), (o - humid(m.passed[k])) @ pi.fwd)
                 mean = {v: mean[v] + x[v] / 4 for v in mean}
-            A["err_q"][i0:i0 + len(ds)] = (view(enc).q - view(m.passed[3]).q).float().numpy()
+            if "err_q" in A:
+                put("err_q", now, view(enc).q - view(m.passed[3]).q)
             for j, (v, lev) in enumerate(FIELDS.values()):
                 e = mean[v] - y[v]
-                A["err_grid"][i0:i0 + len(ds), j] = (e if lev is None else e[:, levels.index(lev)]).float().numpy()
+                put("err_grid", (now, j), e if lev is None else e[:, levels.index(lev)])
             enc, set_out = m.began
             if law is not None:
-                A["q_start"][i0:i0 + len(ds)] = (humid(enc) @ pi.fwd).float().numpy()
-            A["balance"][i0:i0 + len(ds)] = ((pi.pack_state(enc) - pi.pack_state(set_out)) @ pi.fwd).float().numpy()
+                put("q_start", now, humid(enc) @ pi.fwd)
+            put("balance", now, (pi.pack_state(enc) - pi.pack_state(set_out)) @ pi.fwd)
             r = pi.regressors(m, pi.pack_state(enc) - pi.seasonal(pi.xbar, doy))
-            A["start"][i0:i0 + len(ds)] = r.view(len(ds), len(pi.kinds), P, -1)[:, kinds].float().numpy()
+            put("start", now, r.view(len(ds), len(pi.kinds), P, -1)[:, kinds[:A["start"].shape[1]]])
             for v in A.values():
                 v.flush()
+            if a.compact and not done:
+                np.savez(units, **unit)
             json.dump({"done": i0 + len(ds)}, open(state + ".tmp", "w"))
             os.replace(state + ".tmp", state)
             print(f"{i0 + len(ds)}/{len(days)} days ({time.time() - t_run:.0f} s)", flush=True)
@@ -163,6 +182,16 @@ def parts(out):
     d = os.path.join(ROOT, out)
     return [os.path.join(d, p) for p in sorted(os.listdir(d), key=lambda p: int(p[1:]) if p[1:].isdigit() else -1)
             if p.startswith("p") and os.path.exists(os.path.join(d, p, "basis.npz"))]
+
+
+def stored(p, name):
+    """The array ``name`` of the part ``p`` of a collection, on disk, and the unit its rows are kept in ([P, 1]; 1.0 where they are
+    kept as they are)."""
+    f, u = os.path.join(p, "units.npz"), 1.0
+    if os.path.exists(f):
+        with np.load(f) as z:
+            u = z[name][:, None] if name in z.files else 1.0
+    return np.load(os.path.join(p, f"{name}.npy"), mmap_mode="r"), u
 
 
 def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
@@ -177,13 +206,17 @@ def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
     got = {}
     for n in names:
         for k, (p, b) in enumerate(zip(ps, bs)):
-            f = take(np.load(os.path.join(p, f"{n}.npy"), mmap_mode="r"))
+            f, unit = stored(p, n)
+            f = take(f)
             if k == 0:
                 got[n] = np.empty((at[-1], *f.shape[1:]), dtype)
             x = got[n][at[k]:at[k + 1]]
             x[:] = f[:done[k]]
+            if np.ndim(unit):
+                x *= unit
             if n == "err" and handed:
-                taken = np.load(os.path.join(p, "balance.npy"), mmap_mode="r")[:done[k]]
+                taken, unit = stored(p, "balance")
+                taken = taken[:done[k]] * np.float32(unit)
                 x -= taken if x.ndim == taken.ndim else taken[:, None]
             if n in ("err", "start", "push", "truth", "q_start", "q_truth", "q_err") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
                 turn = (b["inv"] @ b0["fwd"]).astype(dtype)
@@ -541,6 +574,8 @@ def main():
     ap.add_argument("--push", type=float, default=0.0)
     ap.add_argument("--push-size", default="runs/topo/memory_all/residual.npz", help="the residual that gives the pushes their size")
     ap.add_argument("--vapour-units", help="collect: the units of the humidity's rows (vapour --units); keeps what ``truth`` and ``vapour`` add too")
+    ap.add_argument("--compact", action="store_true", help="collect: only what the closure of the day is fitted on, in half precision, every row in units of "
+                    "its size on the first days (0.6 instead of 1.3 GB a year)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare, "level": level, "truth": truth, "vapour": vapour}[a.mode](a)

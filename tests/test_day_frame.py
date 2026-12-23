@@ -34,7 +34,7 @@ def collection(tmp_path):
         np.save(p / "balance.npy", np.concatenate([there(taken[days]), fill[:, 0]]).astype(np.float32))
         n = days.stop - days.start
         np.savez(p / "basis.npz", inv=basis, fwd=np.linalg.pinv(basis), deg=deg, dates=np.array([f"2013-01-{i + 1:02d}" for i in range(days.start, days.stop + len(fill))]),
-                 rows=json.dumps({"x": [0, P]}), levels=np.arange(2))
+                 rows=json.dumps({"x": [0, P]}), levels=np.arange(2), arg=json.dumps({"world": "w.arg"}))
         json.dump({"done": n}, open(p / "state.json", "w"))
     return str(tmp_path), truth, taken
 
@@ -45,6 +45,19 @@ def test_parts_come_in_one_basis(collection):
     assert len(z["dates"]) == len(truth) and z["dates"][-1] == "2013-01-09"
     assert np.allclose(z["err"], truth, atol=1e-5)
     assert np.allclose(df.load(out, handed=True)["err"], truth - taken[:, None], atol=1e-5)  # what the core hands out
+
+
+def test_a_compact_part_reads_like_the_others(collection):
+    out, truth, taken = collection
+    p = os.path.join(out, "p1")  # the second part in half precision, its rows in units of their own
+    unit = {"err": np.array([0.3, 2.0, 40.0], np.float32), "balance": np.array([0.05, 1.0, 7.0], np.float32)}
+    for k, u in unit.items():
+        np.save(os.path.join(p, f"{k}.npy"), (np.load(os.path.join(p, f"{k}.npy")) / u[:, None]).astype(np.float16))
+    np.savez(os.path.join(p, "units.npz"), **unit)
+    z = df.load(out)
+    assert z["err"].dtype == np.float32 and np.allclose(z["err"], truth, atol=5e-3)
+    assert np.allclose(df.load(out, handed=True)["err"], truth - taken[:, None], atol=1e-2)
+    assert np.allclose(df.load(out, take=lambda v: v[:, 2])["err"], truth[:, 2], atol=5e-3)
 
 
 def test_the_yearly_part_is_taken_off_every_day():
