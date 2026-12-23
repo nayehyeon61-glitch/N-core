@@ -79,6 +79,8 @@ def layer_dp(core, ps: torch.Tensor) -> torch.Tensor:
     return core.layer_dp(ps)
 
 class ItoEnergyExchange(nn.Module):
+    path_kappa: float = 0.0  # the path structure of dW is the dual core's (``DualItoExchange``)
+
     def __init__(self, core, tau_b_h: float = 24.0, band: tuple[int, int] = (6, 24), slope: float = 0.0,
                  coherent: float = 0.0, vertical_coherence: float = 0.75, c_visc: float = 1.0, c_ape: float = 1.0,
                  c_drag: float = 0.0, tau_heat_h: float | None = None, init: str = "equilibrium",
