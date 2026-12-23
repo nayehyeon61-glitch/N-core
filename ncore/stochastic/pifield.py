@@ -231,8 +231,15 @@ class PiField(nn.Module):
                  noise_q: str = "fitted", noise_drive: dict | None = None, noise_project: list | tuple = (),
                  noise_gain: str | dict | None = None,
                  transfer: str | dict | None = None, topo_gate: str | dict | None = None,
-                 creation_map: str | dict | None = None, latitude: float = 1.0, source_q: float = 1.0):
-        """``source_q`` scales the standing source of water vapour (design.md §65.22 (13); 0 = off), which the tables
+                 creation_map: str | dict | None = None, latitude: float = 1.0, source_q: float = 1.0,
+                 attractor: str | dict | None = None):
+        """``attractor`` (design.md §65.23, "flow" only): the controller that holds the members at the level of
+        the attractor, the spec of ``ncore.stochastic.attractor.AttractorControl`` with ``tables`` (the level table
+        and reference model of scripts/topo/attractor_level.py): it folds back the bands of ζ and T in which the
+        members hold more than ERA5 would after such a start and stretches those in which they hold less, by a
+        pair set by hand or by a rule network that learns while the forecast runs, and scales the random force
+        with it.
+        ``source_q`` scales the standing source of water vapour (design.md §65.22 (13); 0 = off), which the tables
         may hold as ``src_q`` [3, L, V] (mean, cos, sin of the annual cycle; kg/kg per day on the model's layers). It
         is a source alone: the law of these tables neither reads nor writes moisture, so it is added to the water
         vapour tendency beside the law, whatever ``write`` says, and a layer is dried only as far as the water it
@@ -492,6 +499,8 @@ class PiField(nn.Module):
         self._topo_gate_spec = topo_gate  # built at the end of __init__ (it needs fwd, inv, deg)
         self.creation_map = None
         self._creation_map_spec = creation_map
+        self.attractor = None
+        self._attractor_spec = attractor
         self.transfer = None
         if transfer is not None:
             if evolution != "flow":
@@ -596,6 +605,10 @@ class PiField(nn.Module):
             if evolution != "flow":
                 raise ValueError("creation_map is implemented for evolution='flow'")
             self.set_creation_map(core, self._creation_map_spec)
+        if self._attractor_spec is not None:
+            if evolution != "flow":
+                raise ValueError("attractor is implemented for evolution='flow'")
+            self.set_attractor(core, self._attractor_spec)
         self.to(core.ops.mass.device)  # built beside a world already on a GPU (design.md §64): follow its device
 
     # ------------------------------------------------------------------ the state as the fit sees it
@@ -624,6 +637,19 @@ class PiField(nn.Module):
                 json.load(open(spec))
         self.creation_map = CreationMap(core, self, spec)
         return self.creation_map
+
+    def set_attractor(self, core, spec):
+        """Attach (or with None remove) the controller of the attractor's level
+        (``ncore.stochastic.attractor.AttractorControl``)."""
+        if spec is None:
+            self.attractor = None
+            return None
+        from ncore.stochastic.attractor import AttractorControl
+        if isinstance(spec, str):
+            spec = torch.load(spec, map_location="cpu", weights_only=False) if spec.endswith(".pt") else \
+                json.load(open(spec))
+        self.attractor = AttractorControl(core, self, spec)
+        return self.attractor
 
     @staticmethod
     def pack(s, fields=FIELDS) -> torch.Tensor:
@@ -942,6 +968,8 @@ class PiField(nn.Module):
         ``warm_start`` and ``momentum_start`` were given is kept for its first sub-step)."""
         if getattr(self, "topo_gate", None) is not None:
             self.topo_gate.reset()
+        if getattr(self, "attractor", None) is not None:
+            self.attractor.reset()
         self.book = {}
         self.ar = None
         self.mom, self._c_last, self._d_last = None, None, None
@@ -1027,6 +1055,15 @@ class PiForcing:
                 self.det = self.det + self.src_after
             if getattr(pi, "topo_gate", None) is not None:  # the PH gate (§65.4)
                 self.det = pi.topo_gate.apply(core, xa + self.xbar, self.det)
+            if getattr(pi, "attractor", None) is not None:  # fold and stretch around the attractor's level (§65.23)
+                self.det = self.det + (self.seconds / 86400.0) * pi.attractor.refresh(cx, self.doy, self._dt)
+                if pi.ledger_every:  # time integrals per band and field: the log ratio to the mean level, the
+                    e, r = pi.attractor.last  # standard score against the reference (and its square), the rate
+                    for i, (lo, hi) in enumerate(pi.attractor.bands):
+                        for f in pi.attractor.fields:
+                            for nm, v in (("log", pi.attractor._dev), ("score", e), ("score2", e.square()), ("rate", r)):
+                                key = f"attractor_{nm}_{f}_n{lo}-{hi}"
+                                pi.book[key] = pi.book.get(key, 0.0) + self._dt * v[:, i, pi.rows[f]].mean((-2, -1)).double()
             y = None
             if pi.noise > 0:
                 self.rand = pi.noise * pi.advance(self.det.shape[0], self.n_steps, self.seconds / self.n_steps)
@@ -1041,6 +1078,8 @@ class PiForcing:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)
             if self.rand is not None and getattr(pi, "creation_map", None) is not None:  # PH creation map (§65.12)
                 self.rand = pi.creation_map.apply(self.rand, self.doy, xa + self.xbar, getattr(s, "q", None), anom=xa)
+            if self.rand is not None and getattr(pi, "attractor", None) is not None:  # creation gated by the level
+                self.rand = pi.attractor.scale_noise(self.rand)
             if self.rand is not None and getattr(pi, "topo_gate", None) is not None:  # creation moved to seeds (§65.7)
                 self.rand = pi.topo_gate.apply_noise(core, xa + self.xbar, self.rand)
             if pi.momentum or pi.metric:  # what the Π field does to the state in this sub-step (per day, modes;
