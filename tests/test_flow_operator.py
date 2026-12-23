@@ -199,6 +199,13 @@ def test_split_into_what_the_state_fixes_and_a_centred_random_part(setup):
         assert ((inc.view(2, 2, R, -1).mean(1) - last["mean"].view(2, 2, R, -1).mean(1)).abs().amax((0, 2)) < 1e-9 * size).all()
     with pytest.raises(ValueError, match="mean_draws"):
         field(mean_draws=3, antithetic=True)
+    # the members' differences alone: the draws of an initial state's members sum to zero, each is its whole draw
+    # less their mean
+    pi = field(common=False)
+    inc = pi.flow_op.draw(pi, cx, doy, z=z)[:, :R]
+    assert (inc.view(2, 2, R, -1).sum(1).abs().amax((0, 2)) < 1e-9 * size).all()
+    assert ((inc - (one - one.view(2, 2, R, -1).mean(1, keepdim=True).expand(-1, 2, -1, -1).reshape(one.shape))).abs().amax((0, 2))
+            < 1e-5 * size).all()
 
 
 def test_memory_keeps_what_the_members_share_of_the_random_force(setup):

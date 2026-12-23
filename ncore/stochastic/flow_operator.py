@@ -106,6 +106,10 @@ class FlowOperator(nn.Module):
                   innovation ε alone, "increment" the rows' whole increment −β f + ε (the residual's ln pₛ goes with
                   the residual's ζ and T, of which the tie is a part); False leaves the Π field's own random force
                   of ln pₛ as it is in those degrees
+    ``common``    True: every member gets its whole draw. False: only what a member's draw holds apart from the
+                  mean of the draws of its initial state's members, so the operator shapes the members' differences
+                  and leaves their mean alone (the mean of the draws is a forecast of the innovation from the state;
+                  put in within hours it harmed the mass field of the ensemble mean, §65.27 (5))
     ``standing``  the share of the residual's standing part (its mean and annual cycle at every vertex) that the
                   world's own source has put into the members by the end of a day (1). The operator's data held the
                   forecast of a world without a source, f = truth − residual, and the operator draws the residual
@@ -156,6 +160,7 @@ class FlowOperator(nn.Module):
         if spec.get("lnps", True) not in (True, False, "innovation", "increment"):
             raise ValueError('lnps must be True, False, "innovation" or "increment"')
         self.lnps_whole = spec.get("lnps", True) == "increment"
+        self.common = bool(spec.get("common", True))
         self.standing = float(spec.get("standing", 1.0))
         self.memory = bool(spec.get("memory", False))
         self.own = float(spec.get("own", 0.0))
@@ -245,6 +250,10 @@ class FlowOperator(nn.Module):
                 g = rand.view(B // K, K, *rand.shape[1:])
                 rand = ((g - g.mean(1, keepdim=True)) * (K / (K - 1)) ** 0.5).reshape(rand.shape)
             first = mean + rand
+        K = self.members
+        if not self.common and K > 1 and B % K == 0:  # the members' differences alone (their base draws are centred
+            g = first.view(B // K, K, *first.shape[1:])  # and of full variance already: no factor)
+            first = (g - g.mean(1, keepdim=True)).reshape(first.shape)
         eps = self.strength * first
         tie = -self.beta * f
         out = torch.zeros_like(cx)
