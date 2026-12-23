@@ -106,6 +106,11 @@ class FlowOperator(nn.Module):
                   innovation ε alone, "increment" the rows' whole increment −β f + ε (the residual's ln pₛ goes with
                   the residual's ζ and T, of which the tie is a part); False leaves the Π field's own random force
                   of ln pₛ as it is in those degrees
+    ``standing``  the share of the residual's standing part (its mean and annual cycle at every vertex) that the
+                  world's own source has put into the members by the end of a day (1). The operator's data held the
+                  forecast of a world without a source, f = truth − residual, and the operator draws the residual
+                  without its standing part; a member of a world whose source realises the share s of that part is
+                  f + s × standing, so the condition is the member's anomaly − s × standing
     ``memory``    the Π field's random force keeps, in the operator's degrees, what the members of an initial
                   state share of it: its past (the warm start's residual of yesterday, decaying), which is a forecast
                   of the day's residual and no noise. Only the members' deviations are replaced by the draw (False:
@@ -151,6 +156,7 @@ class FlowOperator(nn.Module):
         if spec.get("lnps", True) not in (True, False, "innovation", "increment"):
             raise ValueError('lnps must be True, False, "innovation" or "increment"')
         self.lnps_whole = spec.get("lnps", True) == "increment"
+        self.standing = float(spec.get("standing", 1.0))
         self.memory = bool(spec.get("memory", False))
         self.own = float(spec.get("own", 0.0))
         self.mean_draws = int(spec.get("mean_draws", 1))
@@ -204,7 +210,7 @@ class FlowOperator(nn.Module):
         from ncore.stochastic.pifield import season_basis
         B, V = cx.shape[0], self.geo.shape[0]
         sb = season_basis(doy).to(cx)  # [N, 3], N = 1 or B
-        f = cx[:, self.rows] - torch.einsum("ns,srv->nrv", sb, self.stand) @ pi.fwd
+        f = cx[:, self.rows] - self.standing * (torch.einsum("ns,srv->nrv", sb, self.stand) @ pi.fwd)
         fs, fl = (f * self.part) @ pi.inv, (f * self.big) @ pi.inv  # [B, R, V]
         c = torch.cat([(fs.float() / self.s_s[:, None]).transpose(1, 2), (fl.float() / self.s_l[:, None]).transpose(1, 2),
                        self.geo[None].expand(B, V, 3), sb[:, None, 1:].float().expand(B, V, 2)], -1)

@@ -95,6 +95,10 @@ def test_tie_takes_back_the_share_of_the_forecasts_own_small_scales(setup):
     # what the network sees: the small and the large scales of that forecast in its units, the place, the season
     f2, c = op.condition(pi, cx, doy)
     assert torch.allclose(f2, f)
+    op.standing = 0.25  # a world whose source realises a quarter of the standing part
+    f3, _ = op.condition(pi, cx, doy)
+    assert torch.allclose(f3, 0.25 * f + 0.75 * cx[:, :R]) and not torch.allclose(f3, f)
+    op.standing = 1.0
     small, large = (f * part) @ pi.inv, (f * (pi.deg <= 2)) @ pi.inv
     assert torch.allclose(c[..., :R], (small / 3.0).transpose(1, 2).float(), atol=1e-6)
     assert torch.allclose(c[..., R:2 * R], (large / 5.0).transpose(1, 2).float(), atol=1e-6)
