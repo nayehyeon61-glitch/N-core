@@ -712,8 +712,8 @@ class Forecaster:
         """The past of a world with an annihilation at the day's end (design.md §65.32): the core's own forecast of the start
         from the analysis a day earlier, and what it needed to be right (its yearly cycle apart), ``m.yesterday``
         [n · members, P, V]; zero for a start without a day before. The operator gets its first board. Is any start warm?"""
-        op = getattr(m, "operator", None)
-        now = m.pi.pack_state(m.encode(x0))
+        op, law = getattr(m, "operator", None), m.pi.annihilation
+        now = law.pack(m.encode(x0), torch.tensor([day_of_year(t - 86400) for t in t0.tolist()]))  # in the units of the day before
         need, m.yesterday = torch.zeros_like(now), None
         _, ok, xp, tp = self._packed_past(m, t0, 1)
         sel = [k for k, h in enumerate(ok) if h]
@@ -730,7 +730,7 @@ class Forecaster:
                 if op is not None:
                     op.silent = False
             doy = torch.tensor([day_of_year(t) for t in tp.tolist()])
-            need[sel] = now[sel] - m.handed[-1] - m.pi.annihilation.yearly(len(m.handed) - 1, doy)
+            need[sel] = now[sel] - m.handed[-1] - law.yearly(len(m.handed) - 1, doy)
         m.yesterday = need.repeat_interleave(members, 0)
         m.pi.reset()
         if op is not None:

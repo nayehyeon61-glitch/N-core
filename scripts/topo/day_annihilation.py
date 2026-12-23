@@ -5,6 +5,8 @@ degree over the years ``--train`` with a ridge chosen for every degree by leavin
 other years are the test. Writes the world ``--name`` (the tables of ``--world`` and D) and with ``--keep`` what is left,
 <collection>/left_<name>.npy [days, 4, P, M], which is what is to be created at random (zero on days without a day before).
 
+``--vapour`` takes the specific humidity in as rows of its own (``day_frame.py vapour``): 40 instead of 27, all read for all.
+
     python scripts/topo/day_frame.py truth --out runs/topo/frame/it0        # once: the analyses of the four hours
     python scripts/topo/day_annihilation.py --collection runs/topo/frame/it0 --world runs/topo/f2.arg --last --name f5 --keep
 """
@@ -50,6 +52,7 @@ def main():
     ap.add_argument("--world", required=True)
     ap.add_argument("--name", default="f4")
     ap.add_argument("--last", action="store_true", help="read what the day before needed too")
+    ap.add_argument("--vapour", action="store_true", help="rows of the specific humidity too")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     import torch
@@ -62,9 +65,9 @@ def main():
     year = np.array([d.year for d in dates])
     train = np.isin(year, a.train)
     S = season([d.timetuple().tm_yday - 1 for d in dates]).astype(np.float64)
-    rows, at = z["rows"], slices(z["deg"])
+    at = slices(z["deg"])
     N, blocks = len(at) - 1, Blocks(z["inv"], z["fwd"], z["deg"])
-    x = df.load(a.collection, ("start",), take=lambda v: v[:, 0])["start"]
+    x, rows = df.rows_of(a.collection, "start", vapour=a.vapour)
     T, P, M = x.shape
     n_read = 3 if a.last else 2
     Q = n_read * Blocks.n * P
@@ -73,6 +76,7 @@ def main():
     x /= sx
     b, js = tables_of(a.world)
     own = offset_of(b, z["fwd"]) - offset_of(tables_of(z["world"])[0], z["fwd"])  # what the world adds to what the collection's hands out
+    own = np.concatenate([own, np.zeros((3, P - own.shape[1], M))], 1)
     D, Cf, Ce = np.zeros((4, N + 1, P, Q), np.float32), np.zeros((4, 3, P, M)), np.zeros((4, 3, P, M))
     keep = np.lib.format.open_memmap(os.path.join(ROOT, a.collection, f"left_{a.name}.npy"), "w+", np.float32, (T, 4, P, M)) if a.keep else None
     unit = np.tile(sx[0, :, 0], n_read * Blocks.n)
@@ -81,14 +85,14 @@ def main():
         at_date = {d: i for i, d in enumerate(dates)}
         prev = np.array([at_date.get(d - dt.timedelta(days=1), -1) for d in dates])
         ok = prev >= 0
-        last = df.load(a.collection, ("err",), handed=True, take=lambda v: v[:, 3])["err"]
+        last = df.rows_of(a.collection, "err", 3, a.vapour)[0]
         df.yearly(last, S, train)
         last /= sx
         before = lambda i: torch.from_numpy(last[prev[i]] * ok[i][:, None, None])  # noqa: E731
     parts = [np.where((year == y) & ok)[0] for y in a.train] + [np.where(~train & ok)[0]]
     for h in range(4):
-        e = df.load(a.collection, ("err",), handed=True, take=lambda v: v[:, h])["err"]
-        f = df.load(a.collection, ("truth",), take=lambda v: v[:, h])["truth"]
+        e = df.rows_of(a.collection, "err", h, a.vapour)[0]
+        f = df.rows_of(a.collection, "truth", h, a.vapour)[0]
         f -= e
         Ce[h] = df.yearly(e, S, train) - own
         Cf[h] = df.yearly(f, S, train) + own
@@ -137,9 +141,13 @@ def main():
     if keep is not None:
         keep.flush()
     inv = z["inv"].astype(np.float64)
-    cycle = lambda C: torch.as_tensor(b["xbar"]).double() + torch.tensor(C @ inv)  # noqa: E731
+    xbar = torch.as_tensor(b["xbar"]).double()
+    xbar = torch.cat([xbar, torch.zeros(3, P - xbar.shape[1], xbar.shape[2], dtype=xbar.dtype)], 1)
+    cycle = lambda C: xbar + torch.tensor(C @ inv)  # noqa: E731
     b["annihilation"] = {"D": torch.tensor(D), "forecast": torch.stack([cycle(c) for c in Cf]).float(), "start": cycle(Cx).float(),
                          "rest": torch.tensor(Ce @ inv).float(), "train": a.train, "collection": a.collection}
+    if a.vapour:
+        b["annihilation"]["vapour"] = torch.tensor(np.load(os.path.join(ROOT, a.collection, "vapour.npz"))["variance"])
     path = f"runs/topo/frame/pi_{a.name}.pt"
     torch.save(b, os.path.join(ROOT, path))
     js["pi_field"]["tables"] = path

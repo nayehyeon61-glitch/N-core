@@ -14,6 +14,8 @@ forecasts of the deterministic world (law, source, relaxation; no random force, 
             (per day) and its products (``KINDS``) leave in every component after 6k h (``moving_response.py``: the
             same with the source carried by the day's wind)
   compare   the errors of a changed world on the same days: rmse of the mean of the day with its interval
+  vapour    the specific humidity of the same days as rows (``annihilation.Vapour``: in units of the size of its anomalies at
+            the place and season), on the modes: starts, analyses and errors after 6, 12, 18, 24 h; ``--units`` first, once
 
 The modes of one degree span a degenerate eigenspace, and a process with another number of threads computes another
 basis of it: every part keeps its own (``inv``, ``fwd``) and ``load`` maps the parts to the first one's.
@@ -169,12 +171,25 @@ def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
             if n == "err" and handed:
                 taken = np.load(os.path.join(p, "balance.npy"), mmap_mode="r")[:done[k]]
                 x -= taken if x.ndim == taken.ndim else taken[:, None]
-            if n in ("err", "start", "push", "truth") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
+            if n in ("err", "start", "push", "truth", "q_start", "q_truth", "q_err") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
                 turn = (b["inv"] @ b0["fwd"]).astype(dtype)
                 for i in range(0, len(x), 32):
                     x[i:i + 32] = x[i:i + 32] @ turn
     return {**got, "dates": np.concatenate([b["dates"][:d] for b, d in zip(bs, done)]), "deg": b0["deg"], "inv": b0["inv"], "fwd": b0["fwd"],
             "rows": json.loads(str(b0["rows"])), "levels": list(b0["levels"]), "world": json.loads(str(b0["arg"]))["world"]}
+
+
+def rows_of(out, name, hour=None, vapour=False, handed=True):
+    """[T, P, M] of the collection ``out``: its "start", or the "truth" or "err" after HOURS[``hour``] hours; with
+    ``vapour`` the rows of the humidity after those of the Π field, and "rows" that names them: (array, rows)."""
+    take = (lambda v: v[:, 0]) if name == "start" else (lambda v: v[:, hour])
+    z = load(out, (name,), handed=handed and name == "err", take=take)
+    x, rows = z[name], dict(z["rows"])
+    if vapour:
+        q = load(out, (f"q_{name}",), take=(lambda v: v) if name == "start" else take)[f"q_{name}"]
+        rows["q"] = [x.shape[1], x.shape[1] + q.shape[1]]
+        x = np.concatenate([x, q], 1)
+    return x, rows
 
 
 def yearly(x, S, train=None):
@@ -341,6 +356,63 @@ def truth(a):
         print(f"{p}: {len(days)} days ({time.time() - t_run:.0f} s)", flush=True)
 
 
+def vapour(a):
+    """See the head: q_start [days, L, M], q_truth and q_err [days, 4, L, M] in every part, <out>/vapour.npz the units."""
+    import torch
+    import hourly as hr
+    from ncore.forecast import day_of_year
+    from ncore.stochastic.annihilation import Vapour
+    from ncore.stochastic.panel import season
+    fc, pi, m = world(a)
+    units, six, tides = os.path.join(ROOT, a.out, "vapour.npz"), os.path.join(ROOT, a.six), standing_hours(a)
+    view = lambda s: pi.view(s) if pi.view is not None and not hasattr(s, "zeta") else s  # noqa: E731
+    if a.units:
+        days = [dt.date(y, 1, 1) + dt.timedelta(days=i) for y in a.train for i in range(0, 365, a.stride)]
+        with torch.no_grad():
+            q = torch.cat([view(m.encode(fc.initial_state([d.isoformat() for d in days[i:i + 16]])[0])).q.float() for i in range(0, len(days), 16)]).numpy()
+        S = season([d.timetuple().tm_yday - 1 for d in days]).astype(np.float64)
+        yearly(q, S)
+        q *= q
+        np.savez(units, variance=yearly(q, S).astype(np.float32), days=np.array([d.isoformat() for d in days]))
+        print(f"{len(days)} days → {units}")
+        return
+    law = Vapour(np.load(units)["variance"], pi)
+    L, M = law.variance.shape[1], pi.inv.shape[0]
+    k, n = (int(v) for v in a.part.split("/"))
+    t_run = time.time()
+    for p in parts(a.out)[k::n]:
+        b = np.load(os.path.join(p, "basis.npz"), allow_pickle=True)
+        days = [dt.date.fromisoformat(str(d)) for d in b["dates"]]
+        there = torch.tensor(pi.inv.numpy() @ b["fwd"]).float() if np.abs(b["inv"] - pi.inv.numpy()).max() > 1e-6 * np.abs(b["inv"]).max() else torch.eye(M)
+        state = os.path.join(p, "vapour.json")
+        done = json.load(open(state))["done"] if os.path.exists(state) else 0
+        A = {v: np.lib.format.open_memmap(os.path.join(p, f"q_{v}.npy"), "r+" if done else "w+", np.float32, (len(days), *s, L, M))
+             for v, s in (("start", ()), ("truth", (4,)), ("err", (4,)))}
+        with torch.no_grad():
+            for i in range(done, len(days), a.batch):
+                ds = days[i:i + a.batch]
+                x0, t0 = fc.initial_state([d.isoformat() for d in ds])
+                doy = torch.tensor([day_of_year(t) for t in t0.tolist()])
+                rows = lambda s: law.pack(view(s).q, doy).to(pi.fwd)  # noqa: E731
+                pi.reset()
+                pi._warm = m._last = None
+                m(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
+                enc, set_out = m.began
+                if (view(enc).q - view(set_out).q).abs().max() > 0:
+                    raise SystemExit("the balance took something of the vapour: q_err has to be told of it")
+                A["start"][i:i + len(ds)] = ((rows(enc) @ pi.fwd).float() @ there).numpy()
+                for j, h in enumerate(HOURS):
+                    times = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=h) for d in ds]
+                    o = rows(m.encode(calm(hr.snapshots(six, times), times, tides[times[0].hour])))
+                    A["truth"][i:i + len(ds), j] = ((o @ pi.fwd).float() @ there).numpy()
+                    A["err"][i:i + len(ds), j] = (((o - rows(m.passed[j])) @ pi.fwd).float() @ there).numpy()
+                for v in A.values():
+                    v.flush()
+                json.dump({"done": i + len(ds)}, open(state + ".tmp", "w"))
+                os.replace(state + ".tmp", state)
+                print(f"{p}: {i + len(ds)}/{len(days)} days ({time.time() - t_run:.0f} s)", flush=True)
+
+
 def shrunk(C, S, u, deg):
     """The coefficients C [3, K, M] of the seasonal fit S [T, 3], each (coefficient, row, degree) reduced by its
     sampling noise 1 − Σ se² / Σ c², se from the rest u [T, K, M] and its day-to-day correlation."""
@@ -435,7 +507,9 @@ def level(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["collect", "balance", "score", "response", "compare", "level", "truth"])
+    ap.add_argument("mode", choices=["collect", "balance", "score", "response", "compare", "level", "truth", "vapour"])
+    ap.add_argument("--units", action="store_true", help="vapour: only the units, from every --stride-th day of --train")
+    ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016], help="vapour: the years of the units")
     ap.add_argument("--pushed", default="runs/topo/frame/push", help="response: the collection with --push")
     ap.add_argument("--ridge", type=float, default=0.01)
     ap.add_argument("--other", help="compare: the collection of the changed world")
@@ -454,7 +528,7 @@ def main():
     ap.add_argument("--push-size", default="runs/topo/memory_all/residual.npz", help="the residual that gives the pushes their size")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare, "level": level, "truth": truth}[a.mode](a)
+    {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare, "level": level, "truth": truth, "vapour": vapour}[a.mode](a)
 
 
 if __name__ == "__main__":

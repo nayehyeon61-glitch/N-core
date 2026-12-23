@@ -130,7 +130,8 @@ class DayOperator(nn.Module):
         at = [np.where(self.deg == n)[0] for n in range(int(self.deg.max()) + 1)]
         self.modes = [slice(i[0], i[-1] + 1) for i in at]
         self.L = cholesky(np.asarray(ck["S"]))
-        self.P, self.rows = pi.P, self.L.shape[-1]
+        law = getattr(pi, "annihilation", None)
+        self.P, self.rows = pi.P if law is None or not self.at_end else law.P, self.L.shape[-1]  # with the vapour's rows, if the law has them
         if self.rows not in (self.P, 2 * self.P):
             raise ValueError(f"a force of {self.rows} rows for a field of {self.P}")
         inv = np.asarray(ck["inv"], np.float64)

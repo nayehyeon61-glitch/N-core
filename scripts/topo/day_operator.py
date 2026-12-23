@@ -138,11 +138,11 @@ def fit(a):
     flow = DayFlow(D["to_grid"], D["to_modes"], deg, D["row_rms"], K, n_c, (H, W), a.width, a.blocks, a.drop)
     rms = torch.tensor(D["row_rms"], dtype=torch.float32)[None, :, None]
     turn = D["turn"]
-    row_signs = np.tile(dn.mirror_of("force")[1], P // 27)
+    row_signs = np.tile(dn.mirror_of("force", P // 2)[1], 2)
     force_signs = torch.tensor(row_signs, dtype=torch.float32)[None, :, None]
     board_order = torch.as_tensor(dn.mirror_of("pairs")[0])
     n_before = P if D["before"] is not None else 0
-    order, sign = dn.mirror_of(D["cond sets"]) if D["cond sets"] else (np.arange(0), np.zeros(0))
+    order, sign = dn.mirror_of(D["cond sets"], P // 2) if D["cond sets"] else (np.arange(0), np.zeros(0))
     order, sign = np.concatenate([order, len(order) + np.arange(n_before)]), np.concatenate([sign, row_signs[:n_before]])
 
     def turned(gt, zt, vg, vz, c):
@@ -285,7 +285,8 @@ def test(a):
     for s in a.without:
         D["C"][:, D["at"][s]] = 0
     z = df.load(os.path.dirname(a.force), ())
-    rows, inv, fwd = z["rows"], torch.tensor(z["inv"], dtype=torch.float32), torch.tensor(z["fwd"], dtype=torch.float32)
+    rows = {**z["rows"], **({"q": [z["rows"]["lnps"][1], P]} if P > z["rows"]["lnps"][1] else {})}
+    inv, fwd = torch.tensor(z["inv"], dtype=torch.float32), torch.tensor(z["fwd"], dtype=torch.float32)
     lag = torch.tensor(np.repeat(f["lag1"], P, 0), dtype=torch.float32)[:, deg]
     panel, W_ = str(f["panel"]), None
     if panel:  # its size in every cell, by which the draws are multiplied

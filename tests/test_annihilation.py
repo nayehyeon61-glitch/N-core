@@ -205,3 +205,35 @@ def test_panel_and_creation_act_on_the_end_and_the_mean_of_the_day(rows, tmp_pat
         # what goes on is the end, not the mean of the day
         z = [m(q, FORCE) for m, q in zip((m0, m2), (y[0], y[2]))]
         assert torch.isfinite(z[1]["t"]).all() and not torch.equal(z[0]["t"], z[1]["t"])
+
+
+def test_the_vapour_has_rows_of_its_own(rows, tmp_path):  # noqa: F811
+    """The humidity of the layers after the Π field's rows, in units of its anomalies' size at the place: what the day before
+    needed of it is read, the day's end is moved by it (never below nothing), and the next day sets out from there."""
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V, Q = t["n_max"] + 1, t["xbar"].shape[-1], P + L
+    size = 1e-4 * (1 + torch.arange(L))[:, None].expand(L, V)
+    variance = torch.zeros(3, L, V)
+    variance[0] = size**2
+    D, rest = torch.zeros(4, N, Q, 18 * Q), torch.zeros(4, 3, Q, V)
+    D[3, 1:, range(P, Q), range(12 * Q + P, 13 * Q)] = 0.5
+    rest[3, 0, P:] = 0.25
+    torch.save({**t, "annihilation": {"D": D, "forecast": torch.zeros(4, 3, Q, V), "start": torch.zeros(3, Q, V), "rest": rest, "vapour": variance}}, tmp_path / "a.pt")
+    m, m0 = model(str(tmp_path / "a.pt")), model(plain)
+    x, y_, _ = torch.tensor(np.asarray(xyz_of(2)), dtype=torch.float32).T
+    e = torch.zeros(2, Q, V)
+    e[:, P:] = x**2 - y_**2
+    m.yesterday = e
+    with torch.no_grad():
+        y, _ = m(state(), FORCE), m0(state(), FORCE)
+        assert m.pi.annihilation.P == Q and torch.allclose(m.needed[:, P:], 0.5 * e[:, P:], atol=0.02) and float(m.needed[:, :P].abs().max()) < 1e-6
+        q, q0 = m._last[3].q, m0.passed[-1].q
+        want = q0 + size.to(q0) * (0.5 * e[:, P:].to(q0) + 0.25)
+        assert float(q0.min()) >= 0 and float(q.min()) >= 0 and float((want < 0).float().mean()) < 0.5
+        assert torch.allclose(q, want.clamp_min(0), atol=0.03 * float(size.max())) and torch.equal(m._last[3].temp, m0.passed[-1].temp)
+        z = m(y, FORCE)
+        assert torch.allclose(m.needed[:, P:], 0.25 * e[:, P:], atol=0.02) and torch.isfinite(z["q"]).all()
+    v = m.pi.annihilation.vapour
+    dry = v.added(torch.full((1, L, V), 1e-5), torch.full((1, L, V), -9.0), torch.tensor([0]))
+    assert float(dry.abs().max()) == 0

@@ -48,16 +48,17 @@ class Days:
         for i in np.array_split(np.arange(T), -(-T // 64)):
             x = np.asarray(left[i])
             self.w[i, :P], self.w[i, P:] = x[:, 3], x.mean(1)
-        o = df.load(a.collection, ("truth",), take=lambda v: v[:, 3])["truth"]
+        vapour = P > z["rows"]["lnps"][1]  # the annihilation had rows for the humidity
+        o, self.rows = df.rows_of(a.collection, "truth", 3, vapour)
         df.yearly(o, season(self.doy).astype(np.float64), self.train)
         self.arrival = np.subtract(o, self.w[:, :P], out=o)
-        e = df.load(a.collection, ("err",), handed=True, take=lambda v: v[:, 3])["err"]
+        e = df.rows_of(a.collection, "err", 3, vapour)[0]
         df.yearly(e, season(self.doy).astype(np.float64), self.train)
         at = {d: i for i, d in enumerate(self.dates)}
         before = np.array([at.get(d - dt.timedelta(days=1), -1) for d in self.dates])
         self.last = e[before]
         self.last[before < 0] = 0
-        self.P, self.M, self.deg, self.rows = P, M, z["deg"], z["rows"]
+        self.P, self.M, self.deg = P, M, z["deg"]
         st = np.load(os.path.join(ROOT, a.starts, "static.npz"))
         self.st, self.lat, self.lon = st, st["lat"].astype(float), st["lon"].astype(float)
         xyz, faces = dn.sphere(z["inv"].shape[1])

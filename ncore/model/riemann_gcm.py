@@ -673,13 +673,15 @@ class RiemannianGCM(nn.Module):
 
         return f
 
-    def shifted(self, s, b: torch.Tensor):
-        """The core state ``s`` moved by the rows ``b`` [B, P, V] of the Π field: ζ and T of the layers, ln pₛ."""
+    def shifted(self, s, b: torch.Tensor, doy=None):
+        """The core state ``s`` moved by the rows ``b`` [B, P, V] of the Π field: ζ and T of the layers, ln pₛ, and by those
+        of the vapour after them (``annihilation.Vapour``, on the days ``doy``)."""
         r = self.pi.rows
         z, t, p = (b[:, r[k]].to(s.temp) for k in ("zeta", "temp", "lnps"))
+        q = s.q if b.shape[1] == self.pi.P else self.pi.annihilation.vapour.added(s.q, b[:, self.pi.P:], doy)
         if hasattr(s, "u"):
-            return type(s)(s.u + self.core.wind_increment(z), s.temp + t, s.q, s.lnps + p[:, 0])
-        return type(s)(s.zeta + z, s.div, s.temp + t, s.q, s.lnps + p[:, 0])
+            return type(s)(s.u + self.core.wind_increment(z), s.temp + t, q, s.lnps + p[:, 0])
+        return type(s)(s.zeta + z, s.div, s.temp + t, q, s.lnps + p[:, 0])
 
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
         x, forcings = self.on_device(x), self.on_device(forcings)
@@ -797,21 +799,21 @@ class RiemannianGCM(nn.Module):
         # Annihilation, what panel 1 knows of the rest, and creation (design.md §65.32) act on what is handed out: the
         # core's own state with what the balance took from the start put back. The next day starts from that state as from
         # an analysis, balance and all: every day of a forecast is the day that they were fitted on.
-        P, start = self.pi.P, self.pi.pack_state(e0)
-        held = start - self.pi.pack_state(s0)
-        own = self.handed = [self.pi.pack_state(s) + held for s in passed]
-        before = self.needed if follows else self.yesterday  # what the last day needed at its end
         law = self.pi.annihilation
+        P, start = law.P, law.pack(e0, doy)
+        held = start - law.pack(s0, doy)
+        own = self.handed = [law.pack(s, doy) + held for s in passed]
+        before = self.needed if follows else self.yesterday  # what the last day needed at its end
         gone = law(own, start, doy, before)
-        passed = self.passed = [self.shifted(s, g + law.yearly(h, doy)) for h, (s, g) in enumerate(zip(passed, gone))]
+        passed = self.passed = [self.shifted(s, g + law.yearly(h, doy), doy) for h, (s, g) in enumerate(zip(passed, gone))]
         made = self._made(x, doy, own[-1] + gone[-1], before)
         end, self.needed = passed[-1], gone[-1]
         if made is not None:
-            end, self.needed = self.shifted(end, made[:, :P]), gone[-1] + made[:, :P]
-            passed = [self.shifted(s, made[:, P:]) for s in passed]
+            end, self.needed = self.shifted(end, made[:, :P], doy), gone[-1] + made[:, :P]
+            passed = [self.shifted(s, made[:, P:], doy) for s in passed]
         states = [on_grid(s) for s in passed]
         y = {k: torch.stack([z[k] for z in states]).mean(0) for k in states[0]}
-        self._last = (y, s1, states[-1] if made is None else on_grid(end), self.shifted(end, held))
+        self._last = (y, s1, states[-1] if made is None else on_grid(end), self.shifted(end, held, doy))
         return y
 
     def _made(self, x, doy, end, before):

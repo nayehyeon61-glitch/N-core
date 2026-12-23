@@ -301,16 +301,17 @@ def arrival_channels(a, dates, train, lat, lon):
     return out / np.sqrt((out[train] ** 2).mean((0, 2, 3), keepdims=True))
 
 
-def mirror_of(sets):
-    """(order, signs) of the channels of ``sets`` in the mirrored world (``Mirror``): there a high of vorticity is a low."""
+def mirror_of(sets, rows=27):
+    """(order, signs) of the channels of ``sets`` in the mirrored world (``Mirror``): there a high of vorticity is a low.
+    ``rows``: those of the sets that are rows of the mesh (vorticity of 13 layers first)."""
     order, sign, n = [], [], 0
     for s in (s.strip().partition("-")[0] for s in sets.split("+")):
         if s == "start":
             g = start_signs()
             o = np.arange(len(g))
         elif s in ("arrival", "last", "force"):
-            g = np.where(np.arange(27) < 13, -1.0, 1.0)
-            o = np.arange(27)
+            g = np.where(np.arange(rows) < 13, -1.0, 1.0)
+            o = np.arange(rows)
         else:
             kept = SETS[s]
             o, g = [], []

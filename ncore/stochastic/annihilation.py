@@ -21,6 +21,11 @@ what the core was given at the end of its last day: annihilation, what panel 1 k
 forecast what the error was to the analysis.
 
 D_h acts on what the core hands out at the hour h, and D_24 on the state that the next day sets out from.
+
+The Π field has no vapour. Here it can come in as rows of its own after the field's (``Vapour``): the specific humidity of
+every layer in units of the size its anomalies have at that place and season, which makes it a field of one size all over the
+sphere, as least squares per degree and a covariance per degree take it to be (the pseudo relative humidity of
+data assimilation is the same thought: Dee & da Silva 2003).
 """
 from __future__ import annotations
 
@@ -51,21 +56,47 @@ def slices(deg) -> list[slice]:
     return [slice(i[0], i[-1] + 1) for i in at]
 
 
+class Vapour:
+    """The specific humidity as rows: ``pack`` q [B, L, V] → q / size, ``size`` [B, L, V] the rms of its anomalies at the
+    place on that day of the year, from ``variance`` [3, L, V], the yearly cycle of their square."""
+
+    def __init__(self, variance, pi, dtype=torch.float32):
+        self.pi, self.variance = pi, torch.as_tensor(variance).to(dtype)
+        self.least = 0.05 * self.variance[0]  # a cycle fitted to squares may pass zero
+
+    def size(self, doy) -> torch.Tensor:
+        return torch.maximum(self.pi.seasonal(self.variance, doy), self.least).sqrt()
+
+    def pack(self, q: torch.Tensor, doy) -> torch.Tensor:
+        return q / self.size(doy).to(q)
+
+    def added(self, q: torch.Tensor, rows: torch.Tensor, doy) -> torch.Tensor:
+        """q with the rows' increment, which takes no more than there is."""
+        return torch.maximum(q + rows.to(q) * self.size(doy).to(q), q.clamp(max=0.0))
+
+
 class Annihilation:
     """``tables``: "D" [4, N + 1, P, 12P] or [4, N + 1, P, 18P] (physical units; the blocks of the forecast, then of the
     start, then of what the last day needed), "forecast" [4, 3, P, V] and "start" [3, P, V] the yearly cycles (mean, cosine,
     sine) that the anomalies are taken from, and "rest" [4, 3, P, V] that of the errors, what the world's offset leaves of
-    it: small in a day, but a forecast whose every day sets out from the last one's end adds it up. ``pi``: the Π field (its
-    modes and rows)."""
+    it: small in a day, but a forecast whose every day sets out from the last one's end adds it up. With "vapour" [3, L, V]
+    (``Vapour``) the last L of the P rows are the humidity's. ``pi``: the Π field (its modes and rows)."""
 
     def __init__(self, tables: dict, pi, dtype=torch.float32):
         self.pi, self.at = pi, slices(pi.deg)
+        self.vapour = None if tables.get("vapour") is None else Vapour(tables["vapour"], pi, dtype)
+        self.P = P = pi.P + (0 if self.vapour is None else self.vapour.variance.shape[1])
         self.D, self.forecast, self.start = (torch.as_tensor(tables[k]).to(dtype) for k in ("D", "forecast", "start"))
         self.rest = None if tables.get("rest") is None else torch.as_tensor(tables["rest"]).to(dtype)
         self.blocks = Blocks(pi.inv, pi.fwd, pi.deg)
-        self.reads_last = self.D.shape[-1] == 3 * Blocks.n * pi.P
-        if tuple(self.D.shape[1:3]) != (len(self.at), pi.P) or self.D.shape[-1] not in (2 * Blocks.n * pi.P, 3 * Blocks.n * pi.P):
+        self.reads_last = self.D.shape[-1] == 3 * Blocks.n * P
+        if tuple(self.D.shape[1:3]) != (len(self.at), P) or self.D.shape[-1] not in (2 * Blocks.n * P, 3 * Blocks.n * P):
             raise ValueError("annihilation fitted for other degrees or rows than this Π field has")
+
+    def pack(self, s, doy) -> torch.Tensor:
+        """The rows [B, P, V] of a state of the core."""
+        x = self.pi.pack_state(s)
+        return x if self.vapour is None else torch.cat([x, self.vapour.pack(s.q, doy).to(x)], 1)
 
     def modes(self, x: torch.Tensor, cycle: torch.Tensor, doy) -> torch.Tensor:
         return (x - self.pi.seasonal(cycle.to(x), doy)) @ self.pi.fwd.to(x)
@@ -86,7 +117,7 @@ class Annihilation:
         out = []
         for h, s in enumerate(states):
             c = torch.cat([self.blocks(self.modes(s, self.forecast[h], doy).float()), x], 1)  # [B, 12P or 18P, M]
-            y = torch.zeros(len(c), self.pi.P, c.shape[-1])
+            y = torch.zeros(len(c), self.P, c.shape[-1])
             for n, m in enumerate(self.at):
                 y[..., m] = self.D[h, n] @ c[..., m]
             out.append(y.to(dtype) @ self.pi.inv.to(dtype))

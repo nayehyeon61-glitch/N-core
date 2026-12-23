@@ -218,7 +218,8 @@ class EndPanel(nn.Module):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.keep, self.levels = ck["keep"]["start"], [int(x) for x in levels_hpa]
-        self.scale, self.precision, self.P, self.dtype = float(scale), bool(precision), pi.P, pi.inv.dtype
+        self.scale, self.precision, self.dtype = float(scale), bool(precision), pi.inv.dtype
+        self.P = pi.P if getattr(pi, "annihilation", None) is None else pi.annihilation.P  # with the vapour's rows, if it has them
         if ck["cout"] != 4 * self.P:
             raise ValueError(f"a network of {ck['cout'] // 4} rows for a field of {self.P}")
         self.net = UNet(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
