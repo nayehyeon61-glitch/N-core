@@ -9,6 +9,7 @@ from, the one it arrives at and what the day before needed and gives, for the 27
 
     python scripts/topo/day_end.py fit --left f5 --name e1        # fitted on 2013–2016, read on 2017
     python scripts/topo/day_end.py predict --left f5 --name e1    # m and σ for all days, for the operator's fit
+    python scripts/topo/day_end.py together --left f5 --panels e1 e1w --name e1c    # several networks as one panel, after their predict
     python scripts/topo/day_end.py creation --left f5 --panel e1 --world runs/topo/f5.arg --name c1    # the Gaussian creation
 """
 from __future__ import annotations
@@ -42,12 +43,15 @@ class Days:
         self.dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
         self.doy = np.array([d.timetuple().tm_yday - 1 for d in self.dates])
         self.train = np.array([d.year in a.train for d in self.dates])
-        left = np.load(os.path.join(ROOT, a.collection, f"left_{a.left}.npy"), mmap_mode="r")
-        T, _, P, M = left.shape
-        self.w = np.empty((T, 2 * P, M), np.float32)
-        for i in np.array_split(np.arange(T), -(-T // 64)):
-            x = np.asarray(left[i])  # day's end, mean of the day (or, from before that was all that is kept, the four hours)
-            self.w[i, :P], self.w[i, P:] = (x[:, 0], x[:, 1]) if x.shape[1] == 2 else (x[:, 3], x.mean(1))
+        left = np.load(os.path.join(ROOT, a.collection, f"left_{a.left}.npy"), mmap_mode="c")  # what is written to it stays in memory
+        T, H, P, M = left.shape
+        if H == 2:  # day's end, mean of the day
+            self.w = left.reshape(T, 2 * P, M)
+        else:  # from before that was all that is kept: the four hours
+            self.w = np.empty((T, 2 * P, M), np.float32)
+            for i in np.array_split(np.arange(T), -(-T // 64)):
+                x = np.asarray(left[i])
+                self.w[i, :P], self.w[i, P:] = x[:, 3], x.mean(1)
         vapour = P > z["rows"]["lnps"][1]  # the annihilation had rows for the humidity
         o, self.rows = df.rows_of(a.collection, "truth", 3, vapour)
         df.yearly(o, season(self.doy).astype(np.float64), self.train)
@@ -56,8 +60,7 @@ class Days:
         df.yearly(e, season(self.doy).astype(np.float64), self.train)
         at = {d: i for i, d in enumerate(self.dates)}
         before = np.array([at.get(d - dt.timedelta(days=1), -1) for d in self.dates])
-        self.last = e[before]
-        self.last[before < 0] = 0
+        self.last = shifted(e, before)
         self.P, self.M, self.deg = P, M, z["deg"]
         st = np.load(os.path.join(ROOT, a.starts, "static.npz"))
         self.st, self.lat, self.lon = st, st["lat"].astype(float), st["lon"].astype(float)
@@ -70,23 +73,33 @@ class Days:
         self.size = np.sqrt(np.einsum("tpm,tpm->tp", self.w, self.w)[self.train].astype(np.float64).mean(0))  # [2P], norm in the modes
 
 
+def shifted(e, before):
+    """e [T, …] → e[before], and 0 where ``before`` is below 0, in the memory of ``e``."""
+    at = np.arange(len(e))
+    late = np.where(before > at)[0]  # a unit of years may come after a later one
+    kept = e[before[late]]
+    for i in np.array_split(at, -(-len(e) // 64))[::-1]:
+        e[i] = e[before[i]] * (before[i] >= 0).reshape(-1, *[1] * (e.ndim - 1))
+    e[late] = kept
+    return e
+
+
 def channels(a, D):
     """[T, C, H, W] (half precision): the start's channels, and the rows of the arrival and of what the day before needed in
     units of their size."""
-    x, keep = dn.start_set(a, D.dates, D.train, D.st)
-    H, W = len(D.lat), len(D.lon)
-    out, keep = [x], {"start": keep}
+    x, keep = dn.start_set(a, D.dates, D.train, D.st, room=2 * D.P)
+    n, P, keep = x.shape[1] - 2 * D.P, D.P, {"start": keep}
+    parts = {"start": slice(0, n), "arrival": slice(n, n + P), "last": slice(n + P, n + 2 * P)}
     for k in ("arrival", "last"):
         v = getattr(D, k)
         s = np.sqrt(np.einsum("tpm,tpm->tp", v, v)[D.train].astype(np.float64).mean(0) / D.area).astype(np.float32)
-        g = np.empty((len(D.dates), D.P, H, W), np.float16)
-        for i in np.array_split(np.arange(len(g)), -(-len(g) // 64)):
-            g[i] = ((v[i] @ D.to_grid) / s[None, :, None]).reshape(len(i), D.P, H, W)
-        out.append(g)
+        for i in np.array_split(np.arange(len(x)), -(-len(x) // 64)):
+            x[i, parts[k]] = ((v[i] @ D.to_grid) / s[None, :, None]).reshape(len(i), P, len(D.lat), len(D.lon))
         keep[k] = s
-        setattr(D, k, None)  # done with: a gigabyte's third
-    keep["limit"] = {k: limits(v[D.train]) for k, v in zip(("start", "arrival", "last"), out)}
-    return np.concatenate(out, 1), keep
+        setattr(D, k, None)  # done with: gigabytes
+    on = np.where(D.train)[0]
+    keep["limit"] = {k: np.max([limits(x[i][:, q]) for i in np.array_split(on, -(-len(on) // 256))], 0) for k, q in parts.items()}
+    return x, keep
 
 
 def signs(rows, P):
@@ -323,11 +336,16 @@ def tell(a, D, N, count, days):
     for name, ix in days.items():
         with torch.no_grad():
             m = np.concatenate([N.ask(j)[0].numpy() for j in np.array_split(ix, -(-len(ix) // 32))])
-        f = factors(m, D.w[ix], D.deg)[:, D.deg].astype(np.float32) if f is None else f
+        f = factors([m], D.w[ix], D.deg)[0][:, D.deg].astype(np.float32) if f is None else f
         q = [[{k: float(v) * len(j) for k, v in count.left(torch.from_numpy(D.w[ix[j]] - x)).items()} for x in (m[j] * f, 0.0)] for j in np.array_split(np.arange(len(ix)), -(-len(ix) // 32))]
         got[name] = {k: sum(x[0][k] for x in q) / sum(x[1][k] for x in q) for k in count.what}
         print(f"share left by the mean, {name}: " + "  ".join(f"{k} {v:.4f}" for k, v in got[name].items()), flush=True)
     return got
+
+
+def held_out(D):
+    """The days of the fitting years that no network has seen: twelve days out of every ninety-six."""
+    return np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
 
 
 def score(a):
@@ -339,8 +357,7 @@ def score(a):
     X, _ = channels(a, D)
     N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
     N.net.eval()
-    held = np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
-    tell(a, D, N, Counted(a, D, COUNTS[a.counts]), {"held-out days": held, str(a.year): np.where(np.array([d.year for d in D.dates]) == a.year)[0]})
+    tell(a, D, N, Counted(a, D, COUNTS[a.counts]), {"held-out days": held_out(D), str(a.year): np.where(np.array([d.year for d in D.dates]) == a.year)[0]})
 
 
 def predict(a):
@@ -372,21 +389,30 @@ def predict(a):
     gain(a, D, m)
 
 
-def factors(x, w, deg):
-    """[2P, N + 1]: the factor of every row and degree that brings the network's mean ``x`` [T, 2P, M] closest to what was left,
-    ``w``, a degree together with its two neighbours. Below 1 where the mean holds more of the network's noise than of what is
-    there; above 1 at the small scales of a network that was fitted on the grid."""
+def factors(xs, w, deg):
+    """[K, 2P, N + 1]: the factors of every row and degree, none below 0 or above 3, with which the sum of the K networks' means
+    ``xs``, each [T, 2P, M], comes closest to what was left, ``w``, a degree together with its two neighbours. For one network:
+    below 1 where its mean holds more of the network's noise than of what is there; above 1 at the small scales of a network
+    that was fitted on the grid."""
+    from scipy.optimize import nnls
     by = lambda v: np.stack([v[..., deg == n].astype(np.float64).sum((0, 2)) for n in range(int(deg.max()) + 1)], 1)  # noqa: E731
     near = lambda v: v + np.pad(v[:, 1:], ((0, 0), (0, 1))) + np.pad(v[:, :-1], ((0, 0), (1, 0)))  # noqa: E731
-    return (near(by(x * w)) / np.maximum(near(by(x * x)), 1e-30)).clip(0, 3)
+    G, b = np.array([[near(by(x * y)) for y in xs] for x in xs]), np.array([near(by(x * w)) for x in xs])
+    f = np.zeros_like(b)
+    for k, n in np.ndindex(b.shape[1:]):
+        d = np.sqrt(np.diag(G[..., k, n]))
+        if (d > 0).all():
+            L = np.linalg.cholesky(G[..., k, n] / np.outer(d, d) + 1e-6 * np.eye(len(d)))
+            f[:, k, n] = nnls(L.T, np.linalg.solve(L, b[:, k, n] / d))[0] / d
+    return f.clip(0, 3)
 
 
 def gain(a, D, m):
     import torch
     file = os.path.join(ROOT, a.out_dir, f"{a.name}.pt")
     ck = torch.load(file, map_location="cpu", weights_only=False)
-    held = np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
-    g = ck["gain"] = factors(np.asarray(m[held]), D.w[held], D.deg)
+    held = held_out(D)
+    g = ck["gain"] = factors([np.asarray(m[held])], D.w[held], D.deg)[0]
     torch.save(ck, file)
     te = np.where(~D.train)[0]
     v = D.w[te]
@@ -403,6 +429,42 @@ def gain(a, D, m):
     for i in np.array_split(np.arange(len(m)), -(-len(m) // 64)):
         m[i] = m[i] * f
     m.flush()
+
+
+def together(a):
+    """Several networks (``--panels``, each after its ``predict``) as one panel: networks that were fitted for different things, or
+    from other starting weights, are wrong in different places. The mean of a row and degree is the sum of theirs, each times the
+    factor that suits the held-out days of the fitting years best (``factors``); ln σ² is the mean of theirs. Writes <name>.pt
+    (``panel.Panels``), <name>_mean.npy and <name>_lnvar.npy, and what is left on the other days by each and by all together."""
+    import torch
+    out = os.path.join(ROOT, a.out_dir)
+    D = Days(a)
+    m, s = ([np.load(os.path.join(out, f"{p}_{k}.npy"), mmap_mode="r") for p in a.panels] for k in ("mean", "lnvar"))
+    held, te = held_out(D), np.where(~D.train)[0]
+    g = factors([np.asarray(x[held]) for x in m], D.w[held], D.deg)
+    torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g}, os.path.join(out, f"{a.name}.pt"))
+    M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", x[0].dtype, x[0].shape) for k, x in (("mean", m), ("lnvar", s)))
+    f = g[:, :, D.deg].astype(np.float32)
+    for i in np.array_split(np.arange(len(M)), -(-len(M) // 64)):
+        M[i] = sum(x[i] * q for x, q in zip(m, f))
+        V[i] = np.mean([x[i].astype(np.float32) for x in s], 0)
+    M.flush(), V.flush()
+    print(f"factor of {', '.join(a.panels)} by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days by each → by all together   " + "   ".join(BANDS))
+    v, every = D.w[te], [*(np.asarray(x[te]) for x in m), np.asarray(M[te])]
+    for k, q in groups(D.rows):
+        c = []
+        for lo, hi in BANDS.values():
+            sel = np.where((D.deg >= lo) & (D.deg <= hi))[0]
+            y = v[:, q][..., sel]
+            pw = lambda z: (z.astype(np.float64) ** 2).sum((0, 2))  # noqa: E731
+            left = [(pw(y - x[:, q][..., sel]) / pw(y)).mean() for x in every]
+            c.append(" ".join(f"{x[q][:, lo:hi + 1].mean():.2f}" for x in g) + " | " + " ".join(f"{x:.3f}" for x in left[:-1]) + f" → {left[-1]:.3f}")
+        print(f"  {k:9s} " + "   ".join(c), flush=True)
+    count = Counted(a, D, COUNTS[a.counts])
+    for name, ix in (("held-out days", held), (str(a.year), te)):
+        for p, x in (*zip(a.panels, m), (a.name, M)):
+            q = [{k: float(u) * len(j) for k, u in count.left(torch.from_numpy(D.w[j] - z)).items()} for j in np.array_split(ix, -(-len(ix) // 32)) for z in (np.asarray(x[j]), 0.0)]
+            print(f"share left by the mean, {name}, {p}: " + "  ".join(f"{k} {sum(r[k] for r in q[::2]) / sum(r[k] for r in q[1::2]):.4f}" for k in count.what), flush=True)
 
 
 def balanced(w, on, at, rows, z, S, ridge=1e-4):
@@ -513,7 +575,7 @@ def creation(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["fit", "score", "predict", "creation"])
+    ap.add_argument("mode", choices=["fit", "score", "predict", "together", "creation"])
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f5")
@@ -533,12 +595,13 @@ def main():
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--counts", choices=sorted(COUNTS), default="rows", help="fit: what the mean's loss is counted in (``Counted``)")
     ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
+    ap.add_argument("--panels", nargs="+", help="together: the networks that become one panel")
     ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
     ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"fit": fit, "score": score, "predict": predict, "creation": creation}[a.mode](a)
+    {"fit": fit, "score": score, "predict": predict, "together": together, "creation": creation}[a.mode](a)
 
 
 if __name__ == "__main__":

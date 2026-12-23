@@ -94,6 +94,26 @@ def test_the_factors_by_degree_undo_what_the_grid_smooths():
     rng = np.random.default_rng(2)
     x = rng.normal(size=(400, 3, len(DEG)))
     damp = np.array([1.0, 0.8, 0.5])[DEG]
-    f = de.factors(x * damp, x + rng.normal(size=x.shape), DEG)
+    f = de.factors([x * damp], x + rng.normal(size=x.shape), DEG)[0]
     # a degree goes with its neighbours: Σ (modes · damping) / Σ (modes · damping²)
     assert f.shape == (3, 3) and np.allclose(f[:, 2], (3 * 0.8 + 5 * 0.5) / (3 * 0.64 + 5 * 0.25), atol=0.15) and (f[:, 0] < f[:, 2]).all()
+
+
+def test_what_the_day_before_needed_is_found_in_place():
+    """Days in two runs of years, the earlier years after the later ones, longer than a chunk of the copy."""
+    e = np.random.default_rng(3).normal(size=(200, 2, 3)).astype(np.float32)
+    before = np.concatenate([[199], np.arange(119), [-1], np.arange(120, 199)])  # 0 follows on 199, 120 has no day before
+    want = np.where((before >= 0)[:, None, None], e[before], 0)
+    assert np.array_equal(de.shifted(e.copy(), before), want)
+
+
+def test_two_networks_share_a_row_by_what_each_knows():
+    """Two means with errors of their own: the sum of both comes closer than either, one that knows nothing gets nothing."""
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(4000, 3, len(DEG)))
+    a, b = x + rng.normal(size=x.shape), x + 0.5 * rng.normal(size=x.shape)
+    b[:, 2] = -x[:, 2]
+    f = de.factors([a, b], x, DEG)
+    # least squares: 1 / (1 + 1 / 1 + 1 / 0.25) of each error's precision
+    assert f.shape == (2, 3, 3) and np.allclose(f[0, :2], 1 / 6, atol=0.02) and np.allclose(f[1, :2], 4 / 6, atol=0.02)
+    assert np.allclose(f[0, 2], 0.5, atol=0.02) and (f[1, 2] == 0).all()

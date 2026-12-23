@@ -56,8 +56,9 @@ def seasonal_fit(x, doy, chunk=16):
                                         for i in range(0, len(x), chunk))).reshape(3, *x.shape[1:]).astype(np.float32)
 
 
-def start_set(a, dates, train, st):
-    """The channels of the set ``start`` [T, C, lat, lon] (half precision) and the climate and units they are made with."""
+def start_set(a, dates, train, st, room=0):
+    """The channels of the set ``start`` [T, C + room, lat, lon] (half precision; ``room`` for others after them, not filled) and
+    the climate and units they are made with."""
     lev = [int(x) for x in st["levels"]]
     doy = np.array([d.timetuple().tm_yday - 1 for d in dates])
     maps = {(y, v): np.load(os.path.join(ROOT, a.starts, str(y), f"{v}.npy"), mmap_mode="r") for y in sorted({d.year for d in dates}) for v in ("u", "v", "t", "q", "z", "sp")}
@@ -79,8 +80,8 @@ def start_set(a, dates, train, st):
     for i in np.array_split(np.arange(len(dates)), max(1, len(dates) // 64)):
         x = start_channels({v: get(v, i) for v in keep}, season(doy[i]), keep, lev)
         if out is None:
-            out = np.empty((len(dates), *x.shape[1:]), np.float16)
-        out[i] = x
+            out = np.empty((len(dates), x.shape[1] + room, *x.shape[2:]), np.float16)
+        out[i, :x.shape[1]] = x
     return out, keep
 
 

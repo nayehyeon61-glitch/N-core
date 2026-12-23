@@ -9,6 +9,7 @@ gives is already what the core has to be given.
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 import torch
@@ -220,6 +221,30 @@ class DayPanel(nn.Module):
         o = (f * (o @ self.to_cells) * self.unit[None, :, None]).to(self.dtype)
         f, b, q = o.split([self.P, self.P, self.L], 1)
         return f, self.vapour * q, b
+
+
+def end_panel(pi, file: str, levels_hpa, **kw):
+    """Panel 1 at the day's end from ``file``: one network (``EndPanel``) or several together (``Panels``)."""
+    several = "panels" in torch.load(file, map_location="cpu", weights_only=False)
+    return (Panels if several else EndPanel)(pi, file, levels_hpa, **kw)
+
+
+class Panels(nn.Module):
+    """Several networks as one panel 1 at the day's end. ``file``: what ``scripts/topo/day_end.py together`` keeps: "panels", their
+    files beside it, and "weight" [K, 2P, N + 1], the factor of every network's mean by row and degree. The means add up, ln σ²
+    is the mean of theirs; ``kw`` as in ``EndPanel``."""
+
+    def __init__(self, pi, file: str, levels_hpa, **kw):
+        super().__init__()
+        ck = torch.load(file, map_location="cpu", weights_only=False)
+        self.panels = nn.ModuleList(EndPanel(pi, os.path.join(os.path.dirname(file), f), levels_hpa, **kw) for f in ck["panels"])
+        for p, g in zip(self.panels, ck["weight"], strict=True):
+            p.gain *= torch.as_tensor(g)[:, pi.deg.long()].to(p.gain)
+
+    @torch.no_grad()
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
+        mean, size = zip(*(p(x, doy, arrival, last) for p in self.panels))
+        return sum(mean), torch.stack(size).log().mean(0).exp()
 
 
 class EndPanel(nn.Module):

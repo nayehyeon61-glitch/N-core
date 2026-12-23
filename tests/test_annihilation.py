@@ -389,3 +389,24 @@ def test_the_panel_stays_inside_what_it_was_shown(rows, tmp_path):  # noqa: F811
     free, held = (EndPanel(pi, f, LEVELS)(state(), torch.tensor([0, 0]), end, need) for f in (net, str(tmp_path / "held.pt")))
     assert float(held[1].max()) <= np.exp(0.5) + 1e-5 < float(free[1].max()) and float(held[1].min()) >= np.exp(-0.5) - 1e-5
     assert float(held[0].abs().max()) < 0.1 * float(free[0].abs().max())
+
+
+def test_several_networks_make_one_panel(rows, tmp_path):  # noqa: F811
+    """Every network's mean with its own weight for a row and degree, and the size between theirs."""
+    from test_day_parts import LEVELS
+
+    from ncore.stochastic.panel import end_panel
+    plain, _, P, L = rows
+    pi = model(plain).pi
+    V, N = pi.inv.shape[1], int(pi.deg.max()) + 1
+    two = [end_network(tmp_path / f"{k}.pt", P, L, 5.0) for k in ("one", "two")][1]
+    ck = torch.load(two, weights_only=False)
+    ck["state"] = {k: 1.5 * v if k.startswith("last") else v for k, v in ck["state"].items()}
+    torch.save(ck, two)
+    weight = np.stack([np.full((2 * P, N), 0.3), np.full((2 * P, N), 0.7)])
+    weight[:, 1] = [[1.0], [0.0]]
+    torch.save({"panels": ["one.pt", "two.pt"], "weight": weight}, tmp_path / "both.pt")
+    a = state(), torch.tensor([0, 0]), torch.randn(2, P, V), torch.randn(2, P, V)
+    (m1, s1), (m2, s2), (m, s) = (end_panel(pi, str(tmp_path / f"{k}.pt"), LEVELS)(*a) for k in ("one", "two", "both"))
+    assert float((m1 - m2).abs().max()) > 0.01 and torch.allclose(m[:, 1], m1[:, 1], atol=1e-5)
+    assert torch.allclose(m[:, 2:], 0.3 * m1[:, 2:] + 0.7 * m2[:, 2:], atol=1e-4) and torch.allclose(s, (s1 * s2) ** 0.5, rtol=1e-4)

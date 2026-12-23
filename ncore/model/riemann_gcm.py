@@ -424,14 +424,14 @@ class RiemannianGCM(nn.Module):
         # from, as the day's own sources of the Π field and of the vapour (kwargs of ncore.stochastic.panel.DayPanel)
         # and the operator of the day (§65.32): the flow-matching draw of the rest of that error, for every member, from
         # the state and the topology of the refined field, which it carries on (kwargs of ncore.stochastic.day_operator)
-        # ``end_panel``: panel 1 at the day's end instead (kwargs of ncore.stochastic.panel.EndPanel), what the annihilation leaves
+        # ``end_panel``: panel 1 at the day's end instead (kwargs of ncore.stochastic.panel.end_panel), what the annihilation leaves
         # ``fine``: what the grid's fields hold beyond the mesh's state (kwargs of ncore.stochastic.fine.FinePart), inferred and
         # drawn at the end of every day instead of carried along from the start
         self.panel = self.end_panel = self.operator = self.fine = None
         if panel is not None or end_panel is not None or operator is not None or fine is not None:
             from ncore.stochastic.day_operator import DayOperator
             from ncore.stochastic.fine import FinePart
-            from ncore.stochastic.panel import DayPanel, EndPanel
+            from ncore.stochastic.panel import DayPanel, end_panel as panel_at_the_end
             pi = getattr(self.core, "pi", None)
             if pi is None or pi.evolution != "flow":
                 raise ValueError("panel and operator give sources to a Π field of the flow form")
@@ -448,7 +448,7 @@ class RiemannianGCM(nn.Module):
             if end_panel is not None:
                 if pi.annihilation is None:
                     raise ValueError("end_panel reads what the annihilation leaves: the tables of the Π field have none")
-                self.end_panel = EndPanel(pi, levels_hpa=levels_hpa, **rooted(end_panel))
+                self.end_panel = panel_at_the_end(pi, levels_hpa=levels_hpa, **rooted(end_panel))
             if operator is not None:
                 self.operator = DayOperator(pi, levels_hpa=levels_hpa, **rooted(operator))
                 if self.operator.at_end and pi.annihilation is None:
