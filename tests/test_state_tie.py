@@ -201,3 +201,123 @@ def test_tie_about_the_members_takes_back_only_what_they_do_not_share(setup):
     assert pi.tie_about == "anomaly"
     with pytest.raises(ValueError, match="about"):
         PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={**tie, "about": "mean"})
+
+
+def test_gate_opens_by_the_members_excess_over_the_atmospheres_level(setup):
+    """The gate reads the members of an initial state together, per row and band, against the level and its annual
+    cycle, less the path from the level the forecast started at. The tie acts by its opening; where the members hold
+    less than the level the random force grows; rows that are not read keep both as they are."""
+    core, state, tb, tie, L, P = setup
+    g = torch.Generator().manual_seed(4)
+    level = torch.zeros(3, P, N_MAX + 1, dtype=F64)
+    level[0] = 0.5 + torch.rand(P, N_MAX + 1, generator=g, dtype=F64)
+    level[1] = 0.3 * level[0]  # an annual cycle
+    bands = [[3, 4], [5, 6]]
+    gate = {"level": {"level": level, "rows": list(range(2 * L))}, "bands": bands, "open": 0.1, "width": 0.5,
+            "return_days": 2.0, "creation": 2.0, "creation_max": 2.0}
+    pi = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={**tie, "about": "members", "gate": gate},
+                 members=2)
+    M = pi.deg.shape[0]
+    in_band = [(pi.deg >= lo) & (pi.deg <= hi) for lo, hi in bands]
+    cx0 = torch.randn(2, P, M, generator=g, dtype=F64).repeat_interleave(2, 0)  # two initial states × two members
+    doy = torch.tensor([100, 100, 200, 200])
+    assert pi.tied(cx0).abs().max() == 0  # closed before the first reading
+
+    def reading(cx):
+        ang = 2 * math.pi * doy[::2].double() / 365.25
+        out = []
+        for j, (lo, hi) in enumerate(bands):
+            lev = level[0][:, lo:hi + 1].sum(-1) * (1 + 0.3 * torch.cos(ang))[:, None]  # [G, P]
+            out.append(torch.log((cx[..., in_band[j]] ** 2).sum(-1).view(2, 2, P).mean(1) / lev))
+        return torch.stack(out, -1)  # [G, P, bands]
+
+    st = pi.gate_refresh(cx0, doy)
+    assert torch.allclose(st["u0"], reading(cx0)) and st["e"].abs().max() == 0
+    assert st["a"][:, :2 * L].abs().max() == 0 and (st["a"][:, 2 * L:] == 1).all()  # the pressure row is not read
+    # the first initial state gains energy in the first band, the second loses it in the second; the members part
+    cx1 = cx0.clone()
+    cx1[:2][..., in_band[0]] *= math.exp(0.2)
+    cx1[2:][..., in_band[1]] *= math.exp(-0.4)
+    d = 0.3 * torch.randn(2, P, M, generator=g, dtype=F64)
+    cx1[0::2] += d
+    cx1[1::2] -= d
+    st = pi.gate_refresh(cx1, doy, dt_days=1.0)
+    e = reading(cx1) - reading(cx0)
+    e[:, 2 * L:] = 0
+    a = ((e - 0.1) / 0.5).clamp(0, 1)
+    a[:, 2 * L:] = 1
+    assert torch.allclose(st["e"], e) and torch.allclose(st["a"], a)
+    assert 0 < float(a[0, :2 * L, 0].min()) and float(a[0, :2 * L, 0].max()) < 1  # partly open where the excess is
+    dev = (cx1.view(2, 2, P, M) - cx1.view(2, 2, P, M).mean(1, keepdim=True)).reshape(4, P, M)
+    got = pi.tied(cx1)
+    for j in range(2):
+        want = dev[..., in_band[j]] * a[:, :, j].repeat_interleave(2, 0)[..., None]
+        assert torch.allclose(got[..., in_band[j]], want, rtol=1e-12, atol=1e-14)
+    rest = ~(in_band[0] | in_band[1])
+    assert torch.equal(got[..., rest], dev[..., rest])  # outside the bands the tie is as it was
+    # creation where the members hold less: variance × exp(creation (−e − open)), at most creation_max
+    c = torch.exp(0.5 * 2.0 * (-e - 0.1).clamp_min(0)).clamp_max(math.sqrt(2.0))
+    create = pi.gate_creation(4)
+    for j in range(2):
+        assert torch.allclose(create[..., in_band[j]], c[:, :, j].repeat_interleave(2, 0)[..., None].expand(4, P, -1))
+    assert (create[..., rest] == 1).all() and (create[:, 2 * L:] == 1).all()
+    assert float(create[2:, :2 * L][..., in_band[1]].max()) == pytest.approx(math.sqrt(2.0))  # e ≈ −0.8: at the cap
+    assert pi.gate_creation(3) is None
+    # the level a forecast starts from is forgotten with the return time: a day has passed
+    st = pi.gate_refresh(cx1, doy)
+    e2 = reading(cx1) - reading(cx0) * math.exp(-1.0 / 2.0)
+    assert torch.allclose(st["e"][:, :2 * L], e2[:, :2 * L])
+    pi.reset()
+    assert pi._gate_state is None and pi.tied(cx1).abs().max() == 0
+    with pytest.raises(ValueError, match="overlap"):
+        PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0,
+                tie={**tie, "gate": {**gate, "bands": [[3, 5], [5, 6]]}})
+    with pytest.raises(ValueError, match="level must be"):
+        PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={**tie, "gate": {"level": level[:, :, :-1]}})
+    pi.set_tie(None)
+    assert pi.tie_gate is None
+
+
+def test_gate_in_the_forcing_and_the_random_force(setup):
+    """Through the forcing: the first sub-step reads the level the forecast starts from (members alike, gate closed);
+    later the tie is the gate's opening times the deviation, the ledger books the reading, and the random force of a
+    row and band that lost energy grows."""
+    core, state, tb, tie, L, P = setup
+    level = torch.ones(1, P, N_MAX + 1, dtype=F64)
+    gate = {"level": level, "bands": [[3, 6]], "rows": list(range(2 * L)), "open": 0.0, "width": 0.1, "creation": 1.0}
+    pi = PiField(core, tb, noise=1.0, evolution="flow", ledger_every=1, tie={**tie, "about": "members", "gate": gate,
+                                                                              "noise": False}, members=2)
+    pi.generator = torch.Generator().manual_seed(5)
+    s = state(2, seed=3)
+    for x in (s.zeta, s.temp, s.lnps):
+        x[1] = x[0]
+    doy = torch.tensor([100, 100])
+    f = pi.forcing(core, s, doy, 86400.0, 16)
+    assert pi._gate_state["e"].abs().max() == 0 and pi._gate_state["days"] == pytest.approx(1 / 16)
+    assert pi.gate_creation(2) is not None and (pi.gate_creation(2) == 1).all()
+    # the members part and the vorticity gains energy; the temperature loses it
+    s2 = state(2, seed=3)
+    g = torch.Generator().manual_seed(8)
+    bump = 2e-5 * torch.randn(L, s.zeta.shape[-1], generator=g, dtype=F64)
+    s2.zeta[1] = s2.zeta[0] - bump
+    s2.zeta[0] = s2.zeta[0] + bump
+    s2.temp[1] = s2.temp[0] = s.temp[0].mean(-1, keepdim=True) + 0.5 * (s.temp[0] - s.temp[0].mean(-1, keepdim=True))
+    s2.lnps[1] = s2.lnps[0]
+    f.begin_step(core, s, 5400.0)  # the first sub-step was read when the forcing was made
+    f.begin_step(core, s2, 5400.0)
+    st = pi._gate_state
+    on = pi.deg >= N_MIN
+    assert float(st["e"][0, :L, 0].min()) > 0.1 and (st["a"][0, :L, 0] == 1).all()  # vorticity: gate fully open
+    assert float(st["e"][0, L:2 * L, 0].max()) < 0 and (st["a"][0, L:2 * L, 0] == 0).all()  # temperature: closed
+    cx = PiField.pack(s2) @ pi.fwd
+    dev = cx - cx.mean(0, keepdim=True)
+    want = -(pi.tie_rate * dev * st["gate"]) @ pi.inv
+    # no law and no source in the test's tables: the deterministic part is the tie, and the temperature rows get none
+    assert torch.allclose(f.det, want, rtol=1e-9, atol=1e-25) and f.det[:, :L].abs().max() > 0
+    assert f.det[:, L:2 * L].abs().max() == 0
+    create = pi.gate_creation(2)
+    assert (create[:, :L] == 1).all() and float(create[:, L:2 * L][..., on].min()) > 1  # more temperature creation
+    assert torch.allclose(f.rand, pi.noise * ((pi.ar * create) @ pi.inv), rtol=1e-10, atol=1e-30)
+    keys = sorted(k for k in pi.book if k.startswith("gate_"))
+    assert keys == ["gate_excess_temp_n3-6", "gate_excess_zeta_n3-6", "gate_open_temp_n3-6", "gate_open_zeta_n3-6"]
+    assert float(pi.book["gate_open_zeta_n3-6"].min()) > 0 and float(pi.book["gate_open_temp_n3-6"].abs().max()) == 0

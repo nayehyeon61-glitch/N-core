@@ -505,6 +505,8 @@ class PiField(nn.Module):
         self.tie_rate: torch.Tensor | None = None  # [P, M] per day (``set_tie``)
         self.tie_left: torch.Tensor | None = None  # [P, M] the innovation's share of the random force's amplitude
         self.tie_about = "anomaly"  # what the tie takes back: the anomaly, or the members' deviation from their mean
+        self.tie_gate: dict | None = None  # the level gate of the tie (``set_tie``): what it reads, where it opens
+        self._gate_state: dict | None = None  # its memory of a forecast: the level at the start, the days, the factors
         self._tie_spec = tie
         self.transfer = None
         if transfer is not None:
@@ -668,7 +670,21 @@ class PiField(nn.Module):
         scales need back: the one-day forecast without any random force loses 1–2.5 % at degrees 6–20 (§65.26 (6)).
         ``about`` "members" takes back only what the members of an initial state do not share, x′ − ⟨x′⟩ over
         those members: what the random forces made of it. The members' mean gets no tie at all (the terms sum to
-        zero), a single member none, and as the members part with the lead the tie grows into the first form."""
+        zero), a single member none, and as the members part with the lead the tie grows into the first form.
+
+        ``gate`` (§65.26 (7)) lets the atmosphere's own level of a scale decide, layer by layer. The members of an
+        initial state are read together: u = ln(mean over the members of Σ_modes x′² / level), per row and band
+        of degree labels, the level with its annual cycle (``scripts/topo/state_tie.py level``). A real day strays
+        from that level too (spread of u 0.12–0.20), and so does the day a forecast starts from, so the reading is
+        the excess over the path the atmosphere itself takes back to its level, e = u − u₀ exp(−t / return_days),
+        u₀ read at the first sub-step of a forecast. The tie then acts by clamp((e − open) / width, 0, 1): nothing
+        while the members hold what the atmosphere holds, all of it once they hold more. ``creation`` > 0 is the
+        other half of the pair: where the members hold less (e < −open) the variance of the random force of that
+        row and band grows by exp(creation · (−e − open)), at most ``creation_max``. Keys: ``level`` (the file or
+        its content: ``level`` [3 or 1, P, N + 1] and optionally ``rows``), ``bands``, ``rows`` (the rows that are
+        read; the others keep the tie and the random force as they are), ``open``, ``width``, ``return_days``,
+        ``creation``, ``creation_max``. Before its first reading a gate is closed."""
+        self.tie_gate = self._gate_state = None
         if spec is None:
             self.tie_rate = self.tie_left = None
             self.tie_about = "anomaly"
@@ -697,17 +713,97 @@ class PiField(nn.Module):
         self.tie_about = about
         self.tie_rate = (float(spec.get("strength", 1.0)) * rate[:, deg] * on).to(like)
         self.tie_left = (1 - (1 - left[:, deg]) * on).to(like) if spec.get("noise", True) else None
+        if spec.get("gate") is not None:
+            self.tie_gate = self._gate_setup(spec["gate"])
+
+    def _gate_setup(self, g) -> dict:
+        if not isinstance(g, dict):
+            g = {"level": g}
+        t = g.get("level")
+        if isinstance(t, str):
+            if not os.path.exists(t):
+                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                t = os.path.join(root, t)
+            t = torch.load(t, map_location="cpu", weights_only=False)
+        if t is None:
+            raise ValueError("tie gate: no level given")
+        rows = g.get("rows", t.get("rows") if isinstance(t, dict) else None)
+        lev = torch.as_tensor(t["level"] if isinstance(t, dict) else t).double()
+        lev = lev[None] if lev.dim() == 2 else lev
+        if lev.shape[0] not in (1, 3) or lev.shape[1:] != (self.P, self.n_max + 1):
+            raise ValueError(f"tie gate: level must be [3 or 1, {self.P}, {self.n_max + 1}], got {tuple(lev.shape)}")
+        bands = [(int(lo), int(hi)) for lo, hi in g.get("bands", ((13, 20), (21, 25)))]
+        deg = self.deg.cpu()
+        sel = torch.stack([((deg >= lo) & (deg <= hi)).double() for lo, hi in bands], 1)  # [M, bands]
+        if bool((sel.sum(1) > 1).any()):
+            raise ValueError(f"tie gate: the bands {bands} overlap")
+        read = torch.zeros(self.P, dtype=torch.bool)
+        read[list(range(self.P)) if rows is None else [int(r) for r in rows]] = True
+        level = torch.stack([lev[:, :, lo:hi + 1].sum(-1) for lo, hi in bands], -1)  # [3 or 1, P, bands]
+        if bool((level[0][read] <= 0).any()):
+            raise ValueError("tie gate: the level of a row that is read is not positive")
+        like = self.inv
+        return {"sel": sel.to(like), "level": level.to(like), "read": read.to(like.device), "bands": bands,
+                "open": float(g.get("open", 0.15)), "width": float(g.get("width", 0.3)),
+                "return_days": float(g.get("return_days", 2.0)), "creation": float(g.get("creation", 0.0)),
+                "creation_max": float(g.get("creation_max", 4.0))}
+
+    def gate_refresh(self, cx: torch.Tensor, doy, dt_days: float = 0.0):
+        """Read the members' level of every row and band against the atmosphere's (``set_tie``, ``gate``) and keep
+        what follows from it until the next reading: the excess e and the gate's opening [G, P, bands] for the G
+        initial states, the factor on the tie [B, P, M] and (``creation``) on the random force's amplitude.
+        ``dt_days``: the time this reading stands for (it ages the level the forecast started from)."""
+        g = self.tie_gate
+        B, K = cx.shape[0], self.members
+        k = K if K > 1 and B % K == 0 else 1
+        G = B // k
+        lev = torch.einsum("ns,spj->npj", season_basis(doy).to(cx)[:, :g["level"].shape[0]], g["level"])
+        lev = torch.maximum(lev, 0.2 * g["level"][0]).clamp_min(1e-300)
+        if lev.shape[0] == B and k > 1:
+            lev = lev[::k]
+        elif lev.shape[0] not in (1, G):
+            raise ValueError(f"tie gate: doy of length {lev.shape[0]} for {G} initial states of {k} members")
+        u = torch.log(((cx * cx) @ g["sel"]).view(G, k, self.P, -1).mean(1).clamp_min(1e-300) / lev)
+        st = self._gate_state
+        if st is None or st["u0"].shape != u.shape:
+            st = self._gate_state = {"u0": u.clone(), "days": 0.0}
+        read = g["read"][:, None]
+        e = torch.where(read, u - st["u0"] * math.exp(-st["days"] / g["return_days"]), torch.zeros_like(u))
+        a = torch.where(read, ((e - g["open"]) / g["width"]).clamp(0.0, 1.0), torch.ones_like(u))
+        st["days"] += float(dt_days)
+        st["e"], st["a"] = e, a
+        st["gate"] = (1.0 + (a - 1.0) @ g["sel"].T).repeat_interleave(k, 0)
+        st["create"] = None
+        if g["creation"] > 0:  # amplitude: the square root of the factor on the variance
+            c = torch.exp(0.5 * g["creation"] * (-e - g["open"]).clamp_min(0.0)).clamp_max(math.sqrt(g["creation_max"]))
+            st["create"] = (1.0 + (c - 1.0) @ g["sel"].T).repeat_interleave(k, 0)
+        return st
+
+    def gate_creation(self, batch: int) -> torch.Tensor | None:
+        """[B, P, M] the gate's factor on the random force's amplitude, None without one."""
+        st = self._gate_state
+        if self.tie_gate is None or st is None or st.get("create") is None or st["create"].shape[0] != batch:
+            return None
+        return st["create"]
 
     def tied(self, cx: torch.Tensor) -> torch.Tensor:
         """What the tie acts on, of the anomaly's mode coefficients [B, P, M]: all of it, or (``about`` "members")
-        its deviation from the mean over the ``members`` adjacent entries of an initial state (zero for one member)."""
+        its deviation from the mean over the ``members`` adjacent entries of an initial state (zero for one member);
+        with a gate, times its opening at the last reading (zero before the first)."""
         if self.tie_about != "members":
-            return cx
-        K, B = self.members, cx.shape[0]
-        if K < 2 or B % K:
-            return torch.zeros_like(cx)
-        g = cx.view(B // K, K, *cx.shape[1:])
-        return (g - g.mean(1, keepdim=True)).reshape(cx.shape)
+            out = cx
+        else:
+            K, B = self.members, cx.shape[0]
+            if K < 2 or B % K:
+                return torch.zeros_like(cx)
+            g = cx.view(B // K, K, *cx.shape[1:])
+            out = (g - g.mean(1, keepdim=True)).reshape(cx.shape)
+        if self.tie_gate is not None:
+            st = self._gate_state
+            if st is None or st.get("gate") is None or st["gate"].shape != out.shape:
+                return torch.zeros_like(cx)
+            out = out * st["gate"]
+        return out
 
     def set_attractor(self, core, spec):
         """Attach (or with None remove) the controller of the attractor's level
@@ -1057,6 +1153,7 @@ class PiField(nn.Module):
         self.mom, self._c_last, self._d_last = None, None, None
         self.drive_log = []
         self._res_frac = None
+        self._gate_state = None
 
     @staticmethod
     def energies(core, s):
@@ -1131,7 +1228,19 @@ class PiForcing:
                 self.lat = pi.lat_regressors(self.reg)
                 det_m = det_m + pi.gain * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)
             if pi.tie_rate is not None:  # the state tie (§65.26): the day takes back part of the member's own
-                det_m = det_m - pi.tie_rate * pi.tied(cx)  # structure of a scale
+                if pi.tie_gate is not None:  # structure of a scale; a gate first reads the members' level
+                    st = pi.gate_refresh(cx, self.doy, self._dt / 86400.0)
+                    if pi.ledger_every:  # time integrals of the reading and of the gate's opening
+                        k = cx.shape[0] // st["e"].shape[0]
+                        for f in pi.fields:
+                            if f == "lnps":
+                                continue
+                            for j, (lo, hi) in enumerate(pi.tie_gate["bands"]):
+                                for nm, v in (("excess", st["e"]), ("open", st["a"])):
+                                    key = f"gate_{nm}_{f}_n{lo}-{hi}"
+                                    val = v[:, pi.rows[f], j].mean(-1).repeat_interleave(k).double()
+                                    pi.book[key] = pi.book.get(key, 0.0) + self._dt * val
+                det_m = det_m - pi.tie_rate * pi.tied(cx)
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
                 self.det = pi.apply_transfer(self.det)
@@ -1154,11 +1263,14 @@ class PiForcing:
                 y = pi.ar
                 if pi.tie_left is not None:  # the innovation's share: the rest of the residual is the tie's (§65.26)
                     y = y * pi.tie_left
+                create = pi.gate_creation(y.shape[0])  # more creation where the members hold less than the level
+                if create is not None:
+                    y = y * create
                 if pi.drive is not None:  # the random force's two sources (design.md §54)
                     y = y * pi.drive_scale(cx, self.reg)[:, None, :]
                 if pi.noise_project:  # onto the conservation laws' manifold (§56.6)
                     y = pi.project_noise(cx, y)
-                if pi.drive is not None or pi.noise_project or pi.tie_left is not None:
+                if pi.drive is not None or pi.noise_project or pi.tie_left is not None or create is not None:
                     self.rand = pi.noise * (y @ pi.inv)
                 if pi.drive is not None:
                     pi.pay_noise(cx, y, self._dt, self.seconds)  # ledger "pathwise" (§55)

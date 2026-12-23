@@ -25,9 +25,15 @@ rate κ still shows gives the rate that leaves none: κ · β / (β − β′). 
 ``--base`` and its own collection; the factor is bounded (``--max-factor``) and so is the rate (``--rate-cap``, per
 day: the forcing is explicit, so the rate times the sub-step must stay well below 1).
 
+``level`` writes what a gate of the tie reads (``PiField(tie={"gate": ...})``, §65.26 (7)): the atmosphere's own
+level of every scale, the truth's anomaly squared and summed over the modes of a degree label, per row, with its
+annual cycle. It also prints how far a day's level of a band strays from that cycle (the spread of the logarithm):
+the yardstick for where a gate may open.
+
     python -I scripts/topo/state_tie.py fit --out runs/topo/memory_all/state_tie.pt
     python -I scripts/topo/state_tie.py fit --collections runs/topo/memory_tie --base runs/topo/memory_all/state_tie.pt \
         --out runs/topo/memory_all/state_tie2.pt
+    python -I scripts/topo/state_tie.py level --out runs/topo/memory_all/tie_level.pt
 """
 from __future__ import annotations
 
@@ -36,6 +42,7 @@ import json
 import os
 import sys
 
+import numpy as np
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -131,9 +138,54 @@ def fit(a):
               open(os.path.splitext(os.path.join(ROOT, a.out))[0] + ".json", "w"), indent=1)
 
 
+def level(a):
+    torch.set_num_threads(a.threads)
+    g, pc = pt.board(a)
+    deg = torch.as_tensor(g["deg"]).long()
+    N = int(deg.max()) + 1
+    E, basis, year = [], [], []
+    for k, c in enumerate(a.collections):
+        _, X, inv_c, days, ok = pt.collection(c)
+        _, b = pt.season(days)
+        for i0 in range(0, len(ok), a.days):
+            ii = ok[i0:i0 + a.days]
+            tr = torch.as_tensor(np.asarray(X[ii + 1, 0], dtype=np.float64) @ inv_c) @ pc.fwd  # the truth [B, P, M]
+            E.append(torch.zeros(len(ii), tr.shape[1], N, dtype=torch.float64).index_add_(2, deg, tr * tr))
+            basis.append(torch.as_tensor(b[ii]))
+            year.append(torch.full((len(ii),), k))
+    E, basis, year = torch.cat(E), torch.cat(basis), torch.cat(year)  # [T, P, N], [T, 3]
+    coef = torch.linalg.lstsq(basis, E.flatten(1)).solution.view(3, *E.shape[1:])  # mean, cos, sin of the year
+    rows = [int(i) for i in pc.row_idx]
+    bands = [tuple(b) for b in a.bands]
+    out = {"level": coef, "rows": rows, "bands": bands, "collections": list(a.collections), "days": int(len(E))}
+    fitted = torch.einsum("ts,spn->tpn", basis, coef)
+    sd, each = [], []
+    for lo, hi in bands:
+        u = torch.log(E[:, :, lo:hi + 1].sum(-1) / fitted[:, :, lo:hi + 1].sum(-1).clamp_min(1e-300))  # [T, P]
+        sd.append(u.std(0))
+        each.append(torch.stack([u[year == k].mean(0) for k in range(len(a.collections))]))
+    out["sd_log"] = torch.stack(sd)  # [bands, P]
+    os.makedirs(os.path.dirname(os.path.join(ROOT, a.out)), exist_ok=True)
+    torch.save(out, os.path.join(ROOT, a.out))
+    L = len(rows) // 2
+    groups = {"zeta top": slice(0, 3), "zeta troposphere": slice(3, 10), "zeta near ground": slice(10, L),
+              "T top": slice(L, L + 3), "T troposphere": slice(L + 3, L + 10), "T near ground": slice(L + 10, 2 * L)}
+    print(f"{len(E)} days of {len(a.collections)} collections; a day's level of a band against the annual cycle: "
+          "spread of the logarithm | size of the annual cycle / mean | mean of the logarithm by collection")
+    for name, sl in groups.items():
+        pr = torch.as_tensor(rows)[sl]
+        for j, (lo, hi) in enumerate(bands):
+            c = coef[:, pr, lo:hi + 1].sum(-1)  # [3, rows]
+            print(f"{name:18s}n{lo}-{hi:<4d} {float(out['sd_log'][j][pr].mean()):.3f} | "
+                  f"{float((c[1:].square().sum(0).sqrt() / c[0]).mean()):.3f} | "
+                  + " ".join(f"{float(e[pr].mean()):+.3f}" for e in each[j]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["fit"])
+    ap.add_argument("cmd", choices=["fit", "level"])
+    ap.add_argument("--bands", type=json.loads, default=[[6, 12], [13, 20], [21, 25], [26, 30]],
+                    help="level: the bands of degree labels whose day-to-day spread is printed and stored")
     ap.add_argument("--out", default="runs/topo/memory_all/state_tie.pt")
     ap.add_argument("--collections", nargs="+", default=pt.COLLECTIONS)
     ap.add_argument("--geo", default="runs/topo/turnover/geo.npz")
@@ -150,7 +202,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--threads", type=int, default=2)
     a = ap.parse_args()
-    fit(a)
+    {"fit": fit, "level": level}[a.cmd](a)
 
 
 if __name__ == "__main__":
