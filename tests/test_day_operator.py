@@ -257,6 +257,13 @@ def test_the_second_part_is_drawn_for_the_first_one():
     m = (g @ g2).view(256, 1, H, W) / unit
     r = torch.corrcoef(torch.stack([m.flatten(), z.flatten()]))[0, 1]
     assert r > 0.7 and 0.8 < float(z.std()) < 1.2 and 0.8 < float(g[..., on].std()) < 1.2
+    # the first part left to the Gaussian: it stays what it was, and the board is drawn for it all the same
+    g0 = noise(256)
+    g, z = carry(flow, g0, torch.randn(256, 1, H, W, generator=gen), c.expand(256, -1, -1, -1), 6, order=(flow.parts - 1,))
+    r = torch.corrcoef(torch.stack([(g0 @ g2).flatten(), z.flatten()]))[0, 1]
+    assert torch.equal(g, g0) and r > 0.7 and 0.8 < float(z.std()) < 1.2
+    with pytest.raises(ValueError):
+        carry(flow, g0, z, c, 6, order=(0, 0))
 
 
 def test_the_times_of_the_parts():

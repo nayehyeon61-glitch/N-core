@@ -90,11 +90,14 @@ def path(x0, x1, t):
 @torch.no_grad()
 def carry(flow: DayFlow, g, z, c, steps: int = 4, together: bool = False, order=ORDER):
     """The base draws (g, z) along the learned flow (Heun's method, ``steps`` for every part): one part after the other in
-    the ``order``, or all of them ``together``."""
-    h, t = 1.0 / steps, torch.zeros(g.shape[0], flow.parts)
-    if sorted(order) != list(range(flow.parts)):
-        raise ValueError(f"an order of the parts 0 … {flow.parts - 1}, not {order}")
-    for parts in [list(range(flow.parts))] if together else [[k] for k in order]:
+    the ``order``, or all of them ``together``. A part that the order leaves out stays as the base drew it, and the others
+    know it as they know a part that has been drawn: where the flow has learned nothing the Gaussian is the better draw."""
+    order = list(order)
+    if not order or len(set(order)) < len(order) or not set(order) <= set(range(flow.parts)):
+        raise ValueError(f"an order of parts out of 0 … {flow.parts - 1}, not {order}")
+    h, t = 1.0 / steps, torch.ones(g.shape[0], flow.parts)
+    t[:, order] = 0.0
+    for parts in [order] if together else [[k] for k in order]:
         move = torch.zeros(1, flow.parts)
         move[:, parts] = 1.0
         on, last = flow.spread(move)
@@ -156,7 +159,7 @@ class DayOperator(nn.Module):
     ln(1 + depth), and the force (and offset) of the day before [n · members, p, V] (``Forecaster.pi_warm_start``); a
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
-    ``mean``: one on that mean. ``steps``: of the flow for every part; ``order``: of the parts; ``together``: all parts at once.
+    ``mean``: one on that mean. ``steps``: of the flow for every part; ``order``: of the parts (those left out stay Gaussian); ``together``: at once.
     ``record``: a list takes the board after every day.
 
     ``lived``: the share of the creation's variance, one number or [[degree, share], …] with straight lines between them, that

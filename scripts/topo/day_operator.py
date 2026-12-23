@@ -423,7 +423,7 @@ def main():
     ap.add_argument("--no-mirror", dest="mirror", action="store_false", help="do not fit in the world with exchanged hemispheres too")
     ap.add_argument("--steps", type=int, default=4, help="of the flow, for every part")
     ap.add_argument("--together", action="store_true", help="test: all parts at once")
-    ap.add_argument("--order", type=int, nargs="+", default=ORDER, help="test: in which the parts are drawn (0 large scales, 1 small scales, 2 board)")
+    ap.add_argument("--order", type=int, nargs="+", default=ORDER, help="test: in which the parts are drawn (0 large scales, 1 small scales, 2 board); one left out stays Gaussian")
     ap.add_argument("--without", nargs="*", default=[], help="test: sets of conditions to withhold")
     ap.add_argument("--members", type=int, default=8)
     ap.add_argument("--every", type=int, default=6)
