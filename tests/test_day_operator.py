@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from ncore.stochastic.day_operator import DayFlow, DayOperator, carry, path
+from ncore.stochastic.fine import harmonics as sphere
 from ncore.stochastic.panel import FULL, season
 
 H, W, P, K, N = 8, 16, 3, 4, 3
@@ -165,6 +166,43 @@ def test_the_flow_learns_a_conditional_mean_and_variance():
         x, _ = carry(flow, torch.randn(g1.shape, generator=gen) * on, z1, c, 8, together=True)
     r = torch.corrcoef(torch.stack([x[..., on].flatten(), a[..., on].flatten()]))[0, 1]
     assert r > 0.75 and 0.75 < float(x[..., on].std()) < 1.2
+
+
+def test_a_creation_that_has_lived_in_the_members(tmp_path):
+    f, ck = checkpoint(tmp_path, "start")
+    to_modes, to_grid, deg = sphere(ck["lat"], ck["lon"], N)
+    ck.update(state=None, tie=None, to_grid=to_grid.T, to_modes=to_modes.T, inv=to_grid.T, deg=deg)  # the creation without a flow
+    torch.save(ck, f)
+    B, rms = 4 * 500, torch.tensor([1e-5, 1.0, 1e-3])
+    pi = field(4, 3)
+    op = DayOperator(pi, f, LEVELS, lived=0.6)
+    to_grid = torch.as_tensor(ck["to_grid"]).float()
+    c = torch.randn(B, P, 16, generator=torch.Generator().manual_seed(5)) * 0.5 ** (torch.as_tensor(ck["deg"]) / 2)
+    c[:, 2] = c[:, 0]  # two rows that belong together in what lives in the members
+    grown = op.departures((c * rms[:, None]) @ to_grid)
+    assert float(grown.view(-1, 4, P, H * W).sum(1).abs().max()) < 1e-5
+    g = op._base(B, grown)
+    assert float((g / rms[:, None]).view(-1, 4, P, 16).sum(1).abs().max()) < 1e-5  # the members' draws sum to zero
+    fresh = op._base(B)
+    for n in range(1, N + 1):
+        m = torch.as_tensor(ck["deg"] == n)
+        want = torch.tensor(np.diag(ck["S"][n])).float()
+        assert torch.allclose(g[..., m].square().mean((0, 2)) / want, torch.ones(P), atol=0.15)  # size and scales are the creation's
+        tie = lambda y: float(torch.corrcoef(torch.stack([y[:, 0][:, m].ravel(), y[:, 2][:, m].ravel()]))[0, 1])  # noqa: E731, B023
+        assert abs(tie(g) - 0.6) < 0.08 and abs(tie(fresh)) < 0.05  # what belongs together stays together, as far as its share goes
+    assert float(g[..., 0].abs().max()) == 0  # nothing is created in the global mean
+    few = DayOperator(pi, f, LEVELS, lived=[[1, 0.8], [3, 0.0]])  # a share by degree
+    assert np.allclose(few.lived, [0.8, 0.8, 0.4, 0.0])
+    h = few._base(B, grown)[..., torch.as_tensor(ck["deg"] == 3)]
+    assert abs(float(torch.corrcoef(torch.stack([h[:, 0].ravel(), h[:, 2].ravel()]))[0, 1])) < 0.05
+    own = grown @ torch.as_tensor(ck["to_modes"]).float()
+    with_own = lambda y: float((y * own / rms[:, None] ** 2).sum() / ((y / rms[:, None]).square().sum() * (own / rms[:, None]).square().sum()).sqrt())  # noqa: E731
+    assert abs(with_own(g)) < 0.03  # the mixture says nothing about the member's own departure …
+    assert 0.2 < with_own(DayOperator(pi, f, LEVELS, lived=1.0, along=0.3)._base(B, grown)) < 0.35  # … unless it is asked to
+    pi.generator.manual_seed(9)
+    a = op._base(8, torch.zeros(8, P, H * W))  # members that are still one leave the fresh draw
+    pi.generator.manual_seed(9)
+    assert torch.equal(a, op._base(8))
 
 
 def test_season_and_levels():

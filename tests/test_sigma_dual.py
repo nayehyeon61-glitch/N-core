@@ -519,7 +519,7 @@ def test_dual_ito_exchange_returns_the_temperatures_loss_in_kind():
         before = ex.book.get("realised_ape", torch.zeros(1, dtype=torch.float64)).clone()
         s1 = ex.release(c, s, dt)
         dA = ex.book["realised_ape"] - before
-        assert float((s1.u - s.u).abs().max()) == 0
+        assert float((s1.u - s.u).abs().max()) < 1e-6  # m/s: what rounding leaves of the pool's viscous share (with one thread)
         got, warm, th = added(ex, s, s1)
         assert float(th.abs().max()) > 0 and abs(float(got / dA - 1)) < 1e-9
         assert abs(float((e0 - ex.energy()) / dA - 1)) < 1e-9 and abs(float((a0 - ex._pool_a) / dA - 1)) < 1e-9

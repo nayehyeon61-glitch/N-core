@@ -157,10 +157,17 @@ class DayOperator(nn.Module):
     forecast without it starts from the season's board and no force. The base draws of the members of an initial state sum
     to zero, so their mean stays the flow's own. ``scale``: a factor on the force's departure from the members' mean,
     ``mean``: one on that mean. ``steps``: of the flow for every part; ``order``: of the parts; ``together``: all parts at once.
-    ``record``: a list takes the board after every day."""
+    ``record``: a list takes the board after every day.
+
+    ``lived``: the share of the creation's variance, one number or [[degree, share], …] with straight lines between them, that
+    is made of what already lives in the members (``alive``; none: 0): draws that
+    have the right size, scales and balance still do not lie in the directions in which the day's flow lets things grow, what a
+    day in the core has left between the members does. ``first``: that of a forecast's first day, whose members set out as one
+    state: they are bred on the ``breed`` days before (``Forecaster._lived``). ``along``: the correlation of that share with
+    what the member itself differs by already: a real forecast goes on erring a little in the direction in which it is wrong."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
-                 together: bool = False, order=ORDER):
+                 together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
@@ -176,6 +183,16 @@ class DayOperator(nn.Module):
         self.register_buffer("inv", torch.tensor(inv), persistent=False)
         self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
         self.creation = Creation.of(ck, self.fwd)
+        self.lived, self.breed, self.along, self.first = None, int(breed), float(along), None
+        if np.any(lived):
+            n = torch.tensor(self.deg, dtype=torch.float32)
+            at = np.array([[0, lived]] if np.ndim(lived) == 0 else lived, float)
+            self.lived = np.interp(np.arange(self.deg.max() + 1), at[:, 0], at[:, 1]).tolist()
+            gauss = lambda km: torch.exp(-0.5 * n * (n + 1) * (km / 6371.0) ** 2)  # noqa: E731  smoothing by a Gaussian of that width
+            self.near, s = gauss(near_km), gauss(reach_km)
+            self.smooth = s / (self.inv.float() * s[:, None]).square().sum(0).mean().sqrt()  # of white noise, to a field of size 1
+            g = self.creation(torch.randn(256, self.rows, len(self.deg), generator=torch.Generator().manual_seed(0)))
+            self.target = torch.stack([g[..., m].square().mean((0, 2)) for m in self.creation.modes], 1)  # [rows, N + 1] per mode
         self._first = (None, None, None)
         self.z = self.z_before = self.g = self.flow = self.record = None
         self.sets, self.K = [], 0
@@ -221,8 +238,38 @@ class DayOperator(nn.Module):
         y = x.view(B // M, M, *x.shape[1:])
         return ((y - y.mean(1, keepdim=True)) * math.sqrt(M / (M - 1))).view_as(x)
 
-    def _base(self, B: int):
-        return self.creation(self._centred(torch.randn(B, self.rows, len(self.deg), generator=self.pi[0].generator)))
+    def _base(self, B: int, grown=None):
+        g = self.creation(self._centred(torch.randn(B, self.rows, len(self.deg), generator=self.pi[0].generator)))
+        return self.alive(g, grown) if self.lived is not None and grown is not None and self.members > 1 and B % self.members == 0 else g
+
+    def alive(self, g, grown):
+        """The creation ``g`` [B, rows, M] with a share ``lived`` of its variance taken from what a day in the core has left
+        between the members, ``grown`` [B, rows, V], their departures from their mean in units of the size of what is created.
+        What is taken is their shape: the departures are first brought to one size everywhere (all rows and members
+        together, over ``near_km``), so that the size of what is created stays panel 1's. Every member then gets a mixture of
+        them with weights that vary over ``reach_km`` (Hou, Toth & Zhu 2006 mix whole fields). One factor per degree, the
+        median over the rows, brings the mixture to its share, so that what belongs together in it stays together; no row
+        gets more than the creation's size, and the fresh draw fills up what is missing to it."""
+        M, (B, R, _) = self.members, g.shape
+        d = grown.float().view(B // M, M, R, -1)
+        if not float(d.abs().max()) > 0:
+            return g
+        e = ((d.square().mean((1, 2)) @ self.fwd.float()) * self.near) @ self.inv.float()  # [n0, V]
+        d = d / torch.maximum(e, 0.05 * e.mean(-1, keepdim=True)).sqrt()[:, None, None]
+        a = (torch.randn(B // M, M, M, len(self.deg), generator=self.pi[0].generator) * self.smooth) @ self.inv.float()
+        a = (a - a.mean(1, keepdim=True)) * math.sqrt(M / (M - 1))
+        a = math.sqrt(1 - self.along**2) * a + self.along * math.sqrt(M) * torch.eye(M)[None, :, :, None]
+        c = (torch.einsum("bijv,bjrv->birv", a, d).reshape(B, R, -1) / math.sqrt(M - 1)) @ self.fwd.float()
+        for n, m in enumerate(self.creation.modes):
+            want = self.target[:, n]
+            if n == 0 or not bool((want > 0).any()):
+                c[..., m] = 0
+                continue
+            ratio = want / c[..., m].square().mean(-1).view(B // M, M, R).mean(1).clamp_min(1e-30)  # [n0, rows]
+            k = torch.minimum(self.lived[n] * ratio[:, want > 0].median(1, keepdim=True).values, ratio)
+            c[..., m] *= k.sqrt().repeat_interleave(M, 0)[..., None]
+            g[..., m] = c[..., m] + g[..., m] * (1 - k / ratio.clamp_min(1e-30)).sqrt().repeat_interleave(M, 0)[..., None]
+        return g
 
     def _conditions(self, x, S, z, before, rows):
         B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}
@@ -243,11 +290,16 @@ class DayOperator(nn.Module):
             c.append(((g1 @ self.flow.to_grid) / self.rms).view(B, self.rows, H, W))
         return torch.cat([q.float() for q in c], 1)
 
+    def departures(self, x: torch.Tensor) -> torch.Tensor:
+        """What every member [B, …] has beside the mean of the members of its initial state."""
+        y = x.view(-1, self.members, *x.shape[1:])
+        return (y - y.mean(1, keepdim=True)).view_as(x)
+
     @torch.no_grad()
-    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor | None = None, last: torch.Tensor | None = None):
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor | None = None, last: torch.Tensor | None = None, grown: torch.Tensor | None = None):
         S = season(doy.cpu().numpy())
         B = len(S)
-        g = self._base(B)
+        g = self._base(B, grown)
         if self.flow is None:
             g = g if self.g is None else self.lag * self.g + (1 - self.lag**2).sqrt() * g
         else:

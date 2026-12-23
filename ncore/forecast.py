@@ -733,9 +733,50 @@ class Forecaster:
             need[sel] = now[sel] - m.handed[-1] - law.yearly(len(m.handed) - 1, doy)
         m.yesterday = need.repeat_interleave(members, 0)
         m.pi.reset()
+        if op is not None and op.lived is not None:
+            op.first = self._lived(m, x0, t0, members) if members > 1 else None
         if op is not None:
             op.begin(self._board(op, t0), None, self._board(op, t0, 1))
         return bool(sel)
+
+    def _lived(self, m, x0: dict, t0: torch.Tensor, members: int) -> torch.Tensor | None:
+        """What lives between the members when a forecast of ``x0`` has gone through its first day (design.md §65.32 (12)): what
+        the creation of that day's end is partly made of. A forecast begins with one state, so nothing lives in it yet. The
+        members are therefore bred on the days before: from the analysis of every morning they go on with what they differed by
+        the evening before, brought back to the size of what one day creates (Toth & Kalnay 1997), and the operator creates
+        at the end of every day; the last day, the forecast's own first one, goes without. None if a day before is missing."""
+        op, need, breed = m.operator, m.yesterday, int(m.operator.breed)
+        past = [self._packed_past(m, t0, b) for b in range(1, breed + 1)]
+        op.first = None
+        if not all(all(p[1]) for p in past):
+            return None
+        keep = (m.pi.noise, m.pi.ledger_every, m.exchange)
+        m.pi.noise, m.pi.ledger_every, m.exchange = 0.0, 0, None
+        ahead = None
+        try:
+            for b in range(breed, -1, -1):
+                x, t = (x0, t0) if b == 0 else past[b - 1][2:]
+                x = {k: v.repeat_interleave(members, 0) for k, v in x.items()}
+                before = need if b == 0 else torch.zeros_like(need)
+                if ahead is not None:
+                    x = {k: v + ahead[0][k].to(v) if k in ahead[0] else v for k, v in x.items()}
+                    x["q"] = x["q"].clamp_min(0)
+                    before = before + ahead[1]
+                m._last, m.yesterday, op.silent = None, before, b == 0
+                op.begin(self._board(op, t) if b else None, None, None)
+                m(x, {"time": t.repeat_interleave(members), "cosz_offsets_h": self.cosz})
+                op.first = op.departures(m.grown)
+                if b:
+                    power = lambda v: op.departures(v).double().square().view(len(t), members, v.shape[1], -1).mean((1, 3))  # noqa: E731, B023
+                    end = m.handed[-1] + m.needed
+                    f = (power(m.created[:, :end.shape[1]]) / power(end)).nanmedian(1).values.nan_to_num().sqrt().repeat_interleave(members)
+                    at = lambda v: op.departures(v) * f.view(-1, *[1] * (v.dim() - 1)).to(v)  # noqa: E731, B023
+                    ahead = ({k: at(v) for k, v in m._last[2].items() if k != "t2m"}, at(m.needed))
+        finally:
+            m.pi.noise, m.pi.ledger_every, m.exchange = keep
+            op.silent, m.yesterday, m._last = False, need, None
+        m.pi.reset()
+        return op.first
 
     @staticmethod
     def _board(op, t0: torch.Tensor, back: int = 0):

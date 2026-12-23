@@ -819,7 +819,7 @@ class RiemannianGCM(nn.Module):
         before = self.needed if follows else self.yesterday  # what the last day needed at its end
         gone = law(own, start, doy, before)
         passed = self.passed = [self.shifted(s, g + law.yearly(h, doy), doy) for h, (s, g) in enumerate(zip(passed, gone))]
-        made = self._made(x, doy, own[-1] + gone[-1], before)
+        made = self._made(x, doy, [s + g for s, g in zip(own, gone)], before, follows)
         end, self.needed = passed[-1], gone[-1]
         if made is not None:
             end, self.needed = self.shifted(end, made[:, :P], doy), gone[-1] + made[:, :P]
@@ -833,10 +833,12 @@ class RiemannianGCM(nn.Module):
         self._last = (y, s1, last, self.shifted(end, held, doy))
         return y
 
-    def _made(self, x, doy, end, before):
+    def _made(self, x, doy, hours, before, follows=True):
         """What the day's end is given beside the annihilation [B, 2P, V], for the rows of the state the next day sets out
         from and of the mean of the day: what panel 1 knows of the rest and the operator's draw of what nobody knows, with
-        the size panel 1 gives it (design.md §65.32)."""
+        the size panel 1 gives it (design.md §65.32). ``hours``: the rows of the day's states once the annihilation has acted;
+        what they differ by between the members is what an operator with ``lived`` makes a share of its draw of."""
+        end = hours[-1]
         op = self.operator if self.operator is not None and self.operator.at_end and not self.operator.silent else None
         if self.end_panel is None and op is None:
             return None
@@ -845,11 +847,18 @@ class RiemannianGCM(nn.Module):
         before = torch.zeros_like(end) if before is None else before
         if self.end_panel is not None:
             made, size = self.end_panel(x, doy, arrival, before)
+        grown = None
+        if self.operator is not None and self.operator.lived is not None:
+            self.grown = torch.cat([end, torch.stack(hours).mean(0)], 1)
+            self.grown = self.grown if made is None else self.grown + made
+            grown = self.grown if follows else self.operator.first
+            if op is not None and grown is not None:
+                grown = op.departures(grown) / (1.0 if size is None else size)
         if op is not None:
-            w = torch.cat(op(x, doy, arrival, before), 1)
+            w = torch.cat(op(x, doy, arrival, before, grown), 1)
             if size is not None:
                 w = ((w * size) @ self.pi.fwd) @ self.pi.inv
-            made = w if made is None else made + w
+            self.created, made = w, w if made is None else made + w
         return made
 
 

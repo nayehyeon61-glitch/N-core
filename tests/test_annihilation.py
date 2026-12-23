@@ -184,6 +184,44 @@ def test_a_forecast_is_told_what_the_day_before_it_needed(rows, tmp_path):  # no
     assert torch.equal(m.yesterday[2], m.yesterday[3])
 
 
+def test_the_members_are_bred_before_a_forecast(rows, tmp_path):  # noqa: F811
+    from ncore.forecast import Forecaster
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 18 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * P, 2 * P))
+    S[1:, range(L, 2 * L), range(L, 2 * L)] = 0.01 * 4 * np.pi * 6.371e6**2 / len(pi.deg)
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / "op.pt")
+    fc, need, first = Forecaster.__new__(Forecaster), {}, {}
+    today, days = {k: v[:1] for k, v in state().items()}, []
+
+    def past(m, t0, b):
+        days.append(b)
+        return None, [True], {k: v * (1 + 0.003 * b if k == "t" else 1.0) for k, v in today.items()}, t0 - 86400.0 * b
+
+    for lived in (0.0, 0.7):
+        m = model(str(tmp_path / "a.pt"), operator={"file": str(tmp_path / "op.pt"), "lived": lived, "breed": 2})
+        fc.models, fc.cosz, fc._packed_past = {"w": m}, None, past
+        days.clear()
+        assert fc.pi_warm_start(today, torch.tensor([86400.0 * 40]), members=4) == ["w"]
+        need[lived], first[lived] = m.yesterday, m.operator.first
+        assert not m.operator.silent and m.pi.noise == model(plain).pi.noise
+    assert days[-2:] == [1, 2] and first[0.0] is None
+    assert torch.equal(need[0.0], need[0.7])  # what the day before needed is as it was
+    d = first[0.7]
+    assert d.shape == (4, 2 * P, V) and float(d.abs().max()) > 0 and float(d.sum(0).abs().max()) < 1e-3 * float(d.abs().max())
+    rms = lambda v: float(v[:, L:2 * L].square().mean().sqrt())  # noqa: E731
+    assert 0.03 < rms(d[:, :P]) < 0.3  # one day's creation (a tenth of a degree), a day later
+    with torch.no_grad():
+        y = m({k: v.repeat_interleave(4, 0) for k, v in today.items()}, {"time": torch.full((4,), 86400.0 * 40)})
+    w = m.created[:, :P]
+    assert float(w.sum(0).abs().max()) < 1e-3 * float(w.abs().max()) and 0.05 < rms(w) < 0.2 and torch.isfinite(y["t"]).all()
+    e = m.operator.departures(m.grown)[:, :P]
+    assert float(e.abs().max()) < 1e-3 * rms(d[:, :P])  # the members of the forecast itself set out as one
+
+
 def end_network(path, P, L, unit):
     from test_day_parts import LAT, LON
 
