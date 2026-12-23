@@ -349,6 +349,14 @@ def inputs(a, dates, train, st):
     return np.concatenate(X, 1) if len(X) > 1 else X[0], keep
 
 
+def auc(score, event, weight):
+    """Area under the curve: how often a higher score goes to a case with the event than to one without."""
+    o = np.argsort(score, kind="stable")
+    e, q = event[o].astype(np.float64), weight[o]
+    neg = np.cumsum(q * (1 - e))
+    return float((q * e * neg).sum() / ((q * e).sum() * neg[-1]))
+
+
 def dynamics(a):
     """How the combination of the pairs changes in a day: the board (the depth of the deepest high and low per cell, 6
     rows) after ``--ahead`` hours from what is known at the start. Scored on the unseen year against what every place
@@ -420,12 +428,6 @@ def dynamics(a):
     name = a.name or "dyn_" + a.sets.replace(" ", "")
     torch.save({"state": state, "sets": a.sets, "ahead": a.ahead, "width": a.width, "blocks": a.blocks, "cin": cin}, os.path.join(out, f"{name}.pt"))
     names = [f"{r} {k}" for r in ("vo250", "vo500", "vo850", "t250", "t500", "t850") for k in kept]
-
-    def auc(score, event, weight):
-        o = np.argsort(score, kind="stable")
-        e, q = event[o].astype(np.float64), weight[o]
-        neg = np.cumsum(q * (1 - e))
-        return float((q * e * neg).sum() / ((q * e).sum() * neg[-1]))
 
     result = {"sets": a.sets, "ahead": a.ahead, "year": a.year, "held": best, "rows": names, "skill": {}, "auc new": {}, "auc gone": {}}
     ww = np.broadcast_to(w, (len(te), H, W)).ravel()

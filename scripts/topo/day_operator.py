@@ -11,13 +11,16 @@ what is created at the end of a day and in its mean, ŵ, and of the board z′ o
 The four years 2013–2016 are the training unit; 2017 is unseen. The parts are drawn one after the other (large scales of ŵ,
 small scales, board), so every part has its own time in the fit and its own loss, relative to a velocity of zero, which is
 the best one for a Gaussian with nothing known (a share ρ² of it known beforehand brings it to √(1 − ρ²)); how much less it is
-with the parts before it given is what the first choice says about the second.
+with the parts before it given is what the first choice says about the second. Every set of conditions is withheld (zeros)
+from a share ``--forget`` of the days, so that one network also tells what each of them is worth: its loss without it.
 
 ``test`` scores the drawn distributions on days of the unseen year: ``--members`` draws, times panel 1's size, against what the
 days really left, beside the Gaussian creation with its memory (fair CRPS of the fields by row and band of degrees, and the
 variance of the draws over that of the truth, which keeps the forecast on ERA5's attractor or not); whether the draws know
 where much is created and where little (the correlation in place of the members' variance with the squared truth, the mean of
-every place removed); and the board they give, against the season's and against the board as it was.
+every place removed); and the board they give, against the season's and against the board as it was, and whether it says in
+which cells a deep pair will be new and in which one will be gone. ``--without pairs``: the same draws with the refined
+field's pairs withheld.
 
     python scripts/topo/day_operator.py fit  --force runs/topo/frame/it0/force_c1.npy --sets "start + arrival + last + pairs" --name o1
     python scripts/topo/day_operator.py test --name o1
@@ -59,7 +62,7 @@ def turned_modes(to_grid, to_modes, deg, n_lat):
 
 
 def conditions(a, sets, f, dates, ok, train, st):
-    """[T, C, lat, lon] of ``sets`` in their order, and what is needed to make them again in the core."""
+    """[T, C, lat, lon] of ``sets`` in their order, what is needed to make them again in the core, and the channels of each."""
     C, keep = [np.zeros((len(dates), 0, len(st["lat"]), len(st["lon"])), np.float16)], {}
     if {"start", "arrival", "last"} & set(sets):
         q = SimpleNamespace(collection=os.path.dirname(a.force), starts=a.starts, left=str(f["left"]), train=a.train)
@@ -76,7 +79,8 @@ def conditions(a, sets, f, dates, ok, train, st):
             c, k = dn.inputs(SimpleNamespace(**{**vars(a), "sets": s}), dates, train, st)
             C.append(c)
             keep.update(k)
-    return np.concatenate(C, 1), keep
+    end = np.cumsum([c.shape[1] for c in C])
+    return np.concatenate(C, 1), keep, {s: slice(int(end[k]), int(end[k + 1])) for k, s in enumerate(sets)}
 
 
 def prepare(a):
@@ -102,7 +106,7 @@ def prepare(a):
     train, test = np.array([d.year in a.train for d in dates]), np.array([d.year == a.year for d in dates])
     doy = np.array([d.timetuple().tm_yday - 1 for d in dates])
     sets = [x.strip() for x in a.sets.split("+") if x.strip()]
-    C, keep = conditions(a, [s for s in sets if s != "force"], f, dates, ok, train, st)
+    C, keep, at = conditions(a, [s for s in sets if s != "force"], f, dates, ok, train, st)
     z1 = dn.board_channels(a, dates, -24, ("high", "low"))
     clim = dn.seasonal_fit(z1[train], doy[train])
     z1 = z1 - np.tensordot(season(doy), clim, 1)
@@ -112,7 +116,7 @@ def prepare(a):
     t = lambda x: torch.tensor(np.asarray(x), dtype=torch.float32)  # noqa: E731
     fixed = fixed_channels(st["land_sea_mask"], st["geopotential_at_surface"] / 9.81e3, lat, len(lon))
     return {"dates": dates, "g": g[ok], "before": g[[order[d - dt.timedelta(days=1)] for d in dates]] if "force" in sets else None,
-            "z": z1 / zsd[None, :, None, None], "zsd": zsd, "zclim": clim, "C": C, "keep": keep, "ang": season(doy)[:, 1:], "fixed": t(fixed)[None],
+            "z": z1 / zsd[None, :, None, None], "zsd": zsd, "zclim": clim, "C": C, "at": at, "keep": keep, "ang": season(doy)[:, 1:], "fixed": t(fixed)[None],
             "size": t(size), "train": train, "test": test, "deg": deg, "L": cholesky(S), "row_rms": sd, "to_grid": t(to_grid), "to_modes": t(to_modes), "w": t(w / w.mean()),
             "cond sets": "+".join(s for s in sets if s != "force"), "f": f, "days": np.array(ok), "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
 
@@ -169,9 +173,10 @@ def fit(a):
 
     parts, names = flow.parts, ("large scales", "small scales", "board")
 
-    def loss(i, gen=None, t=None, mirrored=False):
+    def loss(i, gen=None, t=None, mirrored=False, without=None):
         """[n, parts]: the error of the velocity of every part, in units of what a velocity of zero costs a Gaussian of
-        its size (rows alike); a part that is given (time 1) costs nothing."""
+        its size (rows alike); a part that is given (time 1) costs nothing. ``without``: the sets of conditions that are
+        withheld (default: each from ``--forget`` of the days)."""
         n = len(i)
         if t is None:  # every part at a time of its own, a sixth of them not begun and a sixth of them given
             t = (1.5 * torch.rand(n, parts, generator=gen) - 0.25).clamp(0, 1)
@@ -180,6 +185,8 @@ def fit(a):
         gt, vg = path(g0, torch.tensor(D["g"][i]) * on, tg)
         zt, vz = path(z0, torch.tensor(D["z"][i]), tz)
         c = cond(i)
+        for k, s in D["at"].items():
+            c[:, s] *= (torch.rand(n, generator=gen) >= a.forget)[:, None, None, None] if without is None else float(k not in without)
         if mirrored:
             gt, zt, vg, vz, c = turned(gt, zt, vg, vz, c)
         pg, pz = flow(gt, zt, t, c)
@@ -195,9 +202,9 @@ def fit(a):
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.15)
     rng = np.random.default_rng(a.seed)
 
-    def score(ix, alone=False):
+    def score(ix, alone=False, without=()):
         """[parts]: the loss of every part as it is drawn, with the parts before it given (``alone``: not given) and those
-        after it not begun; the same noises and times every time it is asked."""
+        after it not begun, and all conditions but ``without``; the same noises and times every time it is asked."""
         flow.eval()
         gen = torch.Generator().manual_seed(1234)
         s = np.zeros(parts)
@@ -208,7 +215,7 @@ def fit(a):
                     t = torch.zeros(len(i), parts)
                     t[:, :k] = 0.0 if alone else 1.0
                     t[:, k] = (torch.arange(len(i)) + torch.rand(len(i), generator=gen)) / len(i)
-                    s[k] += float(loss(i, gen, t)[:, k].sum())
+                    s[k] += float(loss(i, gen, t, without=without)[:, k].sum())
         flow.train()
         return s / len(ix)
 
@@ -218,8 +225,8 @@ def fit(a):
     print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {n_c} conditions ({asked}); 1 = nothing known", flush=True)
     best, state = 1e9, None
     flow.net.to(memory_format=torch.channels_last)
+    flow.net.half = True  # the scores too: the same to 1e-4
     for ep in range(a.epochs):
-        flow.net.half = True
         perm, seen = rng.permutation(tr), np.zeros(parts)
         for j in range(0, len(perm), a.batch):
             i = perm[j:j + a.batch]
@@ -230,7 +237,6 @@ def fit(a):
             opt.step()
             sched.step()
             seen += e.detach().sum(0).numpy()
-        flow.net.half = False
         if ep % a.say == a.say - 1 or ep == a.epochs - 1:
             v = score(held)
             m = float(v @ weight.numpy())
@@ -238,13 +244,16 @@ def fit(a):
                 best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
             print(f"  epoch {ep + 1}: fitted {say(seen / len(tr) / (5 / 6))} | held out, one after the other: {say(v)} ({time.time() - t0:.0f} s)", flush=True)
     flow.load_state_dict(state)
-    v, u = score(te), score(te, alone=True)
-    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "test loss": v.tolist(), "alone": u.tolist()}
-    print(f"{a.year}, unseen, loss of the flow (1 = nothing known): {say(v)}; every part without the ones before it: {say(u)}", flush=True)
     torch.save({"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
                 "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"], "when": "end",
                 "steps": a.steps}, os.path.join(out, f"{a.name}.pt"))
+    v, u = score(te), score(te, alone=True)
+    result = {"sets": asked, "force": a.force, "train": a.train, "year": a.year, "parts": names, "test loss": v.tolist(), "alone": u.tolist()}
+    print(f"{a.year}, unseen, loss of the flow (1 = nothing known): {say(v)}; every part without the ones before it: {say(u)}", flush=True)
+    if a.forget:
+        result["without"] = {s: score(te, without=(s,)).tolist() for s in D["at"]}
+        print("  with one set of conditions withheld: " + "; ".join(f"{s}: {say(x)}" for s, x in result["without"].items()), flush=True)
     json.dump(result, open(os.path.join(out, f"{a.name}.json"), "w"), indent=1)
 
 
@@ -271,6 +280,10 @@ def test(a):
     flow = DayFlow(D["to_grid"], D["to_modes"], deg, ck["row_rms"], K, ck["n_c"], (H, W), ck["width"], ck["blocks"])
     flow.load_state_dict(ck["state"], strict=False)
     flow.eval()
+    flow.net.to(memory_format=torch.channels_last)
+    flow.net.half = True
+    for s in a.without:
+        D["C"][:, D["at"][s]] = 0
     z = df.load(os.path.dirname(a.force), ())
     rows, inv, fwd = z["rows"], torch.tensor(z["inv"], dtype=torch.float32), torch.tensor(z["fwd"], dtype=torch.float32)
     lag = torch.tensor(np.repeat(f["lag1"], P, 0), dtype=torch.float32)[:, deg]
@@ -354,7 +367,23 @@ def test(a):
     result["board"] = {n: [float(x) for x in v] for n, *v in zip(bn, s_op / s_cl, s_pe / s_cl)}
     print("  the board a day on, CRPS over that of other years' days (all seasons' anomalies): operator / the board as it was (one value)")
     print("   " + "  ".join(f"{n} {v[0]:.2f} {v[1]:.2f}" for n, v in result["board"].items()), flush=True)
-    json.dump(result, open(os.path.join(out, f"{a.name}_test.json"), "w"), indent=1)
+    # deep pairs (the deepest fifth of the four years) that are new after the day, and those that are gone
+    season_ = np.tensordot(season(doy), D["zclim"], 1)
+    unit = D["zsd"][None, :, None, None]
+    first, will, made = now, zt * unit + season_, zo.mean(1) * unit + season_
+    years = past * unit + np.tensordot(season(np.array([d.timetuple().tm_yday - 1 for d, on in zip(D["dates"], D["train"]) if on])), D["zclim"], 1)
+    ww = np.broadcast_to(w, (len(te), H, W)).ravel()
+    result["new"], result["gone"] = {}, {}
+    for k, n in enumerate(bn):
+        cut = np.quantile(years[:, k][years[:, k] > 0], 0.8)
+        was, is_ = (first[:, k] >= cut).ravel(), (will[:, k] >= cut).ravel()
+        x = [v[:, k].ravel() for v in (season_, made)]
+        result["new"][n] = [dn.auc(v[~was], is_[~was], ww[~was]) for v in x]
+        result["gone"][n] = [dn.auc(-v[was], ~is_[was], ww[was]) for v in x]
+    print("  cells where a deep pair will be new | gone a day on, area under the curve (0.5 = no idea): the season / the operator")
+    print("   " + "  ".join(f"{n} {result['new'][n][0]:.2f} {result['new'][n][1]:.2f} | {result['gone'][n][0]:.2f} {result['gone'][n][1]:.2f}" for n in bn), flush=True)
+    result["without"] = a.without
+    json.dump(result, open(os.path.join(out, f"{a.name}{''.join('-' + s for s in a.without)}_test.json"), "w"), indent=1)
 
 
 def main():
@@ -377,9 +406,11 @@ def main():
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--board-weight", type=float, default=0.5)
+    ap.add_argument("--forget", type=float, default=0.15, help="fit: share of the days from which each set of conditions is withheld")
     ap.add_argument("--no-mirror", dest="mirror", action="store_false", help="do not fit in the world with exchanged hemispheres too")
     ap.add_argument("--steps", type=int, default=4, help="of the flow, for every part")
     ap.add_argument("--together", action="store_true", help="test: all parts at once")
+    ap.add_argument("--without", nargs="*", default=[], help="test: sets of conditions to withhold")
     ap.add_argument("--members", type=int, default=8)
     ap.add_argument("--every", type=int, default=6)
     ap.add_argument("--say", type=int, default=4)
