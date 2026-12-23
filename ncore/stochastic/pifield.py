@@ -504,6 +504,7 @@ class PiField(nn.Module):
         self._attractor_spec = attractor
         self.tie_rate: torch.Tensor | None = None  # [P, M] per day (``set_tie``)
         self.tie_left: torch.Tensor | None = None  # [P, M] the innovation's share of the random force's amplitude
+        self.tie_about = "anomaly"  # what the tie takes back: the anomaly, or the members' deviation from their mean
         self._tie_spec = tie
         self.transfer = None
         if transfer is not None:
@@ -660,9 +661,17 @@ class PiField(nn.Module):
 
         ``spec``: the file of ``scripts/topo/state_tie.py`` or its content: ``rate`` [P, N + 1] (κ per day, per
         row and degree label) and ``left`` [P, N + 1] (√(1 − ρ²)); optionally ``strength`` (× κ), ``n_min`` and
-        ``n_max`` (the degree labels it acts on) and ``noise`` (False leaves the random force as it is)."""
+        ``n_max`` (the degree labels it acts on), ``noise`` (False leaves the random force as it is) and ``about``.
+
+        ``about`` "anomaly" (the default) takes back the member's whole anomaly of a scale. In the core that also
+        erases the small structure every member holds in common, the part the large scales made and the large
+        scales need back: the one-day forecast without any random force loses 1–2.5 % at degrees 6–20 (§65.26 (6)).
+        ``about`` "members" takes back only what the members of an initial state do not share, x′ − ⟨x′⟩ over
+        those members: what the random forces made of it. The members' mean gets no tie at all (the terms sum to
+        zero), a single member none, and as the members part with the lead the tie grows into the first form."""
         if spec is None:
             self.tie_rate = self.tie_left = None
+            self.tie_about = "anomaly"
             return
         if isinstance(spec, str):
             spec = {"tables": spec}
@@ -682,8 +691,23 @@ class PiField(nn.Module):
         on = ((self.deg >= lo) & (self.deg <= hi)).to(rate.dtype).cpu()
         deg = self.deg.cpu()
         like = self.inv
+        about = spec.get("about", "anomaly")
+        if about not in ("anomaly", "members"):
+            raise ValueError(f"tie: about must be 'anomaly' or 'members', got {about!r}")
+        self.tie_about = about
         self.tie_rate = (float(spec.get("strength", 1.0)) * rate[:, deg] * on).to(like)
         self.tie_left = (1 - (1 - left[:, deg]) * on).to(like) if spec.get("noise", True) else None
+
+    def tied(self, cx: torch.Tensor) -> torch.Tensor:
+        """What the tie acts on, of the anomaly's mode coefficients [B, P, M]: all of it, or (``about`` "members")
+        its deviation from the mean over the ``members`` adjacent entries of an initial state (zero for one member)."""
+        if self.tie_about != "members":
+            return cx
+        K, B = self.members, cx.shape[0]
+        if K < 2 or B % K:
+            return torch.zeros_like(cx)
+        g = cx.view(B // K, K, *cx.shape[1:])
+        return (g - g.mean(1, keepdim=True)).reshape(cx.shape)
 
     def set_attractor(self, core, spec):
         """Attach (or with None remove) the controller of the attractor's level
@@ -896,7 +920,7 @@ class PiField(nn.Module):
         xa = self.pack_state(s) - self.seasonal(self.xbar, doy)
         d = self.gain * self.law(core, xa) + self.source * self.seasonal(self.src, doy)
         if self.tie_rate is not None:  # the state tie (§65.26), outside the law's gain
-            d = d - (self.tie_rate * (xa @ self.fwd)) @ self.inv
+            d = d - (self.tie_rate * self.tied(xa @ self.fwd)) @ self.inv
         return d if self.src_after is None else d + self.source * self.seasonal(self.src_after, doy)
 
     def _z(self, batch: int) -> torch.Tensor:
@@ -1107,7 +1131,7 @@ class PiForcing:
                 self.lat = pi.lat_regressors(self.reg)
                 det_m = det_m + pi.gain * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)
             if pi.tie_rate is not None:  # the state tie (§65.26): the day takes back part of the member's own
-                det_m = det_m - pi.tie_rate * cx  # structure of a scale
+                det_m = det_m - pi.tie_rate * pi.tied(cx)  # structure of a scale
             self.det = det_m @ pi.inv + self.src
             if pi.transfer is not None:
                 self.det = pi.apply_transfer(self.det)
@@ -1245,8 +1269,8 @@ class PiForcing:
                 pm = (xt * pi.hm * torch.einsum("mpr,brm->bpm", pi.Lm, self.lat)).sum(-2) @ bw
                 for j, b in enumerate(LEDGER_BANDS):
                     acc(f"law_latitude_{b}", scale * pm[:, j])
-            if pi.tie_rate is not None:  # the work of the state tie (≤ 0), outside the law's gain
-                pm = -(xt * xt * pi.tie_rate).sum(-2) @ bw
+            if pi.tie_rate is not None:  # the work of the state tie, outside the law's gain (≤ 0 per member about
+                pm = -(xt * pi.tied(xt) * pi.tie_rate).sum(-2) @ bw  # the anomaly, ≤ 0 in the members' sum otherwise)
                 for j, b in enumerate(LEDGER_BANDS):
                     acc(f"law_tie_{b}", pi.ledger_every * dt / self.seconds / pi.area * pm[:, j])
             # time-weighted energies (J/m² × s; the mean follows on division by the seconds): the anomaly's and

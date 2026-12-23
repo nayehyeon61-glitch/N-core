@@ -160,3 +160,44 @@ def test_fit_gives_the_pair_that_keeps_the_truths_variance():
             assert (f * f).mean() + (d * d).mean() > 1.0 + 2 * beta * (f * f).mean() - 0.01  # the untied sum
         else:  # a forecast smoother than its skill: nothing is taken back, the random force stays whole
             assert left == 1.0 and rate == 0.0
+
+
+def test_tie_about_the_members_takes_back_only_what_they_do_not_share(setup):
+    """``about`` "members": the forcing is −κ (x′ − ⟨x′⟩) over the members of an initial state. The members' mean
+    gets none, members that hold the same state get none, and neither does a single member."""
+    core, state, tb, tie, L, P = setup
+    spec = {**tie, "about": "members"}
+    pi = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=1, tie=spec, members=2)
+    assert pi.tie_about == "members"
+    s = state(4, seed=3)  # two initial states × two members
+    doy = torch.tensor([100, 100, 200, 200])
+    f = pi.forcing(core, s, doy, 86400.0, 16)
+    f.begin_step(core, s, 5400.0)
+    cx = PiField.pack(s) @ pi.fwd
+    pairs = cx.view(2, 2, *cx.shape[1:])
+    dev = (pairs - pairs.mean(1, keepdim=True)).reshape(cx.shape)
+    want = -(pi.tie_rate * dev) @ pi.inv
+    out = f(s)
+    assert torch.allclose(out.zeta, want[:, :L] / 86400.0, rtol=1e-9, atol=1e-25)
+    assert torch.allclose(out.temp, want[:, L:2 * L] / 86400.0, rtol=1e-9, atol=1e-18)
+    assert out.zeta.abs().max() > 0
+    assert out.zeta.view(2, 2, L, -1).sum(1).abs().max() < 1e-12 * out.zeta.abs().max()  # nothing for their mean
+    assert torch.allclose(pi.drift(core, s, doy), want, rtol=1e-9, atol=1e-25)
+    # the ledger: a member's entry has either sign, the members' sum is what their deviations lose
+    keys = [k for k in pi.book if k.startswith("law_tie_")]
+    got = sum(pi.book[k] for k in keys).view(2, 2).sum(1)
+    lost = -((dev * pi.hm) ** 2 * pi.tie_rate).sum((-2, -1)).view(2, 2).sum(1) * 5400.0 / 86400.0 / pi.area
+    assert bool((got < 0).all()) and torch.allclose(got, lost.double(), rtol=1e-9)
+    # members that hold the same state: nothing to take back
+    for x in (s.zeta, s.temp, s.lnps):
+        x[1], x[3] = x[0], x[2]
+    f.begin_step(core, s, 5400.0)
+    assert f(s).zeta.abs().max() == 0 and f(s).temp.abs().max() == 0
+    # one member has no deviation; the anomaly form is the default and is restored when the tie is removed
+    one = PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie=spec, members=1)
+    assert one.tied(cx).abs().max() == 0
+    assert PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie=tie).tie_about == "anomaly"
+    pi.set_tie(None)
+    assert pi.tie_about == "anomaly"
+    with pytest.raises(ValueError, match="about"):
+        PiField(core, tb, noise=0.0, evolution="flow", ledger_every=0, tie={**tie, "about": "mean"})
