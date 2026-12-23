@@ -92,6 +92,12 @@ def collect(a):
     kinds = [i for i, k in enumerate(pi.kinds) if k in ("x", "dx")]
     shapes = {"err": (len(days), 4, P, M), "balance": (len(days), P, M), "start": (len(days), len(kinds), P, M), "err_q": (len(days), L, V),
               "err_grid": (len(days), len(FIELDS), len(fc.lat), len(fc.lon))}
+    law = None
+    if a.vapour_units:  # what ``truth`` and ``vapour`` add to a collection, in the same pass
+        from ncore.stochastic.annihilation import Vapour
+        law = Vapour(np.load(os.path.join(ROOT, a.vapour_units))["variance"], pi)
+        n = law.variance.shape[1]
+        shapes.update(truth=(len(days), 4, P, M), q_start=(len(days), n, M), q_truth=(len(days), 4, n, M), q_err=(len(days), 4, n, M))
     if a.push:
         shapes["push"] = (len(days), P, M)
         ref = np.load(os.path.join(ROOT, a.push_size), allow_pickle=True)
@@ -122,18 +128,26 @@ def collect(a):
                 A["push"][i0:i0 + len(ds)] = f.numpy()
             y = m(x0, {"time": t0, "cosz_offsets_h": fc.cosz})
             mean = {v: 0.0 for v in ("z", "t", "u", "q", "sp")}
+            doy = torch.tensor([day_of_year(t) for t in t0.tolist()])
+            humid = lambda s: law.pack(view(s).q, doy).to(pi.fwd)  # noqa: E731
             for k, h in enumerate(HOURS):
                 times = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=h) for d in ds]
                 x = calm(hr.snapshots(six, times), times, tides[times[0].hour])
                 enc = m.encode(x)
                 A["err"][i0:i0 + len(ds), k] = ((pi.pack_state(enc) - pi.pack_state(m.passed[k])) @ pi.fwd).numpy()
+                if law is not None:
+                    o = humid(enc)
+                    A["truth"][i0:i0 + len(ds), k] = ((pi.pack_state(enc) - pi.seasonal(pi.xbar, doy)) @ pi.fwd).float().numpy()
+                    A["q_truth"][i0:i0 + len(ds), k] = (o @ pi.fwd).float().numpy()
+                    A["q_err"][i0:i0 + len(ds), k] = ((o - humid(m.passed[k])) @ pi.fwd).float().numpy()
                 mean = {v: mean[v] + x[v] / 4 for v in mean}
             A["err_q"][i0:i0 + len(ds)] = (view(enc).q - view(m.passed[3]).q).float().numpy()
             for j, (v, lev) in enumerate(FIELDS.values()):
                 e = mean[v] - y[v]
                 A["err_grid"][i0:i0 + len(ds), j] = (e if lev is None else e[:, levels.index(lev)]).float().numpy()
-            doy = torch.tensor([day_of_year(t) for t in t0.tolist()])
             enc, set_out = m.began
+            if law is not None:
+                A["q_start"][i0:i0 + len(ds)] = (humid(enc) @ pi.fwd).float().numpy()
             A["balance"][i0:i0 + len(ds)] = ((pi.pack_state(enc) - pi.pack_state(set_out)) @ pi.fwd).float().numpy()
             r = pi.regressors(m, pi.pack_state(enc) - pi.seasonal(pi.xbar, doy))
             A["start"][i0:i0 + len(ds)] = r.view(len(ds), len(pi.kinds), P, -1)[:, kinds].float().numpy()
@@ -526,6 +540,7 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--push", type=float, default=0.0)
     ap.add_argument("--push-size", default="runs/topo/memory_all/residual.npz", help="the residual that gives the pushes their size")
+    ap.add_argument("--vapour-units", help="collect: the units of the humidity's rows (vapour --units); keeps what ``truth`` and ``vapour`` add too")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     {"collect": collect, "balance": balance, "score": score, "response": response, "compare": compare, "level": level, "truth": truth, "vapour": vapour}[a.mode](a)
