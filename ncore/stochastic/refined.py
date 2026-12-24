@@ -625,7 +625,7 @@ class RefinedBoard(nn.Module):
         if before is None:
             before = torch.zeros(len(word), 3 * K, *self.shape)
         old = deep(before[:, 3 * K:]) if before.shape[1] > 3 * K else new  # a board that comes without it: as if the state had been the same
-        pairs, q = self.motion.pairs(wind, before[:, : 3 * K]), (new * self.bridge.deep[:, None, None]).sum(-1)
+        pairs, q = self.motion.pairs(wind, before[:, : 3 * K]), self.bridge.deep(new)
         z = self.bridge.step(pairs, self.bridge.solve(old, new, wind), self.word.classes, low, generator, q)
         return torch.cat([z, word[:, :, n:].flatten(1, 2)], 1)
 

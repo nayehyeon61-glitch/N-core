@@ -5,7 +5,8 @@ The law of a whole board is of an exponential family: φ is the likeliest for na
 that was drawn before it, led by what the analyses' coarse states say (``day_word.py``). In a single step from nature's boards a loss of one pair in a hundred is not
 seen; over the two days that a pair lives it becomes one in five. After every two days φ moves toward nature's sums of the same days.
 
-    python scripts/topo/day_couples.py --board w1 --name w1h
+    python scripts/topo/day_couples.py --board w1 --name w1c
+    python scripts/topo/day_couples.py --board w1 --begin w1c --levels 2 --name w1d     # the deeper ones hold each other by a law of their own
 """
 from __future__ import annotations
 
@@ -26,11 +27,12 @@ from ncore.stochastic.bridge import DEPTHS, Couples  # noqa: E402
 from ncore.stochastic.refined import RefinedBoard  # noqa: E402
 
 BLOCK = 8  # steps of six hours between two moves of φ
+LEVELS = {1: Couples.DEEP, 2: ((4, 7),) * 6 + ((0, 4),) * 6}  # the vorticity's pairs from 0.8 and from 1.6 times the departure's rms, the temperature's from 0.3 and 0.8
 
 
 def stretches(a, D, R, days, many):
     """``many`` stretches of ``a.days`` days, spread over ``days``: nature's boards at their start, and for every step the way that the word leads along (ln E), the wind, how
-    likely a cell has a deep pair [B, K, H, W], and where nature has one."""
+    likely a cell has a deep pair of each level [B, K L, H, W], and where nature has one."""
     one, n0 = dt.timedelta(days=1), R.word.classes.PARTS
     whole = [i for i in days if i + a.days <= len(D.dates) and D.dates[i + a.days - 1] == D.dates[i] + one * (a.days - 1) and (D.row[i: i + a.days] >= 0).all()]
     at = np.asarray(whole)[np.linspace(0, len(whole) - 1, many).astype(int)]
@@ -41,19 +43,18 @@ def stretches(a, D, R, days, many):
         i, h = at + n // 4, n % 4
         says = R.word(D.told(i, h))[:, :, n0:].permute(0, 1, 3, 4, 2)
         wind = torch.from_numpy(D.maps[h, i, -6:].astype(np.float32))
-        steps.append((R.bridge.solve(says if was is None else was, says, wind).half(), wind, (says * R.bridge.deep[:, None, None]).sum(-1).contiguous(),
-                      D.held(i, h) >= n0 + torch.tensor(Couples.DEEP)[:, None, None]))
+        steps.append((R.bridge.solve(says if was is None else was, says, wind).half(), wind, R.bridge.deep(says), R.bridge.couples.shown(D.held(i, h) - n0) > 0))
         was = says
     return first, steps
 
 
 def along(R, first, steps, g):
-    """Goes along the stretches, every board from its own one before: yields the pairs [B, K, H, W] (True: a deep one)."""
+    """Goes along the stretches, every board from its own one before: yields the pairs [B, K L, H, W] (True: a deep one of the level)."""
     K, z = R.K, first
-    least, low = DEPTHS[list(Couples.DEEP)][:, None, None], torch.ones(*first[:, :K].shape, R.word.classes.PARTS)
+    low = torch.ones(*first[:, :K].shape, R.word.classes.PARTS)
     for lnE, wind, q, _ in steps:
         z = R.bridge.step(R.motion.pairs(wind, z), lnE.float(), R.word.classes, low, g, q)
-        yield z[:, :K] >= least
+        yield R.bridge.couples.shown(torch.bucketize(z[:, :K].contiguous(), DEPTHS, right=True) - 1) > 0
 
 
 def total(parts):
@@ -69,6 +70,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--board", default="w1", help="the board that a word leads (day_word.py)")
     ap.add_argument("--begin", help="go on from the couples of this board")
+    ap.add_argument("--levels", type=int, choices=sorted(LEVELS), default=1, help="how many levels of depth hold each other by laws of their own")
     ap.add_argument("--boards", default="runs/topo/board")
     ap.add_argument("--name", required=True)
     ap.add_argument("--year", type=int, default=2017, help="read, not learnt from")
@@ -83,13 +85,16 @@ def main():
     t0, file, g = time.time(), lambda n: os.path.join(ROOT, a.dir, f"{n}.pt"), torch.Generator().manual_seed(a.seed)
     ck, R = torch.load(file(a.board), map_location="cpu", weights_only=False), RefinedBoard(file(a.board))
     D = Days(a, R, ck, R.word.classes)
-    few = lambda s: f"{float(sum(v[2][:, :6].sum() for v in s) / sum(v[4][:, :6].sum() for v in s)):+.3f} {float(sum(v[2][:, 6:].sum() for v in s) / sum(v[4][:, 6:].sum() for v in s)):+.3f}"  # noqa: E731
+    few = lambda s: " ".join(f"{float(sum(v[2][:, k].sum() for v in s) / sum(v[4][:, k].sum() for v in s)):+.3f}" for k in groups)  # noqa: E731
 
     def sums(couples, n, q):
-        return [*couples.sums(n.float(), q), torch.stack([q[:, k].sum() for k in range(R.K)])[None]]
+        return [*couples.sums(n.float(), q), q.sum((0, 2, 3))[None]]
 
     with torch.no_grad():
-        couples = Couples(np.asarray(ck["lat"]), R.word.kinds, **{k: v for k, v in (torch.load(file(a.begin), weights_only=False)["couples"] if a.begin else {}).items() if k != "kinds"})
+        old = torch.load(file(a.begin), weights_only=False)["couples"] if a.begin else {}
+        many = a.levels * R.K // len(old["phi"][0]) if old else 1  # a law of one level holds for both at first
+        couples = Couples(np.asarray(ck["lat"]), R.word.kinds, levels=LEVELS[a.levels], **({"phi": np.tile(old["phi"], (1, many, many, 1, 1)), "theta": np.tile(old["theta"], (1, many, 1))} if old else {}))
+        groups = [[k for k in range(R.K * n, R.K * n + R.K) if (k % R.K < 6) == first] for first in (True, False) for n in range(a.levels)]
         R.bridge.couples = couples  # q of a word is asked for the pairs that hold each other, not for all of them
         learn, unseen = stretches(a, D, R, D.train, a.stretches), stretches(a, D, R, D.test, max(1, a.stretches // 3))
         nature, there = ([sums(couples, n, s[2]) for n, s in ((s[3], s) for s in w[1])] for w in (learn, unseen))
@@ -97,7 +102,7 @@ def main():
 
         def read(w, nat):
             own = [sums(couples, n, s[2]) for n, s in zip(along(R, *w, g), w[1])][BLOCK:]
-            return f"{left(total(nat[BLOCK:]), total(own)):.2f} times what chance does, deep pairs more than asked for (vorticity, temperature) {few(own)}, nature's {few(nat[BLOCK:])}"
+            return f"{left(total(nat[BLOCK:]), total(own)):.2f} times what chance does, deep pairs more than asked for (vorticity, temperature, level by level) {few(own)}, nature's {few(nat[BLOCK:])}"
 
         print(f"{a.year}, before: the sums differ from nature's by {read(unseen, there)}", flush=True)
         kept = []

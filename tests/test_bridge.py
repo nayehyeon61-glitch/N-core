@@ -220,3 +220,42 @@ def test_the_couples_are_learnt_from_what_lies_together():
     rest = learnt.clone()
     rest[6, 6, 1, [2, 4]] = rest[3, 9, 1, 3] = rest[9, 3, 1, 3] = 0
     assert rest.square().mean().sqrt() < 0.12  # nothing else holds anything
+
+
+def test_the_deeper_ones_hold_each_other_by_a_law_of_their_own():
+    b, g, n, two = bridge(0.8, 1.0), torch.Generator().manual_seed(11), 24, ((4, 7),) * 6 + ((0, 4),) * 6
+    b.births = torch.ones_like(b.births)
+    level = Couples(LAT, KINDS, levels=two).level
+    born = torch.stack([-np.log(1 - 0.2) / 2 * (level == m) / (level == m).sum(1, keepdim=True) for m in (1, 2)]).sum(0)  # each level as likely as the other
+    born = born[None, :, None, None].expand(n, K, 32, 64, Q).reshape(-1, Q).float()
+    p = torch.stack([1 - np.exp(-born[0, level[0] == m].sum()) for m in (1, 2)]) * torch.tensor([np.exp(-born[0, level[0] == 2].sum()), 1.0])  # what a cell shows
+    q, had = p.repeat_interleave(K).view(1, -1, 1, 1).expand(n, 2 * K, 32, 64).float(), []
+    for same in (0.0, 1.5):  # a low at 500 hPa and a cold pair in one cell, but only the deeper of both
+        A = Couples(LAT, KINDS, levels=two)
+        A.phi[:, K + 3, K + 9, 1, 3] = A.phi[:, K + 9, K + 3, 1, 3] = same
+        b.couples = Couples(LAT, **A.state)
+        assert torch.equal(b.couples.phi, A.phi) and torch.equal(b.couples.kinds, A.kinds)
+        none = (torch.zeros(0, dtype=torch.long),) * 2 + (torch.zeros(0, Q), torch.zeros(0), born, q, lambda *m: torch.rand(*m, generator=g))
+        z = torch.stack([b.together(*none)[2].view(n, K, 32, 64) for _ in range(3)]).flatten(0, 1)[..., 16:, :]
+        one = lambda k, m: (z[:, k] == m).float()  # noqa: E731
+        had.append([float((one(3, i) * one(9, j)).mean()) for i in (1, 2) for j in (1, 2)] + [float(one(k, m).mean()) for k in (3, 9) for m in (1, 2)])
+    had = np.array(had)
+    assert np.abs(had[:, 4:] / np.tile(p.numpy(), 2) - 1).max() < 0.04  # the open chain stays what it is
+    shares = np.array([1 - float(p.sum()), *p.tolist()])  # none, the first level, the second
+    for row, table in zip(had, (np.ones((3, 3)), 1 + np.expm1(1.5) * np.outer([0, 0, 1], [0, 0, 1]))):  # the nearest table to these odds with the open chain's shares
+        for _ in range(60):
+            table = table * (shares / table.sum(1))[:, None]
+            table = table * (shares / table.sum(0))
+        assert np.abs(row[:4] / table[1:, 1:].ravel() - 1).max() < 0.12
+
+
+def test_levels_that_hold_alike_are_one():
+    """Two levels under the same law draw the boards of one level."""
+    g, e = torch.Generator().manual_seed(12), torch.randint(-1, Q, (2, K, 32, 64), generator=torch.Generator().manual_seed(12))
+    one, two = couples(p3_9_1_m2=0.7), Couples(LAT, KINDS, levels=((4, 7),) * 6 + ((0, 4),) * 6)
+    two.phi = one.phi.repeat(1, 2, 2, 1, 1)
+    x, y = one.shown(e), two.shown(e)
+    assert torch.equal(x, y[:, :K] + y[:, K:]) and torch.equal(x, ((e >= torch.tensor([4] * 6 + [0] * 6)[:, None, None])).float())
+    assert torch.allclose(one.gain(x), two.gain(y)[:, :K], atol=1e-5) and torch.allclose(one.gain(x), two.gain(y)[:, K:], atol=1e-5)
+    p = torch.rand(2, K, 32, 64, Q, generator=g) / Q
+    assert torch.allclose(one.chances(p), two.chances(p)[:, :K] + two.chances(p)[:, K:], atol=1e-6)
