@@ -29,6 +29,20 @@ import torch
 BLOCKS = ("f", "df", "mf", "mdf", "mmf", "mmdf")
 
 
+def projection(inv) -> np.ndarray:
+    """[V, M]: from values on the V cells to the coefficients of the modes ``inv`` [M, V], their pseudo-inverse. On the mesh the modes are nearly
+    orthogonal (condition 1.15), so their products with each other are solved for; the singular values take a minute on one thread."""
+    inv = np.asarray(inv, np.float64)
+    if len(inv) <= inv.shape[1]:
+        try:
+            fwd = np.linalg.solve(inv @ inv.T, inv).T
+            if np.abs(inv @ fwd - np.eye(len(inv))).max() < 1e-9:
+                return fwd
+        except np.linalg.LinAlgError:  # some modes are combinations of others
+            pass
+    return np.linalg.pinv(inv)
+
+
 def mode_operators(inv: np.ndarray, fwd: np.ndarray | None = None):
     """The multiplications by sin φ and sin² φ and the rotation ∂_λ = J(·, a² sin φ) of the mesh in the mode basis
     ``inv`` [M, V], as matrices on coefficient rows (c ↦ c @ op). ``fwd`` [V, M]: the projection (default the pseudo-inverse)."""
@@ -38,8 +52,8 @@ def mode_operators(inv: np.ndarray, fwd: np.ndarray | None = None):
     mesh = SphereMesh.icosahedral(int(round(np.log((V - 2) / 10) / np.log(4))))
     if mesh.n_vertices != V:
         raise ValueError(f"no icosahedral mesh has {V} vertices")
-    ops = ManifoldOperators(mesh)
-    fwd = np.linalg.pinv(inv) if fwd is None else np.asarray(fwd, np.float64)
+    ops = ManifoldOperators(mesh, poisson=False, dense=False)  # the rotation asks for the faces alone
+    fwd = projection(inv) if fwd is None else np.asarray(fwd, np.float64)
     mu = np.asarray(ops.unit_xyz[:, 2], dtype=np.float64)
     rot = ops.jacobian(torch.tensor(inv), float(mesh.radius) ** 2 * ops.unit_xyz[:, 2].double()).numpy() @ fwd
     return (inv * mu) @ fwd, (inv * mu**2) @ fwd, rot

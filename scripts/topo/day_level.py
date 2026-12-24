@@ -66,6 +66,7 @@ def first(a):
     import torch
     from ncore.stochastic.day_operator import Creation
     from ncore.stochastic.panel import grid_to_cells
+    from ncore.stochastic.response import projection
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     t0, ref, out = time.time(), du.common(a), os.path.join(ROOT, a.out_dir)
     X, _, D = du.of_units(a, ref, [str(a.year)])
@@ -79,7 +80,7 @@ def first(a):
         raise SystemExit(f"the panel has seen {a.year}")
     law = torch.load(os.path.join(ROOT, f"runs/topo/day_operator/{a.law}.pt"), map_location="cpu", weights_only=False)
     inv = torch.as_tensor(np.asarray(law["inv"])).float()
-    fwd = torch.as_tensor(np.linalg.pinv(np.asarray(law["inv"], np.float64)))
+    fwd = torch.as_tensor(projection(law["inv"]))
     creation, fwd, to_cells = Creation.of(law, fwd), fwd.float(), torch.tensor(grid_to_cells(D.lat, D.lon, np.asarray(ref["xyz"], float))).float().T
     C = os.path.join(ROOT, ref["collection"])
     left, at = np.load(os.path.join(C, f"left_{ref['left']}.npy"), mmap_mode="r"), {str(d)[:10]: i for i, d in enumerate(du.df.load(C, ())["dates"])}

@@ -50,6 +50,7 @@ import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from ncore.stochastic.day_operator import ORDER, STAGES, DayFlow, carry, path  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, grid_to_cells, season  # noqa: E402
+from ncore.stochastic.response import projection  # noqa: E402
 
 ROOT = df.ROOT
 BANDS = dn.BANDS
@@ -138,7 +139,7 @@ def prepare(a):
     size = np.stack([(g[ok][:, :, (deg >= lo) & (deg <= hi)].astype(np.float64) ** 2).sum(-1).mean(0) for lo, hi in STAGES])  # [parts, P]
     xyz, faces = dn.sphere(f["inv"].shape[1])
     to_grid = f["inv"] @ dn.cells_to_grid(xyz, faces, lat, lon).T
-    to_modes = grid_to_cells(lat, lon, xyz).T @ np.linalg.pinv(f["inv"].astype(np.float64))
+    to_modes = grid_to_cells(lat, lon, xyz).T @ projection(f["inv"])
     train, test = np.array([d.year in a.train for d in dates]), np.array([d.year == a.year for d in dates])
     doy = np.array([d.timetuple().tm_yday - 1 for d in dates])
     sets = [x.strip() for x in a.sets.split("+") if x.strip()]

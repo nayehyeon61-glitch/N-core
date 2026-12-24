@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from ncore.stochastic.response import BLOCKS, Banded, DayResponse, cholesky
+from ncore.stochastic.response import BLOCKS, Banded, DayResponse, cholesky, projection
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
 
@@ -29,6 +29,13 @@ def world(tmp_path_factory):
     path = tmp_path_factory.mktemp("r") / "response.npz"
     np.savez(path, R=R.astype(np.float32), sd=sd, amp=sd[:, None] * np.ones((P, N + 1)), inv=np.zeros((M, 4)), deg=deg, kinds=np.array(BLOCKS))
     return DayResponse(str(path), ops=ops), sd, rng
+
+
+def test_the_way_from_the_cells_to_the_modes_is_the_pseudo_inverse():
+    rng = np.random.default_rng(1)
+    q = np.linalg.qr(rng.normal(size=(30, 20)))[0].T + 0.02 * rng.normal(size=(20, 30))
+    for inv in (q, np.concatenate([q, q[:1] + q[1:2]]), rng.normal(size=(30, 20))):  # modes; one is the sum of two others; more modes than cells
+        assert np.allclose(projection(inv.astype(np.float32)), np.linalg.pinv(inv.astype(np.float32).astype(np.float64)), atol=1e-8)
 
 
 def test_banded_keeps_what_couples_near_degrees():

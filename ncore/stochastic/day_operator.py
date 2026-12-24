@@ -40,6 +40,7 @@ from torch import nn
 
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels, within
 from ncore.stochastic.refined import CoarsePairs, RefinedBoard
+from ncore.stochastic.response import projection
 
 TIME = 4  # sin and cos of πt/2 and of πt, as maps, for every part
 STAGES = ((1, 12), (13, 999))  # the degrees of the first two parts of what is created; the third part is the board
@@ -154,7 +155,7 @@ class Creation:
         inv = np.asarray(ck["inv"], np.float64)
         has = "tie" in ck and ck["tie"] is not None
         places = {k.removeprefix("places_"): ck[k] for k in ck if k.startswith("places_")}
-        return cls(ck["S"], ck["deg"], inv, np.linalg.pinv(inv) if fwd is None else fwd, ck["tie"] if has else None, ck["lead"] if has else (), places)
+        return cls(ck["S"], ck["deg"], inv, projection(inv) if fwd is None else fwd, ck["tie"] if has else None, ck["lead"] if has else (), places)
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:
         if self.places is not None:
@@ -226,7 +227,7 @@ class DayOperator(nn.Module):
             raise ValueError(f"a force of {self.rows} rows for a field of {self.P}")
         inv = np.asarray(ck["inv"], np.float64)
         self.register_buffer("inv", torch.tensor(inv), persistent=False)
-        self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
+        self.register_buffer("fwd", torch.tensor(projection(inv)), persistent=False)
         self.creation = Creation.of(ck, self.fwd)
         self.refined = None if refined is None else RefinedBoard(refined)
         if self.refined is not None:
