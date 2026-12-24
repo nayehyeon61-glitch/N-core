@@ -306,8 +306,35 @@ def sow(a, D, F, nets, hours):
     return L
 
 
+LEVELS_OF_DEPTH = np.concatenate([np.linspace(0, 0.96, 49), 1 - np.geomspace(0.03, 1e-4, 24), [1.0]])
+
+
+def depths(a, D, F, nets, keep, hours, L):
+    """[2, K, H, Q]: the quantiles ``LEVELS_OF_DEPTH``, at every latitude, of the boards that are drawn at ``--times`` times of the fitted years and of
+    nature's boards then (``refined.graded``); a latitude has the days of the other half too, mirrored."""
+    import torch
+    ix, half = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
+    ix, gen, out = np.sort(np.random.default_rng(a.seed + 1).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed + 1), ([], [])
+    unit, clim = torch.as_tensor(np.float32(keep["unit"]))[None, :, None, None], np.asarray(keep["clim"], np.float32)
+    nets.panel.half = nets.flow.half = True
+    with torch.no_grad():
+        for i in np.array_split(ix, -(-len(ix) // 32)):
+            c = F.conditions(i)
+            e = torch.randn(len(i), F.K, *c.shape[2:], generator=gen)
+            S = torch.as_tensor(np.einsum("ts,tskyx->tkyx", F.S[i], clim[D["hour"][i]] if a.step == 6 else clim[None].repeat(len(i), 0))).float()
+            for q, v in zip(out, (nets.draw(e if L is None else sown(L, e), c, nets.guess(c), a.steps), F.board(i))):
+                v = v * unit + S
+                q.append(torch.cat([v, *F.turned(v)]).numpy())
+    nets.panel.half, nets.flow.half = half
+    out = [np.concatenate(q).transpose(1, 2, 0, 3) for q in out]
+    q = np.stack([np.quantile(v.reshape(*v.shape[:2], -1), LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0) for v in out]).astype(np.float32)
+    say = lambda v: f"mean {np.average(v.mean((2, 3)), weights=D['w'][:, 0], axis=1).mean():.3f}, without a pair {(v <= 1e-6).mean():.3f}, 0.999 {np.quantile(v[:, :, ::7], 0.999):.2f}, largest {v.max():.2f}"  # noqa: E731
+    print(f"depths, ln(1 + d) at {len(ix)} times: nature {say(out[1])}; drawn {say(np.maximum(out[0], 0))} ({time.time() - F.t0:.0f} s)", flush=True)
+    return q
+
+
 def seeds(a):
-    """``sow`` for a board that is there already, ``--name``: the same with "seeds", written as ``--to``, and scored."""
+    """``sow`` and ``depths`` for a board that is there already, ``--name``: the same with "seeds" and "depths", written as ``--to``, and scored."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
@@ -317,8 +344,8 @@ def seeds(a):
     F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
     nets.load_state_dict(ck["state"])
     nets.eval()
-    a.name = a.to
-    torch.save({**ck, "seeds": sow(a, D, F, nets, ck["hours"])}, os.path.join(out, f"{a.name}.pt"))
+    a.name, L = a.to, sow(a, D, F, nets, ck["hours"])
+    torch.save({**ck, "seeds": L, "depths": depths(a, D, F, nets, ck, ck["hours"], L)}, os.path.join(out, f"{a.name}.pt"))
     (score if a.step == 24 else chain)(a, D, F.S, res)
 
 
@@ -361,6 +388,7 @@ def fit(a):
     if a.times:
         nets.reach = torch.as_tensor(reach, dtype=torch.float32)[:, None, :, None, None]
         keep["seeds"] = sow(a, D, F, nets, a.hours)
+        keep["depths"] = depths(a, D, F, nets, keep, a.hours, keep["seeds"])
         nets.reach = None
     ck = {**{k: v for k, v in keep.items() if k != "rows"}, "rows": json.dumps(keep["rows"]), "state": nets.state_dict(), "n_c": F.n_c, "K": F.K, "width": a.width, "blocks": a.blocks, "reach": reach, "steps": a.steps,
           "collection": a.collection, "train": a.train, "hours": a.hours, "step": a.step}

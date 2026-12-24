@@ -12,7 +12,7 @@ import torch
 from ncore.stochastic.day_operator import DayOperator
 from ncore.stochastic.fine import harmonics
 from ncore.stochastic.panel import season, within
-from ncore.stochastic.refined import MOVES, RefinedBoard
+from ncore.stochastic.refined import MOVES, RefinedBoard, graded
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
 import day_board as script  # noqa: E402
@@ -179,3 +179,25 @@ def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, m
     assert R.seeds.shape == (H, K, K) and apart["z"][0] < 0.6 * apart["bound"][0] and apart["bound"][1] < -0.2 and abs(apart["bound"][2]) < 0.1, apart
     assert 0.8 < apart["bound"][3] / apart["z"][3] < 1.5, apart
     torch.set_num_threads(threads)
+
+
+def test_boards_are_put_on_natures_scale_of_depths(world, capsys):
+    """Half of nature's cells have no pair and its deepest pairs have an end; a flow draws something smooth in their stead. On nature's scale as many
+    cells are empty, the mean is right, nothing is deeper than nature's deepest, and what was deeper stays so."""
+    rng, lat = np.random.default_rng(0), 1 + np.arange(H)[:, None]
+    nature, drawn = (f(rng.normal(size=(2, 300, K, H, W))) for f in (lambda v: np.minimum(np.maximum(v, 0), 3) * lat, lambda v: 0.4 + 1.3 * v * lat))
+    q = [torch.tensor(np.quantile(v[0].transpose(1, 2, 0, 3).reshape(K, H, -1), script.LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0)).float() for v in (drawn, nature)]
+    v = torch.tensor(drawn[1]).float()
+    v[0, :, :, 0], v[0, :, :, 1] = 1e9, -1e9
+    z = graded(v, *q)
+    assert (z[0, :, :, 0] == q[1][:, :, -1]).all() and (z[0, :, :, 1] == 0).all()
+    assert torch.allclose((z == 0).float().mean((0, 1, 3)), torch.tensor(nature[1] == 0).float().mean((0, 1, 3)), atol=0.03)
+    assert np.allclose(z.mean((0, 1, 3)) / lat[:, 0], nature[1].mean((0, 1, 3)) / lat[:, 0], atol=0.03)
+    i = v[:, 3, 2].flatten().argsort()
+    assert (z[:, 3, 2].flatten()[i].diff() >= 0).all()
+    # and the fit keeps what it takes for a board of its own
+    a = world[0]
+    a.epochs, a.flow_epochs, a.times, a.rounds = 2, 1, 96, 1
+    script.fit(a)
+    R = RefinedBoard(str(Path(a.out_dir) / "z.pt"))
+    assert "depths, ln(1 + d)" in capsys.readouterr().out and R.depths.shape == (2, K, H, len(script.LEVELS_OF_DEPTH)) and (R.depths.diff(dim=-1) >= 0).all()

@@ -181,6 +181,17 @@ def sown(seeds, e):
     return torch.einsum("hkl,blhw->bkhw", seeds, e)
 
 
+def graded(z, drawn, nature):
+    """The boards z [B, K, H, W] of the flow on nature's scale of depths. ``drawn``, ``nature`` [K, H, Q]: the quantiles, at every latitude, of what the
+    flow draws and of the boards of the analyses. A flow is smooth and its tails have no end, but many a cell has no pair at all (0) and
+    none is deeper than the deepest; what is only cut at 0 is too much on the whole, and a board that goes on from the one before heaps this up."""
+    (B, K, H, W), x, y = z.shape, drawn.flatten(0, 1), nature.flatten(0, 1)
+    v = z.permute(1, 2, 0, 3).reshape(K * H, B * W)
+    k = torch.searchsorted(x, v).clamp(1, x.shape[1] - 1)
+    (x0, x1), (y0, y1) = ((q.gather(1, k - 1), q.gather(1, k)) for q in (x, y))
+    return (y0 + (y1 - y0) * ((v - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1)).view(K, H, B, W).permute(2, 0, 1, 3)
+
+
 class BoardNets(nn.Module):
     """The two networks of the board: ``guess(c)`` → its mean and ln σ² [B, K, H, W] each, in units of every kind of pair's size;
     ``velocity(z_t, t, c, guess)`` of the flow that draws (z − m) / σ. ``reach`` [2, 2K]: how far the guesses went in the fit."""
@@ -263,6 +274,7 @@ class RefinedBoard(nn.Module):
         self.nets.load_state_dict(ck["state"])
         self.nets.eval().requires_grad_(False)
         self.seeds = None if ck.get("seeds") is None else t(ck["seeds"])  # [H, K, K]: how the kinds of pairs of a cell are bound to each other in the noise
+        self.depths = None if ck.get("depths") is None else t(ck["depths"])  # [2, K, H, Q]: ``graded``
 
     @torch.no_grad()
     def forward(self, x, before, S, generator=None, centred=lambda v: v, hour: int = 3):
@@ -283,4 +295,5 @@ class RefinedBoard(nn.Module):
         c = torch.cat([x, was, self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)], 1)
         e = centred(torch.randn(B, self.K, H, W, generator=generator))
         z = self.nets.draw(e if self.seeds is None else sown(self.seeds, e), c, self.nets.guess(c), self.steps)
-        return (z * self.unit + clim).clamp_min(0)
+        z = z * self.unit + clim
+        return z.clamp_min(0) if self.depths is None else graded(z, *self.depths)
