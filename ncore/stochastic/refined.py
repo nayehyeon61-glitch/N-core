@@ -177,8 +177,10 @@ def path(x0, x1, t):
 
 
 def sown(seeds, e):
-    """White noise e [B, K, H, W] with the K kinds of one cell bound to each other: ``seeds`` [H, K, K], a factor of their covariance at every latitude."""
-    return torch.einsum("hkl,blhw->bkhw", seeds, e)
+    """White noise e [B, K, H, W] in which the pairs are bound to each other, those that share a cell and those that lie beside each other:
+    ``seeds`` [W // 2 + 1, K H, K H], a factor of the covariance of all kinds and latitudes for every zonal wavenumber."""
+    y = torch.einsum("mij,bjm->bim", seeds, torch.fft.rfft(e, norm="ortho").flatten(1, 2))
+    return torch.fft.irfft(y, n=e.shape[-1], norm="ortho").reshape(e.shape)
 
 
 def graded(z, drawn, nature):
@@ -273,7 +275,7 @@ class RefinedBoard(nn.Module):
         self.nets = BoardNets(ck["n_c"], self.K, ck["width"], ck["blocks"], reach=ck["reach"])
         self.nets.load_state_dict(ck["state"])
         self.nets.eval().requires_grad_(False)
-        self.seeds = None if ck.get("seeds") is None else t(ck["seeds"])  # [H, K, K]: how the kinds of pairs of a cell are bound to each other in the noise
+        self.seeds = ck.get("seeds")  # ``sown``: how the pairs are bound to each other in the noise
         self.depths = None if ck.get("depths") is None else t(ck["depths"])  # [2, K, H, Q]: ``graded``
 
     @torch.no_grad()

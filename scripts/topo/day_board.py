@@ -261,47 +261,70 @@ class Fitter:
 
 
 def bound(w, kinds):
-    """[H, K, K]: how the kinds of pairs of one cell go together at every latitude, the mean of w wᵀ over the times and longitudes of w [n, K, H, W]
-    in this world and in the mirrored one."""
+    """[W // 2 + 1, K H, K H] (complex): how the pairs are bound to each other, the covariance of all kinds and latitudes for every zonal wavenumber, over
+    the times of w [n, K, H, W], in this world and in the mirrored one."""
     import torch
-    C = torch.einsum("nkhw,nlhw->hkl", w, w) / (w.shape[0] * w.shape[3])
-    return 0.5 * (C + C.flip(0)[:, kinds][:, :, kinds])
+    n, _, H, _ = w.shape
+    x = torch.fft.rfft(w, norm="ortho").flatten(1, 2)
+    C, turned = torch.einsum("nim,njm->mij", x, x.conj()) / n, (kinds[:, None] * H + torch.arange(H).flip(0)).flatten()
+    return 0.5 * (C + C[:, turned][:, :, turned])
 
 
-def sow(a, D, F, nets, hours):
-    """The flow sets out from noise in which every kind of pair is by itself, and has to learn from the days what binds them (a warm pair at 250 hPa
-    over a cold one at 500); outside the tropics it learns five sixths of it. So the noise that it sets out from is given what is missing:
-    [H, K, K], a factor of the covariance of the kinds in one cell at every latitude, moved ``--rounds`` times until the draws at ``--times`` times
-    of the fitted years are bound as what the panel leaves of them is."""
+def nearby(lat, W, reach):
+    """[W, H, H]: the taper of a covariance estimated from a sample, by the distance of a cell at latitude h, that many columns farther east, from one at h′:
+    1 at none, 0 from ``reach`` km on (Gaspari & Cohn 1999, eq. 4.10; the localization of an ensemble filter)."""
+    la, lo = np.deg2rad(np.asarray(lat, float)), 2 * np.pi * np.arange(W) / W
+    cos = np.sin(la)[:, None] * np.sin(la) + np.cos(la)[:, None] * np.cos(la) * np.cos(lo)[:, None, None]
+    r = np.maximum(2 * 6371.0 * np.sqrt(np.maximum(2 - 2 * cos, 0)) / reach, 1e-9)
+    inner = 1 + r**2 * (-5 / 3 + r * (5 / 8 + r * (1 / 2 - r / 4)))
+    outer = 4 - 5 * r + r**2 * (5 / 3 + r * (5 / 8 + r * (-1 / 2 + r / 12))) - 2 / (3 * r)
+    return np.where(r <= 1, inner, np.where(r < 2, outer, 0)).astype(np.float32)
+
+
+def sow(a, D, F, nets, hours, lat):
+    """The flow sets out from noise in which every pair is by itself, and has to learn from the days what binds them: which kinds share a cell (a warm
+    pair at 250 hPa over a cold one at 500) and which lie beside each other. It learns that only in part. So the noise that it sets out from is given what
+    is missing: a factor of a covariance of all kinds and latitudes for every zonal wavenumber (``refined.sown``), moved ``--rounds`` times until the draws
+    at ``--times`` times of the fitted years are bound as what the panel leaves of them is; pairs farther apart than ``--reach`` km stay free."""
     import torch
     ix, was = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
-    ix, gen, H, eye = np.sort(np.random.default_rng(a.seed).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed), D["z"].shape[2], torch.eye(F.K)
+    ix, gen, (K, H, W) = np.sort(np.random.default_rng(a.seed).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed), D["z"].shape[1:]
     nets.panel.half = nets.flow.half = True
+    near, w, one = torch.as_tensor(nearby(lat, W, a.reach))[:, None, :, None], torch.as_tensor(D["w"][:, 0]) / H, torch.eye(K, dtype=torch.bool)
 
     def pull(L):
-        """how nature's and the drawn boards are bound where the panel has taken its part off"""
-        C = torch.zeros(2, H, F.K, F.K)
+        """how nature's and the drawn boards are bound where the panel has taken its part off: [2, W, K, H, K, H], by the columns between them"""
+        C = 0
         with torch.no_grad():
             for i in np.array_split(ix, -(-len(ix) // 32)):
                 c = F.conditions(i)
                 m, s = nets.guess(c)
                 e = torch.randn(m.shape, generator=gen)
                 z = nets.draw(e if L is None else sown(L, e), c, (m, s), a.steps)
-                for k, v in enumerate((F.board(i), z)):
-                    C[k] += bound((v - m) * (-0.5 * s).exp(), F.kinds) * len(i) / len(ix)
-        return C
+                C = C + torch.stack([bound((v - m) * (-0.5 * s).exp(), F.kinds) for v in (F.board(i), z)]) * (len(i) / len(ix))
+        return torch.fft.irfft(C, n=W, dim=1).view(2, W, K, H, K, H)
 
-    L, S, w = None, eye.expand(H, -1, -1).clone(), torch.as_tensor(D["w"][:, 0])[:, None, None] / H
+    def correlations(C):
+        """[4, K, K, H]: of a pair of kind k with one of kind l in the same cell, one and two cells farther west, one row farther south"""
+        sd, h = torch.einsum("khkh->kh", C[0]).sqrt(), torch.arange(H)
+        south = (h - 1).clamp_min(0)
+        c = torch.stack([C[x][:, h, :, y].permute(1, 2, 0) / (sd[:, None] * sd[None, :, y]) for x, y in ((0, h), (1, h), (2, h), (0, south))])
+        c[0] *= ~one[:, :, None]
+        c[3, :, :, 0] = 0
+        return c
+
+    L, S = None, torch.eye(K * H, dtype=torch.complex64).expand(W // 2 + 1, -1, -1).clone()
     for k in range(a.rounds + 1):
         nature, drawn = pull(L)
-        x, y = (v / torch.einsum("hii,hjj->hij", v, v).sqrt() * (1 - eye) for v in (nature, drawn))
-        size = lambda v: float((torch.diagonal(v, dim1=1, dim2=2) * w[:, 0]).sum() / F.K)  # noqa: E731
-        print(f"round {k}: two kinds of pairs in one cell, slope of the drawn correlations on nature's {float((x * y * w).sum() / (x * x * w).sum()):.3f}, rms difference "
-              f"{float(((x - y) ** 2 * w).sum() / (F.K * (F.K - 1))) ** 0.5:.4f}; variance {size(drawn):.3f}, nature's {size(nature):.3f} ({time.time() - F.t0:.0f} s)", flush=True)
+        x, y = correlations(nature), correlations(drawn)
+        size = lambda v: float((torch.einsum("khkh->kh", v[0]) * w).sum() / K)  # noqa: E731
+        slope, off = (((u * v * w).sum((1, 2, 3)) / n).tolist() for u, v, n in ((x, y, (x * x * w).sum((1, 2, 3))), (x - y, x - y, K * K)))
+        print(f"round {k}: slope of the drawn correlations on nature's for two kinds in one cell {slope[0]:.3f}, one cell beside {slope[1]:.3f}, two {slope[2]:.3f}, toward the pole "
+              f"{slope[3]:.3f}; rms difference " + " ".join(f"{v ** 0.5:.4f}" for v in off) + f"; variance {size(drawn):.3f}, nature's {size(nature):.3f} ({time.time() - F.t0:.0f} s)", flush=True)
         if k < a.rounds:
-            S = S + nature - drawn
-            v, Q = torch.linalg.eigh(S.double())
-            L = torch.linalg.cholesky((Q * v.clamp_min(0.05)[:, None]) @ Q.transpose(1, 2)).float()
+            S = S + torch.fft.rfft((nature - drawn) * near, dim=0).flatten(3, 4).flatten(1, 2)
+            v, Q = torch.linalg.eigh(S.to(torch.complex128))
+            L = ((Q * v.clamp_min(0.05).sqrt()[:, None]) @ Q.mH).to(torch.complex64)
     nets.panel.half, nets.flow.half = was
     return L
 
@@ -344,7 +367,7 @@ def seeds(a):
     F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
     nets.load_state_dict(ck["state"])
     nets.eval()
-    a.name, L = a.to, sow(a, D, F, nets, ck["hours"])
+    a.name, L = a.to, sow(a, D, F, nets, ck["hours"], ck["lat"])
     torch.save({**ck, "seeds": L, "depths": depths(a, D, F, nets, ck, ck["hours"], L)}, os.path.join(out, f"{a.name}.pt"))
     (score if a.step == 24 else chain)(a, D, F.S, res)
 
@@ -387,7 +410,7 @@ def fit(a):
     nets.panel.half = nets.flow.half = False
     if a.times:
         nets.reach = torch.as_tensor(reach, dtype=torch.float32)[:, None, :, None, None]
-        keep["seeds"] = sow(a, D, F, nets, a.hours)
+        keep["seeds"] = sow(a, D, F, nets, a.hours, keep["lat"])
         keep["depths"] = depths(a, D, F, nets, keep, a.hours, keep["seeds"])
         nets.reach = None
     ck = {**{k: v for k, v in keep.items() if k != "rows"}, "rows": json.dumps(keep["rows"]), "state": nets.state_dict(), "n_c": F.n_c, "K": F.K, "width": a.width, "blocks": a.blocks, "reach": reach, "steps": a.steps,
@@ -563,6 +586,7 @@ def main():
     ap.add_argument("--to", help="seeds: the name of the file with them")
     ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")
     ap.add_argument("--rounds", type=int, default=3, help="how often the seeds are moved")
+    ap.add_argument("--reach", type=float, default=4000.0, help="km: pairs farther apart are not bound by the seeds")
     ap.add_argument("--out-dir", default="runs/topo/day_operator")
     ap.add_argument("--width", type=int, default=64)
     ap.add_argument("--blocks", type=int, default=1)

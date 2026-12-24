@@ -48,7 +48,7 @@ def world(tmp_path, monkeypatch):
         np.save(tmp_path / f"{y}.npy", np.zeros(1))
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
     a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
-                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, members=4, days=30, seed=0, times=0, rounds=3)
+                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, reach=4000.0, members=4, days=30, seed=0, times=0, rounds=3)
     return a, truth, boards, basis, dates
 
 
@@ -150,21 +150,22 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
 
 
 def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, monkeypatch, capsys):
-    """Two kinds of pairs that share something the state does not tell, and two that exclude each other. A flow that has hardly learnt that draws
-    them apart; seeds that are bound to each other put it right, on days that they were not fitted on, and leave each kind as it is."""
+    """Two kinds of pairs that share something the state does not tell, one that lies a cell farther east of them, and two that exclude each other. A flow
+    that has hardly learnt that draws them apart; seeds that are bound to each other put it right, on days that they were not fitted on, and leave each kind
+    as it is."""
     a, truth, boards, basis, dates = world
     rng, threads = np.random.default_rng(3), torch.get_num_threads()
     both = rng.normal(size=boards[:, :, 0].shape)
-    for k, sign in ((0, 1), (5, 1), (2, 1), (9, -1)):  # in the mirrored world 0 and 5 are other kinds (highs and lows of vorticity change places)
-        boards[:, :, k] += sign * 0.9 * (both if k in (0, 5) else np.roll(both, 7, -1))
+    for k, sign, east in ((0, 1, 0), (5, 1, 0), (2, 1, 7), (9, -1, 7), (7, 1, 1)):  # in the mirrored world 0 and 5 are other kinds (highs and lows of vorticity change places)
+        boards[:, :, k] += sign * 0.9 * np.roll(both, east, -1)
     a.epochs, a.flow_epochs = 6, 1
     script.fit(a)
     capsys.readouterr()
     a.to, a.times = "bound", 240
     script.seeds(a)
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("round")]
-    slope = [float(x.split("nature's ")[1].split(",")[0]) for x in said]
-    assert len(slope) == 4 and slope[0] < 0.6 and abs(slope[-1] - 1) < 0.1, said
+    slope, beside = ([float(x.split(what)[1].split(",")[0]) for x in said] for what in ("in one cell ", "one cell beside "))
+    assert len(slope) == 4 and slope[0] < 0.6 and abs(slope[-1] - 1) < 0.1 and beside[0] < 0.6 and abs(beside[-1] - 1) < 0.15, said
     D, _ = script.pairs_of(a, [3])
     late = np.where(D["year"] == 2017)[0]
     S, c, apart = season(D["doy"][late]), torch.from_numpy(D["x"][late].astype(np.float32)), {}
@@ -176,9 +177,21 @@ def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, m
         z = (z - z.mean(0))[..., 2:-2, :]
         apart[name] = [float(np.corrcoef(z[:, :, i].ravel(), z[:, :, j].ravel())[0, 1]) for i, j in ((0, 5), (2, 9), (0, 1))]
         apart[name].append(float(z.square().mean()))
-    assert R.seeds.shape == (H, K, K) and apart["z"][0] < 0.6 * apart["bound"][0] and apart["bound"][1] < -0.2 and abs(apart["bound"][2]) < 0.1, apart
+        apart[name] += [float(np.corrcoef(z[:, :, 0].ravel(), z[:, :, 7].roll(-s, -1).ravel())[0, 1]) for s in (1, -1)]
+    assert apart["z"][4] < 0.6 * apart["bound"][4] and apart["bound"][4] > 0.2 and abs(apart["bound"][5]) < 0.1, apart
+    assert R.seeds.shape == (W // 2 + 1, K * H, K * H) and apart["z"][0] < 0.6 * apart["bound"][0] and apart["bound"][1] < -0.2 and abs(apart["bound"][2]) < 0.1, apart
     assert 0.8 < apart["bound"][3] / apart["z"][3] < 1.5, apart
     torch.set_num_threads(threads)
+
+
+def test_a_covariance_is_localized_by_the_distance():
+    """The taper is 1 at no distance and 0 beyond the reach, falls in between, is the same for both cells, and leaves a covariance one (no negative variance)."""
+    lat, reach = -90 + 180 * (np.arange(H) + 0.5) / H, 4000.0
+    near = script.nearby(lat, W, reach)
+    assert near.shape == (W, H, H) and np.allclose(near[0].diagonal(), 1) and near.min() >= 0 and near.max() <= 1
+    assert near[1, H // 2, H // 2] > near[2, H // 2, H // 2] > 0 == near[W // 2, H // 2, H // 2] and near[W // 2, 0, 0] > 0.5  # across the pole it is not far
+    assert np.allclose(near[3], near[-3].T) and np.allclose(near[3], near[3, ::-1, ::-1])
+    assert np.linalg.eigvalsh(np.fft.rfft(near.astype(np.float64), axis=0)).min() > -1e-4
 
 
 def test_boards_are_put_on_natures_scale_of_depths(world, capsys):
