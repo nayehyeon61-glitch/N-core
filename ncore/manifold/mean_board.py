@@ -127,13 +127,12 @@ def mean(boards, reach: float, unit: float, turns: int = 100):
 
 
 def groups(boards, reach: float, unit: float, room: int = 4_000_000):
-    """The groups of pairs, one of a board at most, that the mean of the ``boards`` may be made of: [(the boards of the group, their pairs [n, k], what the
-    group saves [n] of Σ d² against leaving its pairs alone)]. None that could be of use is left out:
+    """The groups of pairs, one of a board at most, that the mean of the ``boards`` may be made of: [(the boards of the group, their pairs [n, k],
+    what the group saves [n] of Σ d² against leaving its pairs alone)]; those that save nothing are left out.
 
-    A group g of k pairs saves (W² − Σ w²)/M − S(g), where w is a pair's half depth · √2 in units, W = Σ w and S(g) the sum of squares of the ways
-    and of the levels about the middle. Two pairs of it are not further from each other than √(2 S(g)), and a group that saves something has
-    S(g) < (W² − Σ w²)/M. So pairs of two boards are asked for only within √(4 Σ w w′/M), with the deepest pairs of the boards that are still to come.
-    A group that saves less than its parts do is not needed."""
+    A group of k pairs saves (W² − Σ w²)/M − S, where w is a pair's half depth · √2 in units, W = Σ w and S the sum of squares of the ways and of
+    the levels about the middle. Two pairs of it are not further from each other than √(2 S), and S < (W² − Σ w²)/M if it saves anything. So the
+    groups are built board by board of pairs that are near enough, if the boards that are still to come bring their deepest pairs."""
     M = len(boards)
     out = []
     for sign in (1, -1):
@@ -141,71 +140,43 @@ def groups(boards, reach: float, unit: float, room: int = 4_000_000):
         P = [b.place[k] for b, k in zip(boards, B)]
         u = [(b.birth + b.death)[k] / 2 ** 0.5 / unit for b, k in zip(boards, B)]
         w = [b.depth[k] / 2 ** 0.5 / unit for b, k in zip(boards, B)]
-        most = [v.max(initial=0) for v in w]
         far = {(a, b): (way(P[a], P[b]) / reach) ** 2 + (u[a][:, None] - u[b]) ** 2 for a, b in combinations(range(M), 2)}
-
-        def saves(of, g):
-            p, lv, dp = (np.stack([v[m][i] for m, i in zip(of, g.T)], 1) for v in (P, u, w))
-            c = p.sum(1)
-            c /= np.linalg.norm(c, axis=1, keepdims=True)
-            km = EARTH * np.arccos(np.clip(np.einsum("nki,ni->nk", p, c), -1, 1))
-            return (dp.sum(1) ** 2 - (dp ** 2).sum(1)) / M - ((km / reach) ** 2 + (lv - lv.mean(1, keepdims=True)) ** 2).sum(1)
-
-        known = {}
         for of in (c for k in range(2, M + 1) for c in combinations(range(M), k)):
             g = np.arange(len(B[of[0]]))[:, None]
-            for n, m in enumerate(of[1:], 1):  # one board after the other
-                rest = [most[q] for q in of[n + 1:]]
+            for n, m in enumerate(of[1:], 1):
                 if len(g) * len(B[m]) > room:
-                    raise ValueError("too many pairs for all their groups: use turns")
-                i, j = (v.ravel() for v in np.meshgrid(np.arange(len(g)), np.arange(len(B[m])), indexing="ij"))
-                x = np.concatenate([g[i], j[:, None]], 1)
-                dp = np.stack([w[q][v] for q, v in zip(of, x.T)], 1)
-                total, square = dp.sum(1) + sum(rest), (dp ** 2).sum(1) + sum(v ** 2 for v in rest)
-                on = np.ones(len(x), bool)
-                for a, q in enumerate(of[:n]):
-                    on &= far[q, m][x[:, a], j] <= 2 * (total ** 2 - square) / M
-                g = x[on]
-            if not len(g):
-                continue
-            s = saves(of, g)
-            parts = np.zeros(len(g))
-            for r in range(1, len(of) // 2 + 1):  # what its parts save by themselves
-                for one in combinations(range(len(of)), r):
-                    two = tuple(v for v in range(len(of)) if v not in one)
-                    parts = np.maximum(parts, sum(known[c][tuple(g[:, v] for v in q)] for q in (one, two) if (c := tuple(of[v] for v in q)) in known))
-            on = s > parts + 1e-12
-            table = np.zeros([len(B[m]) for m in of]) if len(of) < M else None  # the most that a group or its parts save
-            if table is not None:
-                table[tuple(g.T)] = np.maximum(s, parts)
-                known[of] = table
-            if on.any():
-                out.append((of, np.stack([B[m][v] for m, v in zip(of, g[on].T)], 1), s[on]))
+                    raise ValueError("too many pairs for all their groups: use mean()")
+                i, j = (v.ravel() for v in np.indices((len(g), len(B[m]))))
+                g = np.concatenate([g[i], j[:, None]], 1)
+                most = [w[q].max(initial=0) for q in of[n + 1:]]
+                depth = np.stack([w[q][v] for q, v in zip(of, g.T)], 1)
+                gain = ((depth.sum(1) + sum(most)) ** 2 - (depth ** 2).sum(1) - sum(v ** 2 for v in most)) / M
+                g = g[np.all([far[q, m][v, j] <= 2 * gain for q, v in zip(of, g.T[:n])], 0)]
+            p, level, depth = (np.stack([v[m][i] for m, i in zip(of, g.T)], 1) for v in (P, u, w))
+            c = p.sum(1)
+            km = EARTH * np.arccos(np.clip(np.einsum("nki,ni->nk", p, c / np.linalg.norm(c, axis=1, keepdims=True)), -1, 1))
+            saved = (depth.sum(1) ** 2 - (depth ** 2).sum(1)) / M - ((km / reach) ** 2 + (level - level.mean(1, keepdims=True)) ** 2).sum(1)
+            if (saved > 0).any():
+                out.append((of, np.stack([B[m][v] for m, v in zip(of, g[saved > 0].T)], 1), saved[saved > 0]))
     return out
 
 
 def best_mean(boards, reach: float, unit: float):
-    """(the mean board, Σ d² of the boards to it, the bound below which no board has it): the bound is the sum of the prices of the pairs in the linear
-    programme's dual; where it meets the sum, the mean is proven to be the best."""
-    M, size = len(boards), [len(b.sign) for b in boards]
-    first = np.concatenate([[0], np.cumsum(size)])
-    single = sum((b.depth ** 2).sum() for b in boards) / (2 * unit ** 2) * (1 - 1 / M)  # every pair by itself
-    G = groups(boards, reach, unit)
+    """(the mean board, Σ d² of the boards to it, the bound below which no board has it): every pair may be in one group, and the groups are to save as
+    much as they can. The bound comes from the prices of the pairs (the dual); where it meets the sum, the mean is proven to be the best."""
+    M = len(boards)
+    first = np.concatenate([[0], np.cumsum([len(b.sign) for b in boards])])  # of every board among all pairs
     group = np.arange(first[-1])
-    bound = single
-    if G:
-        gain = np.concatenate([s for _, _, s in G])
-        row = [(first[list(of)] + g) for of, g, _ in G]
-        col = np.concatenate([np.repeat(np.arange(len(r)) + at, r.shape[1]) for r, at in zip(row, np.cumsum([0] + [len(r) for r in row]))])
-        A = sparse.csr_array((np.ones(len(col)), (np.concatenate([r.ravel() for r in row]), col)), shape=(first[-1], len(gain)))
-        lp = optimize.linprog(-gain, A_ub=A, b_ub=np.ones(first[-1]), bounds=(0, None), method="highs")
-        x, bound = lp.x, single + lp.fun
-        if np.abs(x - x.round()).max() > 1e-6:
-            whole = optimize.milp(-gain, constraints=optimize.LinearConstraint(A, ub=np.ones(first[-1])), integrality=np.ones(len(gain)), bounds=optimize.Bounds(0, 1),
-                                  options={"mip_rel_gap": 0})
-            x, bound = whole.x, single + whole.mip_dual_bound
-        members = [r for v in row for r in v]
-        for n in np.where(x > 0.5)[0]:
+    bound = sum((b.depth ** 2).sum() for b in boards) / (2 * unit ** 2) * (1 - 1 / M)  # every pair by itself
+    found = groups(boards, reach, unit)
+    if found:
+        gain = np.concatenate([s for _, _, s in found])
+        members = [r for of, g, _ in found for r in first[list(of)] + g]
+        ends = np.cumsum([0] + [len(r) for r in members])
+        A = sparse.csc_array((np.ones(ends[-1]), np.concatenate(members), ends), shape=(first[-1], len(gain)))
+        best_ = optimize.milp(-gain, integrality=1, bounds=optimize.Bounds(0, 1), constraints=optimize.LinearConstraint(A, ub=1), options={"mip_rel_gap": 0})
+        bound += best_.mip_dual_bound
+        for n in np.where(best_.x > 0.5)[0]:
             group[members[n]] = members[n][0]
     kept, group = np.unique(group, return_inverse=True)
     B = middle(boards, [group[a:b] for a, b in zip(first, first[1:])], len(kept))
