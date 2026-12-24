@@ -115,12 +115,19 @@ def main():
     out = {"bands": list(BANDS), "fields": list(FIELDS), "era5": {}, "worlds": {}}
     per_year, first, law = [], {}, {k: {} for k in a.placed}
     pairs = {k: [[], []] for k in a.placed}
-    for y in a.years:
+
+    def year(y):
+        """[T, 2, K]: the anomalies of every day of year ``y``, which are also kept by their date."""
         X = np.stack([np.asarray(np.load(os.path.join(a.data, str(y), f"{v}.npy"), mmap_mode="r")[:, lev], dtype=np.float64)
                       for v, lev in FIELDS.values()], 1)
-        c = anomalies(X[:, None], [dt.date(y, 1, 1) + dt.timedelta(days=i) for i in range(len(X))], 0)[:, 0]
+        days = [dt.date(y, 1, 1) + dt.timedelta(days=i) for i in range(len(X))]
+        c = anomalies(X[:, None], days, 0)[:, 0]
+        first.update(zip(days, c))
+        return c
+
+    for y in a.years:
+        c = year(y)
         per_year.append(day_law(c[:-1], c[1:], H))
-        first.update({dt.date(y, 1, 1) + dt.timedelta(days=i): c[i] for i in range(len(c))})
         for k in a.placed:
             pairs[k][0].append(c[:-k]), pairs[k][1].append(c[k:])
     E = np.mean(per_year, 0)
@@ -151,6 +158,8 @@ def main():
         z = np.load(os.path.join(a.wb2[0], f"{name}.npz"))
         ok = np.isfinite(z["fc"]).all((1, 2, 3, 4))
         sets[name] = (z["fc"][ok][:, None], [dt.date.fromisoformat(str(d)) for d, o in zip(z["dates"], ok) if o])
+    for y in {d.year for _, dates in sets.values() for d in dates} - set(a.years):
+        year(y)
     for name, (X, dates) in sets.items():
         S, M = X.shape[:2]
         c = anomalies(np.asarray(X).reshape(S * M, *X.shape[2:]), [d for d in dates for _ in range(M)], 1)
