@@ -7,8 +7,8 @@ operator that goes on in steps of six hours (``day_board.py --step 6``) leaves i
   held     share of the area with a deep pair (deeper than four fifths of its kind in the years ``--train``)
   born     share of the deep pairs that were not there 6, 12, 18, 24 hours before
   placed   correlation of the members' mean board with the true one, both without the mean of the season and hour
-  bound    the law of the combinations (``board_combinations.py``): which kinds are in a cell together, and which follows which 6 and 24 hours
-           later, slope and correlation of the forecast's numbers on nature's
+  bound    the law of the combinations (``board_combinations.py``): which kinds are in a cell together, which follows which 6 and 24 hours
+           later, and which lie in the cells around, slope and correlation of the forecast's numbers on nature's
 
     python scripts/topo/board_hours.py runs/topo/w4z_2017:w4z
 """
@@ -64,7 +64,9 @@ def main():
     cut = np.array([np.quantile(v[v > 0], 0.8) for v in past[::2, 0].transpose(1, 0, 2, 3).reshape(K, -1)], np.float32)[:, None, None]
     kinds = lambda deep: bc.as_kinds(deep.reshape(-1, K, H, W).astype(np.float32))  # noqa: E731
     past = kinds(past >= cut).reshape(-1, 5, K, H, W)
-    nature = {(b, s): bc.law(past[:, 0], past[:, s], u) for b, u in bc.belts(H).items() for s in (1, 4)}
+    nature = {}
+    for b, u in bc.belts(H).items():
+        nature[b] = (*bc.law(past[:, 0], past[:, 1], u), bc.law(past[:, 0], past[:, 4], u)[1], bc.around(past[:, 1], u))
     # the same season and hour in those years
     lo, hi = first, dt.date(max(a.train), 12, 28)
     days = lambda y, s: [min(max(dt.date(y, x.month, min(x.day, 28)) + dt.timedelta(days=s), lo), hi) for x in dates]  # noqa: E731
@@ -83,7 +85,8 @@ def main():
             back = max(s.start - 3, 0)
             six, day = ([kinds(path[:, i + k: s.stop + 1 - n + k]) for k in (0, n)] for i, n in ((s.start, 1), (back, 4)))
             for b, u in bc.belts(H).items():
-                bound[t, b] = bound.get((t, b), 0) + np.concatenate([v.ravel() for v in (*bc.law(*six, u), bc.law(*day, u)[1])]) / M
+                v = (*bc.law(*six, u), bc.law(*day, u)[1], bc.around(six[1], u))
+                bound[t, b] = [x / M + y for x, y in zip(v, bound.get((t, b), (0,) * len(v)))]
     r = alike(mean, true[:, 1:], clim, off, lambda v: (v * w).sum((-2, -1)))
     nat, own = dynamics(deep, w), (own[:, 0], own[:, 1:])
     out.update(held=[v[0].tolist() for v in (nat, own)], born=[v[1].tolist() for v in (nat, own)], placed=r.tolist(), bound={})
@@ -95,9 +98,7 @@ def main():
         show = [n for n in (1, 2, 3, 4, 8, 12, 20, 28, 40) if n <= S]
         print(f"  {g:11s} placed after " + ", ".join(f"{6 * n} h {r[n - 1, k].mean():.2f}" for n in show))
     for (t, b), v in bound.items():
-        x = np.split(v, np.cumsum([66, 144 * len(bc.EAST)]))
-        y = (nature[b, 1][0], nature[b, 1][1], nature[b, 4][1])
-        v = out["bound"][f"{t}, {b}"] = {k: bc.beside(p, n) for k, p, n in zip(("together", "6 h later", "24 h later"), x, y)}
+        v = out["bound"][f"{t}, {b}"] = {k: bc.beside(p, n) for k, p, n in zip(("together", "6 h later", "24 h later", "around"), v, nature[b])}
         print(f"  {t:10s} {b:8s} " + " | ".join(f"{k}: slope {s:.2f} correlation {c:.3f}" for k, (s, c) in v.items()), flush=True)
     json.dump(out, open(os.path.join(d, f"{name}_hours.json"), "w"), indent=1)
 

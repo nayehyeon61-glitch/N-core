@@ -25,6 +25,20 @@ def test_what_goes_together_and_what_follows_is_found():
     assert abs(slope - 0.8) < 1e-5 and same > 0.9999
 
 
+def test_what_lies_around_is_found_on_both_halves():
+    """Kind 4 stands two cells east of kind 1, kind 9 one cell nearer to the pole than kind 2."""
+    rng, H = np.random.default_rng(2), 8
+    z = (rng.random((400, 12, H, 64)) < 0.1).astype(np.float32)
+    z[:, 4] = np.where(rng.random(z[:, 4].shape) < 0.5, np.roll(z[:, 1], 2, -1), z[:, 4])
+    nearer = np.concatenate([z[:, 2, 1: H // 2], z[:, 5, :2], z[:, 2, H // 2: -1]], 1)  # of the equator's two rows none
+    z[:, 9] = np.where(rng.random(nearer.shape) < 0.5, nearer, z[:, 9])
+    for belt in ("tropics", "outside"):
+        c = bc.around(z, bc.belts(H)[belt])
+        assert abs(c[1, 4, 1] - 0.5) < 0.05 and abs(c[2, 9, 2] - 0.5) < 0.05
+        c[1, 4, 1] = c[2, 9, 2] = 0
+        assert np.abs(c).max() < 0.05
+
+
 def test_the_correlation_is_the_usual_one_weighted_by_the_area():
     rng, w = np.random.default_rng(1), bc.belts(8)["tropics"]
     x, y = ((rng.random((5, 12, 8, 16)) < 0.3).astype(np.float32) for _ in range(2))
@@ -75,4 +89,5 @@ def test_a_forecast_in_steps_of_six_hours_is_read_beside_nature(tmp_path, monkey
         born = np.nanmean(own, (0, 2))  # nothing stays in its cell, so a deep pair is new after any time
         assert np.allclose(born, np.nanmean(nature, (0, 2)), atol=0.03) and (born > 0.9).all() and np.isnan(own[0, 1]).all()
         assert abs(r["bound"]["days 2–3, outside"]["6 h later"][0] - 1) < 0.05 and r["bound"]["days 1–1, tropics"]["6 h later"][1] > 0.95
+        assert set(r["bound"]["days 2–3, outside"]) == {"together", "6 h later", "24 h later", "around"}
     assert np.allclose(same["born"][0][5], same["born"][1][5])
