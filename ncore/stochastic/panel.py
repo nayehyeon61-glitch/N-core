@@ -327,15 +327,56 @@ class Panels(nn.Module):
     @torch.no_grad()
     def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
         mean, size = zip(*(p(x, doy, arrival, last) for p in self.panels))
-        return sum(mean), torch.stack([s for s, on in zip(size, self.sized, strict=True) if on]).log().mean(0).exp()
+        own = lambda v: torch.stack([s for s, on in zip(v, self.sized, strict=True) if on])  # noqa: E731
+        self.said = own([p.said for p in self.panels]).mean(0)
+        return sum(mean), own(size).log().mean(0).exp()
 
 
-class EndPanel(nn.Module):
+class DayMaps(nn.Module):
+    """What a network at the day's end is shown inside the core, as ``ck`` of its fit says: the maps of the state that the day set out from, and the rows
+    of what it arrived at and of what the day before needed; and the way of the rows between the mesh [V], the modes [M] and the grid of the maps [H · W]."""
+
+    def __init__(self, pi, ck: dict, levels_hpa):
+        super().__init__()
+        self.keep, self.levels = ck["keep"]["start"], [int(x) for x in levels_hpa]
+        self.P = pi.P if getattr(pi, "annihilation", None) is None else pi.annihilation.P  # with the vapour's rows, if it has them
+        lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
+        self.shape = (len(lat), len(lon))
+        reg = self._reg
+        reg("fixed", fixed_channels(ck["land"], ck["height"], lat, len(lon))[None])
+        fwd = pi.fwd.double() * (pi.deg >= 1).double()
+        W = torch.tensor(grid_to_cells(lat, lon, np.asarray(ck["xyz"], float)))
+        reg("to_modes", W.T @ fwd)  # [H · W, M]
+        self.deg = pi.deg.long()
+        reg("inv", pi.inv)
+        reg("size_to_cells", W.T)
+        # [V, H · W]: what the modes hold of a field
+        reg("to_grid", fwd @ pi.inv.double() @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)
+        reg("unit", torch.as_tensor(ck["unit"])[None, :, None])
+        reg("arrival", torch.as_tensor(np.asarray(ck["keep"]["arrival"]))[None, :, None])
+        reg("last", torch.as_tensor(np.asarray(ck["keep"]["last"]))[None, :, None])
+        self.limit = ck["keep"].get("limit")
+
+    def _reg(self, name, v):
+        self.register_buffer(name, torch.as_tensor(v).float(), persistent=False)
+
+    def shown(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
+        """[B, C, H, W]; the last six maps are the fixed ones and the season."""
+        S = season(doy.cpu().numpy())
+        ch = torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels))
+        B, (H, W) = len(S), self.shape
+        ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
+        c = {"start": ch, **{k: ((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for k, v, s in (("arrival", arrival, self.arrival), ("last", last, self.last))}}
+        c = [v if self.limit is None else within(v, self.limit[k]) for k, v in c.items()]
+        return torch.cat([*c, self.fixed.expand(B, -1, -1, -1), ang], 1)
+
+
+class EndPanel(DayMaps):
     """Panel 1 at the day's end: ``forward(x, doy, arrival, last)`` → (mean, size) [B, 2P, V] of what the annihilation leaves of
     the rows at the day's end and of the mean of the day, as functions of the state ``x`` on the grid that the day set out from,
     of the rows ``arrival`` [B, P, V] it arrived at (anomalies from their yearly cycle, the annihilation done) and of what the
     day before needed, ``last`` [B, P, V]. The mean is to be added; the size, in units of the row's rms on the sphere, is the
-    precision with which the rest is to be drawn.
+    precision with which the rest is to be drawn; ``said`` keeps its logarithm on the grid of the maps [B, 2P, H · W].
 
     ``file``: what ``scripts/topo/day_end.py fit`` and ``predict`` keep: "gain" [2P, N + 1], what of the mean is right for every
     row and degree; "limit" and "range", the inputs (``within``) and the ln σ² [2P, lat, 2] that the days of the fit had at every
@@ -343,11 +384,9 @@ class EndPanel(nn.Module):
     ``scale``: a factor on the mean; ``precision``: False, the same size everywhere."""
 
     def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True):
-        super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False, mmap=True)  # the readouts of every place (80 MB each) once for all processes
-        self.keep, self.levels = ck["keep"]["start"], [int(x) for x in levels_hpa]
-        self.scale, self.precision, self.dtype = float(scale), bool(precision), pi.inv.dtype
-        self.P = pi.P if getattr(pi, "annihilation", None) is None else pi.annihilation.P  # with the vapour's rows, if it has them
+        super().__init__(pi, ck, levels_hpa)
+        self.scale, self.precision, self.dtype, self.said = float(scale), bool(precision), pi.inv.dtype, None
         if ck["cout"] != 4 * self.P:
             raise ValueError(f"a network of {ck['cout'] // 4} rows for a field of {self.P}")
         self.net = network(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
@@ -356,43 +395,21 @@ class EndPanel(nn.Module):
         for q in self.net.parameters():
             q.requires_grad_(False)
         self.mirror, self.place = Mirror(ck["sign"], ck["out_signs"]), ck.get("place")
-        lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
-        self.shape = (len(lat), len(lon))
-        reg = lambda k, v: self.register_buffer(k, torch.as_tensor(v).float(), persistent=False)  # noqa: E731
-        reg("fixed", fixed_channels(ck["land"], ck["height"], lat, len(lon))[None])
-        fwd = pi.fwd.double() * (pi.deg >= 1).double()
-        modes = fwd @ pi.inv.double()  # [V, V]: what the modes hold of a field
-        W = torch.tensor(grid_to_cells(lat, lon, np.asarray(ck["xyz"], float)))
-        reg("to_modes", W.T @ fwd)  # [H · W, M]
         gain = np.ones((2 * self.P, int(pi.deg.max()) + 1)) if ck.get("gain") is None else np.asarray(ck["gain"])
-        reg("gain", torch.as_tensor(gain)[:, pi.deg.long()])
-        self.deg = pi.deg.long()
-        reg("inv", pi.inv)
-        reg("size_to_cells", W.T)
-        reg("to_grid", modes @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)  # [V, H · W]
-        reg("unit", torch.as_tensor(ck["unit"])[None, :, None])
-        reg("arrival", torch.as_tensor(np.asarray(ck["keep"]["arrival"]))[None, :, None])
-        reg("last", torch.as_tensor(np.asarray(ck["keep"]["last"]))[None, :, None])
-        self.limit = ck["keep"].get("limit")
-        lo, hi = (-np.inf, np.inf) if ck.get("range") is None else np.repeat(np.asarray(ck["range"], np.float32), len(lon), 1).transpose(2, 0, 1)
-        reg("least", lo)
-        reg("most", hi)
+        self._reg("gain", torch.as_tensor(gain)[:, pi.deg.long()])
+        lo, hi = (-np.inf, np.inf) if ck.get("range") is None else np.repeat(np.asarray(ck["range"], np.float32), self.shape[1], 1).transpose(2, 0, 1)
+        self._reg("least", lo)
+        self._reg("most", hi)
 
     @torch.no_grad()
     def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
-        S = season(doy.cpu().numpy())
-        ch = torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels))
-        B, (H, W) = len(S), self.shape
-        ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
-        c = {"start": ch, **{k: ((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for k, v, s in (("arrival", arrival, self.arrival), ("last", last, self.last))}}
-        c = [v if self.limit is None else within(v, self.limit[k]) for k, v in c.items()]
-        c = torch.cat([*c, self.fixed.expand(B, -1, -1, -1), ang], 1)
+        c = self.shown(x, doy, arrival, last)
         if self.place is None:
             o, more = both_views(self.net, self.mirror, c), 0.0
         else:
             o, f = both_views(self.net, self.mirror, c, True)
             more = (placed(f, self.place) @ self.to_modes) * self.place["gain"][:, self.deg]
         m, s = o.flatten(2).split([2 * self.P, 2 * self.P], 1)
-        s = torch.minimum(torch.maximum(s, self.least), self.most)
-        size = (0.5 * (s @ self.size_to_cells)).exp() if self.precision else torch.ones(B, 2 * self.P, self.size_to_cells.shape[1])
+        self.said = 0.5 * torch.minimum(torch.maximum(s, self.least), self.most) if self.precision else torch.zeros_like(s)
+        size = (self.said @ self.size_to_cells).exp()
         return (self.scale * ((m @ self.to_modes + more) * self.gain @ self.inv) * self.unit).to(self.dtype), size.to(self.dtype)

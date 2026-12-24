@@ -1,0 +1,226 @@
+"""The creation that belongs to the state of its day (ncore/stochastic/matched.py, scripts/topo/day_matched.py, design.md §65.53)."""
+import argparse
+import datetime as dt
+import os
+import sys
+import types
+
+import numpy as np
+import pytest
+import torch
+from test_annihilation import end_network
+from test_day_parts import FORCE, model, rows, state  # noqa: F401 (rows: a fixture)
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
+import day_end as de  # noqa: E402
+import day_frame as df  # noqa: E402
+import day_matched as dm  # noqa: E402
+import day_units as du  # noqa: E402
+from ncore.stochastic.matched import Matched, between, by_degree, carried, slices  # noqa: E402
+from ncore.stochastic.panel import start_signs  # noqa: E402
+
+DEG = np.array([0, 1, 1, 1, 2, 2, 2, 2, 2])
+UNITS = ["u1", "u2"]
+
+
+def test_a_draw_gets_the_covariances_and_is_moved_as_little_as_can_be():
+    g = np.random.default_rng(0)
+    a, b = g.normal(size=(2, 3, 5, 5))
+    was, to = a @ a.transpose(0, 2, 1) + 0.1 * np.eye(5), b @ b.transpose(0, 2, 1)
+    T = carried(was, to)
+    assert (T[0] == 0).all() and np.allclose(T[1:] @ was[1:] @ T[1:].transpose(0, 2, 1), to[1:])
+    s = np.sqrt(np.einsum("nrr->nr", was))
+    optimal = T / s[:, :, None] * s[:, None]
+    assert np.allclose(optimal, optimal.transpose(0, 2, 1))  # a symmetric positive map is the gradient of a convex function
+    assert np.allclose(carried(was, was)[1:], np.eye(5))
+    c = torch.randn(4, 5, 9)
+    got = by_degree(torch.as_tensor(T).float(), c, slices(DEG))
+    assert (got[..., 0] == 0).all() and torch.allclose(got[..., 4:], torch.as_tensor(T[2]).float() @ c[..., 4:], atol=1e-5)
+
+
+def test_the_path_and_its_velocity():
+    b, e, t, h = torch.randn(3, 2, 7, dtype=torch.float64), torch.randn(3, 2, 7, dtype=torch.float64), torch.tensor([0.0, 0.3, 1.0], dtype=torch.float64), 1e-6
+    w, v = between(b, e, t)
+    assert torch.allclose(w[0], b[0]) and torch.allclose(w[2], e[2]) and torch.allclose((between(b, e, t + h)[0] - w) / h, v, atol=1e-4)
+
+
+def test_the_flow_begins_as_the_law_and_knows_no_hemisphere():
+    torch.manual_seed(0)
+    signs = np.array([1.0, -1.0, 1.0]), np.array([-1.0, 1.0])
+    flow = Matched(*signs, 8)
+    shown, known, size, w, fixed = torch.randn(2, 3, 8, 16), *torch.randn(3, 2, 2, 8, 16), torch.randn(2, 6, 8, 16)
+    assert torch.equal(flow.draw(shown, known, size, w, fixed, 3), w)
+    torch.nn.init.normal_(flow.net.last.weight, std=0.1)
+    x = flow.mirror.into(torch.cat([shown, known, size, w, torch.ones(2, 2, 8, 16), fixed], 1))
+    a, b, c, d, f = x[:, :3], x[:, 3:5], x[:, 5:7], x[:, 7:9], x[:, 11:]
+    t = torch.zeros(2)
+    there, here = flow(a, b, c, d, t, f), flow(shown, known, size, w, t, fixed)
+    assert float(here.detach().abs().max()) > 1e-3 and torch.allclose(flow.mirror.back(there), here, atol=1e-5) and torch.allclose(c.flip(-2), size)
+
+
+def small(d, monkeypatch):
+    """Units in which the need of a day is told by the maps that it is shown, by what arrives and by the need of the day before."""
+    rng, lat, lon, P = np.random.default_rng(0), -90 + 180 * (np.arange(8) + 0.5) / 8, 360.0 * np.arange(16) / 16, 4
+    aw = np.repeat(np.cos(np.deg2rad(lat)), 16)
+    aw /= aw.sum()
+    la, lo = (v.ravel() for v in np.meshgrid(np.deg2rad(lat), np.deg2rad(lon), indexing="ij"))
+    q = np.linalg.qr(np.concatenate([np.ones((128, 1)), rng.normal(size=(128, 8))], 1) * np.sqrt(aw)[:, None])[0]  # modes orthonormal with the areas
+    to_grid, to_modes = (q / np.sqrt(aw)[:, None]).T.astype(np.float32), (q * np.sqrt(aw)[:, None]).astype(np.float32)
+    ref = {"P": P, "M": 9, "rows": {"zeta": [0, 1], "temp": [1, 2], "lnps": [2, 3], "q": [3, 4]}, "deg": DEG, "size": np.ones(2 * P), "area": 1.0, "lat": lat, "lon": lon, "to_grid": to_grid,
+           "to_modes": to_modes, "cells_to_grid": np.eye(128), "xyz": np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], 1),
+           "st": {"land_sea_mask": np.zeros((8, 16)), "geopotential_at_surface": np.zeros((8, 16)), "lat": lat}, "levels": [500], "keep": {}, "left": "f", "collection": "c", "train": [2009]}
+    monkeypatch.setattr(df, "load", lambda C, names=(): {"inv": to_grid, "fwd": to_modes})
+    monkeypatch.setattr(dm, "ROOT", str(d))
+    monkeypatch.setattr(de, "height", lambda a, D: (np.array([0.0, 1.0, 1.0, 0.0]), 1.0))
+    os.makedirs(d / "runs/topo/day_operator")
+    for unit, year, T in (("u1", 2001, 160), ("u2", 2002, 160), ("held", 2009, 32), ("2017", 2017, 64)):
+        known, last = rng.normal(size=(2, T, 2 * P, 9)) / 3 * (DEG > 0)
+        last[:, :P] = last[:, :1]  # the rows go together
+        X = rng.normal(size=(T, len(start_signs()) + 2 * P, 8, 16)).astype(np.float16)
+        X[:, -2 * P:-P], X[:, -P:] = ((v[:, :P] @ to_grid).reshape(T, P, 8, 16) for v in (known, last))
+        w = (known + last).astype(np.float32) / 2**0.5
+        os.makedirs(d / unit)
+        np.save(d / unit / "X.npy", X)
+        np.save(d / unit / "target.npy", (w @ to_grid).astype(np.float16))
+        np.savez(d / unit / "days.npz", dates=np.array([(dt.date(year, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(T)]))
+        if unit == "u1":
+            D = types.SimpleNamespace(**{k: ref[k] for k in du.KEPT}, w=w, train=np.ones(T, bool))
+            ref["counts"] = {k: de.Counted(None, D, s).on_grid(D, torch.ones(2 * P), w @ to_grid) for k, s in de.COUNTS.items()}
+    torch.save(ref, d / "reference.pt")
+    S = np.zeros((3, 2 * P, 2 * P))
+    S[1:] = 0.2 * np.eye(2 * P) + 0.1 * np.eye(2 * P, k=P) + 0.1 * np.eye(2 * P, k=-P)
+    torch.save({"S": S, "lag1": np.zeros((2, 3)), "inv": to_grid, "deg": DEG, "when": "end"}, d / "runs/topo/day_operator/c.pt")
+    du.fit(argparse.Namespace(units=["u2"], units_dir=str(d), out_dir=str(d), year=2017, name="n", width=8, blocks=1, drop=0.0, epochs=1, batch=16, lr=4e-3, decay=0.0, full=True, precision=0.5,
+                              counts="scores", seed=0, begin=None, steps="adamw", faster=1.0))
+    net = torch.load(d / "n.pt", weights_only=False)
+    torch.save({**net, "only": [1999], "range": np.tile([-9.0, 9.0], (2 * P, 8, 1))}, d / "n.pt")  # as if it had learnt from other years
+    return ref
+
+
+def args(d, **kw):
+    return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
+                                        epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0), **kw})
+
+
+def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
+    ref = small(tmp_path, monkeypatch)
+    P, G, F = ref["P"], torch.tensor(ref["to_grid"]), torch.tensor(ref["to_modes"])
+    dm.answers(args(tmp_path, units=[*UNITS, "2017"]))
+    # what is read back of an answer is what the panel says, seen on the grid
+    a = args(tmp_path)
+    X, target, days = du.of_units(a, ref, ["u1"])
+    with torch.no_grad():
+        m, s = dm.dl.panel(a, ref, X, days)(np.arange(20))
+    known, size = dm.read(*(torch.from_numpy(np.load(tmp_path / f"u1/n.{k}.npy")[:20]) for k in ("known", "size")))
+    assert torch.allclose(known, m[:, :P] @ G, atol=0.02) and torch.allclose(size, 0.5 * s[:, :P], atol=0.016)
+    torch.save({**torch.load(tmp_path / "n.pt", weights_only=False), "only": [2001]}, tmp_path / "seen.pt")
+    with pytest.raises(SystemExit):  # of days that it has learnt from a panel knows too much
+        dm.answers(args(tmp_path, units=["u1"], panel="seen"))
+
+    dm.law(a)
+    z = torch.load(tmp_path / "runs/topo/day_operator/m.law.pt", weights_only=False)
+    for side in ("lessons", "use"):
+        E, was, T = (z[side][k][1:] for k in ("E", "was", "T"))
+        assert np.allclose(T @ was @ T.transpose(0, 2, 1), E, atol=0.02 * E.max())
+    assert np.allclose(z["back"][:, 1:], 1.0, atol=1e-3) and (z["back"][:, 0] == 0).all()  # this grid holds its modes
+    assert np.allclose(z["of_end"][1:], 0.5 * np.eye(P), atol=0.12) and (z["of_end"][0] == 0).all()
+    L = dm.Lessons(a, ref, UNITS, "n", z)
+    i = np.arange(0, 320, 2)
+    known, size = L.panel(i)
+    law, rest = dm.Law("c", L, torch.Generator().manual_seed(3)), (L.need(i) - known) / L.q
+    b = torch.cat([L.base(law.draw(len(i), P), size) for _ in range(8)])
+    c = [torch.einsum("bpm,brm->pr", *[x @ F * torch.tensor(DEG > 0)] * 2) / len(x) for x in (b, rest)]
+    assert torch.allclose(c[0], c[1], atol=0.15 * float(c[1].max())) and abs(float((rest.square() @ L.area).mean()) - 1) < 0.1
+
+    # a fit that is stopped goes on from its last epoch to the same weights
+    save, left = torch.save, [3]
+
+    def stopped(x, file):
+        save(x, file)
+        left[0] -= str(file).endswith(".part.new")
+        if not left[0]:
+            raise KeyboardInterrupt
+
+    b = args(tmp_path, epochs=4, drop=0.1)
+    for n in ("whole", "parts"):
+        os.link(tmp_path / "runs/topo/day_operator/m.law.pt", tmp_path / f"runs/topo/day_operator/{n}.law.pt")
+    b.name = "whole"
+    dm.fit(b)
+    b.name = "parts"
+    monkeypatch.setattr(torch, "save", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        dm.fit(b)
+    monkeypatch.setattr(torch, "save", save)
+    f = tmp_path / "runs/topo/day_operator/parts.matched.part"
+    os.replace(f"{f}.new", f)
+    capsys.readouterr()
+    dm.fit(b)
+    assert "goes on after epoch 3" in capsys.readouterr().out and not os.path.exists(f)
+    x, y = (torch.load(tmp_path / f"runs/topo/day_operator/{n}.matched.pt", weights_only=False)["state"] for n in ("whole", "parts"))
+    assert all(torch.equal(x[k], y[k]) for k in x)
+
+    dm.fit(a)
+    ck = torch.load(tmp_path / "runs/topo/day_operator/m.matched.pt", weights_only=False)
+    assert ck["years"] == [2001, 2002] and ck["law"]["creation"] == "c"
+    dm.tell(args(tmp_path, keep=str(tmp_path / "told.npz")))
+    out = capsys.readouterr().out
+    t = np.load(tmp_path / "told.npz")
+    assert t["ix"].tolist() == list(range(2, 64)) and t["law"].shape == t["flow"].shape == (62, 4, P, 128) and "CRPS" in out
+    # the panel has learnt next to nothing: what it leaves goes with the need of the day before. A draw of the law does so by chance, one that the flow has moved lies along it
+    last = np.load(tmp_path / "2017/X.npy")[2:, -P:].reshape(62, P, 128).astype(np.float32) @ ref["to_modes"]
+    along = {}
+    for k in ("law", "flow"):
+        c = t[k].astype(np.float32) @ ref["to_modes"]
+        along[k] = float(np.mean(np.einsum("dmpk,dpk->dm", c, last) ** 2 / np.einsum("dmpk,dmpk->dm", c, c) / np.einsum("dpk,dpk->d", last, last)[:, None]))
+    print(out, along)
+    assert along["law"] < 0.3 and along["flow"] > along["law"] + 0.25
+
+
+def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F811
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 12 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * P, 2 * P))
+    S[1:, range(L, 2 * L), range(L, 2 * L)] = S[1:, range(P + L, P + 2 * L), range(P + L, P + 2 * L)] = 0.01 * 4 * np.pi * 6.371e6**2 / len(pi.deg)
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / "op.pt")
+    net, sg = end_network(tmp_path / "net.pt", P, L, 0.05), np.where(np.arange(P) < L, -1.0, 1.0)
+    ck = torch.load(net, weights_only=False)
+    ck["unit"][:L] = ck["unit"][P:P + L] = 1e-7
+    torch.save(ck, net)
+    signs = np.concatenate([start_signs(), sg, sg]), sg
+    flow = Matched(*signs, 8)
+
+    def file(T=1.0, of_end=0.0, weight=0.0, creation="op"):
+        torch.manual_seed(5)
+        torch.nn.init.normal_(flow.net.last.weight, std=weight) if weight else torch.nn.init.zeros_(flow.net.last.weight)
+        eye = np.eye(P)[None] * (np.arange(N) > 0)[:, None, None]
+        torch.save({"state": flow.net.state_dict(), "width": 8, "blocks": 1, "signs": signs, "unit": ck["unit"], **{k: ck[k] for k in ("keep", "xyz", "cells_to_grid", "lat", "lon", "land", "height")},
+                    "law": {"creation": creation, "use": {"T": T * eye, "q": np.ones(P)}, "back": np.ones((P, N)) * (np.arange(N) > 0), "of_end": of_end * eye}}, tmp_path / "m.matched.pt")
+        return str(tmp_path / "m.matched.pt")
+
+    def day(**kw):
+        m = model(str(tmp_path / "a.pt"), end_panel={"file": net}, operator={"file": str(tmp_path / "op.pt"), **kw})
+        m.pi.generator = torch.Generator().manual_seed(0)
+        with torch.no_grad():
+            m(state(), FORCE)
+        return m, m.created @ m.pi.fwd
+
+    (_, was), on = day(), pi.deg > 0
+    same = lambda a, b: torch.allclose(a, b, atol=2e-5 * float(was.abs().max()))  # noqa: E731
+    m, got = day(matched=file())
+    assert same(got[:, :P], was[:, :P] * on) and same(got[:, P:], was[:, P:])  # the flow has learnt nothing yet: the law's draw without its mean over the globe
+    m, got = day(matched=file(T=3.0, of_end=0.5))
+    assert same(got[:, :P], 3 * was[:, :P] * on)
+    size = (m.end_panel.said @ m.end_panel.size_to_cells).exp()
+    moved = ((((got - was)[:, :P] @ pi.inv) / size[:, :P]) @ pi.fwd * 0.5 * on) @ pi.inv * size[:, P:]
+    assert same(got[:, P:], was[:, P:] + (moved * ck["unit"][P:, None] / ck["unit"][:P, None]) @ pi.fwd)
+    _, got = day(matched=file(weight=0.3))
+    assert torch.isfinite(got).all() and not same(got[:, :P], was[:, :P] * on)
+    with pytest.raises(ValueError, match="draws of other"):
+        day(matched=file(creation="other"))
+    with pytest.raises(ValueError):
+        day(matched=file(), inside={"after": 0.5, "share": 1.0})
+    with pytest.raises(ValueError, match="there is none"):
+        model(str(tmp_path / "a.pt"), operator={"file": str(tmp_path / "op.pt"), "matched": file()})

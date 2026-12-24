@@ -62,6 +62,40 @@ def table(name, rows, *columns):
         print(f"  {name} {what:28s}" + "   ".join(f"{k} " + " ".join(f"{v[r0:r1, lo:hi + 1].mean():.2f}" for lo, hi in BANDS) for k, (r0, r1) in rows.items()), flush=True)
 
 
+def panel(a, ref, X, D):
+    """The panel ``a.panel`` (one network or several as one) on days that it has not seen: a function of the days i → the mean [B, 2P, M] on the modes, ln σ²
+    [B, 2P, H · W] on the grid in units of the rows. Of several networks those that have seen one of the years of ``D`` are left out, and the others
+    count for more."""
+    import torch
+    out, deg, years = os.path.join(ROOT, a.out_dir), np.asarray(ref["deg"]).astype(int), {str(d.year) for d in D.dates}
+    ck = torch.load(os.path.join(out, f"{a.panel}.pt"), map_location="cpu", weights_only=False)
+    if "panels" in ck:
+        nets, weight, sized = [torch.load(os.path.join(out, f), map_location="cpu", weights_only=False) for f in ck["panels"]], np.asarray(ck["weight"]), ck["sized"]
+    else:
+        nets, weight, sized = [ck], np.ones((1, 2 * ref["P"], deg.max() + 1)), [True]
+    new = [k for k, c in enumerate(nets) if not years & set(map(str, c.get("only") or c["train"]))]
+    if not any(sized[k] for k in new):
+        raise SystemExit(f"{a.panel} has seen {', '.join(sorted(years))}")
+    if len(new) < len(nets):
+        some = weight[new].sum(0)
+        weight = weight[new] * np.where(some > 0, weight.sum(0) / np.where(some > 0, some, 1), 0)
+        nets, sized = [nets[k] for k in new], [sized[k] for k in new]
+    asked = [de.known(D, X, c) for c in nets]
+    gain = [torch.as_tensor(np.asarray(c.get("gain", 1.0)) * g)[:, deg].float() for c, g in zip(nets, weight)]
+
+    def says(i):
+        m, s = 0.0, []
+        for N, g, c, on in zip(asked, gain, nets, sized):
+            x, y = N.ask(i)
+            m = m + x * g
+            if on:
+                lo, hi = (torch.as_tensor(np.repeat(np.asarray(c["range"], np.float32)[..., k], len(D.lon), 1)) for k in (0, 1))
+                s.append(torch.minimum(torch.maximum(y, lo), hi))
+        return m, sum(s) / len(s)
+
+    return says
+
+
 def first(a):
     """From the year ``--year`` of the units: panel and law are asked about its days as nature has made them."""
     import torch
@@ -69,36 +103,22 @@ def first(a):
     from ncore.stochastic.panel import grid_to_cells
     from ncore.stochastic.response import projection
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
-    t0, ref, out = time.time(), du.common(a), os.path.join(ROOT, a.out_dir)
+    t0, ref = time.time(), du.common(a)
     X, _, D = du.of_units(a, ref, [str(a.year)])
     P, deg = ref["P"], np.asarray(ref["deg"]).astype(int)
-    ck = torch.load(os.path.join(out, f"{a.panel}.pt"), map_location="cpu", weights_only=False)
-    if "panels" in ck:
-        nets, weight, sized = [torch.load(os.path.join(out, f), map_location="cpu", weights_only=False) for f in ck["panels"]], ck["weight"], ck["sized"]
-    else:
-        nets, weight, sized = [ck], np.ones((1, 2 * P, deg.max() + 1)), [True]
-    if any(str(a.year) in map(str, c.get("only") or c["train"]) for c in nets):
-        raise SystemExit(f"the panel has seen {a.year}")
+    says = panel(a, ref, X, D)
     law = torch.load(os.path.join(ROOT, f"runs/topo/day_operator/{a.law}.pt"), map_location="cpu", weights_only=False)
     inv = torch.as_tensor(np.asarray(law["inv"])).float()
     fwd = torch.as_tensor(projection(law["inv"]))
     creation, fwd, to_cells = Creation.of(law, fwd), fwd.float(), torch.tensor(grid_to_cells(D.lat, D.lon, np.asarray(ref["xyz"], float))).float().T
     C = os.path.join(ROOT, ref["collection"])
     left, at = np.load(os.path.join(C, f"left_{ref['left']}.npy"), mmap_mode="r"), {str(d)[:10]: i for i, d in enumerate(du.df.load(C, ())["dates"])}
-    asked = [de.known(D, X, c) for c in nets]
-    gain = [torch.as_tensor(np.asarray(c.get("gain", 1.0)) * g)[:, deg].float() for c, g in zip(nets, weight)]
     gen, sums, area = torch.Generator().manual_seed(a.seed), {}, fwd[:, 0] / fwd[:, 0].sum()
     days = np.arange(0, len(X), a.every)
     with torch.no_grad():
         for i in np.array_split(days, -(-len(days) // 16)):
-            m, s = 0.0, []
-            for N, g, c, on in zip(asked, gain, nets, sized):
-                x, y = N.ask(i)
-                m = m + x * g
-                if on:
-                    lo, hi = (torch.as_tensor(np.repeat(np.asarray(c["range"], np.float32)[..., k], len(D.lon), 1)) for k in (0, 1))
-                    s.append(torch.minimum(torch.maximum(y, lo), hi))
-            size = (0.5 * (sum(s) / len(s)) @ to_cells).exp()
+            m, s = says(i)
+            size = (0.5 * s @ to_cells).exp()
             w = torch.from_numpy(np.stack([left[at[str(D.dates[k])]] for k in i]).reshape(len(i), 2 * P, -1).astype(np.float32))
             u = creation(torch.randn(len(i), 2 * P, len(deg), generator=gen))
             even = u * (size.square() @ area)[..., None].sqrt()  # with one size everywhere: what the law itself puts into a degree

@@ -1,0 +1,386 @@
+"""The creation that belongs to the state of its day (ncore/stochastic/matched.py, design.md §65.53): its lessons, its law, its fit, what it draws.
+
+The units of the panel (``day_units.py``) hold many years of the core's own one-day forecasts and what they lacked, the need, in 2P rows (the day's
+end and the mean of the day). What a panel leaves of the need is an honest lesson only on days that it has not seen, so an older panel is asked, about the
+years before those that it has learnt from, and those of its networks that have not seen the later years about these.
+
+``answers``: what a panel says of the rows of the day's end, which the flow is for, on the days of the units; written beside their files, 8 bits a number.
+``law``: the linear maps, degree by degree, that give draws of the creation's law (``--creation``), times the size that the panel gives to every place, the
+covariances of what it leaves: the base of the flow, for the lessons and for the panel that the forecasts use. ``fit``: the velocity; the last ``--hold``
+days of every unit choose the epoch. ``tell``: draws for days of a year that nobody has seen beside draws of the law, and what is right about them: size by
+scale, the share of the rest that the mean of the draws knows, CRPS.
+
+The units hold the need on the grid of the maps, and the way there and back smooths the small scales. So a draw goes the same way before its
+covariances are set beside those of what is left.
+
+    U="h1979 h1981 h1983 h1985 h1987 u1 u2"
+    python scripts/topo/day_matched.py answers --units $U --panel e5c
+    python scripts/topo/day_matched.py answers --units 2017 --panel e6c
+    python scripts/topo/day_matched.py law --units $U --known e5c --panel e6c --creation b6 --name m1
+    python scripts/topo/day_matched.py fit --units $U --name m1 --width 64 --epochs 12
+    python scripts/topo/day_matched.py tell --name m1
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import day_end as de  # noqa: E402
+import day_frame as df  # noqa: E402
+import day_level as dl  # noqa: E402
+import day_units as du  # noqa: E402
+
+ROOT = du.ROOT
+BANDS = ((1, 5), (6, 12), (13, 20), (21, 25))
+MOST, LOW, STEP = 25.0, -4.5, 0.03  # what the 8 bits stand for: of a mean up to 25 times the row's size the signed root, of ln σ steps of 0.03 from -4.5 on
+
+
+def still(f):
+    """``f`` without gradients."""
+    def g(a):
+        import torch
+        with torch.no_grad():
+            return f(a)
+    return g
+
+
+def file(a, end, name=None):
+    return os.path.join(ROOT, "runs/topo/day_operator", f"{name or a.name}.{end}")
+
+
+def coded(known, size):
+    """The mean (in units of the rows) and ln σ in 8 bits."""
+    k = known.sign() * (known.abs() / MOST).clamp_max(1).sqrt() * 127
+    return k.round().to(known.new_empty(0).char().dtype), ((size - LOW) / STEP).round().clamp(0, 255).byte()
+
+
+def read(known, size):
+    k = known.float() / 127
+    return k * k.abs() * MOST, size.float() * STEP + LOW
+
+
+class Degrees:
+    """The modes by degree, their way to the mesh and to the grid of the maps and back, for rows in their units."""
+
+    def __init__(self, ref):
+        import torch
+        from ncore.stochastic.matched import slices
+        from ncore.stochastic.panel import grid_to_cells
+        self.t, self.deg, self.P = torch, np.asarray(ref["deg"]).astype(int), ref["P"]
+        self.at, z = slices(self.deg), df.load(ref["collection"], ())
+        self.unit = torch.as_tensor(ref["size"] / ref["area"] ** 0.5).float()[None, :, None]
+        self.to_cells = torch.tensor(grid_to_cells(ref["lat"], ref["lon"], np.asarray(ref["xyz"], float))).float().T  # [H · W, V]
+        self.inv, self.fwd, self.to_modes, self.to_grid = (torch.as_tensor(np.asarray(v)).float() for v in (z["inv"], z["fwd"], ref["to_modes"], ref["to_grid"]))
+
+    def sized(self, u, size):
+        """The modes u [B, P, M] with the size exp(``size`` [B, P, H · W]) at every place, as the core gives it to them on the mesh."""
+        return ((u @ self.inv) * (size @ self.to_cells).exp()) @ self.fwd
+
+    def second(self, x, y=None):
+        """Σ x yᵀ [N + 1, R, R] over the days and the modes of every degree of x, y [B, R, M]."""
+        flat = lambda v, s: v[..., s].transpose(0, 1).flatten(1).double()  # noqa: E731
+        return np.stack([(flat(x, s) @ flat(x if y is None else y, s).T).numpy() for s in self.at])
+
+
+class Law:
+    """Draws of the creation's law on the modes, in units of the rows and before the size of a place. ``fill``: a pool of ``n`` drawn anew every epoch, two of
+    which are mixed for a lesson."""
+
+    def __init__(self, name, D, gen, n: int = 0):
+        import torch
+        from ncore.stochastic.day_operator import Creation
+        self.t, self.law, self.D, self.gen, self.n = torch, Creation.of(torch.load(file(None, "pt", name), map_location="cpu", weights_only=False)), D, gen, n
+
+    def draw(self, B, rows=None):
+        return (self.law(self.t.randn(B, 2 * self.D.P, len(self.D.deg), generator=self.gen)) / self.D.unit)[:, :rows]
+
+    def fill(self):
+        self.pool = self.t.cat([self.draw(min(64, self.n - k), self.D.P) for k in range(0, self.n, 64)])
+
+    def __call__(self, B):
+        """Two of the pool turned into one another by an angle: as Gaussian as they, and new."""
+        i, j = self.t.randint(self.n, (2, B), generator=self.gen)
+        a = 2 * np.pi * self.t.rand(B, 1, 1, generator=self.gen)
+        return a.cos() * self.pool[i] + a.sin() * self.pool[(i + 1 + j % (self.n - 1)) % self.n]
+
+
+@still
+def answers(a):
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    ref = du.common(a)
+    D, area = Degrees(ref), ref["counts"]["scores"].area
+    for u in a.units:
+        t0, out = time.time(), [os.path.join(ROOT, a.units_dir, u, f"{a.panel}.{k}.npy") for k in ("known", "size")]
+        if all(map(os.path.exists, out)):
+            continue
+        X, target, days = du.of_units(a, ref, [u])
+        says, shape, left = dl.panel(a, ref, X, days), (len(X), D.P, len(ref["lat"]) * len(ref["lon"])), np.zeros(2)
+        known, size = (np.lib.format.open_memmap(f + ".new", "w+", dtype=t, shape=shape) for f, t in zip(out, (np.int8, np.uint8)))
+        for i in np.array_split(np.arange(len(X)), -(-len(X) // 32)):
+            m, s = says(i)
+            m, y = (m / D.unit) @ D.to_grid, torch.from_numpy(target[i].astype(np.float32))
+            left += [float((v.square() @ area).sum()) for v in (y - m, y)]
+            known[i], size[i] = (v.numpy() for v in coded(m[:, :D.P], 0.5 * s[:, :D.P]))
+        for v, f in zip((known, size), out):
+            v.flush()
+            os.replace(f + ".new", f)
+        print(f"{u}: {len(X)} days, left of the need {left[0] / left[1]:.4f} ({time.time() - t0:.0f} s)", flush=True)
+
+
+@still
+def law(a):
+    """T: from a draw, sized, to one with the covariances of what is left; q: what is left of a row, its rms on the grid; "back": the factors by row and
+    degree that undo what the way over the grid does to such a field; "of_end": what the law's mean of a day has of its end."""
+    import torch
+    from ncore.stochastic.matched import carried
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    ref, out, gen = du.common(a), {"creation": a.creation, "known": a.known, "panel": a.panel}, torch.Generator().manual_seed(a.seed)
+    D, P, area = Degrees(ref), ref["P"], ref["counts"]["scores"].area
+    draws = Law(a.creation, D, gen)
+    for side, units, panel in (("lessons", a.units, a.known), ("use", [str(a.year)], a.panel)):
+        target, known, said = (du.Files([os.path.join(ROOT, a.units_dir, u, f"{f}.npy") for u in units]) for f in ("target", f"{panel}.known", f"{panel}.size"))
+        some = np.arange(0, len(target), -(-len(target) // a.some))
+        E, was, back, q, N = 0.0, 0.0, 0.0, 0.0, len(some)
+        for i in np.array_split(some, -(-N // 64)):
+            k, s = read(torch.from_numpy(known[i]), torch.from_numpy(said[i]))
+            r, c = torch.from_numpy(target[i][:, :P].astype(np.float32)) - k, D.sized(draws.draw(len(i), P), s)
+            seen = (c @ D.to_grid) @ D.to_modes
+            E, was, q = E + D.second(r @ D.to_modes), was + D.second(seen), q + (r.square() @ area).sum(0).numpy()
+            back = back + np.stack([[np.bincount(D.deg, (x * seen).double().sum(0)[p].numpy()) for p in range(P)] for x in (c, seen)])
+        n = N * np.bincount(D.deg)[:, None, None]
+        out[side] = {"E": E / n, "was": was / n, "q": np.sqrt(q / N), "back": back}
+    # how the rows go together is read from the many years, how large they are for the panel in use from the year that it has not seen
+    size = lambda C: np.sqrt(np.maximum(np.einsum("nrr->nr", C), 1e-30))  # noqa: E731
+    f = size(out["use"]["E"]) / size(out["lessons"]["E"])
+    out["use"]["E"] = out["lessons"]["E"] * f[:, :, None] * f[:, None]
+    for v in (out["lessons"], out["use"]):
+        v["T"] = carried(v["was"], v["E"])
+    back = sum(v.pop("back") for v in (out["lessons"], out["use"]))
+    out["back"] = back[0] / np.maximum(back[1], 1e-30) * (np.arange(back.shape[-1]) > 0)
+    S = sum(D.second(draws.draw(64)) for _ in range(32))
+    out["of_end"] = np.stack([np.linalg.lstsq(c[:P, :P] + 1e-6 * np.diag(np.diag(c[:P, :P])), c[:P, P:], rcond=None)[0].T * (n > 0) for n, c in enumerate(S)])
+    torch.save(out, file(a, "law.pt"))
+    lay, n = lambda v: "  ".join(f"{k} {v[r0:r1].mean():.2f}" for k, (r0, r1) in ref["rows"].items()), np.bincount(D.deg)[1:, None]  # noqa: E731
+    for k in ("lessons", "use"):
+        E, was, T = (out[k][v][1:] for v in ("E", "was", "T"))
+        same = np.einsum("nrs,nsr->nr", T, was) / (size(was) * size(E))
+        print(f"{k}: rms of the rest {lay(out[k]['q'])}; over that of the sized draws {lay(np.sqrt((n * size(E)**2).sum(0) / (n * size(was)**2).sum(0)))}; correlation of a draw with what the map makes of it {lay((n * same).sum(0) / n.sum())}")
+    print("the way over the grid undone by the factors, degrees 1 5 10 15 20 25 30: " + "  ".join(f"{out['back'][:, k].mean():.2f}" for k in (1, 5, 10, 15, 20, 25, 30) if k < back.shape[-1]) +
+          f"\nof the law's mean of a day its end tells {lay(1 - np.stack([np.diag(c[P:, P:] - b @ c[:P, P:]) for b, c in zip(out['of_end'][1:], S[1:])]).sum(0) / np.stack([np.diag(c[P:, P:]) for c in S[1:]]).sum(0))}\n→ {os.path.relpath(file(a, 'law.pt'), ROOT)}")
+
+
+class Lessons(Degrees):
+    """Days of the units as the flow is shown them, and what the panel ``panel`` has left of the rows of their ends; ``side``: which of the law's two maps
+    the base takes."""
+
+    def __init__(self, a, ref, units, panel, z, side="lessons"):
+        super().__init__(ref)
+        self.H, self.W = len(ref["lat"]), len(ref["lon"])
+        self.X, self.target, self.days = du.of_units(a, ref, units)
+        self.said = [du.Files([os.path.join(ROOT, a.units_dir, u, f"{panel}.{k}.npy") for u in units]) for k in ("known", "size")]
+        self.N = de.Net(self.days, self.X, 8, 1, 0.0)  # what shows a day to a network of the panel
+        self.signs, self.area = (self.N.sign, de.signs(ref["rows"], self.P)), ref["counts"]["scores"].area
+        self.T, self.q = self.t.as_tensor(z[side]["T"]).float(), self.t.as_tensor(z[side]["q"]).float()[None, :, None]
+
+    def __len__(self):
+        return len(self.target)
+
+    def shown(self, i):
+        """The panel's maps of the days ``i`` without the fixed ones and these [B, …, H, W]."""
+        x = self.N.shown(i)
+        return x[:, :-6], x[:, -6:]
+
+    def panel(self, i):
+        """(known, ln σ) [B, P, H · W] in units of the rows."""
+        return read(*(self.t.from_numpy(v[i]) for v in self.said))
+
+    def need(self, i):
+        return self.t.from_numpy(self.target[i][:, :self.P].astype(np.float32))
+
+    def maps(self, x):
+        return x.view(len(x), -1, self.H, self.W)
+
+    def base(self, u, size):
+        """The base of the flow [B, P, H · W], in units of what is left of the rows, from draws ``u`` of the law."""
+        from ncore.stochastic.matched import by_degree
+        return by_degree(self.T, self.sized(u, size), self.at) @ self.to_grid / self.q
+
+
+def missed(L, flow, law, i, gen, turned):
+    """(square of what the velocity misses, square of the velocity) of the days ``i`` at times spread over the way, over the sphere and the rows."""
+    from ncore.stochastic.matched import between
+    t = (L.t.rand(1, generator=gen) + L.t.arange(len(i)) / len(i)) % 1.0
+    known, size = L.panel(i)
+    w, v = between(L.base(law(len(i)), size), (L.need(i) - known) / L.q, t)
+    shown, fixed = L.shown(i)
+    d = flow(shown, L.maps(known), L.maps(size), L.maps(w), t, fixed, turned).flatten(2) - v
+    return (d.square() @ L.area).mean(), (v.square() @ L.area).mean()
+
+
+def fit(a):
+    import torch
+    from muon import steps
+    from ncore.stochastic.matched import Matched
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    torch.manual_seed(a.seed)
+    ref, z = du.common(a), torch.load(file(a, "law.pt"), map_location="cpu", weights_only=False)
+    L, new = Lessons(a, ref, a.units, z["known"], z), Lessons(a, ref, [str(a.year)], z["panel"], z, "use")
+    at = np.asarray(L.X.at)
+    held = np.concatenate([np.arange(e - a.hold, e) for e in at[1:]])
+    tr, te = np.setdiff1d(np.arange(at[-1]), held), np.arange(0, len(new), 4)
+    gen, rng, part, asked = torch.Generator().manual_seed(a.seed), np.random.default_rng(a.seed), file(a, "matched.part"), {**vars(a), "days": len(tr)}
+    law, flow = Law(z["creation"], L, gen, a.pool), Matched(*L.signs, a.width, a.blocks, a.drop)
+    net, lr = flow.net, a.lr or 2e-3 * 64 / a.width
+    opt = steps(net, a.steps, lr, a.decay, a.faster)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.15)
+    slow, first, best, state = {k: v.clone() for k, v in net.state_dict().items()}, 0, 1e9, None
+    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} of {a.year} read; {sum(p.numel() for p in net.parameters()) / 1e6:.2f} M weights", flush=True)
+    if os.path.exists(part):
+        was = torch.load(part, map_location="cpu", weights_only=False)
+        if was["asked"] == asked:
+            net.load_state_dict(was["net"]), opt.load_state_dict(was["opt"]), sched.load_state_dict(was["sched"])
+            slow, first, best, state, rng.bit_generator.state = (was[k] for k in ("slow", "epochs", "best", "state", "rng"))
+            gen.set_state(was["gen"])
+            torch.set_rng_state(was["drop"])
+            print(f"  goes on after epoch {first}", flush=True)
+    net.to(memory_format=torch.channels_last)
+
+    def judged(L, ix):
+        """The share of the velocity that is missed on the days ix, with the same draws every time."""
+        s, law.gen = np.zeros(2), torch.Generator().manual_seed(7)
+        law.fill()
+        with torch.no_grad():
+            for i in np.array_split(ix, -(-len(ix) // 32)):
+                s += np.array([float(v) for v in missed(L, flow, law, i, law.gen, None)]) * len(i)
+        law.gen = gen
+        return s[0] / s[1]
+
+    t0 = time.time()
+    for ep in range(first, a.epochs):
+        law.fill()
+        net.train()
+        net.half = not a.full
+        seen = np.zeros(2)
+        perm = rng.permutation(tr)
+        for j in range(0, len(perm), a.batch):
+            i = perm[j:j + a.batch]
+            opt.zero_grad()
+            miss, all_ = missed(L, flow, law, i, gen, bool(rng.integers(2)))
+            miss.backward()
+            if torch.isfinite(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)):
+                opt.step()
+                seen += np.array([miss.item(), all_.item()]) * len(i)
+            sched.step()
+            n = (ep * len(perm) + j) / a.batch
+            with torch.no_grad():
+                for k, q in net.state_dict().items():
+                    slow[k].lerp_(q, 1 - min(a.slow, (1 + n) / (10 + n)))
+            if a.verbose and j // a.batch % 50 == 0:
+                print(f"    step {j // a.batch} of {-(-len(perm) // a.batch)}: missed {seen[0] / max(seen[1], 1e-9):.4f} ({time.time() - t0:.0f} s)", flush=True)
+        net.eval()
+        net.half = False
+        fast = {k: v.clone() for k, v in net.state_dict().items()}
+        net.load_state_dict(slow)
+        val = judged(L, held), judged(new, te)
+        if val[0] < best:
+            best, state = val[0], {k: v.clone() for k, v in slow.items()}
+        net.load_state_dict(fast)
+        torch.save({"asked": asked, "net": fast, "slow": slow, "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": rng.bit_generator.state, "gen": gen.get_state(), "drop": torch.get_rng_state(),
+                    "best": best, "state": state, "epochs": ep + 1}, part + ".new")
+        os.replace(part + ".new", part)
+        print(f"  epoch {ep + 1}: of the velocity's square missed: fitted {seen[0] / seen[1]:.4f}, held-out days {val[0]:.4f}, {a.year} {val[1]:.4f} (1: the Gaussian law is all there is) "
+              f"({time.time() - t0:.0f} s)", flush=True)
+        torch.save({"state": state, "width": a.width, "blocks": a.blocks, "signs": L.signs, "law": z, "years": sorted({L.days.dates[i].year for i in tr}), "unit": L.unit[0, :, 0],
+                    "land": ref["st"]["land_sea_mask"], "height": ref["st"]["geopotential_at_surface"] / 9.81e3, **{k: ref[k] for k in ("keep", "rows", "lat", "lon", "xyz", "cells_to_grid")}},
+                   file(a, "matched.pt"))
+    os.remove(part)
+
+
+@still
+def tell(a):
+    import torch
+    from ncore.stochastic.matched import Matched
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    t0, ref, ck = time.time(), du.common(a), torch.load(file(a, "matched.pt"), map_location="cpu", weights_only=False)
+    L = Lessons(a, ref, [str(a.year)], ck["law"]["panel"], ck["law"], "use")
+    flow = Matched(*ck["signs"], ck["width"], ck["blocks"])
+    flow.net.load_state_dict(ck["state"])
+    flow.eval()
+    days, area, deg, M = np.arange(2, len(L), a.every_unseen), L.area, torch.as_tensor(L.deg), a.members
+    law = Law(ck["law"]["creation"], L, torch.Generator().manual_seed(a.seed))
+    out = {k: [] for k in ("known", "rest", "law", "flow")}
+    for i in np.array_split(days, -(-len(days) // 16)):
+        known, size = L.panel(i)
+        maps, fixed = L.shown(i)
+        u = law.draw(len(i) * M, L.P).view(len(i), M, L.P, -1)
+        u = (u - u.mean(1, keepdim=True)) * (M / (M - 1)) ** 0.5
+        more = lambda v: v.repeat_interleave(M, 0)  # noqa: E731
+        b = L.base(u.flatten(0, 1), more(size))
+        w = flow.draw(more(maps), more(L.maps(known)), more(L.maps(size)), L.maps(b), more(fixed), a.flow_steps)
+        for k, v in (("known", known), ("rest", L.need(i) - known), ("law", (b * L.q).view(len(i), M, L.P, -1)), ("flow", (w.flatten(2) * L.q).view(len(i), M, L.P, -1))):
+            out[k].append(v.half())
+    out = {k: torch.cat(v).float() for k, v in out.items()}
+    print(f"{len(days)} days of {a.year}, {M} draws of each ({time.time() - t0:.0f} s)")
+    lev = list(ref["levels"])
+    shown = {f"{k}{p}": r0 + lev.index(p) for k, (r0, _) in ref["rows"].items() if k != "lnps" for p in ((700,) if k == "q" else (250, 500, 850)) if p in lev} | {"lnps": ref["rows"]["lnps"][0]}
+
+    def bands(x):
+        c = (x.flatten(0, -3) @ L.to_modes).square()
+        return np.array([[float(c[:, r][..., (deg >= lo) & (deg <= hi)].sum(-1).mean()) for lo, hi in BANDS] for r in shown.values()])
+
+    size = bands(out["rest"])
+    for k in ("law", "flow"):
+        d = out[k]
+        mean, near = d.mean(1), (d - out["rest"][:, None]).abs().mean(1)
+        far = (d[:, :, None] - d[:, None]).abs().sum((1, 2)) / (2 * M * M)
+        crps, err = ((near - far) @ area).mean(0), bands(out["rest"] - mean) / size
+        print(f"{k:5s}: size over the rest's by row and degrees {' '.join(f'{lo}-{hi}' for lo, hi in BANDS)}: " + "  ".join(f"{n} " + " ".join(f"{v:.2f}" for v in q) for n, q in zip(shown, bands(d) / size)))
+        print("       the rest with the mean of the draws taken off, over it: " + "  ".join(f"{n} " + " ".join(f"{v:.3f}" for v in q) for n, q in zip(shown, err)))
+        print("       CRPS (own number of members): " + "  ".join(f"{n} {float(crps[r]):.4f}" for n, r in shown.items()), flush=True)
+    if a.keep:
+        np.savez(a.keep, ix=days, **{k: v.half().numpy() for k, v in out.items()})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["answers", "law", "fit", "tell"])
+    ap.add_argument("--name", help="runs/topo/day_operator/<name>.law.pt and .matched.pt")
+    ap.add_argument("--units", nargs="+", default=[])
+    ap.add_argument("--units-dir", default="runs/topo/units")
+    ap.add_argument("--out-dir", default="runs/topo/day_end")
+    ap.add_argument("--panel", default="e6c", help="answers: the panel that is asked; law: the one that the forecasts use")
+    ap.add_argument("--known", default="e5c", help="law: the panel whose answers are the lessons")
+    ap.add_argument("--creation", default="b6")
+    ap.add_argument("--some", type=int, default=1600, help="law: the most days of the units that are read, spread over all of them")
+    ap.add_argument("--year", type=int, default=2017, help="the year that no panel has seen")
+    ap.add_argument("--every-unseen", type=int, default=4, help="tell: every so many days of the unseen year")
+    ap.add_argument("--hold", type=int, default=45, help="fit: the last days of every unit are held out")
+    ap.add_argument("--width", type=int, default=64)
+    ap.add_argument("--blocks", type=int, default=1)
+    ap.add_argument("--drop", type=float, default=0.0)
+    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
+    ap.add_argument("--decay", type=float, default=0.01)
+    ap.add_argument("--steps", choices=["adamw", "muon"], default="muon")
+    ap.add_argument("--faster", type=float, default=1.0)
+    ap.add_argument("--slow", type=float, default=0.998, help="fit: the weights that are kept follow those of the steps so slowly")
+    ap.add_argument("--full", action="store_true", help="single instead of half precision")
+    ap.add_argument("--pool", type=int, default=256, help="fit: draws of the law made anew every epoch, two of which are mixed for a lesson")
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--members", type=int, default=4, help="tell: draws of a day")
+    ap.add_argument("--flow-steps", type=int, default=4)
+    ap.add_argument("--keep", help="tell: keeps known, rest and draws of the day's end in this file")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    {"answers": answers, "law": law, "fit": fit, "tell": tell}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()
