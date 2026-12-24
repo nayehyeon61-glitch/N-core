@@ -50,7 +50,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
     a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
                         hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, reach=4000.0, members=4, days=30, seed=0, times=0, rounds=3,
-                        exact=False, spread=90.0, costs=None, bonds=None, begin=None)
+                        exact=False, open=0.0, spread=90.0, costs=None, bonds=None, begin=None)
     return a, truth, boards, basis, dates
 
 
@@ -215,6 +215,17 @@ def test_a_board_that_is_a_chain_of_pairs_at_their_places(world, monkeypatch, tm
     script.bonded(a)
     y = RefinedBoard(str(Path(a.out_dir) / "bound.pt"))(x, before, S, torch.Generator().manual_seed(0), hour=h)
     assert torch.equal(y[:, :K], z[:, :K]) and 0.1 < (y[:, K:] != z[:, K:])[(z[:, :K] > LEAST).repeat_interleave(2, 1)].float().mean() < 0.9
+    # an open chain gives the pairs of its own boards no places; and some of the fitted times are told what such a chain expects, in the seen years only
+    monkeypatch.setattr(script, "remembered", lambda a, days, h: np.where([d == days[0] for d in days], np.nan, 2.5)[:, None, None, None] * np.ones(n, np.float32))
+    a.open, a.name = 1.0, "chain"
+    D2, keep2 = script.pairs_of(a, a.hours)
+    other = (D2["was"] != D["was"]).any((2, 3))
+    assert not other[D["year"] == 2017].any() and not np.delete(other, np.s_[K: 2 * K], 1).any() and 0.9 < other[D["year"] == 2016][:, K: 2 * K].mean() < 1
+    assert keep2["motion"]["chain"]["open"] and not keep["motion"]["chain"]["open"]
+    R.motion.chain.open = True
+    vague = R(x, before, S, torch.Generator().manual_seed(0), hour=h)
+    assert vague.shape == (3, 5 * K, H, W) and torch.equal(vague[:, :K], z[:, :K]) and R(x, vague, S, torch.Generator().manual_seed(0), hour=h).shape == vague.shape
+    a.open = 0.0
     # and another board's networks may go on from its own
     a.lr = 1e-12
     for u, v in zip(script.Fitter(a, D, keep).panel(np.arange(16), R.nets.state_dict()).state_dict().values(), R.nets.state_dict().values()):

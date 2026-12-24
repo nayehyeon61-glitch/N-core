@@ -1,6 +1,7 @@
 """Which pair goes on as which, and what that costs, learned from the boards alone (scripts/topo/pair_chains.py, design.md §65.45)."""
 import json
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -53,6 +54,29 @@ def test_the_costs_are_learned_from_the_boards_alone(tmp_path, monkeypatch, caps
     assert abs(q.birth[seen][:, [flat, deep]].sum(1).mean() / BORN - 1) < 0.25
     go = pc.laws(a)
     assert np.abs(go[:, :3] - 0.9).max() < 0.05 and "by chance alone" in capsys.readouterr().out
+    # from the cells alone: how sure that is, and what a chain expects that has the places of some analyses and the cells of all
+    (tmp_path / "fine").mkdir()
+    np.savez(tmp_path / "fine" / "static.npz", lat=np.linspace(-90, 90, 121), lon=1.5 * np.arange(240))
+    a.fine, a.unseen, a.again = str(tmp_path / "fine"), [2016], 20
+    pc.sure(a)
+    said = [[float(w) for w in re.findall(r"-?\d+\.\d+", x.split("taken")[1])] for x in capsys.readouterr().out.splitlines() if "taken for sure" in x]
+    assert len(said) == 24 and (np.array(said)[:, 2] > np.array(said)[:, :2].max(1) - 0.02).all() and (np.array(said)[:, 2] > 0.05).all()
+    pc.opened(a)
+    seen, true = np.load(tmp_path / "2016.open.npy"), np.log1p(out[:, :, :2].astype(np.float32)).reshape(T, K, 32, 64)
+    assert seen.shape == true.shape and np.isnan(seen[0]).all() and np.isfinite(seen[1:]).all()
+    likes = [np.mean([np.corrcoef(seen[t, :, 4:-4].ravel(), true[t, :, 4:-4].ravel())[0, 1] for t in range(n, T, 20)]) for n in (1, 2, 5, 19)]
+    assert likes[0] > likes[1] + 0.02 and min(likes[1:]) > 0.5 and abs(likes[2] - likes[3]) < 0.05, likes  # what is known of a place is forgotten
+
+
+def test_how_sure_a_combination_is_is_learned_from_the_places():
+    rng, n = np.random.default_rng(0), 40000
+    g, gain, truth = rng.integers(3, size=n), rng.normal(1, 2, n), np.array([(0.5, -0.4), (1.0, 0.0), (0.3, 0.6)])
+    q = 1 / (1 + np.exp(-(truth[g] * np.stack([gain, np.ones(n)], 1)).sum(1)))
+    p = rng.dirichlet(np.full(16, 0.15), n)  # where in its cell the wind has taken it; with 1 − q it is another one, that lies anywhere
+    point = np.where(rng.random(n) < q, (p.cumsum(1) < rng.random((n, 1))).sum(1).clip(max=15), rng.integers(16, size=n))
+    got = pc.sureness(gain, np.log(16 * p[np.arange(n), point] + 1e-30), g, 4)
+    assert np.abs(got[:3] - truth).max() < 0.12
+    assert np.abs(got[3] - got[:3].mean(0)).max() < 0.5  # one of which nothing was seen: what holds for all
 
 
 def test_what_binds_the_pairs_is_learned_from_their_places(tmp_path, capsys):

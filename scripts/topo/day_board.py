@@ -93,10 +93,20 @@ def motion_of(a, keep, z, days, doy, on):
     chain = None
     if a.exact:
         with np.load(os.path.join(ROOT, a.costs)) as c:
-            keep["chain"] = {"spread": a.spread, "costs": dict(c), **bonds_of(a)}
+            keep["chain"] = {"spread": a.spread, "costs": dict(c), "open": a.open > 0, **bonds_of(a)}
         chain = Chain(keep["lat"], keep["lon"], MOVES, **keep["chain"])
     move = Motion(Carrier(keep["lat"], keep["lon"], keep["deg"], keep["to_grid"]), range(3), clim, np.zeros((4, 3, 6, H, W)), np.ones(6), np.ones(len(PAIRS) * len(ROWS)), keep["lon"], chain)
     return move, xbar.float()
+
+
+def remembered(a, days, h):
+    """[n, K, H, W]: what an ``open`` chain that has the places of every tenth day's pairs expects of the cells at the hour ``h`` of the ``days`` after the starts
+    (``pair_chains.py open``), ln(1 + depth)."""
+    when, files = [dt.datetime(d.year, d.month, d.day) + dt.timedelta(hours=24 + 6 * h) for d in days], {}
+    for t in when:
+        if t.year not in files:
+            files[t.year] = np.load(os.path.join(ROOT, os.path.dirname(a.costs), f"{t.year}.open.npy"), mmap_mode="r")
+    return np.stack([files[t.year][(t.timetuple().tm_yday - 1) * 4 + t.hour // 6] for t in when]).astype(np.float32)
 
 
 def pairs_of(a, hours):
@@ -108,7 +118,7 @@ def pairs_of(a, hours):
     st, t0 = np.load(os.path.join(ROOT, a.starts, "static.npz")), time.time()
     lat, lon = st["lat"].astype(float), st["lon"].astype(float)
     H, W, w = len(lat), len(lon), np.cos(np.deg2rad(st["lat"].astype(float))).astype(np.float32)[:, None] * np.ones((1, len(st["lon"])), np.float32)
-    D, keep, hours = None, None, sorted(set(hours) | {3}, reverse=True)
+    D, keep, hours, draw = None, None, sorted(set(hours) | {3}, reverse=True), np.random.default_rng(a.seed)
     for k, h in enumerate(hours):
         o, rows = df.rows_of(a.collection, "truth", h, True)
         if keep is None:
@@ -175,6 +185,10 @@ def pairs_of(a, hours):
             else:
                 wind = blows(i)
                 D["was"][j] = move(wind, before[i], S[i], h, move.pairs(wind, before[i])).numpy()
+                if a.exact and a.open:
+                    vague = remembered(a, [days[t] for t in i], h) + move.shallow(before[i], wind).numpy() - np.tensordot(S[i], clim, 1)
+                    some = (draw.random(len(i)) < a.open) & train[ok[i]] & np.isfinite(vague[:, 0, 0, 0])
+                    D["was"][j[some], K: 2 * K] = vague[some] / keep["unit"][None, :, None, None]
     return D, keep
 
 
@@ -678,6 +692,8 @@ def main():
     ap.add_argument("--exact", action="store_true", help="with --step 6: the board is a chain, its pairs go with the wind from their exact places (``chain.Chain``)")
     ap.add_argument("--spread", type=float, default=90.0, help="with --exact: km, how far around where the wind takes it a pair is expected")
     ap.add_argument("--costs", default="runs/topo/chains/costs.npz", help="with --exact: of the combinations (``pair_chains.py learn``)")
+    ap.add_argument("--open", type=float, default=0.0, help="with --exact: the chain is open (``chain.Chain``), and at this share of the fitted times the wind's part of what the "
+                    "networks are told is what a forecast's own chain would know (``pair_chains.py open``), not what the exact places tell")
     ap.add_argument("--bonds", help="with --exact, or mode bonds: what holds near pairs at their places (``pair_chains.py bonds``)")
     ap.add_argument("--sweeps", type=int, default=2, help="with --bonds: how often every pair looks for its place")
     ap.add_argument("--begin", help="fit: the networks and the seeds go on from those of this board, which is told of the same things")

@@ -26,8 +26,8 @@ def some(seed=0, B=2, share=0.15):
 def test_a_solid_rotation_takes_every_pair_round_by_the_same_angle():
     board, chain = some(), Chain(LAT, LON, (1.0, 1.0, 1.0))
     angle = 2.3 * math.radians(5.625)  # 2.3 cells in six hours
-    b, k, z, y, x = chain.carried(board, spun(angle / 21600).expand(2, -1, -1, -1))
-    b0, k0, z0, y0, x0 = chain.carried(board, torch.zeros(2, 6, 32, 64))
+    b, k, z, y, x, _ = chain.carried(board, spun(angle / 21600).expand(2, -1, -1, -1))
+    b0, k0, z0, y0, x0, _ = chain.carried(board, torch.zeros(2, 6, 32, 64))
     assert len(b) == int((board[:, :K] > LEAST).sum()) and torch.equal(z, z0)  # as many as before, as deep as before: no class changes
     inner = np.abs(LAT[0] + 5.625 * y0.numpy()) < 80
     turn = ((x - x0 + 32) % 64 - 32).numpy()[inner]
@@ -59,7 +59,7 @@ def test_a_board_that_the_wind_has_moved_is_the_same_pairs():
     pairs = chain.carried(board, spun(1.0 * math.radians(5.625) / 21600))  # one cell to the east
     new = board.roll(1, -1)
     e, gain, mate = chain.match(pairs, new[:, :K], new[:, K:])
-    b, k, z, y, x = pairs
+    b, k, z, y, x, _ = pairs
     assert (mate >= 0).mean() > 0.97
     there = new[:, :K].reshape(-1)[mate[mate >= 0]]
     assert torch.allclose(there, z[torch.as_tensor(mate >= 0)], atol=1e-6)
@@ -78,6 +78,30 @@ def test_pairs_that_go_on_keep_their_place_and_new_ones_get_one():
     assert off.abs().median() * 625 < 90 and not out[:, K:][~on].any()  # what the wind leaves unsaid, not anywhere in the cell
     alone = chain.combined(tuple(v[:0] for v in pairs), board[:, :K], torch.Generator().manual_seed(1))[:, K:][on]
     assert abs(float(alone.std()) - 1 / math.sqrt(12)) < 0.02
+
+
+def test_a_pair_of_which_only_the_cell_is_known_goes_along_as_a_chain_over_it():
+    z, wind, more = some(5, B=1, share=0.03)[:, :K], spun(0.4 * math.radians(5.625) / 21600), {"costs": costs().state()}
+    chain, drawn, n = Chain(LAT, LON, (1.0, 1.0, 1.0), open=True, **more), Chain(LAT, LON, (1.0, 1.0, 1.0), **more), 300
+    known = chain.combined(None, z)
+    assert known.shape[1] == 5 * K and torch.allclose(known[:, 3 * K:].max(), torch.tensor(1 / 12), atol=0.02)
+    E = chain.onto(chain.carried(known, wind, K), 1, K)[0]
+    many = drawn.combined(None, z.expand(n, -1, -1, -1), torch.Generator().manual_seed(1))
+    D = drawn.onto(drawn.carried(many, wind.expand(n, -1, -1, -1)), n, K).mean(0)
+    assert (E - D).square().sum() < 0.02 * D.square().sum()  # φ_# of the mean is the mean of φ_#
+    # a place that is known stays known as far as it is sure that the pair is the same one
+    board, vague = some(5, B=1, share=0.03), {}
+    for b in (-50.0, 0.0, 50.0):
+        c = costs()
+        c.sure[:] = (0.0, b)
+        chain = Chain(LAT, LON, (1.0, 1.0, 1.0), costs=c.state(), open=True)
+        pairs = chain.carried(board, torch.zeros(1, 6, 32, 64))
+        (cell, p), (at, goes, _, _), born = chain.laws(pairs, z), chain.going(pairs, z), chain.laws(None, z)[1]
+        n = torch.searchsorted(cell, at)
+        assert torch.allclose(p.exp().sum(1), torch.ones(len(p))) and torch.allclose(p[n].exp(), goes.exp() if b > 0 else 0.5 * (goes.exp() + born[n].exp()) if b == 0 else born[n].exp(), atol=1e-5)
+        out = chain.combined(pairs, z)
+        vague[b] = float(out[:, 3 * K:][(z > LEAST).repeat_interleave(2, 1)].mean())
+    assert vague[50.0] < 0.5 * vague[0.0] < 0.5 * vague[-50.0]
 
 
 def test_the_points_of_a_cell_are_those_of_the_refined_field():

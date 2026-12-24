@@ -29,7 +29,7 @@ import torch
 from torch import nn
 
 from ncore.manifold.persistence import MergeForest, grid_edges
-from ncore.stochastic.chain import Chain, cells
+from ncore.stochastic.chain import LEAST, Chain, cells
 from ncore.stochastic.panel import UNet, fixed_channels, within
 
 LEVELS = (250, 500, 850)
@@ -408,13 +408,19 @@ class Motion:
 
     def pairs(self, wind, before):
         """The pairs of the board six hours ago where the wind has taken them (``Chain.carried``); None if their places are not known."""
-        return None if self.chain is None or before is None or before.shape[1] == self.K else self.chain.carried(before, wind)
+        return None if self.chain is None or before is None or before.shape[1] == self.K else self.chain.carried(before, wind, self.K)
+
+    def shallow(self, before, wind):
+        """[B, K, H, W]: what the wind makes, cell by cell, of the pairs of the board ``before`` that a chain does not follow."""
+        z = before[:, : self.K]
+        return self.carrier(z * (z <= LEAST), wind)
 
     def __call__(self, wind, before, S, h, pairs=None):
-        """[B, 2K + 8, H, W] from the wind of the hour ``h`` and the board six hours ago (None: the season's), whose ``pairs`` may have been carried."""
+        """[B, 2K + 8, H, W] from the wind of the hour ``h`` and the board six hours ago (None: the season's), whose ``pairs`` may have been carried; the
+        cells know the pairs that are too shallow to be followed, too."""
         was = self.season(S, h - 1)
         before = was if before is None else before[:, : self.K]
-        moved = self.carrier(before, wind) if pairs is None else self.chain.onto(pairs, len(before), self.K)
+        moved = self.carrier(before, wind) if pairs is None else self.chain.onto(pairs, len(before), self.K) + self.shallow(before, wind)
         sun = self.lon + 0.5 * math.pi * h
         sun = torch.as_tensor(np.stack([np.cos(sun), np.sin(sun)])).float()[None, :, None].expand(len(wind), 2, *wind.shape[-2:])
         return torch.cat([(before - was) / self.unit, (moved - self.season(S, h)) / self.unit, wind / self.wind_unit, sun], 1)

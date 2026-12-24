@@ -53,13 +53,16 @@ class Costs:
         goes [G, Q]      how likely a pair is still there after the step
         grows [G, Q, Q]  its depth then, given that before
         birth [G, Q]     how many are born in 10⁶ km² in one step
-        wide [G, 2], near [G]   what the wind leaves unsaid of its way: two normal laws (km), and the share of the first"""
+        wide [G, 2], near [G]   what the wind leaves unsaid of its way: two normal laws (km), and the share of the first
+        sure [G, 2]      a, b: ln q / (1 − q) = a · gain + b, how likely it is that a pair of a new board which the best combination takes for one of
+                         the old ones is that one, where only the cells of the new pairs are known (else it was born, and lies anywhere in its cell)"""
 
     BELTS = (15.0, 30.0, 60.0)
     DEPTHS = np.log1p(np.array([0.3, 0.4, 0.5, 0.65, 0.8, 1.0, 1.25, 1.6, 2.0, 2.6, 3.5, 5.0]))  # the least of every class, as ln(1 + depth)
 
-    def __init__(self, goes, grows, birth, wide, near):
+    def __init__(self, goes, grows, birth, wide, near, sure=None):
         self.goes, self.grows, self.birth, self.wide, self.near = (np.asarray(v, float) for v in (goes, grows, birth, wide, near))
+        self.sure = np.tile((1.0, 0.0), (len(self.near), 1)) if sure is None else np.asarray(sure, float)
 
     @classmethod
     def first(cls, K: int = 12):
@@ -86,7 +89,7 @@ class Costs:
         return np.log(self.goes[g, d] / (1 - self.goes[g, d])) + np.log(self.grows[g, d, e] / self.birth[born, e]) + np.log(np.maximum(there, 1e-300))
 
     def state(self):
-        return {k: getattr(self, k) for k in ("goes", "grows", "birth", "wide", "near")}
+        return {k: getattr(self, k) for k in ("goes", "grows", "birth", "wide", "near", "sure")}
 
 
 class Bonds:
@@ -122,10 +125,15 @@ class Chain:
     north and to the east of the centre in cells (−½ … ½), kind by kind. ``share``: of the wind of its level that a pair goes with; ``spread``: km, how far
     from where the wind has taken it a pair is looked for (one normal law for all, for the networks). ``costs``: ``Costs.state``; ``bonds``: the table of
     ``Bonds``, by which the places in a new board are settled in ``sweeps`` rounds; ``fine``: the latitudes and longitudes of the refined field, on whose
-    points the pairs lie."""
+    points the pairs lie.
 
-    def __init__(self, lat, lon, share, spread: float = 90.0, costs: dict | None = None, hours: float = 6.0, bonds=None, sweeps: int = 2, fine=None):
-        self.H, self.W, self.spread = len(lat), len(lon), float(spread)
+    The analyses say where a pair lies; of one that is drawn nobody knows more than its cell. ``open``: such a pair is given no place. It is a chain with real
+    coefficients, Σ_v p_v [v] over the points of its cell, ε = Σ_v p_v = 1, of which the board keeps the mean and the variances ([B, 5 K, H, W]: to the north
+    and to the east, in cells²). φ_# is linear, so it takes such a chain along like any other, and what the cells are to expect of it is as wide as what is
+    known of it is vague."""
+
+    def __init__(self, lat, lon, share, spread: float = 90.0, costs: dict | None = None, hours: float = 6.0, bonds=None, sweeps: int = 2, fine=None, open: bool = False):
+        self.H, self.W, self.spread, self.open = len(lat), len(lon), float(spread), bool(open)
         self.lat0, self.dlat, self.dlon = float(lat[0]), float(lat[1] - lat[0]), float(lon[1] - lon[0])
         if self.dlat <= 0 or abs(self.dlon * self.W - 360) > 1e-6 or abs(float(lon[0])) > 1e-6:
             raise ValueError("cells from the south to the north and around the whole circle from 0° E are wanted")
@@ -171,10 +179,15 @@ class Chain:
             out.append(v)
         return out
 
-    def carried(self, board, wind):
-        """The pairs (b, k, z, y, x) of the ``board`` [B, 3 K, H, W] after the step in the ``wind`` [B, 6, H, W] (u, v of the three levels in turn): the board and
-        the kind each belongs to, its ln(1 + depth), and its place in cells from the centre of the first one; by the midpoint rule."""
-        K = board.shape[1] // 3
+    def _wide(self, y):
+        """km, how wide a cell is at the places y."""
+        return self.high * self.dlon / self.dlat * self._cos(y)
+
+    def carried(self, board, wind, K: int | None = None):
+        """The pairs (b, k, z, y, x, v) of the ``board`` after the step in the ``wind`` [B, 6, H, W] (u, v of the three levels in turn): the board and the kind
+        each belongs to, its ln(1 + depth), its place in cells from the centre of the first one, by the midpoint rule, and the variances [n, 2] of what is
+        known of it. ``K``: the number of kinds (None: the board has nothing but its pairs' places)."""
+        K = K or board.shape[1] // 3
         b, k, j, i = torch.nonzero(board[:, :K] > LEAST, as_tuple=True)
         z, y, x = board[b, k, j, i], j + board[b, K + 2 * k, j, i], i + board[b, K + 2 * k + 1, j, i]
         level = k // 2 % 3
@@ -183,7 +196,8 @@ class Chain:
         cos = self._cos(y)
         u, v = self._wind(wind, b, level, y + half * v * s / self.dlat, x + half * u * s / (self.dlon * cos))
         y = (y + v * s / self.dlat).clamp(-0.5, self.H - 0.5 - 1e-4)
-        return b, k, z, y, (x + u * s / (self.dlon * cos)) % self.W
+        vague = torch.zeros(len(b), 2) if board.shape[1] == 3 * K else torch.stack([board[b, 3 * K + 2 * k + d, j, i] for d in (0, 1)], 1)
+        return b, k, z, y, (x + u * s / (self.dlon * cos)) % self.W, vague
 
     def _cells(self, y, x):
         """For pairs at the places y, x in groups with the same number of cells around them: (which, rows [n, c], columns [n, c]), the cells to look at."""
@@ -194,9 +208,10 @@ class Chain:
                 dj, di = (v.flatten() for v in torch.meshgrid(torch.arange(-1, 2), torch.arange(-r, r + 1), indexing="ij"))
                 yield which, j[which, None] + dj, i[which, None] + di
 
-    def _likely(self, y, x, rows, cols, km):
-        """[n, c]: how likely a pair that is looked for ``km`` [n, 1] around y, x lies in the cells; nothing lies beyond the poles."""
-        sy, sx = km / self.high, km / (self.high * self.dlon / self.dlat * self._cos(y)[:, None])
+    def _likely(self, y, x, vague, rows, cols, km):
+        """[n, c]: how likely a pair that is looked for ``km`` [n, 1] around y, x, more where its place is ``vague`` [n, 2], lies in the cells; nothing lies
+        beyond the poles."""
+        sy, sx = (((km / wide) ** 2 + vague[:, d, None]).sqrt() for d, wide in enumerate((self.high, self._wide(y)[:, None])))
         p = _below((rows + 0.5 - y[:, None]) / sy) - _below((rows - 0.5 - y[:, None]) / sy)
         q = _below((cols + 0.5 - x[:, None]) / sx) - _below((cols - 0.5 - x[:, None]) / sx)
         w = p * q * ((rows >= 0) & (rows < self.H))
@@ -204,10 +219,10 @@ class Chain:
 
     def onto(self, pairs, B: int, K: int):
         """[B, K, H, W]: what the cells are to expect of the ``pairs`` (``carried``): the sum of their ln(1 + depth), each times how likely it lies there."""
-        b, k, z, y, x = pairs
+        b, k, z, y, x, vague = pairs
         out = torch.zeros(B * K * self.H * self.W, dtype=z.dtype)
         for n, rows, cols in self._cells(y, x):
-            w = self._likely(y[n], x[n], rows, cols, torch.full((len(n), 1), self.spread))
+            w = self._likely(y[n], x[n], vague[n], rows, cols, torch.full((len(n), 1), self.spread))
             w = w / w.sum(1, keepdim=True).clamp_min(1e-6) * z[n, None]
             out.index_add_(0, (((b[n] * K + k[n]) * self.H)[:, None] + rows.clamp(0, self.H - 1)).mul(self.W).add(cols % self.W).flatten(), w.flatten())
         return out.view(B, K, self.H, self.W)
@@ -216,7 +231,7 @@ class Chain:
         """The moves that are possible from the carried ``pairs`` to those of the boards z [B, K, H, W]: (a, c, way [n, 2], y, x): the pair, the cell (counted
         through all boards and kinds), how likely the two laws of ``costs`` take the pair there (per 10⁶ km²), where it is seen from the cell's centre.
         With the new pairs' ``place`` [B, 2 K, H, W] the laws are asked at the place, else in the mean of the cell."""
-        (b, k, _, y, x), (B, K, H, W) = pairs, z.shape
+        (b, k, _, y, x, vague), (B, K, H, W) = pairs, z.shape
         flat, group = z.reshape(-1), torch.as_tensor(self.costs.group(k.numpy(), self._lat(y).numpy(), K))
         wide, got = torch.as_tensor(self.costs.wide).float()[group], []
         at = None if place is None else place.view(B, K, 2, H, W).transpose(1, 2).reshape(B * 2, -1).view(B, 2, -1)
@@ -226,7 +241,7 @@ class Chain:
             a, c, dy, dx = n[m], c[m, s], y[n[m]] - rows[m, s], x[n[m]] - cols[m, s]
             if at is None:
                 area = torch.as_tensor(self.area).float()[c // W % H]
-                way = torch.stack([self._likely(y[a], x[a], rows[m, s][:, None], cols[m, s][:, None], wide[a, l: l + 1])[:, 0] / area for l in range(2)], 1)
+                way = torch.stack([self._likely(y[a], x[a], vague[a], rows[m, s][:, None], cols[m, s][:, None], wide[a, l: l + 1])[:, 0] / area for l in range(2)], 1)
             else:
                 e = c % (K * H * W)
                 north, east = (dy - at[b[a], 0, e]) * self.high, (dx - at[b[a], 1, e]) * self.high * self.dlon / self.dlat * self._cos(y[a])
@@ -237,7 +252,7 @@ class Chain:
 
     def match(self, pairs, z, place=None):
         """(edges, gain, mate): the best combination of the carried ``pairs`` with those of z; ``mate`` [n]: the cell in which each goes on, −1: it has died."""
-        b, k, depth, y, x = pairs
+        b, k, depth, y, x, _ = pairs
         a, c, way, dy, dx = e = self.edges(pairs, z, place)
         K, H, W = z.shape[1:]
         lat = self._lat(torch.arange(H).float()).numpy()
@@ -248,23 +263,41 @@ class Chain:
         mate = best(i, j, gain, len(b), len(cells)) if len(i) else np.full(len(b), -1)
         return e, gain, np.where(mate >= 0, cells[mate] if len(cells) else -1, -1)
 
+    def _free(self, cell):
+        """[n, P Q]: 0 at the points of the refined field that are in the ``cell`` s, −∞ where a cell has fewer."""
+        north, east = self.at[0][cell // self.W % self.H], self.at[1][cell % self.W]
+        return torch.where(torch.isfinite(north[:, :, None] + east[:, None]), 0.0, -math.inf).flatten(1)
+
+    def going(self, pairs, z):
+        """Of the pairs that go on in the best combination of the carried ``pairs`` with the new boards z: (c [n], goes [n, P Q], gain [n], g [n]): the cell, ln
+        of how likely such a pair lies at each of the points in it, by the two normal laws around the place where the wind has taken it, what the
+        combination gains by it, and its group."""
+        (a, c, _, dy, dx), gain, mate = self.match(pairs, z)
+        on = torch.nonzero(torch.as_tensor(mate)[a] == c)[:, 0]
+        a, c, dy, dx = a[on], c[on], dy[on], dx[on]
+        north, east = self.at[0][c // self.W % self.H].nan_to_num(posinf=0.0), self.at[1][c % self.W].nan_to_num(posinf=0.0)
+        g = self.costs.group(pairs[1][a].numpy(), self._lat(pairs[3][a]).numpy(), z.shape[1])
+        near, km = torch.as_tensor(self.costs.near[g]).float(), torch.as_tensor(self.costs.wide[g]).float()
+        wide, two = self._wide(pairs[3][a]), []
+        for share, s in ((near, km[:, 0]), (1 - near, km[:, 1])):
+            sy, sx = (s**2 / w**2 + pairs[5][a, d] for d, w in enumerate((torch.full_like(wide, self.high), wide)))  # cells²
+            r2 = ((north - dy[:, None]) ** 2 / sy[:, None])[:, :, None] + ((east - dx[:, None]) ** 2 / sx[:, None])[:, None]
+            two.append(torch.log(share / (sy * sx).sqrt())[:, None, None] - 0.5 * r2)
+        return c, (torch.logaddexp(*two).flatten(1) + self._free(c)).log_softmax(1), torch.as_tensor(gain[on.numpy()]).float(), g
+
     def laws(self, pairs, z):
         """Where in its cell every pair of the new boards z may lie: (cell [n], p [n, P Q]), the cell, counted through all boards and kinds, and ln of how likely
-        the pair lies at each of the points of the refined field that are in it, but for a constant: all alike for one that was born, by the two normal laws
-        around the place where the wind has taken it for one that goes on. ``pairs`` None: all are born."""
-        cell, (K, H, W) = torch.nonzero(z.reshape(-1) > LEAST)[:, 0], z.shape[1:]
-        north, east = self.at[0][cell // W % H], self.at[1][cell % W]
-        p = torch.zeros(len(cell), north.shape[1], east.shape[1])
+        the pair lies at each of the points of the refined field that are in it: all alike for one that was born, by its way for one that goes on (``going``).
+        The best combination is not the only one: as far as it is not ``sure`` that a pair goes on, it is another one, that was born. ``pairs`` None:
+        all are born."""
+        cell = torch.nonzero(z.reshape(-1) > LEAST)[:, 0]
+        p = self._free(cell).log_softmax(1)
         if pairs is not None and len(pairs[0]):
-            (a, c, _, dy, dx), _, mate = self.match(pairs, z)
-            on = torch.nonzero(torch.as_tensor(mate)[a] == c)[:, 0]
-            a, n = a[on], torch.searchsorted(cell, c[on])
-            g = self.costs.group(pairs[1][a].numpy(), self._lat(pairs[3][a]).numpy(), K)
-            near, km = torch.as_tensor(self.costs.near[g]).float(), torch.as_tensor(self.costs.wide[g]).float()
-            r2 = ((north[n] - dy[on, None]) * self.high)[:, :, None] ** 2 + ((east[n] - dx[on, None]) * (self.high * self.dlon / self.dlat * self._cos(pairs[3][a]))[:, None])[:, None] ** 2
-            two = [torch.log(w / v**2)[:, None, None] - 0.5 * r2 / v[:, None, None] ** 2 for w, v in ((near, km[:, 0]), (1 - near, km[:, 1]))]
-            p[n] = torch.logaddexp(*two)
-        return cell, torch.where(torch.isfinite(north[:, :, None] + east[:, None]), p, -math.inf).flatten(1)
+            c, goes, gain, g = self.going(pairs, z)
+            n, (one, two) = torch.searchsorted(cell, c), torch.as_tensor(self.costs.sure[g]).float().T
+            odds = (one * gain + two)[:, None]
+            p[n] = torch.logaddexp(goes + torch.nn.functional.logsigmoid(odds), p[n] + torch.nn.functional.logsigmoid(-odds))
+        return cell, p
 
     def points(self, cell, place):
         """[n]: which of the points of ``laws`` the ``place`` [n, 2] (north, east, in cells) in each ``cell`` is."""
@@ -333,12 +366,24 @@ class Chain:
         w = p.softmax(1).cumsum(1)
         return (w <= u[:, None] * w[:, -1:]).sum(1).clamp_max(p.shape[1] - 1)
 
+    def _known(self, cell, p, shape):
+        """[B, 4 K, H, W]: the mean and the variances of the places of the pairs in the ``cell`` s after their laws p."""
+        w, known = p.softmax(1).view(len(p), len(self.at[0][0]), -1), torch.zeros(shape[0], shape[1], shape[2] * shape[3], 4)
+        for d, at in enumerate((self.at[0][cell // self.W % self.H], self.at[1][cell % self.W])):
+            q, at = w.sum(2 - d), torch.where(torch.isfinite(at), at, 0)
+            mean = (q * at).sum(1)
+            known.view(-1, 4)[cell, d], known.view(-1, 4)[cell, 2 + d] = mean, (q * (at - mean[:, None]) ** 2).sum(1)
+        known = known.view(*shape, 4).permute(0, 1, 4, 2, 3)
+        return torch.cat([known[:, :, :2].flatten(1, 2), known[:, :, 2:].flatten(1, 2)], 1)
+
     def combined(self, pairs, z, generator=None):
         """The new boards z [B, K, H, W] with the places of their pairs, [B, 3 K, H, W]: points of the refined field. A pair that goes on lies where the wind has
         taken it, but for what the wind leaves unsaid, in the cell where the board has it; one that is born lies anywhere in its cell; with ``bonds`` they
-        settle it between them. ``pairs`` None: all are new."""
+        settle it between them. An ``open`` chain draws no places and keeps what is known of them, [B, 5 K, H, W]. ``pairs`` None: all are new."""
         B, K, H, W = z.shape
         cell, p = self.laws(pairs, z)
+        if self.open:
+            return torch.cat([z, self._known(cell, p, z.shape)], 1)
         point = self._drawn(p, torch.rand(len(cell), generator=generator))
         if self.bonds is not None and len(cell):
             point = self.settled(cell, p, point, z, generator)
