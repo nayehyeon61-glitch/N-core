@@ -99,7 +99,10 @@ class Sphere:
     def wind(self, zeta, top: int = 40):
         """The rotational wind u, v [B, L, h, w] (m/s) of vorticities [B, L, h, w] (1/s)."""
         n = self.n
-        psi = self.grid(self.coef(zeta) * torch.where((n > 0) & (n <= top), -(EARTH**2) / (n * (n + 1)).clamp_min(1), torch.zeros(())))
+        return self.across(self.grid(self.coef(zeta) * torch.where((n > 0) & (n <= top), -(EARTH**2) / (n * (n + 1)).clamp_min(1), torch.zeros(()))))
+
+    def across(self, psi):
+        """The flow along the lines of ψ […, h, w] on a grid with poles: u = −∂ψ/∂φ, v = ∂ψ/∂λ / cos φ, both by the earth's radius."""
         h, w = psi.shape[-2:]
         F = torch.fft.rfft(psi)
         k = torch.arange(F.shape[-1]).float() * (torch.arange(F.shape[-1]) < w // 2)
@@ -110,6 +113,22 @@ class Sphere:
         k = torch.arange(G.shape[-2]).float() * (torch.arange(G.shape[-2]) < r // 2)
         u = -torch.fft.irfft(G * 1j * k[:, None], n=r, dim=-2)[..., :h, :] / EARTH
         return u, v
+
+
+def transport(sphere: Sphere, f):
+    """−V · ∇q of the rows f [B, 2 L, h, w]: the vorticities of L levels in 1e-5/s without the earth's own, then what else is carried there. V is the rotational
+    wind of the level; the vorticity is carried with the earth's. In units of the rows a second."""
+    L = f.shape[1] // 2
+    turn = 2 * 7.292 * torch.sin(torch.deg2rad(sphere.lat))[:, None]
+    u, v = sphere.wind(f[:, :L] * 1e-5, sphere.top)
+    south, east = sphere.across(torch.cat([f[:, :L] + turn, f[:, L:]], 1))  # −∂q/∂y, ∂q/∂x
+    return v.repeat(1, 2, 1, 1) * south - u.repeat(1, 2, 1, 1) * east
+
+
+def missing(sphere: Sphere, f, top: int):
+    """What the harmonics up to ``top`` of the rows f gain from everything smaller: P(−V · ∇q) of the whole fields less that of their harmonics up to ``top``. This is
+    the term that a core which carries only P f lacks."""
+    return sphere.low(transport(sphere, f) - transport(sphere, sphere.low(f, top)), top)
 
 
 def over(x, k: int = 3):

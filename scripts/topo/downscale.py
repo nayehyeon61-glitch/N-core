@@ -4,7 +4,8 @@
 ``fit``    what nature's fields are like: the strength of every degree and what of it lies above those that the core carries (``--top``); then the flow, with and
            without the board
 ``judge``  on a year that the flow has not seen, all with the same coarse state: that state alone, normal fields of nature's strength on it, the flow without the
-           board, the flow on the true board. CRPS and the mean's error on the 1.5° grid, strength by scale, and how well the drawn field has the board that it was given
+           board, the flow on the true board. CRPS and the mean's error on the 1.5° grid, strength by scale, how well the drawn field has the board that it was given,
+           and what the draws tell of the transport by the small scales that a core without them lacks: R = P F(y) − F(P y), F the equations' transport
 ``life``   how the noise goes on for six hours: the share of the wind that takes it along, what is left of it, and so what has to be created anew; and the same for
            the small scales themselves, the yardstick without a flow (STEPS)
 ``link``   how the core's own maps are read on the 1.5° grid, from the true states of a year (``--maps``: x [T, 7, H, W], the rows as the board's networks are told
@@ -36,6 +37,7 @@ from ncore.stochastic.refined import ROWS, Board, path  # noqa: E402
 from refined_board import STORED, reference, season  # noqa: E402
 
 BANDS = ((13, 25), (26, 40), (41, 60), (61, 100))
+COARSE = ((1, 5), (6, 12), (13, 20), (21, 25))
 
 
 def place(a):
@@ -156,13 +158,15 @@ def crps(x, y):
 
 
 class Tally:
-    """What the draws of one way are worth, summed over the times: ``add`` for draws x [M, R, h, w] of the field y [R, h, w] whose board is z [6 R, H, W]."""
+    """What the draws of one way are worth, summed over the times: ``add`` for draws x [M, R, h, w] of the field y [R, h, w] whose board is z [6 R, H, W]. With the
+    ``climate`` [R, h, w] also what a coarse core lacks (``downscale.missing``) as the draws' mean tells it."""
 
     def __init__(self, R, cells):
         self.R, self.cells, self.area, self.n, self.s = R, cells, R.sphere.area[:, None] / R.sphere.w, 0, {}
 
-    def add(self, x, y, z):
+    def add(self, x, y, z, climate=None):
         import torch
+        from ncore.stochastic.downscale import missing
         M, m, R = len(x), x.mean(0), self.R
         over = lambda v: (v * self.area).sum((-2, -1))  # noqa: E731
         fine, was = (m - y) - R.low(m - y), y - R.low(y)
@@ -172,16 +176,23 @@ class Tally:
                    fine=over(fine.square()) - (over((x - R.low(x)).var(0)) / M if M > 1 else 0.0), small=over(was.square()),
                    power=R.sphere.power(R.sphere.coef(x / R.sd)).mean(0), true=R.sphere.power(R.sphere.coef(y / R.sd)),
                    board=torch.stack([v.float().mean((0, 2, 3)) for v in (z1, z0, z1 * z1, z0 * z0, z1 * z0, z1 > deep, z0 > deep, (z1 > deep) & (z0 > deep))]))
+        if climate is not None:
+            t, a = R.sphere.coef(missing(R.sphere, y[None] + climate, R.top))[0], R.sphere.coef(missing(R.sphere, x + climate, R.top))
+            by = R.sphere.power
+            alone = by(a - a.mean(0)).sum(0) / max(M - 1, 1)  # of one draw about the mean of many
+            new.update(lacks=by(t), tells=by(a).mean(0), wrong=by(a.mean(0) - t) - alone / M)
         self.s, self.n = {k: v + self.s.get(k, 0.0) for k, v in new.items()}, self.n + 1
 
     def worth(self):
         """Every number by row, as lists: ``left`` of the small scales' variance after the mean of many draws, ``strong``: strength over nature's by ``BANDS``."""
         q = {k: v / self.n for k, v in self.s.items()}
         m, m0, zz, z0, zx, d, d0, hit = q["board"]
-        band = lambda v: [v[:, lo:hi + 1].sum(1) for lo, hi in BANDS]  # noqa: E731
+        band = lambda v, on=BANDS: [v[:, lo:hi + 1].sum(1) for lo, hi in on]  # noqa: E731
+        lacks = {} if "lacks" not in q else {k: np.stack([f(a, b) for a, b in zip(band(q[v], COARSE), band(q["lacks"], COARSE))])
+                                             for k, v, f in (("tells", "tells", lambda a, b: a / b), ("knows", "wrong", lambda a, b: 1 - a / b))}
         return {k: np.asarray(v).tolist() for k, v in dict(
             crps=q["crps"], size=q["size"].sqrt(), error=q["error"], spread=q["spread"], left=q["fine"] / q["small"], strong=np.stack([a / b for a, b in zip(band(q["power"]), band(q["true"]))]),
-            correlation=(zx - m * m0) / ((zz - m * m) * (z0 - m0 * m0)).clamp_min(1e-12).sqrt(), deep=d / d0, there=hit / d0, given=hit / d.clamp_min(1e-9)).items()}
+            correlation=(zx - m * m0) / ((zz - m * m) * (z0 - m0 * m0)).clamp_min(1e-12).sqrt(), deep=d / d0, there=hit / d0, given=hit / d.clamp_min(1e-9), **lacks).items()}
 
 
 def told(ways, base):
@@ -193,6 +204,9 @@ def told(ways, base):
         print(f"{'':34s} strength over nature's " + "; ".join(f"n{lo}–{hi} " + line(v, ".2f") for (lo, hi), v in zip(BANDS, q["strong"])))
         print(f"{'':34s} its board beside the true one, high and low of every row: correlation {line(q['correlation'], '.2f')} | deep pairs over nature's {line(q['deep'], '.2f')} | of nature's deep "
               f"ones there {line(q['there'], '.2f')} | of its own nature's {line(q['given'], '.2f')}", flush=True)
+        if "knows" in q:
+            two = lambda k: "; ".join(f"n{lo}–{hi} " + line(v, ".2f") for (lo, hi), v in zip(COARSE, q[k]))  # noqa: E731
+            print(f"{'':34s} what the coarse core lacks: the mean of many draws knows {two('knows')} | strength of one draw's over the true one's {two('tells')}", flush=True)
 
 
 def opened(a, years):
@@ -222,7 +236,7 @@ def judge(a):
                 x = c + start * R.sd * R.free
             else:
                 x = R.draw(many(c), many(s), np.repeat(hour, a.draws), None if how[1] is None else many(z), how[0], start=start, guide=how[1] or 1.0)
-            T[n].add(x, y[0], z[0])
+            T[n].add(x, y[0], z[0], R.climate(s, hour)[0])
     res = {n: t.worth() for n, t in T.items()}
     print(f"{a.name} on {a.times} times of {a.year}, {a.draws} draws each ({time.time() - t0:.0f} s); rows " + " ".join(ROWS))
     told(res, "normal")

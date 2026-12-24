@@ -166,3 +166,26 @@ def test_the_core_s_maps_are_read_on_the_refined_grid(sphere):
     ck = dict(lat=CLAT, lon=CLON, gain=np.full((2, 26), 2.0), size=np.array([1.0, 3.0]), offset=np.zeros((4, 3, 2, 26, 26), complex))
     x = ds.Reading(ck, sphere)(core.grid(a), torch.ones(2, 3), [0, 1])
     assert torch.allclose(sphere.coef(x)[..., :26, :26], a[..., :26, :26] * 2 * torch.tensor([1.0, 3.0])[:, None, None], atol=1e-2)
+
+
+def test_transport_of_a_wave_and_what_a_coarse_core_lacks():
+    ball, h, w = ds.Sphere(np.linspace(-90, 90, 121), 240), 121, 240
+    lam, om, m, n = 2 * np.pi / w * torch.arange(w).float(), 1e-6, 4, 9
+    P = torch.as_tensor(ds.legendre(n, np.linspace(-90, 90, 121))[m, n]).float()[:, None]
+    wave, turned = P * torch.cos(m * lam), -m * P * torch.sin(m * lam)
+    # a Rossby–Haurwitz wave only drifts west: −V · ∇(ζ + f) = 2 Ω / (n (n + 1)) ∂ζ/∂λ; what it carries at rest in its own lines stays
+    f = torch.stack([wave, wave])[None]
+    d = ds.transport(ball, f)[0]
+    want = 2 * 7.292e-5 / (n * (n + 1)) * turned
+    assert (d[0] - want).abs().max() < 2e-3 * want.abs().max() and d[1].abs().max() < 2e-3 * want.abs().max()
+    # air that turns as a whole carries a wave around
+    solid = (2 * om * 1e5 * torch.sin(torch.deg2rad(ball.lat)))[:, None].expand(h, w)
+    d = ds.transport(ball, torch.stack([solid, wave])[None])[0, 1]
+    assert (d + om * turned).abs().max() < 2e-3 * om * m * wave.abs().max()
+    # nothing is lacking where nothing is smaller, and small waves alone do carry something into the large ones
+    g = torch.Generator().manual_seed(0)
+    x = ball.low(torch.randn(1, 2, h, w, generator=g), 20)
+    assert ds.missing(ball, x, 20).abs().max() < 1e-3 * ds.transport(ball, x).abs().max()
+    y = x + torch.randn(1, 2, h, w, generator=g)
+    lost = ds.missing(ball, y, 20)
+    assert lost.abs().max() > 0 and torch.allclose(ball.low(lost, 20), lost, atol=1e-3 * float(lost.abs().max()))
