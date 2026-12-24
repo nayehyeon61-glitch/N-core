@@ -114,8 +114,9 @@ def columns(X, E, unit, ridge):
     U = [torch.from_numpy(np.where(unit == u)[0]) for u in range(unit.max() + 1)]
     law = np.empty((G, K, E.shape[1]), np.float32)
     for j in np.array_split(np.arange(G), -(-G // 64)):
-        x, y = (torch.from_numpy(v[:, :, j[0]:j[-1] + 1].astype(np.float32)).permute(2, 0, 1) for v in (X, E))
-        g, f = (torch.stack([x[:, u].transpose(1, 2) @ v[:, u] for u in U]) for v in (x, y))
+        x, y = (torch.from_numpy(v[:, :, j[0]:j[-1] + 1].astype(np.float32)).permute(2, 0, 1).contiguous() for v in (X, E))
+        xs, ys = ([v[:, u] for u in U] for v in (x, y))
+        g, f = (torch.stack([a.transpose(1, 2) @ b for a, b in zip(xs, v)]) for v in (xs, ys))
 
         def solve(on):
             a = g[on].sum(0)
@@ -125,7 +126,7 @@ def columns(X, E, unit, ridge):
         left = y - x @ whole
         for k, u in enumerate(U):
             if len(U) > 1:
-                left[:, u] = y[:, u] - x[:, u] @ solve([q for q in range(len(U)) if q != k])
+                left[:, u] = ys[k] - xs[k] @ solve([q for q in range(len(U)) if q != k])
         law[j], E[:, :, j[0]:j[-1] + 1] = whole.numpy(), left.permute(1, 2, 0).numpy()
     return law
 
