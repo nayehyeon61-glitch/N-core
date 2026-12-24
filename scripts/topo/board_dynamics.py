@@ -13,8 +13,9 @@ the analyses at the same hours:
   CRPS     (fair) over that of boards of the same season in the years 2013–2016; 1 = no more than the season tells
 
 A topology that stays on nature's attractor holds, bears and loses as many as nature does on every day of the forecast.
+``--beside``: the same of other forecasts, whose boards ``board_baseline.py`` makes (one member: its CRPS is its mean error).
 
-    python scripts/topo/board_dynamics.py runs/topo/o1_2017:o1
+    python scripts/topo/board_dynamics.py runs/topo/o2f_2017:o2f --beside runs/topo/board_baseline/hres_2017.board.npy
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ def fair_crps(x, y, centred=False):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", help="DIR:world")
+    ap.add_argument("--beside", nargs="*", default=[], help="boards of other forecasts for the same dates (``board_baseline.py``)")
     ap.add_argument("--board", default="runs/topo/board")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     a = ap.parse_args()
@@ -64,27 +66,45 @@ def main():
     lat = np.deg2rad(-90 + 180 * (np.arange(H) + 0.5) / H)
     area = np.cos(lat)[:, None] / np.cos(lat).mean() / W / H
     mean = lambda x: (x * area).sum((-2, -1))  # noqa: E731
-    path = np.concatenate([np.repeat(true[:, None, :1], M, 1), f], 2)
-    out = {"rows": ROWS, "cut": cut.ravel().tolist(), "days": D}
-    for name, x in (("nature", true[:, None]), ("forecast", path)):
-        deep = x >= cut
+
+    def turnover(path):
+        """Shares of the area and of the deep pairs [D, K] along boards [N, M, D + 1, K, H, W] that begin with the start's."""
+        deep = path >= cut
         was, is_ = deep[:, :, :-1], deep[:, :, 1:]
-        h0, h1 = mean(was).mean((0, 1)), mean(is_).mean((0, 1))  # [D, K]
-        out[name] = {"held": h1.tolist(), "born": (mean(is_ & ~was).mean((0, 1)) / h1).tolist(), "gone": (mean(was & ~is_).mean((0, 1)) / h0).tolist()}
-    y, m = true[:, 1:] - clim[:, None], f.mean(1) - clim[:, None]
-    along = lambda y, m: (mean(y * m).sum(0) / np.sqrt(mean(y * y).sum(0) * mean(m * m).sum(0))).tolist()  # noqa: E731
-    out["placed"], out["stayed"] = along(y, m), along(y, np.broadcast_to(true[:, :1] - clim[:, None], y.shape))
-    c = np.stack([mean(fair_crps(np.moveaxis(f[:, :, k], 1, 0), true[:, k + 1], centred=True)).mean(0) for k in range(D)])
-    s = np.stack([mean(fair_crps(np.moveaxis(near, 1, 0), true[:, k + 1])).mean(0) for k in range(D)])
-    out["crps"] = (c / s).tolist()
+        h0, h1 = mean(was).mean((0, 1)), mean(is_).mean((0, 1))
+        return {"held": h1.tolist(), "born": (mean(is_ & ~was).mean((0, 1)) / h1).tolist(), "gone": (mean(was & ~is_).mean((0, 1)) / h0).tolist()}
+
+    def score(f, centred):
+        """A forecast's boards [N, M, D', K, H, W] against the truth, by day and row."""
+        D, z = f.shape[2], clim[:, None]
+        y, m = true[:, 1:D + 1] - z, f.mean(1) - z
+        along = lambda y, m: (mean(y * m).sum(0) / np.sqrt(mean(y * y).sum(0) * mean(m * m).sum(0))).tolist()  # noqa: E731
+        if f.shape[1] == 1:
+            c = mean(np.abs(f[:, 0] - true[:, 1:D + 1])).mean(0)
+        else:
+            c = np.stack([mean(fair_crps(np.moveaxis(f[:, :, k], 1, 0), true[:, k + 1], centred=centred)).mean(0) for k in range(D)])
+        s = np.stack([mean(fair_crps(np.moveaxis(near, 1, 0), true[:, k + 1])).mean(0) for k in range(D)])
+        one = np.mean([along(y, f[:, i] - z) for i in range(f.shape[1])], 0).tolist()
+        start = np.repeat(true[:, None, :1], f.shape[1], 1)
+        return {"turnover": turnover(np.concatenate([start, f], 2)), "placed": along(y, m), "placed by one member": one, "crps": (c / s).tolist()}
+
+    own = score(f, True)
+    stayed = np.broadcast_to(true[:, None, :1], (N, 1, D, K, H, W))
+    out = {"rows": ROWS, "cut": cut.ravel().tolist(), "days": D, "nature": turnover(true[:, None]), "forecast": own["turnover"], "placed": own["placed"],
+           "placed by one member": own["placed by one member"], "stayed": score(stayed, False)["placed"], "crps": own["crps"], "beside": {}}
+    for p in a.beside:
+        out["beside"][os.path.basename(p).split(".")[0]] = score(np.load(p).astype(np.float32), False)
     json.dump(out, open(os.path.join(d, f"{w}_board.json"), "w"), indent=1)
-    show = [k for k in (1, 2, 3, 5, 7, 10) if k <= D]
-    v = lambda x, r: " ".join(f"{np.asarray(x)[k - 1][r].mean():.2f}" for k in show)  # noqa: E731
+    show = [k for k in (1, 2, 3, 5, 7, 9, 10) if k <= D]
+    v = lambda x, r: " ".join(f"{np.asarray(x)[k - 1][r].mean():.2f}" if k <= len(x) else "   -" for k in show)  # noqa: E731
     print(f"{N} dates, {M} members; days {show}")
     for g, r in (("vorticity", slice(0, 6)), ("temperature", slice(6, 12))):
         for key in ("held", "born", "gone"):
-            print(f"  {g:11s} {key:6s} nature {v(out['nature'][key], r)} | forecast {v(out['forecast'][key], r)}")
-        print(f"  {g:11s} placed {v(out['placed'], r)} (the start's {v(out['stayed'], r)}) | CRPS over the season's {v(out['crps'], r)}")
+            print(f"  {g:11s} {key:6s} nature {v(out['nature'][key], r)} | forecast {v(out['forecast'][key], r)}"
+                  + "".join(f" | {n} {v(x['turnover'][key], r)}" for n, x in out["beside"].items()))
+        print(f"  {g:11s} placed {v(out['placed'], r)}, one member {v(out['placed by one member'], r)} (the start's {v(out['stayed'], r)})"
+              + "".join(f" | {n} {v(x['placed'], r)}" for n, x in out["beside"].items()))
+        print(f"  {g:11s} CRPS over the season's {v(out['crps'], r)}" + "".join(f" | {n} {v(x['crps'], r)}" for n, x in out["beside"].items()))
 
 
 if __name__ == "__main__":

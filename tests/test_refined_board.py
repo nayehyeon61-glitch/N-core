@@ -73,3 +73,50 @@ def test_score_of_members_drawn_with_zero_sum():
     assert abs(fair_crps(x, y).mean() * np.pi**0.5 - 1) < 0.01
     assert abs(fair_crps(c, y, centred=True).mean() * np.pi**0.5 - 1) < 0.01
     assert fair_crps(c, y).mean() * np.pi**0.5 < 0.86  # what the fair rule would give them
+
+
+def test_vorticity_of_winds_on_a_grid_with_poles():
+    """A solid rotation, and a wave whose streamfunction is a spherical harmonic, ζ = −n(n + 1) ψ / a²."""
+    from board_baseline import RADIUS, vorticity
+    lat, lon = np.linspace(-90, 90, 121), np.arange(240) * 1.5
+    p, q = np.deg2rad(lat)[:, None], np.deg2rad(lon)[None]
+    c, s = np.cos(p), np.sin(p)
+    z = vorticity(30 * c * np.ones_like(q), np.zeros((121, 240)), lat)
+    want = 2 * 30 / RADIUS * s * np.ones_like(q)
+    assert np.allclose(z[1:-1], want[1:-1], atol=1e-16) and np.allclose(z, want, rtol=1e-3)  # a pole takes the mean of the circle beside it
+    # ψ = c³ s cos 3λ (n = 4, m = 3):  u = −∂ψ/a∂φ, v = ∂ψ/(a c ∂λ)
+    u, v = -(c**4 - 3 * c**2 * s**2) * np.cos(3 * q) / RADIUS, -3 * c**2 * s * np.sin(3 * q) / RADIUS
+    z = vorticity(np.stack([u, 2 * u]), np.stack([v, 2 * v]), lat)
+    want = -20 * c**3 * s * np.cos(3 * q) / RADIUS**2
+    assert z.shape == (2, 121, 240) and np.allclose(z[0], want, atol=1e-3 * np.abs(want).max(), rtol=0) and np.allclose(z[0, 1:-1], want[1:-1], atol=1e-9 * np.abs(want).max(), rtol=0) and np.allclose(z[1], 2 * z[0])
+
+
+def test_scores_of_a_board_and_of_what_stands_beside_it(tmp_path, monkeypatch, capsys):
+    """Members around the truth, the truth itself, and a forecast in which the pairs stay where they were."""
+    import datetime as dt
+    import json
+    from types import SimpleNamespace
+
+    import board_dynamics as bd
+    rng = np.random.default_rng(0)
+    for y, T in ((2016, 1464), (2017, 1460)):
+        np.save(tmp_path / f"{y}.npy", np.exp(rng.normal(size=(T, 6, 6, 4, 8))).astype(np.float16))
+    dates = [dt.date(2017, m, 5) for m in range(1, 13)]
+    true = np.stack([bd.dn.board_channels(SimpleNamespace(board=str(tmp_path)), [d + dt.timedelta(days=k) for d in dates], 0, ("high", "low")) for k in range(4)], 1)
+    os.makedirs(tmp_path / "run")
+    json.dump({"meta": {"dates": [d.isoformat() for d in dates]}}, open(tmp_path / "run" / "result.json", "w"))
+    e = rng.normal(size=(12, 4, 3, 12, 4, 8))
+    np.save(tmp_path / "run" / "w.board.npy", (true[:, None, 1:] + 0.2 * (e - e.mean(1, keepdims=True))).astype(np.float16))
+    np.save(tmp_path / "truth_2017.board.npy", true[:, None, 1:].astype(np.float16))
+    np.save(tmp_path / "stays_2017.board.npy", np.repeat(true[:, None, :1], 3, 2)[:, :, :2].astype(np.float16))  # two days of three
+    monkeypatch.setattr(sys, "argv", ["board_dynamics.py", f"{tmp_path / 'run'}:w", "--board", str(tmp_path), "--train", "2016", "--beside",
+                                      str(tmp_path / "truth_2017.board.npy"), str(tmp_path / "stays_2017.board.npy")])
+    bd.main()
+    out = json.load(open(tmp_path / "run" / "w_board.json"))
+    a = lambda *k: np.asarray(out[k[0]] if len(k) == 1 else out["beside"][k[0]][k[1]] if len(k) == 2 else out["beside"][k[0]][k[1]][k[2]])  # noqa: E731
+    assert a("placed").shape == (3, 12) and a("placed").min() > 0.99 and 0.9 < a("placed by one member").min() < 0.99 and a("crps").max() < 0.3
+    assert np.allclose(a("truth_2017", "placed"), 1, atol=1e-5) and a("truth_2017", "crps").max() < 1e-3
+    assert np.allclose(a("truth_2017", "turnover", "born"), np.asarray(out["nature"]["born"]), atol=0.02) and 0.6 < np.mean(out["nature"]["gone"]) < 0.95
+    assert a("stays_2017", "placed").shape == (2, 12) and np.allclose(a("stays_2017", "placed"), np.asarray(out["stayed"])[:2], atol=1e-3)
+    assert a("stays_2017", "turnover", "born").max() == 0 and np.abs(np.asarray(out["stayed"])).max() < 0.35 and a("stays_2017", "crps").min() > 1.1
+    assert "   -" in capsys.readouterr().out  # what a forecast does not reach is left empty
