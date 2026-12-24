@@ -2,7 +2,7 @@
 
 감자 (12-24 01:27): the operator has to understand how the combination changes in time. A pair of the 1.5° field lives about six hours; an
 operator that goes on in steps of six hours (``day_board.py --step 6``) leaves its board at every one of them (``ito_exchange.py --save-fields``:
-<world>.hours.npy [dates, members, 4 · days, 12, lat, lon], the first six hours after the start). Beside the boards of the analyses at the same hours:
+<world>.hours.npy [dates, members, days, 4, 12, lat, lon], the first six hours after the start). Beside the boards of the analyses at the same hours:
 
   held     share of the area with a deep pair (deeper than four fifths of its kind in the years ``--train``)
   born     share of the deep pairs that were not there 6, 12, 18, 24 hours before
@@ -53,6 +53,7 @@ def main():
     d, name = a.run.rsplit(":", 1)
     dates = [dt.date.fromisoformat(x) for x in json.load(open(os.path.join(d, "result.json")))["meta"]["dates"]]
     f = np.load(os.path.join(d, f"{name}.hours.npy"), mmap_mode="r")
+    f = f.reshape(*f.shape[:2], -1, *f.shape[4:])
     N, M, S, K, H, W = f.shape
     q, area = SimpleNamespace(board=a.board), sum(bc.belts(H).values())
     w = np.repeat(area[:, None], W, 1) / (area.sum() * W)

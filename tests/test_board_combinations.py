@@ -77,7 +77,7 @@ def test_a_forecast_in_steps_of_six_hours_is_read_beside_nature(tmp_path, monkey
     f = np.stack([[np.log1p(z[at(d, 1 + late): at(d, 13 + late)].astype(np.float32).reshape(12, 12, H, W)) for late in (0, 40)] for d in dates])
     for name, q in (("same", f[:, :1]), ("other", f[:, 1:])):
         os.makedirs(tmp_path / name)
-        np.save(tmp_path / name / "w.hours.npy", q)
+        np.save(tmp_path / name / "w.hours.npy", q.reshape(len(dates), 1, 3, 4, 12, H, W))
         json.dump({"meta": {"dates": [str(d) for d in dates]}}, open(tmp_path / name / "result.json", "w"))
         monkeypatch.setattr(sys, "argv", ["board_hours.py", f"{tmp_path / name}:w", "--board", str(tmp_path), "--train", "2001"])
         bh.main()
