@@ -122,30 +122,44 @@ def test_two_networks_share_a_row_by_what_each_knows():
 
 def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypatch):
     """Two networks, each fitted on two years and knowing nine tenths of them by heart: what the joined panel's files leave of those years is
-    what it leaves of a year that neither has seen, a little more, because only one of the two tells it."""
+    what it leaves of a year that neither has seen, a little more, because only one of the two tells it. No network is asked about its own days."""
     rng, deg, P = np.random.default_rng(0), np.repeat(np.arange(4), 2 * np.arange(4) + 1), 3
     dates = [dt.date(y, 1, 1) + dt.timedelta(days=k) for y in range(2001, 2006) for k in range(200)]
     year, T = np.array([d.year for d in dates]), len(dates)
     known = rng.normal(size=(T, 2 * P, len(deg)))
     w = (known + rng.normal(size=known.shape)).astype(np.float32)
-    D = types.SimpleNamespace(w=w, P=P, deg=deg, dates=dates, train=year < 2005, rows={"zeta": (0, 1), "temp": (1, 2), "lnps": (2, 3)}, lat=np.zeros(2), lon=np.zeros(3))
-    held = de.held_out(D)
-    for k, (name, years) in enumerate({"a": [2001, 2002], "b": [2003, 2004]}.items()):
-        m, own = known + 0.7 * rng.normal(size=known.shape), np.isin(year, years)
-        own[held] = False
-        m[own] = 0.9 * w[own]
-        np.save(tmp_path / f"{name}_mean.npy", m.astype(np.float32))
-        np.save(tmp_path / f"{name}_lnvar.npy", np.full((T, 2 * P, 2, 3), float(k), np.float16))
-        torch.save({"only": years}, tmp_path / f"{name}.pt")
+    D = types.SimpleNamespace(w=w, P=P, M=len(deg), deg=deg, dates=dates, train=year < 2005, rows={"zeta": (0, 1), "temp": (1, 2), "lnps": (2, 3)}, lat=np.zeros(2), lon=np.zeros(3))
+    held, asked, says = de.held_out(D), [], {}
+
+    class Net:  # a network that is there already
+        def __init__(self, D, X, width, blocks, drop, state):
+            self.net, self.name = types.SimpleNamespace(eval=lambda: None), state
+
+        def ask(self, i):
+            asked.append((self.name, i))
+            return torch.tensor(says[self.name][i], dtype=torch.float32), torch.full((len(i), 2 * P, 6), float("ab".index(self.name)))
+
     monkeypatch.setattr(de, "Days", lambda a: D)
+    monkeypatch.setattr(de, "Net", Net)
+    monkeypatch.setattr(de, "channels", lambda a, D: (None, {"limit": 3.0}))
     monkeypatch.setattr(de, "height", lambda a, D: (np.array([0.0, 1.0, 1.0]), 1.0))
-    de.together(types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], name="c", train=[2001, 2002, 2003, 2004], year=2005, counts="scores"))
+    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores")
+    for name, years in {"a": [2001, 2002], "b": [2003, 2004]}.items():
+        own = np.isin(year, years)
+        own[held] = False
+        says[name] = np.where(own[:, None, None], 0.9 * w, known + 0.7 * rng.normal(size=known.shape))
+        torch.save({"only": years, "state": name, "width": 1, "blocks": 1, "keep": {}}, tmp_path / f"{name}.pt")
+        de.predict(types.SimpleNamespace(**vars(a), name=name))
+        assert (np.sort(np.concatenate([i for n, i in asked if n == name])) == np.where(~own)[0]).all()
+        ck = torch.load(tmp_path / f"{name}.pt", weights_only=False)
+        assert ck["keep"]["limit"] == 3.0 and ck["range"].shape == (2 * P, 2, 2) and not (np.load(tmp_path / f"{name}_mean.npy")[own]).any()
+        assert (ck["range"] == "ab".index(name)).all()  # the holes are no answers
+    de.together(types.SimpleNamespace(**vars(a), name="c"))
     left, s = ((w - np.load(tmp_path / "c_mean.npy")) ** 2)[..., 1:].mean((1, 2)), np.load(tmp_path / "c_lnvar.npy")[:, 0, 0, 0]
     seen = lambda *y: np.setdiff1d(np.where(np.isin(year, y))[0], held)  # noqa: E731  the days that the networks of these years were fitted on
     new = left[year == 2005].mean()
     assert 1 < new < 1.3 and abs(left[held].mean() / new - 1) < 0.1  # one is noise that nobody knows
-    for years, other in (((2001, 2002), 1.0), ((2003, 2004), 0.0)):
-        assert 1.0 < left[seen(*years)].mean() / new < 1.2
-        assert (s[seen(*years)] == other).all()
+    for years, other in (((2001, 2002), 1), ((2003, 2004), 0)):
+        assert 1.0 < left[seen(*years)].mean() / new < 1.2 and (s[seen(*years)] == other).all()
     assert (s[held] == 0.5).all() and (s[year == 2005] == 0.5).all()
     assert torch.load(tmp_path / "c.pt", weights_only=False)["panels"] == ["a.pt", "b.pt"]

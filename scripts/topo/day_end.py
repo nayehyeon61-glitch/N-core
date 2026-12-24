@@ -348,6 +348,13 @@ def held_out(D):
     return np.where(D.train & ((np.arange(len(D.dates)) // 12) % 8 == 7))[0]
 
 
+def unseen(D, only):
+    """[T] of truths: the days that a network fitted on the years ``only`` has not been fitted on."""
+    seen = D.train & np.isin([d.year for d in D.dates], only)
+    seen[held_out(D)] = False
+    return ~seen
+
+
 def score(a):
     """The counted quantities' shares for a network that is there already (``--name``)."""
     import torch
@@ -365,7 +372,9 @@ def predict(a):
     row is fitted as a whole, so where a row has little (its largest scales) it may hold more of the network's noise than
     of what is there: every row and degree gets the factor that suits it best on the days of the fitting years that were
     held out ("gain", kept with the network). Kept too: how far its inputs and ln σ² went at every latitude in those years
-    ("limit", "range"), which a forecast that has moved away from nature may not leave (``panel.EndPanel``)."""
+    ("limit", "range"), which a forecast that has moved away from nature may not leave (``panel.EndPanel``). A network that was
+    fitted on some of the years only (``--only``) is not asked about them: the others tell those days (``together``), and the
+    files have holes there."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
@@ -377,16 +386,18 @@ def predict(a):
     T, H, W = len(D.dates), len(D.lat), len(D.lon)
     m = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_mean.npy"), "w+", np.float32, (T, 2 * D.P, D.M))
     s = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
+    only = ck.get("only", a.train)
+    days = np.where(unseen(D, only) | (set(only) == set(a.train)))[0]
     with torch.no_grad():
-        for i in np.array_split(np.arange(T), -(-T // 32)):
+        for i in np.array_split(days, -(-len(days) // 32)):
             x, y = N.ask(i)
             m[i], s[i] = x.numpy(), y.view(len(i), -1, H, W).numpy()
     s.flush()
     ck["keep"]["limit"] = keep["limit"]  # what the network has been shown, and what it answered
-    y = np.asarray(s, np.float32)[D.train]
+    y = np.asarray(s[days[D.train[days]]], np.float32)
     ck["range"] = np.stack([y.min((0, 3)), y.max((0, 3))], -1)
     torch.save(ck, os.path.join(out, f"{a.name}.pt"))
-    gain(a, D, m)
+    gain(a, D, m, days)
 
 
 def factors(xs, w, deg):
@@ -407,7 +418,8 @@ def factors(xs, w, deg):
     return f.clip(0, 3)
 
 
-def gain(a, D, m):
+def gain(a, D, m, days):
+    """The factors of a network's mean, kept with it and laid on what it says of the ``days``."""
     import torch
     file = os.path.join(ROOT, a.out_dir, f"{a.name}.pt")
     ck = torch.load(file, map_location="cpu", weights_only=False)
@@ -426,7 +438,7 @@ def gain(a, D, m):
             pw = lambda z: (z.astype(np.float64) ** 2).sum((0, 2))  # noqa: E731
             c.append(f"{g[q][:, lo:hi + 1].mean():.2f} | {(pw(y - u) / pw(y)).mean():.3f} → {(pw(y - u * f[q][:, sel]) / pw(y)).mean():.3f}")
         print(f"  {k:9s} " + "   ".join(c), flush=True)
-    for i in np.array_split(np.arange(len(m)), -(-len(m) // 64)):
+    for i in np.array_split(days, -(-len(days) // 64)):
         m[i] = m[i] * f
     m.flush()
 
@@ -450,19 +462,19 @@ def together(a):
     torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g}, os.path.join(out, f"{a.name}.pt"))
     M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", x[0].dtype, x[0].shape) for k, x in (("mean", m), ("lnvar", s)))
     f = g[:, :, D.deg].astype(np.float32)
-    for i in np.array_split(np.arange(len(M)), -(-len(M) // 64)):
+    fresh = np.stack([unseen(D, q) for q in only])  # [K, T]
+    part = ~fresh.all(0) & fresh.any(0)  # the days that some have seen and others have not
+    for i in np.array_split(np.where(~part)[0], -(-int((~part).sum()) // 64)):
         M[i] = sum(x[i] * q for x, q in zip(m, f))
         V[i] = np.mean([x[i].astype(np.float32) for x in s], 0)
-    fresh = np.stack([~(D.train & np.isin([d.year for d in D.dates], q)) for q in only])  # [K, T]
-    fresh[:, held] = True
-    for some in np.unique(fresh[:, ~fresh.all(0) & fresh.any(0)], axis=1).T:
+    for some in np.unique(fresh[:, part], axis=1).T:
         k, day = np.where(some)[0], np.where((fresh == some[:, None]).all(0))[0]
         q = factors([np.asarray(m[j][day[::2]]) for j in k], D.w[day[::2]], D.deg)[:, :, D.deg].astype(np.float32)
         for i in np.array_split(day, -(-len(day) // 64)):
             M[i] = sum(m[j][i] * u for j, u in zip(k, q))
             V[i] = np.mean([s[j][i].astype(np.float32) for j in k], 0)
         print(f"{len(day)} days of {sorted({D.dates[i].year for i in day})} told by {', '.join(a.panels[j] for j in k)}")
-        apart.append((f"{D.dates[day[0]].year}–{D.dates[day[-1]].year}", day))
+        apart.append((f"{D.dates[day[0]].year}–{D.dates[day[-1]].year}", day, k))
     M.flush(), V.flush()
     print(f"factor of {', '.join(a.panels)} by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days by each → by all together   " + "   ".join(BANDS))
     v, every = D.w[te], [*(np.asarray(x[te]) for x in m), np.asarray(M[te])]
@@ -476,8 +488,9 @@ def together(a):
             c.append(" ".join(f"{x[q][:, lo:hi + 1].mean():.2f}" for x in g) + " | " + " ".join(f"{x:.3f}" for x in left[:-1]) + f" → {left[-1]:.3f}")
         print(f"  {k:9s} " + "   ".join(c), flush=True)
     count = Counted(a, D, COUNTS[a.counts])
-    for name, ix in (("held-out days", held), (str(a.year), te), *apart):
-        for p, x in (*zip(a.panels, m), (a.name, M)):
+    both = range(len(m))
+    for name, ix, told in (("held-out days", held, both), (str(a.year), te, both), *apart):
+        for p, x in (*((a.panels[j], m[j]) for j in told), (a.name, M)):
             q = [{k: float(u) * len(j) for k, u in count.left(torch.from_numpy(D.w[j] - z)).items()} for j in np.array_split(ix, -(-len(ix) // 32)) for z in (np.asarray(x[j]), 0.0)]
             print(f"share left by the mean, {name}, {p}: " + "  ".join(f"{k} {sum(r[k] for r in q[::2]) / sum(r[k] for r in q[1::2]):.4f}" for k in count.what), flush=True)
 
