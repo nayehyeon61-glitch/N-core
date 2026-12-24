@@ -113,13 +113,20 @@ class Couples:
     ``theta`` [belts, K, nodes]: at the ``NODES`` of q. The southern hemisphere is the mirrored northern one, where the ``kinds`` take each other's places.
 
     What holds a deep pair holds a deeper one more. ``levels`` [K, L]: the depth classes from which a pair of each kind is deep, deeper, …; every level of a kind is a
-    kind of its own here (K stands for K L above, level after level), but a cell has one of them only: that of its deepest pair."""
+    kind of its own here (K stands for K L above, level after level), but a cell has one of them only: that of its deepest pair.
+
+    θ is learned where the open chain reads true states. Where it reads states that a forecast has made, the kinds' chances lie together in another way and what θ
+    takes off is not what the couples give. ``priced``: the number of the pairs is then a constraint and not a guess: the couples shall choose what lies together,
+    among as many pairs of every kind, level and belt as go on and are born without them. Of all laws that do so the nearest to theirs is their own times
+    exp Σ c n (Csiszár's projection; as the potentials of a Schrödinger bridge with many marginals): one price c for each such number, solved round by round
+    (``Bridge.together``) for all the boards that are drawn together."""
 
     DEEP = ((4,),) * 6 + ((0,),) * 6  # of the vorticity's pairs those that lie eight tenths of the departure's rms deep count, of the temperature's all that are followed
     BELTS, ROWS, COLS, NODES = (25.0, 60.0), 1, 3, (0.0, 0.05, 0.15, 0.3, 0.5, 0.75, 1.0)
     ROUNDS = 4  # how often every pair is drawn anew, given all others
+    BACK = 0.25  # how much of what the boards' numbers have strayed from the open chain the price brings back in a step
 
-    def __init__(self, lat, kinds, phi=None, theta=None, levels=None):
+    def __init__(self, lat, kinds, phi=None, theta=None, levels=None, priced=False):
         belts, self.H, self.levels = np.digitize(np.asarray(lat)[len(lat) // 2:], self.BELTS), len(lat), torch.as_tensor(np.asarray(self.DEEP if levels is None else levels))
         (k, L), kinds = self.levels.shape, torch.as_tensor(np.asarray(kinds))
         K, self.K, self.L, self.kinds = k * L, k, L, torch.cat([kinds + k * n for n in range(L)])
@@ -127,11 +134,11 @@ class Couples:
         zero = lambda v, *n: torch.zeros(n) if v is None else torch.as_tensor(np.asarray(v, np.float32))  # noqa: E731
         self.level = (torch.arange(len(DEPTHS)) >= self.levels[..., None]).sum(1)  # [K, Q]: 0: not deep, 1 … L
         self.phi = zero(phi, len(self.rows), K, K, 2 * self.ROWS + 1, 2 * self.COLS + 1)
-        self.theta, self.nodes = zero(theta, len(self.rows), K, len(self.NODES)), torch.tensor(self.NODES)
+        self.theta, self.nodes, self.priced = zero(theta, len(self.rows), K, len(self.NODES)), torch.tensor(self.NODES), bool(priced)
 
     @property
     def state(self):
-        return {"phi": self.phi.numpy(), "theta": self.theta.numpy(), "kinds": self.kinds[: self.K].numpy(), "levels": self.levels.numpy()}
+        return {"phi": self.phi.numpy(), "theta": self.theta.numpy(), "kinds": self.kinds[: self.K].numpy(), "levels": self.levels.numpy(), "priced": self.priced}
 
     def chances(self, p):
         """[B, K L, H, W]: how likely every cell has a pair of each level, of the open chain p [B, K, H, W, Q]."""
@@ -165,6 +172,16 @@ class Couples:
         c = self.COLS
         x = torch.nn.functional.pad(torch.cat([v[..., -c:], v, v[..., :c]], -1), (0, 0, 0, 1))  # nothing beyond the pole
         return torch.cat([torch.nn.functional.conv2d(x[:, :, a: b + 2], w) for (a, b), w in zip(self.rows, weight)], 2)
+
+    def number(self, v):
+        """[belts, K]: the sums of v [B, K, H, W] over all boards and the cells of each belt, the south counted as the north it mirrors."""
+        x = self.both(v).sum((0, 3))
+        return torch.stack([x[:, a + 1: b + 1].sum(1) for a, b in self.rows])
+
+    def everywhere(self, c):
+        """[K, H, 1]: what a cell of each row has of c [belts, K]."""
+        x = torch.cat([v[:, None].expand(-1, b - a) for (a, b), v in zip(self.rows, c)], 1)[None, :, :, None]
+        return self.back(torch.cat([x, x]))[0]
 
     def share(self, q):
         """[…, nodes]: q as a mean of the two nodes beside it."""
@@ -296,8 +313,11 @@ class Bridge:
     def together(self, i, c, s, dies, born, q, rand):
         """(way [P], level [P], sprung [N]): which of the ways every pair goes (−1: it dies), of what level (``Couples.levels``; 0: not deep) it is then, and of what
         level the deepest one is that is born in each cell. First every pair by its own ``law``, then, ``Couples.ROUNDS`` times, all of them again given the others and
-        what they hold of each other, around the open chain q [B, K L, H, W] (Gibbs' sampler; at the same time only those that do not reach each other)."""
+        what they hold of each other, around the open chain q [B, K L, H, W] (Gibbs' sampler; at the same time only those that do not reach each other). Where the
+        couples are ``priced``, every round counts how many cells are to show each level given the others, and moves the price toward where that is what the
+        pairs' own laws make of these boards."""
         P, N, A = len(dies), len(born), self.couples
+        tally = A is not None and A.priced
         if A is not None:
             (B, S, H, W), K, parts = q.shape, A.K, A.cells(q.shape[-1])
             part = torch.empty(K * H * W, dtype=torch.long)
@@ -320,6 +340,20 @@ class Bridge:
         by_level = lambda v, cells: torch.stack([(v * (self.level_in(cells) == n)).sum(1) for n in range(L + 1)], 1)  # noqa: E731
         tall, much = by_level(s, c), by_level(born, torch.arange(N))[:, 1:]
         way, level = torch.full((P,), -1), torch.zeros(P, dtype=torch.long)
+        if tally:
+            mine, seat = torch.repeat_interleave(torch.arange(P), last - first), torch.arange(A.K * len(A.rows)).view(-1, A.K)  # whose way it is; the belts and kinds
+            seat = A.everywhere(seat.repeat(1, L).float())[:K, :, 0].long().flatten()  # [K H]: of every row
+            none, slope = torch.zeros(N, L), torch.zeros(A.K * len(A.rows), L, L)  # −ln how likely a cell stays without each level or a deeper one; dn / dc
+
+        def told(cells, chance, of, p):
+            """Adds what may come to the ``cells`` (−ln how likely it does not, by level) and how the numbers of the rows ``of`` answer to a price, by the chances p."""
+            none.index_add_(0, cells, chance)
+            slope.index_add_(0, seat[of // W % (K * H)], torch.diag_embed(p) - p[:, :, None] * p[:, None])
+
+        def shows():
+            """[B, K L, H, W]: how likely every cell shows each level, of the round that has been told."""
+            v = -torch.expm1(-none)
+            return torch.cat((v - torch.nn.functional.pad(v[:, 1:], (0, 1))).view(B, K, H, W, L).unbind(-1), 1)
 
         def draw(a, b, f):
             """The pairs a … b anew, ``f(cells)`` [n, L + 1]: how much likelier the others make one of each level there."""
@@ -336,10 +370,16 @@ class Bridge:
             if r1 > r0:
                 deeper = at_least(t[take])
                 level[a:b] = goes * (rand(b - a)[:, None] * deeper[:, :1] < deeper[:, 1:]).sum(1)
+            if tally:
+                own = t[:, 1:] / (d + up[hi] - up[lo]).float()[mine[r0:r1] - a, None]
+                told(c[r0:r1], -torch.log1p(-at_least(own).clamp(max=0.995)), home[pair[a:b]], torch.zeros(b - a, L).index_add_(0, mine[r0:r1] - a, own))
 
         def spring(cells, f=None):
             """The level of the deepest that is born in each of the ``cells``."""
-            return (rand(len(cells))[:, None] < -torch.expm1(-at_least(much[cells] * (1.0 if f is None else f(cells)[:, 1:])))).sum(1)
+            rate = much[cells] * (1.0 if f is None else f(cells)[:, 1:])
+            if tally:
+                told(cells, at_least(rate), cells, rate.clamp(max=1))
+            return (rand(len(cells))[:, None] < -torch.expm1(-at_least(rate))).sum(1)
 
         draw(0, P, None)
         sprung = spring(torch.arange(N))
@@ -375,13 +415,22 @@ class Bridge:
                 sprang, went = cells[sprung[cells] > 0], torch.arange(a, b)[level[a:b] > 0]
                 put(torch.cat([sprang, c[way[went]]]), torch.cat([sprung[sprang], level[went]]), sign)
 
-            for _ in range(A.ROUNDS):
+            if tally:
+                due = A.number(shows())
+                due += A.BACK * (A.number(q) - due)
+            for turn in range(A.ROUNDS):
+                if tally:
+                    none.zero_(), slope.zero_()
                 for n, some in enumerate(parts):
                     a, b, here = 0 if n == 0 else ends[n - 1], ends[n], (some + board).reshape(-1)
                     move(here, a, b, -1)
                     draw(a, b, f)
                     sprung[here] = spring(here, f)
                     move(here, a, b, 1)
+                if tally and turn < A.ROUNDS - 1:
+                    short = (due - A.number(shows())).view(-1, L, A.K).transpose(1, 2).reshape(-1, L)  # [belts K, L]
+                    more = torch.cholesky_solve(short[..., None], torch.linalg.cholesky(slope + torch.eye(L)))[..., 0].clamp(-0.7, 0.7)
+                    gain += A.everywhere(more.view(-1, A.K, L).transpose(1, 2).reshape(-1, S)).expand(B, S, H, W).reshape(-1)
         back = torch.where(way >= 0, row[way.clamp_min(0)], -1)
         return back[rank], level[rank], sprung
 
