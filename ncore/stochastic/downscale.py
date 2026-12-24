@@ -36,6 +36,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from ncore.stochastic.chain import LEAST
 from ncore.stochastic.panel import UNet
 
 EARTH = 6.371e6
@@ -216,13 +217,15 @@ class Refiner(nn.Module):
 
     def pairs(self, z):
         """The board z [B, 3 K, H, W] (``chain.Chain``: ln(1 + depth) of the deepest pair of every kind in every cell, then where in the cell it lies, to the north and
-        to the east of the centre in cells) as the chain that it is on the refined grid: [B, K, h, w], ln(1 + depth) at the points of the pairs, 0 elsewhere."""
+        to the east of the centre in cells) as the chain that it is on the refined grid: [B, K, h, w], ln(1 + depth) at the points of the pairs, 0 elsewhere.
+        Only pairs that a chain follows (deeper than ``LEAST``) have a place."""
         (B, n, H, W), (h, w), (la, lo) = z.shape, (len(self.sphere.lat), self.sphere.w), self.cells
         K, lat = n // 3, self.sphere.lat
         at = z[:, K:].view(B, K, 2, H, W)
         j = ((la[:, None] + at[:, :, 0] * (la[1] - la[0]) - lat[0]) / (lat[1] - lat[0])).round().long().clamp(0, h - 1)
         i = ((lo + at[:, :, 1] * (lo[1] - lo[0])) * w / 360).round().long() % w
-        return torch.zeros(B, K, h * w).scatter_reduce(2, (j * w + i).flatten(2), z[:, :K].flatten(2), "amax").view(B, K, h, w)
+        depth = torch.where(z[:, :K] > LEAST, z[:, :K], 0.0)
+        return torch.zeros(B, K, h * w).scatter_reduce(2, (j * w + i).flatten(2), depth.flatten(2), "amax").view(B, K, h, w)
 
     def known(self, x, S, hour, z=None, told=None):
         """What the flow is told: the coarse state x [B, R, h, w] (departures from the climate) and the whole of it, the wind it turns with, the place, the season and the

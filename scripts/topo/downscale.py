@@ -329,6 +329,7 @@ def forecast(a):
                 continue
             own = torch.from_numpy(np.concatenate([depth[i, :, k[0], k[1]].astype(np.float32), place[i, :, k[0], k[1]].astype(np.float32) / 254], 1))
             new = R.start(M, torch.Generator().manual_seed(seed))
+            kept = {}
             for n, how in ways.items():
                 if how is None:
                     f = x
@@ -336,6 +337,9 @@ def forecast(a):
                     w, on = new if how[0] == "new" else noise[how[0]], {"": None, "own": own, "true": many(z)}[how[2]]
                     f = R.draw(x, S, hour, on, a.steps, start=w, guide=a.guide if on is not None else 1.0) if how[1] else x + w * R.sd * R.free
                 T[6 * step][n].add(f, y[0], z[0])
+                kept[n] = f.half().numpy()
+            if a.keep == [i, 6 * step]:
+                np.savez(os.path.join(a.out, f"{a.name}.{name}.{date}+{6 * step}.npz"), true=y[0].numpy(), board=z[0].numpy(), own=own.numpy(), clim=R.climate(S[:1], hour[:1])[0].numpy(), **kept)
         print(f"{date} ({time.time() - t0:.0f} s)", flush=True)
     res = {lead: {n: t.worth() for n, t in q.items()} for lead, q in T.items() if all(t.n for t in q.values())}
     for lead, q in res.items():
@@ -359,6 +363,7 @@ if __name__ == "__main__":
     ap.add_argument("--world", help="forecast: DIR:NAME of an ensemble")
     ap.add_argument("--leads", type=int, nargs="+", default=[6, 12, 18, 24, 48, 72, 120, 240], help="forecast: hours")
     ap.add_argument("--ways", nargs="+", help="forecast: only these")
+    ap.add_argument("--keep", type=int, nargs=2, help="forecast: keep the fields of this date (its number) at this lead")
     ap.add_argument("--every", type=int, default=1, help="only every this many of the times")
     ap.add_argument("--top", type=int, default=25, help="fit, link: the highest degree that the core carries")
     ap.add_argument("--sample", type=int, default=96, help="fit: times from which the strengths are taken")
