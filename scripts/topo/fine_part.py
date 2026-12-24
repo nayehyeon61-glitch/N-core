@@ -119,7 +119,8 @@ def columns(X, E, unit, ridge):
 
         def solve(on):
             a = g[on].sum(0)
-            return torch.linalg.solve(a + torch.diag_embed(ridge * torch.diagonal(a, dim1=1, dim2=2) + 1e-6 * len(unit)), f[on].sum(0))
+            a = a + torch.diag_embed(ridge * torch.diagonal(a, dim1=1, dim2=2) + 1e-6 * len(unit))
+            return torch.cholesky_solve(f[on].sum(0), torch.linalg.cholesky(a))
         whole = solve(list(range(len(U))))
         left = y - x @ whole
         for k, u in enumerate(U):
