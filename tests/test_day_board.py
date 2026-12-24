@@ -125,7 +125,7 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
     monkeypatch.setattr(script.dn, "board_channels", lambda a, days, back, kept: np.stack([3 + boards[dates.index(d), -back // 6] for d in days]).astype(np.float32))
     monkeypatch.setattr("day_noise.tables_of", lambda w: ({"xbar": torch.tensor(xbar)}, {}))
     basis["world"] = "none"
-    a.step, a.hours, a.name, a.days, a.times, a.rounds = 6, [0, 1, 2, 3], "six", 29, 96, 1
+    a.step, a.hours, a.name, a.days, a.times, a.rounds, a.ruled = 6, [0, 1, 2, 3], "six", 29, 96, 1, 160
     script.fit(a)
     said, res = capsys.readouterr().out, json.load(open(Path(a.out_dir) / "six.json"))
     assert 0.3 < np.mean(res["2017"]["known"]) < 0.66, said  # 0.64 is all there is to know, and a small network finds half of it in some seconds
@@ -136,6 +136,7 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
     here, moved = (np.corrcoef(D["was"][:, k: k + K, 1:-1].astype(np.float64).ravel(), D["z"][:, :, 1:-1].astype(np.float64).ravel())[0, 1] for k in (0, K))
     assert abs(here) < 0.02 and abs(moved - 0.8) < 0.02
     assert R.step == 6 and np.allclose(R.motion.wind_unit[0, ::2, 0, 0], R.motion.wind_unit[0, 1::2, 0, 0])
+    assert R.kept.nature.shape == (R.kept.classes, len(R.kept.at)) and len(R.kept.turns) == 16 and "the rule of exclusion and conservation from 160 times" in said
     for h in (0, 3):
         at = np.where((D["year"] == 2017) & (D["hour"] == h))[0][:3]
         o, cycle = truth[:, h], _cycle(truth[:, h], {k: D[k][D["hour"] == h] for k in ("doy", "year")})
@@ -161,7 +162,7 @@ def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, m
     a.epochs, a.flow_epochs = 6, 1
     script.fit(a)
     capsys.readouterr()
-    a.to, a.times, a.rounds = "bound", 240, 4
+    a.to, a.times, a.rounds, a.on = "bound", 240, 4, False
     script.seeds(a)
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("round")]
     slope, beside = ([float(x.split(what)[1].split(",")[0]) for x in said] for what in ("in one cell ", "one cell beside "))

@@ -39,7 +39,7 @@ import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 import day_operator as dop  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, season  # noqa: E402
-from ncore.stochastic.refined import LEVELS, MOVES, ROWS, BoardNets, Carrier, CoarsePairs, Motion, path, sown  # noqa: E402
+from ncore.stochastic.refined import LEVELS, MOVES, ROWS, BoardNets, Carrier, CoarsePairs, Kept, Motion, path, sown  # noqa: E402
 
 ROOT = df.ROOT
 PAIRS = ("high", "low")
@@ -288,13 +288,29 @@ def full(F, keep, hour, step, i, z):
     return z * F.t.as_tensor(np.float32(keep["unit"]))[None, :, None, None] + F.t.as_tensor(S).float()
 
 
-def sow(a, D, F, nets, hours, keep):
+def ruled(a, D, F, keep, i, z, again=None):
+    """(what ``refined.Kept`` keeps of the exclusion and conservation of the pairs, its ``depths``, the boards with it) of the boards z that are drawn
+    at the times ``i`` after the true boards of six hours before; ``again``: other draws there, which are then the boards with it."""
+    import torch
+    parts, K, H = np.array_split(i, -(-len(i) // 32)), F.K, len(keep["lat"])
+    true = torch.cat([full(F, keep, D["hour"], 6, j, F.board(j)) for j in parts])
+    was = [torch.cat([full(F, keep, (D["hour"] - 1 + n) % 4, 6, j, torch.from_numpy(D["was"][j, n * K: n * K + K].astype(np.float32))) for j in parts]) for n in range(2)]
+    q = [np.quantile(torch.cat([v, *F.turned(v)]).permute(1, 2, 0, 3).reshape(K, H, -1).numpy(), LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0).astype(np.float32) for v in (z, true)]
+    kind, y = Kept.kinds(keep["lat"], K).numpy(), true.numpy()
+    deep = np.float32([np.quantile(v[v > 0.02], 0.8) for v in (np.concatenate([y[:, c, kind[c] == k].ravel() for c in range(K)]) for k in range(K))])  # as board_combinations.py
+    rule = Kept(keep["lat"], deep[kind], LEVELS_OF_DEPTH, np.stack(q))
+    z = rule.fit(z, true, rule.was(*was), again=again)
+    return rule.state(), np.stack(q), z
+
+
+def sow(a, D, F, nets, hours, keep, start=None):
     """The flow sets out from noise in which every pair is by itself, and has to learn from the days what binds them: which kinds share a cell (a warm
     pair at 250 hPa over a cold one at 500) and which lie beside each other. It learns that only in part, and what it draws is smooth: it puts a deep pair
     beside a deep one of its own kind, where nature's pairs take the room for themselves. So the noise that it sets out from is given what is missing: a
     factor of a covariance of all kinds and latitudes for every zonal wavenumber (``refined.sown``), moved ``--rounds`` times until at ``--times`` times
     of the fitted years the deep pairs of the draws (deeper than four fifths of nature's of the kind) are bound to each other as nature's are, and a kind has
-    the variance that the panel leaves of it. Pairs farther apart than ``--reach`` km stay free."""
+    the variance that the panel leaves of it. Pairs farther apart than ``--reach`` km stay free. In steps of six hours the draws are looked at
+    with the rule of exclusion and conservation (``ruled``), which loosens them a little. ``start``: the factors to go on from."""
     import torch
     ix, was = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
     ix, gen, (K, H, W) = np.sort(np.random.default_rng(a.seed).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed), D["z"].shape[1:]
@@ -326,7 +342,8 @@ def sow(a, D, F, nets, hours, keep):
                 r = torch.stack([((v - m) * (-0.5 * s).exp()).square().mean((0, 3)) for v in (F.board(i), z)])
                 var = var + 0.5 * (r + r[:, F.kinds].flip(-1)) * (len(i) / len(ix))
                 out.append(full(F, keep, D["hour"], a.step, i, z))
-        return torch.cat(out), var
+        z = torch.cat(out)
+        return z if a.step == 24 else ruled(a, D, F, keep, ix, z)[2], var
 
     def told(c):
         """[4, K, K, H]: of a pair of kind k with one of kind l in the same cell, one and two cells farther west, one row farther south"""
@@ -336,7 +353,7 @@ def sow(a, D, F, nets, hours, keep):
         return c
 
     nature, level = deep(torch.cat([full(F, keep, D["hour"], a.step, i, F.board(i)) for i in np.array_split(ix, -(-len(ix) // 32))]))
-    L, S, x = None, torch.eye(K * H, dtype=torch.complex64).expand(W // 2 + 1, -1, -1).clone(), told(nature)
+    L, S, x = start, torch.eye(K * H, dtype=torch.complex64).expand(W // 2 + 1, -1, -1).clone() if start is None else start @ start.mH, told(nature)
     itself = torch.eye(K * H, dtype=torch.bool).view(K, H, K, H)
     for k in range(a.rounds + 1):
         z, var = drawn(L)
@@ -360,29 +377,39 @@ LEVELS_OF_DEPTH = np.concatenate([np.linspace(0, 0.96, 49), 1 - np.geomspace(0.0
 
 
 def depths(a, D, F, nets, keep, hours, L):
-    """[2, K, H, Q]: the quantiles ``LEVELS_OF_DEPTH``, at every latitude, of the boards that are drawn at ``--times`` times of the fitted years and of
-    nature's boards then (``refined.graded``); a latitude has the days of the other half too, mirrored."""
+    """{"depths" [2, K, H, Q]: the quantiles ``LEVELS_OF_DEPTH``, at every latitude, of the boards that are drawn at ``--times`` times of the fitted years and
+    of nature's boards then (``refined.graded``); a latitude has the days of the other half too, mirrored}; in steps of six hours with "kept", ``ruled``,
+    from ``--ruled`` times."""
     import torch
     ix, half = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
-    ix, gen, out = np.sort(np.random.default_rng(a.seed + 1).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed + 1), ([], [])
+    n = a.times if a.step == 24 else a.ruled
+    ix, gen, out = np.sort(np.random.default_rng(a.seed + 1).permutation(ix)[:n]), torch.Generator().manual_seed(a.seed + 1), ([], [], [])
     nets.panel.half = nets.flow.half = True
     with torch.no_grad():
         for i in np.array_split(ix, -(-len(ix) // 32)):
             c = F.conditions(i)
-            e = torch.randn(len(i), F.K, *c.shape[2:], generator=gen)
-            for q, v in zip(out, (nets.draw(e if L is None else sown(L, e), c, nets.guess(c), a.steps), F.board(i))):
+            e = [torch.randn(len(i), F.K, *c.shape[2:], generator=gen) for _ in range(1 if a.step == 24 else 2)]  # the rule is tried on draws of their own
+            z = [nets.draw(v if L is None else sown(L, v), c, nets.guess(c), a.steps) for v in e]
+            for q, v in zip(out, (F.board(i), *z)):
                 v = full(F, keep, D["hour"], a.step, i, v)
-                q.append(torch.cat([v, *F.turned(v)]).numpy())
+                q.append(v if a.step == 6 else torch.cat([v, *F.turned(v)]).numpy())
     nets.panel.half, nets.flow.half = half
-    out = [np.concatenate(q).transpose(1, 2, 0, 3) for q in out]
+    if a.step == 6:
+        rule, q, z = ruled(a, D, F, keep, ix, *(torch.cat(v) for v in out[1:]))
+        area = [np.average((v >= torch.as_tensor(rule["deep"])[None, :, :, None]).float().mean((0, 3)), weights=D["w"][:, 0], axis=1) for v in (torch.cat(out[0]), z)]
+        print(f"the rule of exclusion and conservation from {len(ix)} times: {len(rule['nature'])} classes, {len(rule['turns'])} turns; area with deep pairs, vorticity and temperature: nature "
+              + ", with it ".join(f"{v[: F.K // 2].mean():.3f} {v[F.K // 2:].mean():.3f}" for v in area) + f" ({time.time() - F.t0:.0f} s)", flush=True)
+        return {"depths": q, "kept": rule}
+    out = [np.concatenate(q).transpose(1, 2, 0, 3) for q in (out[1], out[0])]
     q = np.stack([np.quantile(v.reshape(*v.shape[:2], -1), LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0) for v in out]).astype(np.float32)
     say = lambda v: f"mean {np.average(v.mean((2, 3)), weights=D['w'][:, 0], axis=1).mean():.3f}, without a pair {(v <= 1e-6).mean():.3f}, 0.999 {np.quantile(v[:, :, ::7], 0.999):.2f}, largest {v.max():.2f}"  # noqa: E731
     print(f"depths, ln(1 + d) at {len(ix)} times: nature {say(out[1])}; drawn {say(np.maximum(out[0], 0))} ({time.time() - F.t0:.0f} s)", flush=True)
-    return q
+    return {"depths": q}
 
 
 def seeds(a):
-    """``sow`` and ``depths`` for a board that is there already, ``--name``: the same with "seeds" and "depths", written as ``--to``, and scored."""
+    """``sow`` and ``depths`` for a board that is there already, ``--name``: the same with new "seeds" and "depths", written as ``--to``, and scored.
+    ``--on``: the seeds go on from those that it has."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
@@ -392,8 +419,8 @@ def seeds(a):
     F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
     nets.load_state_dict(ck["state"])
     nets.eval()
-    a.name, L = a.to, sow(a, D, F, nets, ck["hours"], ck)
-    torch.save({**ck, "seeds": L, "depths": depths(a, D, F, nets, ck, ck["hours"], L)}, os.path.join(out, f"{a.name}.pt"))
+    a.name, L = a.to, sow(a, D, F, nets, ck["hours"], ck, ck.get("seeds") if a.on else None)
+    torch.save({**ck, "seeds": L, **depths(a, D, F, nets, ck, ck["hours"], L)}, os.path.join(out, f"{a.name}.pt"))
     (score if a.step == 24 else chain)(a, D, F.S, res)
 
 
@@ -436,7 +463,7 @@ def fit(a):
     if a.times:
         nets.reach = torch.as_tensor(reach, dtype=torch.float32)[:, None, :, None, None]
         keep["seeds"] = sow(a, D, F, nets, a.hours, keep)
-        keep["depths"] = depths(a, D, F, nets, keep, a.hours, keep["seeds"])
+        keep.update(depths(a, D, F, nets, keep, a.hours, keep["seeds"]))
         nets.reach = None
     ck = {**{k: v for k, v in keep.items() if k != "rows"}, "rows": json.dumps(keep["rows"]), "state": nets.state_dict(), "n_c": F.n_c, "K": F.K, "width": a.width, "blocks": a.blocks, "reach": reach, "steps": a.steps,
           "collection": a.collection, "train": a.train, "hours": a.hours, "step": a.step}
@@ -611,6 +638,8 @@ def main():
     ap.add_argument("--to", help="seeds: the name of the file with them")
     ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")
     ap.add_argument("--rounds", type=int, default=5, help="how often the seeds are moved")
+    ap.add_argument("--on", action="store_true", help="seeds: go on from the seeds that are there")
+    ap.add_argument("--ruled", type=int, default=1600, help="with --step 6: how many times of the fitted years are drawn for ``refined.Kept``")
     ap.add_argument("--reach", type=float, default=4000.0, help="km: pairs farther apart are not bound by the seeds")
     ap.add_argument("--out-dir", default="runs/topo/day_operator")
     ap.add_argument("--width", type=int, default=64)

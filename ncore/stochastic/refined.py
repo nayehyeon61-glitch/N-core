@@ -194,6 +194,173 @@ def graded(z, drawn, nature):
     return (y0 + (y1 - y0) * ((v - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1)).view(K, H, B, W).permute(2, 0, 1, 3)
 
 
+class Kept:
+    """Exclusion and conservation of the pairs (design.md §65.44): the boards of a flow with a combination in space and time that is nature's.
+
+    A flow knows where a pair is likely, but its boards are smooth and every cell of them is drawn for itself: a deep pair gets another one of its kind
+    beside it, and that of six hours ago is gone without one having come up near by. In nature a pair takes the room around it (of two peaks beside each
+    other the higher one takes the lower one in), and six hours later it is still one pair, here or in the next cell. So the drawn depth is read as
+    a rank among all that the flow draws at the latitude (``depths``, as in ``graded``), and this rank is moved from its distribution in the draws to
+    nature's, both given
+
+        the deepest pair of the kind in the eight cells around now,  whether there is a deep one two cells to the west or east,
+        what the wind has brought here and to the eight cells around of the board six hours ago,  whether one was near the cell then.
+
+    Within such a class the order stays what the flow makes it: what it knows of the place is kept. The cells take turns (``EIGHT`` lattices of which no two cells
+    see each other), and every turn has quantiles of its own, because the turns before have changed the draws.
+
+    A class of which few cells were seen knows its largest draws badly, and new draws come out a little too deep; ``last`` puts the ranks of a latitude back to
+    what ranks are.
+
+    ``deep`` [K, H]: from which depth on a pair is deep; ``levels`` [Q]: those of ``depths`` [2, K, H, Q] and of ``last`` [K, H, Q]; ``at`` [P]: the levels of
+    ``nature`` [classes, P] and ``turns`` [turns, classes, P]."""
+
+    NOW, HERE, NEAR = (0.5, 1.0, 1.5), (0.4, 0.9), 0.75  # in units of a deep pair
+    AT = np.unique(np.concatenate([np.linspace(0, 0.9, 31), np.linspace(0.9, 0.98, 17), np.linspace(0.98, 1, 9)]).round(6))
+    ENOUGH = 50  # cells of a class in a turn
+    EIGHT = [(r, c) for r in range(2) for c in range(4)]
+    BELTS = (11.25, 28.125, 45.0, 61.875)
+
+    def __init__(self, lat, deep, levels, depths, at=AT, nature=None, turns=(), last=None):
+        t = lambda v: torch.as_tensor(np.asarray(v, np.float32))  # noqa: E731
+        self.deep, self.levels, self.at, (self.drawn, self.true) = t(deep)[None, :, :, None], t(levels), t(at), t(depths)
+        self.nature, self.turns, self.last = None if nature is None else t(nature), [t(v) for v in turns], None if last is None else t(last)
+        K = len(self.drawn)
+        belt = torch.as_tensor(np.digitize(np.abs(np.asarray(lat, float)), self.BELTS))
+        self.group = (self.kinds(lat, K) * (len(self.BELTS) + 1) + belt)[None, :, :, None]  # [1, K, H, 1]
+        self.before = (len(self.HERE) + 1) * 4
+        self.now = (len(self.NOW) + 1) * 2
+        self.classes = K * (len(self.BELTS) + 1) * self.before * self.now
+
+    @staticmethod
+    def kinds(lat, K):
+        """[K, H]: the kind of a row's pairs: a cyclone is a high of the vorticity in the north and a low in the south."""
+        k = torch.arange(K)[:, None].repeat(1, len(lat))
+        k[: K // 2, np.asarray(lat, float) < 0] ^= 1
+        return k
+
+    @staticmethod
+    def _read(q, levels, v, back=False):
+        """v [B, K, h, w] through the quantiles q [K, h, Q] at the ``levels``: depth → rank, or ``back``"""
+        (B, K, h, w), Q = v.shape, q.shape[-1]
+        s, y = v.permute(1, 2, 0, 3).reshape(K * h, B * w).contiguous(), q.reshape(K * h, Q).contiguous()
+        if back:
+            k = torch.searchsorted(levels, s).clamp(1, Q - 1)
+            (a, b), (x0, x1) = (y.gather(1, k - 1), y.gather(1, k)), (levels[k - 1], levels[k])
+        else:
+            k = torch.searchsorted(y, s).clamp(1, Q - 1)
+            (x0, x1), (a, b) = (y.gather(1, k - 1), y.gather(1, k)), (levels[k - 1], levels[k])
+        return (a + (b - a) * ((s - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1)).view(K, h, B, w).permute(2, 0, 1, 3)
+
+    def rank(self, z, nature=False):
+        return self._read(self.true if nature else self.drawn, self.levels, z)
+
+    @staticmethod
+    def _around(z):
+        """The largest value of the eight cells around each [B, K, H, W]; nothing beyond the poles."""
+        p = nn.functional.pad(torch.cat([z[..., -1:], z, z[..., :1]], -1), (0, 0, 1, 1), value=-1.0)
+        row = torch.maximum(p[..., :-2], p[..., 2:])  # the two sides of a cell in its own row
+        all3 = torch.maximum(row, p[..., 1:-1])
+        return torch.maximum(row[..., 1:-1, :], torch.maximum(all3[..., :-2, :], all3[..., 2:, :]))
+
+    def was(self, before, moved):
+        """[B, K, H, W]: the class of what was there: of the board ``before`` (as it was six hours ago) and as the wind has ``moved`` it."""
+        old, new = before / self.deep, moved / self.deep
+        here = sum((new >= v).long() for v in self.HERE)
+        near = (self._around(new) >= self.NEAR).long()
+        return (here * 2 + near) * 2 + (torch.maximum(self._around(old), old) >= 1).long()
+
+    def given(self, z, was, r, c):
+        """The class of every cell of the lattice (r, c) of the boards z: its kind and latitude, what was there and what lies around it now."""
+        H, W = z.shape[-2:]
+        p = nn.functional.pad(torch.cat([z[..., -2:], z, z[..., :2]], -1), (0, 0, 1, 1), value=-1.0)
+        cell = lambda dy, dx: p[..., 1 + r + dy: r + dy + H: 2, 2 + c + dx: c + dx + W: 4]  # noqa: E731
+        near = cell(-1, -1)
+        for dy, dx in ((-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            near = torch.maximum(near, cell(dy, dx))
+        deep = self.deep[:, :, r::2]
+        now = sum((near >= v * deep).long() for v in self.NOW) * 2 + (torch.maximum(cell(0, -2), cell(0, 2)) >= deep).long()
+        return (self.group[:, :, r::2] * self.before + was[..., r::2, c::4]) * self.now + now
+
+    def through(self, u, k, a, b):
+        """The ranks u of the classes k from the quantiles a to b [classes, P]."""
+        P, s = len(self.at), u.double() + 2.0 * k
+        t = (a.double() + 2.0 * torch.arange(len(a))[:, None]).flatten()
+        n = torch.searchsorted(t, s)
+        n = torch.minimum(torch.maximum(n, k * P + 1), k * P + P - 1)
+        x0, x1, y0, y1 = (v.flatten()[m] for v, m in ((a, n - 1), (a, n), (b, n - 1), (b, n)))
+        return (y0 + (y1 - y0) * ((u - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1)).clamp(0, 1)
+
+    def quantiles(self, k, u):
+        """([classes, P], how many there are): those of the ranks u in every class k at the levels ``at``; what lies beyond the least and the greatest that
+        was seen of a class goes on to 0 and 1, or of a small class every new extreme would become nature's deepest."""
+        k, u = k.flatten(), u.flatten().clamp(0, 1)
+        order = torch.argsort(2.0 * k + u.double())
+        u, n = u[order], torch.bincount(k, minlength=self.classes)
+        first = (n.cumsum(0) - n)[:, None]
+        x = first + self.at.double() * (n[:, None] - 1).clamp_min(0)
+        lo, last = x.long().clamp(max=len(u) - 1), (first + n[:, None] - 1).clamp(0, len(u) - 1)
+        q = torch.lerp(u[lo], u[torch.minimum(lo + 1, last)], (x - lo).float())
+        q[:, 0], q[:, -1] = 0, 1
+        return q, n
+
+    def turn(self, n, u, z, was, fit=False):
+        """The ``n``-th turn, in place: the ranks u and the depths z of one lattice. ``fit``: with the quantiles that these draws have now; a class of
+        which there are too few stays as it is."""
+        r, c = self.EIGHT[n % 8]
+        k, v = self.given(z, was, r, c), u[..., r::2, c::4]
+        if fit:
+            q, m = self.quantiles(k, v)
+            self.turns.append(torch.where((torch.minimum(8 * m, self.seen) >= 8 * self.ENOUGH)[:, None], q, self.nature))
+        v = self.through(v, k, self.turns[n], self.nature)
+        u[..., r::2, c::4] = v
+        z[..., r::2, c::4] = self._read(self.true[:, r::2], self.levels, v, back=True)
+
+    def fit(self, z, true, was, sweeps: int = 2, again=None):
+        """The rule from drawn boards z and nature's of the same times, both after nature's boards six hours before (``was``: their classes). ``again``: other
+        draws at these times, from which ``last`` is taken, because the turns know z by heart; → these (or z) with the rule."""
+        u = self.rank(true, nature=True)
+        none = true < 0.02 * self.deep  # these have no pair: nothing orders them
+        most = none.float().mean((0, 3), keepdim=True)
+        u = torch.where(none, torch.rand_like(u) * most, u)
+        k = torch.empty_like(was)
+        for r, c in self.EIGHT:
+            k[..., r::2, c::4] = self.given(true, was, r, c)
+        self.nature, self.seen = self.quantiles(k, u)
+        self.turns, u = [], self.rank(z).contiguous()
+        z = self._read(self.true, self.levels, u, back=True).contiguous()
+        for n in range(8 * sweeps):
+            self.turn(n, u, z, was, fit=True)
+        if again is not None:
+            u = self._turned(again, was)
+        K, H = u.shape[1:3]
+        other = torch.where(torch.arange(K) < K // 2, torch.arange(K) ^ 1, torch.arange(K))  # the kind in the mirrored world
+        both = torch.cat([u, u[:, other].flip(-2)]).permute(1, 2, 0, 3).reshape(K, H, -1)
+        self.last = torch.as_tensor(np.quantile(both.numpy(), self.levels.double().numpy().clip(0, 1), axis=-1).astype(np.float32)).permute(1, 2, 0).contiguous()
+        self.last[..., 0], self.last[..., -1] = 0, 1
+        return self._even(u)
+
+    def _turned(self, z, was):
+        """The ranks of the boards z after all turns."""
+        u = self.rank(z).contiguous()
+        z = self._read(self.true, self.levels, u, back=True).contiguous()
+        for n in range(len(self.turns)):
+            self.turn(n, u, z, was)
+        return u
+
+    def _even(self, u):
+        """The ranks u at the end → the depths."""
+        return self._read(self.true, self.levels, self._read(self.last, self.levels, u), back=True)
+
+    def state(self):
+        """What a file needs of it beside ``depths``."""
+        return {"deep": self.deep[0, :, :, 0].numpy(), "turns": torch.stack(self.turns).numpy(), **{k: getattr(self, k).numpy() for k in ("levels", "at", "nature", "last")}}
+
+    def __call__(self, z, before, moved):
+        """The boards z of the flow [B, K, H, W], ln(1 + depth), after the board ``before`` and as the wind has ``moved`` that."""
+        return self._even(self._turned(z, self.was(before, moved)))
+
+
 class BoardNets(nn.Module):
     """The two networks of the board: ``guess(c)`` → its mean and ln σ² [B, K, H, W] each, in units of every kind of pair's size;
     ``velocity(z_t, t, c, guess)`` of the flow that draws (z − m) / σ. ``reach`` [2, 2K]: how far the guesses went in the fit."""
@@ -277,6 +444,7 @@ class RefinedBoard(nn.Module):
         self.nets.eval().requires_grad_(False)
         self.seeds = ck.get("seeds")  # ``sown``: how the pairs are bound to each other in the noise
         self.depths = None if ck.get("depths") is None else t(ck["depths"])  # [2, K, H, Q]: ``graded``
+        self.kept = Kept(lat, depths=ck["depths"], **ck["kept"]) if "kept" in ck else None
 
     @torch.no_grad()
     def forward(self, x, before, S, generator=None, centred=lambda v: v, hour: int = 3):
@@ -298,4 +466,7 @@ class RefinedBoard(nn.Module):
         e = centred(torch.randn(B, self.K, H, W, generator=generator))
         z = self.nets.draw(e if self.seeds is None else sown(self.seeds, e), c, self.nets.guess(c), self.steps)
         z = z * self.unit + clim
+        if self.kept is not None:
+            own = lambda v, h: (v * self.unit + self.motion.season(S, h)).clamp_min(0)  # noqa: E731
+            return self.kept(z, own(was[:, : self.K], hour - 1), own(was[:, self.K: 2 * self.K], hour))
         return z.clamp_min(0) if self.depths is None else graded(z, *self.depths)
