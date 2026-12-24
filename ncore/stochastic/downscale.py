@@ -36,7 +36,6 @@ import numpy as np
 import torch
 from torch import nn
 
-from ncore.stochastic.chain import cells
 from ncore.stochastic.panel import UNet
 
 EARTH = 6.371e6
@@ -189,8 +188,7 @@ class Refiner(nn.Module):
         self.noise = Normal(self.sphere, self.covariance)
         self.clim, self.sd, self.free = t(ck["clim"]), t(ck["sd"])[:, :, None], t(ck["free"])[:, None, None]  # [4, 3, R, h, w], [R, h, 1], [R, 1, 1]
         self.full, self.static, self.lon = t(ck["full"])[:, :, None, None], t(ck["static"]), t(ck["lon"])  # the whole fields' mean and size [2, R, 1, 1]; [S, h, w]
-        cell, _, _, _ = cells(*(np.asarray(ck[k], float) for k in ("lat", "lon", "clat", "clon")))
-        self.cell, self.coarse = torch.as_tensor(cell), (len(ck["clat"]), len(ck["clon"]))
+        self.cells = tuple(t(ck[k]) for k in ("clat", "clon"))  # of the board
         spin = torch.tensor([-1.0 if r.startswith("vo") else 1.0 for r in self.rows])  # the world mirrored at the equator: what turns, turns the other way,
         kinds = [k + (1 - 2 * (k % 2) if spin[k // 2] < 0 else 0) for k in range(2 * R)]  # its highs are lows,
         north = [-1.0 if float((s + s.flip(0)).abs().max()) < 1e-4 * float(s.abs().max()) else 1.0 for s in self.static]  # and north is where north was
@@ -216,17 +214,28 @@ class Refiner(nn.Module):
         y = torch.cat([y[..., :1, :].mean(-1, keepdim=True).expand_as(y[..., :1, :]), y[..., 1:-1, :], y[..., -1:, :].mean(-1, keepdim=True).expand_as(y[..., :1, :])], -2)
         return y / (self.sd * self.free)
 
+    def pairs(self, z):
+        """The board z [B, 3 K, H, W] (``chain.Chain``: ln(1 + depth) of the deepest pair of every kind in every cell, then where in the cell it lies, to the north and
+        to the east of the centre in cells) as the chain that it is on the refined grid: [B, K, h, w], ln(1 + depth) at the points of the pairs, 0 elsewhere."""
+        (B, n, H, W), (h, w), (la, lo) = z.shape, (len(self.sphere.lat), self.sphere.w), self.cells
+        K, lat = n // 3, self.sphere.lat
+        at = z[:, K:].view(B, K, 2, H, W)
+        j = ((la[:, None] + at[:, :, 0] * (la[1] - la[0]) - lat[0]) / (lat[1] - lat[0])).round().long().clamp(0, h - 1)
+        i = ((lo + at[:, :, 1] * (lo[1] - lo[0])) * w / 360).round().long() % w
+        return torch.zeros(B, K, h * w).scatter_reduce(2, (j * w + i).flatten(2), z[:, :K].flatten(2), "amax").view(B, K, h, w)
+
     def known(self, x, S, hour, z=None, told=None):
         """What the flow is told: the coarse state x [B, R, h, w] (departures from the climate) and the whole of it, the wind it turns with, the place, the season and the
-        hour of the day there, and the board z [B, 2 R, H, W] (ln(1 + depth), highs and lows of every row) with a channel that says whether there is one (``told``)."""
+        hour of the day there, and the ``pairs`` of the board z [B, 6 R, H, W] with a channel that says whether there is a board (``told``)."""
         B, whole = len(x), x + self.climate(S, hour)
         u, v = self.sphere.wind(whole[:, :3] * 1e-5)
         at = 2 * math.pi * (torch.as_tensor(hour).float()[:, None] / 4 + self.lon[None] / 360)
         when = torch.stack([S[:, 1:2].float().expand(-1, len(self.lon)), S[:, 2:3].float().expand(-1, len(self.lon)), at.cos(), at.sin()], 1)
-        board = torch.zeros(B, 2 * len(self.rows) + 1, *self.coarse) if z is None else torch.cat([z, torch.ones_like(z[:, :1])], 1)
+        board = torch.zeros(B, 2 * len(self.rows) + 1, *x.shape[-2:]) if z is None else self.pairs(z)
+        board = board if z is None else torch.cat([board, torch.ones_like(board[:, :1])], 1)
         board = board if told is None else board * told.float()[:, None, None, None]
         return torch.cat([x / self.sd, (whole - self.full[0]) / self.full[1], u / 20, v / 20, self.static[None].expand(B, -1, -1, -1), when[:, :, None].expand(-1, -1, x.shape[-2], -1),
-                          board.flatten(2)[:, :, self.cell].view(B, -1, *x.shape[-2:])], 1)
+                          board], 1)
 
     def start(self, B: int, generator=None):
         """(1 − P) y₀ in units of its size."""

@@ -262,7 +262,7 @@ class DayOperator(nn.Module):
             g = self.creation(torch.randn(256, self.rows, len(self.deg), generator=torch.Generator().manual_seed(0)))
             self.target = torch.stack([g[..., m].square().mean((0, 2)) for m in self.creation.modes], 1)  # [rows, N + 1] per mode
         self._first = (None, None, None)
-        self.z = self.z_before = self.g = self.flow = self.record = self.record_hours = None
+        self.z = self.z_before = self.g = self.flow = self.record = self.record_hours = self.record_maps = self.record_places = None
         self.sets, self.K = [], 0
         lag = np.zeros((self.rows, int(self.deg.max()) + 1)) if ck.get("lag1") is None else np.repeat(np.atleast_2d(np.asarray(ck["lag1"], float)), self.P, 0)[:self.rows]
         self.lag = torch.tensor(lag, dtype=torch.float32)[:, self.deg][None]  # [1, rows, M], of the Gaussian force
@@ -386,7 +386,8 @@ class DayOperator(nn.Module):
     def settle(self, hours, doy):
         """Every member's day is settled: ``hours``, the rows [B, P, V] of its states 6, 12, 18 and 24 hours after the start (or the last alone),
         departures from their yearly cycles. With a ``refined`` board, that of the refined field of its end takes the place of the day before's;
-        one in steps of six hours gets there from hour to hour, and ``record_hours`` keeps them all."""
+        one in steps of six hours gets there from hour to hour, and ``record_hours`` keeps them all; ``record_places`` where in their cells the pairs lie (254 to
+        a cell), ``record_maps`` what the states are like (``RefinedBoard.plain``): what a refined field is drawn from (``downscale.py``)."""
         if self.refined is None:
             return
         S, z, passed = season(doy.cpu().numpy()), self.z, []
@@ -399,7 +400,12 @@ class DayOperator(nn.Module):
                 passed.append(z)
         self._goes_on(self.z, z)
         if self.record_hours is not None and passed:
-            self.record_hours.append(torch.stack(passed, 1)[:, :, : self.refined.K].half().numpy())  # not where in their cells the pairs lie
+            K = self.refined.K
+            self.record_hours.append(torch.stack(passed, 1)[:, :, :K].half().numpy())
+            if self.record_places is not None and self.refined.placed:
+                self.record_places.append((254 * torch.stack(passed, 1)[:, :, K : 3 * K]).round().to(torch.int8).numpy())
+            if self.record_maps is not None:
+                self.record_maps.append(torch.stack([self.refined.plain(modes(x)) for x in hours], 1).half().numpy())
 
     def _conditions(self, x, S, z, before, rows):
         B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}

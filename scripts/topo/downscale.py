@@ -9,7 +9,7 @@
            the small scales themselves, the yardstick without a flow (STEPS)
 ``link``   how the core's own maps are read on the 1.5° grid, from the true states of a year (``--maps``: x [T, 7, H, W], the rows as the board's networks are told
            them, doy and hour: 6 (hour + 1) h after 18 UTC of the day doy, counted from 0)
-``forecast``  the weather of an ensemble on the 1.5° grid (``--world DIR:NAME`` with NAME.maps.npy and NAME.hours.npy, [dates, members, days, 4, …]): what its coarse
+``forecast``  the weather of an ensemble on the 1.5° grid (``--world DIR:NAME`` of ``ito_exchange.py --save-fields … --save-maps``): what its coarse
            states alone, normal fields, the flow without and with the members' boards are worth, with new noise at every hour and with the start's own that lives on
 
     python scripts/topo/downscale.py place
@@ -51,13 +51,13 @@ class Analyses:
     def __init__(self, a, years):
         self.clim, self.sd = reference(SimpleNamespace(out=a.board, fine=a.fine, ref=[]))
         self.f = {y: [np.load(os.path.join(a.fine, str(y), f"{v}.npy"), mmap_mode="r") for v in STORED] for y in years}
-        self.z = {y: np.load(os.path.join(a.board, f"{y}.npy"), mmap_mode="r") for y in years}
+        self.z, self.p = ({y: np.load(os.path.join(a.board, f"{y}{k}.npy"), mmap_mode="r") for y in years} for k in ("", ".place"))
         self.at = np.array([(y, i) for y in years for i in range(len(self.z[y]))])[:: a.every]
         g, c = np.load(os.path.join(a.fine, "static.npz")), np.load(os.path.join(a.coarse, "static.npz"))
         self.grid = dict(lat=g["lat"].astype(float), lon=g["lon"].astype(float), clat=c["lat"].astype(float), clon=c["lon"].astype(float))
 
     def __call__(self, k):
-        """Of the times ``k``: the departures [B, R, h, w] (1e-5/s, K), S [B, 3], the hours 0 … 3, the boards [B, 2 R, H, W] as ln(1 + depth)."""
+        """Of the times ``k``: the departures [B, R, h, w] (1e-5/s, K), S [B, 3], the hours 0 … 3, the boards [B, 6 R, H, W] with the places of their pairs."""
         import torch
         at = self.at[k]
         x = np.stack([np.concatenate([f[i] for f in self.f[y]]) for y, i in at]).astype(np.float32)
@@ -65,7 +65,9 @@ class Analyses:
         for b in range(len(at)):
             x[b] -= np.tensordot(S[b], self.clim[hour[b]], 1)
         z = np.log1p(np.stack([self.z[y][i][:, :2] for y, i in at]).astype(np.float32))
-        return torch.from_numpy(x), torch.from_numpy(S), hour, torch.from_numpy(z.reshape(len(at), -1, *z.shape[-2:]))
+        flat = lambda v: v.reshape(len(at), -1, *z.shape[-2:])  # noqa: E731
+        z = np.concatenate([flat(z), flat(np.stack([self.p[y][i] for y, i in at])).astype(np.float32) / 254], 1)
+        return torch.from_numpy(x), torch.from_numpy(S), hour, torch.from_numpy(z)
 
 
 def about(D, a):
@@ -154,7 +156,7 @@ def crps(x, y):
 
 
 class Tally:
-    """What the draws of one way are worth, summed over the times: ``add`` for draws x [M, R, h, w] of the field y [R, h, w] whose board is z [2 R, H, W]."""
+    """What the draws of one way are worth, summed over the times: ``add`` for draws x [M, R, h, w] of the field y [R, h, w] whose board is z [6 R, H, W]."""
 
     def __init__(self, R, cells):
         self.R, self.cells, self.area, self.n, self.s = R, cells, R.sphere.area[:, None] / R.sphere.w, 0, {}
@@ -165,7 +167,7 @@ class Tally:
         over = lambda v: (v * self.area).sum((-2, -1))  # noqa: E731
         fine, was = (m - y) - R.low(m - y), y - R.low(y)
         z1, deep = torch.log1p(self.cells(x[:2])[:, :, :2].flatten(1, 2))[..., 2:-2, :], np.log(1.8)
-        z0 = z[None, :, 2:-2].expand_as(z1)
+        z0 = z[None, : z1.shape[1], 2:-2].expand_as(z1)
         new = dict(crps=over(crps(x, y)), error=over((m - y).square()), spread=over(x.var(0)) if M > 1 else torch.zeros(len(y)), size=over(y.square()),
                    fine=over(fine.square()) - (over((x - R.low(x)).var(0)) / M if M > 1 else 0.0), small=over(was.square()),
                    power=R.sphere.power(R.sphere.coef(x / R.sd)).mean(0), true=R.sphere.power(R.sphere.coef(y / R.sd)),
@@ -303,7 +305,7 @@ def forecast(a):
     where, name = a.world.split(":")
     dates = [dt.date.fromisoformat(str(d)[:10]) for d in json.load(open(os.path.join(where, "result.json")))["meta"]["dates"]]
     R, D, cells = opened(a, [dates[0].year])
-    maps, boards = (np.load(os.path.join(where, f"{name}.{v}.npy"), mmap_mode="r") for v in ("maps", "hours"))
+    maps, depth, place = (np.load(os.path.join(where, f"{name}.{v}.npy"), mmap_mode="r") for v in ("maps", "hours", "places"))
     M, read, t0 = maps.shape[1], Reading(os.path.join(a.out, "link.npz"), R.sphere), time.time()
     ways = {"coarse": None, "normal": ("new", 0, ""), "living": ("linear", 0, ""), "flow": ("new", 1, ""), "flow, living": ("blind", 1, ""),
             "flow on its board": ("new", 1, "own"), "flow on its board, living": ("noise", 1, "own"), "flow on nature's board, living": ("noise", 1, "true")}
@@ -325,7 +327,8 @@ def forecast(a):
             noise = {n: R.live(w, was, sky, "linear" if n == "linear" else "noise", torch.Generator().manual_seed(seed)) for n, w in noise.items()}
             if 6 * step not in T:
                 continue
-            own, new = torch.from_numpy(boards[i, :, k[0], k[1]].astype(np.float32)), R.start(M, torch.Generator().manual_seed(seed))
+            own = torch.from_numpy(np.concatenate([depth[i, :, k[0], k[1]].astype(np.float32), place[i, :, k[0], k[1]].astype(np.float32) / 254], 1))
+            new = R.start(M, torch.Generator().manual_seed(seed))
             for n, how in ways.items():
                 if how is None:
                     f = x

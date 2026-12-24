@@ -94,6 +94,9 @@ def main():
                     help="of a core with an annihilation at the day's end (design.md §65.32): keep that hour of every member on the "
                          "modes, NAME.rows.npy [N, M, D, 3, rows, modes]: what the core says, with what the balance held back from the "
                          "start, that part alone, and what annihilation, panel 1 and creation add")
+    ap.add_argument("--save-maps", action="store_true",
+                    help="of a core whose refined board goes on in steps of six hours: NAME.maps.npy [N, M, D, 4, 7, H, W], what the states are like, and "
+                         "NAME.places.npy [N, M, D, 4, 2 K, H, W], where in their cells the pairs lie (DayOperator.settle), for scripts/topo/downscale.py forecast")
     ap.add_argument("--save-powers", action="store_true",
                     help="of a core that creates at the day's end: NAME.powers.npy [N, M, D, 3, 2 · rows, degrees], the mean square of a mode of every "
                          "degree of what panel 1 knew of the day and of what was created, in the rows of its end and of its mean, and third of the "
@@ -295,6 +298,7 @@ def main():
             carried = model.operator if a.save_fields and model.operator is not None and (model.operator.flow or model.operator.refined) is not None else None
             if carried is not None:
                 carried.record, carried.record_hours = [], []
+                carried.record_maps, carried.record_places = ([], []) if a.save_maps else (None, None)
             out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
@@ -314,8 +318,8 @@ def main():
                                                shape=(shp[0], *shp[2:]))
                 ta[i0:i0 + n] = tr[:, :, ci]
                 del fa, ta
-            boards = [None, None] if carried is None else [carried.record, carried.record_hours]  # the evenings' and, with steps of six hours, all
-            for what, x in (("ends", ends), ("rows", rows), ("powers", powers), ("board", boards[0]), ("hours", boards[1] or None)):
+            boards = {} if carried is None else dict(board=carried.record, hours=carried.record_hours, maps=carried.record_maps, places=carried.record_places)
+            for what, x in (("ends", ends), ("rows", rows), ("powers", powers), *((k, v or None) for k, v in boards.items())):
                 if x is not None:  # one array [n·M, …] a day → [N, M, D, …]
                     x = np.stack(x, 1)
                     p = os.path.join(a.out, f"{name}.{what}.npy")

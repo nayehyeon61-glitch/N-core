@@ -594,6 +594,12 @@ class RefinedBoard(nn.Module):
             own = self.own((maps[:, self.own_rows] * self.scale).view(B, -1, *self.shape))
         return torch.cat([within((maps / self.size).view(B, -1, *self.shape), self.limit), (own - self.own_mean) / self.own_sd], 1)
 
+    TOLD = (4, 7, 10, 17, 20, 23, 26)  # vorticity and temperature at 250, 500 and 850 hPa, ln of the surface pressure
+
+    def plain(self, x):
+        """[B, 7, H, W]: the rows ``TOLD`` of the states x [B, P, M] on the grid, in units of their size."""
+        return ((x[:, self.TOLD] @ self.to_grid) / self.size[:, self.TOLD]).view(len(x), -1, *self.shape)
+
     def alone(self, x, wind, S, hour: int):
         """All that the ``Word`` is told: the ``maps`` x of the states, the ``wind`` and the ``hour``, the places, the season."""
         B = len(x)

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from ncore.stochastic import downscale as ds
-from ncore.stochastic.refined import ROWS
+from ncore.stochastic.refined import ROWS, Board
 
 LAT, LON = np.arange(-90, 90.1, 1.5), np.arange(0, 360, 1.5)
 CLAT, CLON = -87.1875 + 5.625 * np.arange(32), 5.625 * np.arange(64)
@@ -61,11 +61,31 @@ def small(net=True):
     return r
 
 
+def board(g, B=1):
+    """Some pairs at their places, no two of them at one point."""
+    z = torch.rand(B, 12, 32, 64, generator=g) * (torch.rand(B, 12, 32, 64, generator=g) < 0.3)
+    return torch.cat([z, 0.48 * (2 * torch.rand(B, 24, 32, 64, generator=g) - 1)], 1)
+
+
+def test_the_pairs_lie_on_the_refined_grid_where_the_board_says():
+    r, z = small(), torch.zeros(1, 36, 32, 64)
+    z[0, 5, 20, 63], z[0, 12 + 10, 20, 63], z[0, 12 + 11, 20, 63] = 0.7, 0.25, 0.5  # half a cell to the east of the last column: at 357.1875° E
+    p = r.pairs(z)
+    at = torch.nonzero(p[0])
+    assert at.tolist() == [[5, int(np.abs(LAT - (CLAT[20] + 0.25 * 5.625)).argmin()), 238]] and float(p.max()) == pytest.approx(0.7)
+    f = torch.randn(2, 6, 121, 240, generator=torch.Generator().manual_seed(7))
+    f[..., 0, :], f[..., -1, :] = 0.0, 0.0  # the deepest pairs of a field that ``refined.Board`` finds, and nothing but them
+    d, where = Board(LAT, LON, CLAT, CLON, np.ones((6, 121)), moments=False)(f, places=True)
+    p = r.pairs(torch.cat([torch.log1p(d[:, :, :2]).flatten(1, 2), where.flatten(1, 3)], 1))[..., 1:-1, :]
+    high, low, f = p[:, ::2], p[:, 1::2], f[..., 1:-1, :]
+    assert float(f[high > 0.5].min()) > 0 and float(f[low > 0.5].max()) < 0 and 1500 < int((p > 0).sum()) / 24 < 2048
+
+
 def test_every_draw_keeps_what_the_coarse_state_says():
     r = small()
     g = torch.Generator().manual_seed(3)
     x, S = r.low(torch.randn(2, 6, 121, 240, generator=g)), torch.tensor([[1.0, 0.3, 0.9], [1.0, -1.0, 0.0]])
-    z = torch.rand(2, 12, 32, 64, generator=g)
+    z = board(g, 2)
     y = r.draw(x, S, [0, 3], z, steps=2, generator=g, guide=1.5)
     assert y.shape == (2, 6, 121, 240) and torch.allclose(r.low(y), x, atol=2e-3) and float((y - x).std()) > 0.1
     assert float((y[..., [0, -1], :] - y[..., [0, -1], :1]).abs().max()) < 1e-4
@@ -73,10 +93,11 @@ def test_every_draw_keeps_what_the_coarse_state_says():
 
 def test_the_board_matters_only_where_it_is_told():
     r = small()
-    x, S, z = torch.zeros(1, 6, 121, 240), torch.tensor([[1.0, 1.0, 0.0]]), torch.rand(1, 12, 32, 64)
+    x, S, z = torch.zeros(1, 6, 121, 240), torch.tensor([[1.0, 1.0, 0.0]]), board(torch.Generator().manual_seed(9))
     start = r.start(1, torch.Generator().manual_seed(4))
     at = lambda b: r.draw(x, S, [1], b, steps=1, start=start)  # noqa: E731
-    assert float((at(z) - at(z * 1.5)).abs().max()) > 1e-3
+    more = torch.cat([z[:, :12] * 1.5, z[:, 12:]], 1)
+    assert float((at(z) - at(more)).abs().max()) > 1e-3
     assert torch.equal(r.known(x, S, [1], z, told=torch.tensor([False])), r.known(x, S, [1]))
 
 
@@ -93,13 +114,12 @@ def test_the_mirrored_world_is_told_as_the_true_one_would_be():
     g = torch.Generator().manual_seed(6)
     r.static[2] = 0.5 * (r.static[2] + r.static[2].flip(0))  # an earth whose mountains are the same on both sides
     x = ds.Normal(r.sphere, (np.arange(120) < 26)[:, None, None] * np.eye(6)[None] / 26)(1, g)
-    z, S = torch.rand(1, 12, 32, 64, generator=g), torch.tensor([[1.0, 0.6, -0.8]])
+    z, S, kinds = board(g), torch.tensor([[1.0, 0.6, -0.8]]), [1, 0, 3, 2, 5, 4, 6, 7, 8, 9, 10, 11]
+    other = torch.cat([z[:, kinds], (z[:, 12:].view(1, 12, 2, 32, 64) * torch.tensor([-1.0, 1.0])[:, None, None])[:, kinds].flatten(1, 2)], 1).flip(-2)
     a = r.known(x, S, [2], z)
-    b = r.known((x * r.spin).flip(-2), S * torch.tensor([1.0, -1.0, -1.0]), [2], z[:, [1, 0, 3, 2, 5, 4, 6, 7, 8, 9, 10, 11]].flip(-2))
+    b = r.known((x * r.spin).flip(-2), S * torch.tensor([1.0, -1.0, -1.0]), [2], other)
     a = a[:, r.order].flip(-2) * r.sign
-    assert torch.allclose(a[:, :-13], b[:, :-13], atol=1e-3)
-    inside = [k for k in range(121) if abs(LAT[k]) not in (0.0, 22.5, 45.0, 67.5)]  # a row on the edge of two cells belongs to the northern one
-    assert torch.equal(a[:, -13:, inside], b[:, -13:, inside])
+    assert torch.allclose(a, b, atol=1e-3)
     w, t = r.start(1, g), torch.tensor([0.3])
     assert torch.allclose(r.way(w, t, a, torch.tensor([False])), r.way(w, t, a))
 
@@ -132,7 +152,7 @@ def test_the_noise_keeps_its_strength_while_it_lives():
 
 def test_the_way_back_finds_the_noise():
     r, g = small(), torch.Generator().manual_seed(4)
-    x, S, z = r.low(torch.randn(1, 6, 121, 240, generator=g)), torch.tensor([[1.0, 0.0, 1.0]]), torch.rand(1, 12, 32, 64, generator=g)
+    x, S, z = r.low(torch.randn(1, 6, 121, 240, generator=g)), torch.tensor([[1.0, 0.0, 1.0]]), board(g)
     w = r.start(1, g)
     y = r.draw(x, S, [2], z, steps=6, start=w)
     assert float((r.noise_of(y, S, [2], z, steps=6) - w).std()) < 0.03 * float(w.std())

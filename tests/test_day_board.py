@@ -216,6 +216,19 @@ def test_a_board_that_is_a_chain_of_pairs_at_their_places(world, monkeypatch, tm
         monkeypatch.setattr(R, "told", told)
         assert (seen[0] - torch.tensor(D["was"][ix].astype(np.float32))).abs().max() < 0.02
         assert z.shape == (3, 3 * K, H, W) and z[:, K:].abs().max() <= 0.5 and not z[:, K:][(z[:, :K] <= LEAST).repeat_interleave(2, 1)].any()
+    # the core can keep what a refined field is drawn from: the states, the boards, the places of their pairs
+    N, sd = basis["deg"].max(), np.concatenate([np.where(np.arange(P) < 13, 2e-5, 1.0)] * 2)
+    torch.save({"S": np.stack([np.diag(sd**2)] * (N + 1)), "inv": basis["inv"], "deg": basis["deg"], "when": "end"}, tmp_path / "g.pt")
+    pi = SimpleNamespace(members=1, generator=torch.Generator().manual_seed(0), P=27, inv=torch.zeros(1), annihilation=SimpleNamespace(P=P))
+    op = DayOperator(pi, str(tmp_path / "g.pt"), LEVELS, refined=str(Path(a.out_dir) / "chain.pt"))
+    op.begin(before, None)
+    op.reset()
+    op.record, op.record_hours, op.record_maps, op.record_places = [], [], [], []
+    op.settle([torch.tensor(x.numpy() @ basis["inv"])] * 4, torch.tensor(D["doy"][ix]))
+    maps, places = torch.from_numpy(op.record_maps[0]).float(), torch.from_numpy(op.record_places[0]).float() / 254
+    assert maps.shape == (3, 4, 7, H, W) and torch.allclose(within(maps[:, 1], R.limit[list(R.TOLD)]), R.maps(x)[:, list(R.TOLD)], atol=0.01)
+    assert places.shape == (3, 4, 2 * K, H, W) and torch.allclose(places[:, 3], op.z[:, K: 3 * K], atol=0.003)
+    assert np.allclose(op.record_hours[0][:, 3], op.z[:, :K].numpy(), atol=0.01)
     # where in their cells the pairs lie may be settled between them: the same pairs in the same cells
     np.savez(tmp_path / "bonds.npz", table=3 * rng.normal(size=Bonds.SHAPE(K)))
     a.bonds, a.sweeps, a.to = str(tmp_path / "bonds.npz"), 2, "bound"
