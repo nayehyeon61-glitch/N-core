@@ -1,17 +1,21 @@
 """Panel 1 from units of years on the disk (scripts/topo/day_units.py, design.md §65.41)."""
 import argparse
 import datetime as dt
+import json
 import os
 import sys
 import types
 
 import numpy as np
 import torch
+from test_annihilation import field
+from test_day_parts import rows  # noqa: F401 (a fixture)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
 import day_end as de  # noqa: E402
 import day_units as du  # noqa: E402
-from ncore.stochastic.panel import start_signs  # noqa: E402
+from ncore.stochastic.annihilation import Blocks, slices  # noqa: E402
+from ncore.stochastic.panel import FULL, season, start_channels, start_signs  # noqa: E402
 
 
 def test_the_files_of_several_units_are_read_as_one(tmp_path):
@@ -62,3 +66,70 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch):
         m = N.ask(np.arange(32))[0]  # on the modes
     left = float(ref["counts"]["rows"].square("rows", torch.from_numpy(t.astype(np.float32)) - m @ torch.tensor(ref["to_grid"])).mean())
     assert 0.45 < left < 0.9  # a half of it is noise that nobody knows
+
+
+def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F811
+    """One-day forecasts whose errors are a yearly part, what the annihilation takes off and a rest: the files of the unit hold the rest,
+    the arrival and what the day before needed, in every degree. A day without a day before it is left out."""
+    pi, deg = field(rows)
+    rng, inv, fwd, P0, P, M, V = np.random.default_rng(0), pi.inv.double().numpy(), pi.fwd.double().numpy(), 3, 4, len(deg), pi.inv.shape[1]
+    at, blocks, on_cells = slices(deg), Blocks(inv, fwd, deg), lambda c: torch.tensor(c @ inv)
+    dates = [dt.date(2005, 1, 20) + dt.timedelta(days=i) for i in range(24) if i != 9]
+    day = [i for i in range(len(dates)) if i not in (0, 9)]
+    S = season([d.timetuple().tm_yday - 1 for d in dates]).astype(np.float64)
+    draw = lambda *s: rng.normal(size=(*s, M))  # noqa: E731
+    yearly = lambda c: np.einsum("ts,shpm->thpm", S, c)  # noqa: E731
+
+    x, f, left, D = draw(23, P), draw(23, 4, P), draw(23, 4, P), 0.03 * rng.normal(size=(4, len(at), P, 18 * P))
+    e = left.copy()  # the errors without their yearly part, the annihilation's share by the forecast, the start and yesterday's error
+    for i in day:
+        read = [blocks(torch.tensor(v, dtype=torch.float32)).numpy() for v in (f[i], np.repeat(x[i][None], 4, 0), np.repeat(e[i - 1, 3][None], 4, 0))]
+        for h in range(4):
+            for n, q in enumerate(at):
+                e[i, h][:, q] += D[h, n] @ np.concatenate([v[h] for v in read])[:, q]
+    start, forecast, rest = draw(3, P), draw(3, 4, P), draw(3, 4, P)  # yearly parts
+    old, new = draw(3, P0), draw(3, P0)  # what the collection's world hands out more than its state, and what the new one does
+    more = np.concatenate([new - old, np.zeros((3, P - P0, M))], 1)[:, None]
+    err = e + yearly(rest + more)
+    got = {"start": (x + yearly(start[:, None])[:, 0])[:, None], "err": err, "truth": err + f + yearly(forecast - more)}
+
+    part = tmp_path / "c" / "p0"
+    os.makedirs(part)
+    for k, v in got.items():
+        np.save(part / f"{k}.npy", v[..., :P0, :].astype(np.float32))
+        np.save(part / f"q_{k}.npy", (v[:, 0] if k == "start" else v)[..., P0:, :].astype(np.float32))
+    np.save(part / "balance.npy", np.zeros((23, P0, M), np.float32))
+    (part / "state.json").write_text(json.dumps({"done": 23}))
+    np.savez(part / "basis.npz", inv=inv, fwd=fwd, deg=deg, dates=np.array([d.isoformat() for d in dates]), rows=json.dumps({"zeta": [0, 1], "temp": [1, 2], "lnps": [2, 3]}),
+             levels=np.arange(1), arg=json.dumps({"world": str(tmp_path / "w.arg")}))
+    torch.save({"offset": on_cells(old)}, tmp_path / "w.pt")
+    (tmp_path / "w.arg").write_text("w=" + json.dumps({"pi_field": {"tables": str(tmp_path / "w.pt")}}))
+    xbar = np.concatenate([rng.normal(size=(3, P0, V)), np.zeros((3, P - P0, V))], 1)
+    law = {"D": torch.tensor(D), "start": on_cells(start) + torch.tensor(xbar), "forecast": on_cells(forecast.transpose(1, 0, 2, 3)) + torch.tensor(xbar),
+           "rest": on_cells(rest.transpose(1, 0, 2, 3))}
+    torch.save({"xbar": torch.tensor(xbar[:, :P0]), "offset": on_cells(new), "annihilation": law}, tmp_path / "pi.pt")
+
+    lat, lon, levels = np.array([-60.0, -20.0, 20.0, 60.0]), 45.0 * np.arange(8), [250, 500, 700, 850, 925]
+    os.makedirs(tmp_path / "starts" / "2005")
+    maps = {v: rng.normal(size=(365, *(() if v == "sp" else (len(levels),)), 4, 8)).astype(np.float32) for v in ("u", "v", "t", "q", "z", "sp")}
+    for v, m in maps.items():
+        np.save(tmp_path / "starts" / "2005" / f"{v}.npy", m)
+    one = lambda v: {"clim": np.zeros((3, 1 if v == "sp" else len(levels), 4, 8)), "sd": np.ones(1 if v == "sp" else len(levels)), "full_mean": np.zeros(len(FULL)), "full_sd": np.ones(len(FULL))}
+    keep = {"start": {v: one(v) for v in maps}, "arrival": np.full(P, 2.0), "last": np.full(P, 0.5)}
+    to_grid = rng.normal(size=(V, 32))
+    to_grid /= np.sqrt(M) * (inv @ to_grid).std()  # maps of the order of one, as half precision needs them
+    ref = {"P": P, "M": M, "rows": {"all": [0, P]}, "size": np.full(2 * P, 3.0), "area": 4.0, "lat": lat, "lon": lon, "levels": levels, "keep": keep,
+           "cells_to_grid": to_grid.T, "to_grid": (inv @ to_grid).astype(np.float32)}
+    os.makedirs(tmp_path / "units")
+    torch.save(ref, tmp_path / "units" / "reference.pt")
+
+    du.make(argparse.Namespace(units_dir=str(tmp_path / "units"), tables=str(tmp_path / "pi.pt"), collection=str(tmp_path / "c"), starts=str(tmp_path / "starts"), unit="u"))
+    X, target = (np.load(tmp_path / "units" / "u" / f"{k}.npy").astype(np.float64) for k in ("X", "target"))
+    assert [dt.date.fromisoformat(str(d)) for d in np.load(tmp_path / "units" / "u" / "days.npz")["dates"]] == [dates[i] for i in day]
+    same = lambda a, b: np.abs(a - b).max() < 2e-3 * np.abs(b).max()  # noqa: E731
+    on_grid = lambda c: c @ inv @ to_grid  # noqa: E731
+    assert same(target, on_grid(np.concatenate([left[day, 3], left[day].mean(1)], 1)) / 1.5)
+    then = X[:, -2 * P:].reshape(len(day), 2, P, 32)
+    assert same(then[:, 0], on_grid((f + e - left)[day, 3]) / 2) and same(then[:, 1], on_grid(e[[i - 1 for i in day], 3]) / 0.5)
+    yday = [dates[i].timetuple().tm_yday - 1 for i in day]
+    assert same(X[:, :-2 * P], start_channels({v: m[yday] for v, m in maps.items()}, season(yday), keep["start"], levels))

@@ -16,39 +16,28 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-from scipy.special import sph_harm_y
+from scipy.special import sph_harm_y_all
 from torch import nn
 
 from ncore.manifold.mesh import SphereMesh
 
 
-def real_sh(nmax: int, colat: np.ndarray, lon: np.ndarray):
-    """Orthonormal real spherical harmonics Y [P, K] (K = (nmax+1)², order (n, m) with m = −n…n), their degrees,
-    orders, and ∂/∂λ, ∂/∂φ (φ = latitude)."""
-    cols, dlam, dphi, deg, ordr = [], [], [], [], []
-    h = 1e-6
-    for n in range(nmax + 1):
-        for m in range(-n, n + 1):
-            am = abs(m)
-            def y(th, ph):
-                c = sph_harm_y(n, am, th, ph)
-                if m > 0:
-                    return np.sqrt(2) * (-1) ** am * c.real
-                if m < 0:
-                    return np.sqrt(2) * (-1) ** am * c.imag
-                return c.real
-            def ylam(th, ph):  # ∂/∂λ of the cos/sin pair
-                c = sph_harm_y(n, am, th, ph)
-                if m > 0:
-                    return -np.sqrt(2) * (-1) ** am * am * c.imag
-                if m < 0:
-                    return np.sqrt(2) * (-1) ** am * am * c.real
-                return np.zeros_like(th)
-            cols.append(y(colat, lon))
-            dlam.append(ylam(colat, lon))
-            dphi.append(-(y(colat + h, lon) - y(colat - h, lon)) / (2 * h))  # φ = π/2 − colat
-            deg.append(n), ordr.append(m)
-    return (np.stack(cols, -1), np.stack(dlam, -1), np.stack(dphi, -1), np.array(deg), np.array(ordr))
+def real_sh(nmax: int, colat: np.ndarray, lon: np.ndarray, chunk: int = 512):
+    """Orthonormal real spherical harmonics Y [P, K] (K = (nmax+1)², order (n, m) with m = −n…n) at the P points, their
+    degrees, orders, and ∂/∂λ, ∂/∂φ (φ = latitude). One recurrence gives all of them for ``chunk`` points at a time."""
+    n = np.concatenate([np.full(2 * k + 1, k) for k in range(nmax + 1)])
+    m = np.concatenate([np.arange(-k, k + 1) for k in range(nmax + 1)])
+    am, h = np.abs(m), 1e-6
+    f = np.where(m == 0, 1.0, np.sqrt(2) * (-1.0) ** am)
+    Y, dlam, dphi = (np.empty((len(colat), len(n))) for _ in range(3))
+    y = lambda c: f * np.where(m < 0, c.imag, c.real)  # noqa: E731
+    for i in range(0, len(colat), chunk):
+        th, ph = colat[i:i + chunk], lon[i:i + chunk]
+        c, up, down = (sph_harm_y_all(nmax, nmax, t, ph)[n, am].T for t in (th, th + h, th - h))
+        Y[i:i + chunk] = y(c)
+        dlam[i:i + chunk] = np.where(m < 0, f * am * c.real, np.where(m > 0, -f * am * c.imag, 0.0))  # of the cos/sin pair
+        dphi[i:i + chunk] = -(y(up) - y(down)) / (2 * h)  # φ = π/2 − colat
+    return Y, dlam, dphi, n, m
 
 
 def _rings(faces: np.ndarray, n_vertices: int, k: int):

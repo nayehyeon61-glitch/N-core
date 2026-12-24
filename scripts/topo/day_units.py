@@ -146,11 +146,11 @@ def make(a):
         for i in np.array_split(np.arange(len(day)), -(-len(day) // 64)):
             c = torch.cat([blocks(torch.from_numpy(v)) for v in (f[i], x[day[i]], last[i])], 1)
             y = torch.from_numpy(e[i])
-            for n in range(len(deg) - 1):
-                y[..., deg[n]] -= law["D"][h, n].float() @ c[..., deg[n]]
+            for n, q in enumerate(deg):
+                y[..., q] -= law["D"][h, n].float() @ c[..., q]
             if h == 3:
-                w[i, :P] = y
-            w[i, P:] += y / 4
+                w[i, :P] = y.numpy()
+            w[i, P:] += y.numpy() / 4
         if h == 3:
             arrival = o - np.tensordot(S[day], said[3] + need[3], 1).astype(np.float32) - w[:, :P]
     print(f"what the annihilation leaves ({time.time() - t0:.0f} s)", flush=True)

@@ -16,6 +16,22 @@ def _setup(nmax=12):
     return mesh, FaceSpectralRemap(mesh, LAT, LON, nmax=nmax, dtype=torch.float64)
 
 
+def test_the_harmonics_of_one_recurrence_are_those_of_each_alone():
+    from scipy.special import sph_harm_y
+    rng = np.random.default_rng(0)
+    colat, lon = np.arccos(rng.uniform(-1, 1, 70)), rng.uniform(-np.pi, np.pi, 70)
+    Y, dlam, dphi, n, m = real_sh(9, colat, lon, chunk=32)
+
+    def alone(k, th):
+        c = sph_harm_y(n[k], abs(m[k]), th, lon)
+        return c.real if m[k] == 0 else np.sqrt(2) * (-1.0) ** abs(m[k]) * (c.real if m[k] > 0 else c.imag)
+
+    for k in range(len(n)):
+        partner = np.where((n == n[k]) & (m == -m[k]))[0][0]
+        assert np.array_equal(Y[:, k], alone(k, colat)) and np.allclose(dlam[:, k], -m[k] * Y[:, partner], rtol=1e-14)
+        assert np.array_equal(dphi[:, k], -(alone(k, colat + 1e-6) - alone(k, colat - 1e-6)) / 2e-6)
+
+
 def test_face_cubic_is_exact_on_cubics_and_keeps_constants():
     mesh, fs = _setup()
     w = fs.to_grid_T.T.numpy()
