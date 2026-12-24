@@ -8,7 +8,8 @@ operator that goes on in steps of six hours (``day_board.py --step 6``) leaves i
   born     share of the deep pairs that were not there 6, 12, 18, 24 hours before
   placed   correlation of the members' mean board with the true one, both without the mean of the season and hour
   bound    the law of the combinations (``board_combinations.py``): which kinds are in a cell together, which follows which 6 and 24 hours
-           later, and which lie in the cells around, slope and correlation of the forecast's numbers on nature's (the numbers: <world>_law.npz)
+           later, and which lie in the cells around, slope and correlation of the forecast's numbers on nature's (the numbers: <world>_law.npz),
+           beside what nature itself gives on the days of the forecast
 
     python scripts/topo/board_hours.py runs/topo/w4z_2017:w4z
 """
@@ -75,19 +76,25 @@ def main():
     clim, off = (np.stack([season[(s + 1) % 4][k] for s in range(S)], 1) for k in (0, 1))  # [N, S, K, …]
     true = np.stack([read(dates, s) for s in range(S + 1)], 1)  # [N, S + 1, K, H, W]
     out, deep = {"dates": [str(x) for x in dates], "cut": cut.ravel().tolist()}, true >= cut
-    mean, own, bound = np.zeros_like(true[:, 1:]), 0.0, {}
     windows = {f"days {x}–{y}": slice(4 * (x - 1), 4 * y) for x, y in ((1, 1), (2, 3), (4, 7), (8, 10)) if 4 * y <= S}
+
+    def laws(path):
+        """{(window, belt): the four laws} along ``path`` [N, S + 1, K, H, W] of zeros and ones."""
+        v = {}
+        for t, s in windows.items():
+            back = max(s.start - 3, 0)
+            six, day = ([kinds(path[:, i + k: s.stop + 1 - n + k]) for k in (0, n)] for i, n in ((s.start, 1), (back, 4)))
+            v.update({(t, b): (*bc.law(*six, u), bc.law(*day, u)[1], bc.around(six[1], u)) for b, u in bc.belts(H).items()})
+        return v
+
+    mean, own, bound, control = np.zeros_like(true[:, 1:]), 0.0, {}, laws(deep)
     for m in range(M):  # each from the start's board
         path = np.concatenate([true[:, :1], f[:, m].astype(np.float32)], 1)
         mean += path[:, 1:] / M
         path = path >= cut
         own = own + np.concatenate([v.reshape(S, -1, K) for v in dynamics(path, w)], 1) / M
-        for t, s in windows.items():
-            back = max(s.start - 3, 0)
-            six, day = ([kinds(path[:, i + k: s.stop + 1 - n + k]) for k in (0, n)] for i, n in ((s.start, 1), (back, 4)))
-            for b, u in bc.belts(H).items():
-                v = (*bc.law(*six, u), bc.law(*day, u)[1], bc.around(six[1], u))
-                bound[t, b] = [x / M + y for x, y in zip(v, bound.get((t, b), (0,) * len(v)))]
+        for key, v in laws(path).items():
+            bound[key] = [x / M + y for x, y in zip(v, bound.get(key, (0,) * len(v)))]
     r = alike(mean, true[:, 1:], clim, off, lambda v: (v * w).sum((-2, -1)))
     nat, own = dynamics(deep, w), (own[:, 0], own[:, 1:])
     out.update(held=[v[0].tolist() for v in (nat, own)], born=[v[1].tolist() for v in (nat, own)], placed=r.tolist(), bound={})
@@ -98,12 +105,14 @@ def main():
             print(f"  {g:11s} {t:10s} area with deep pairs; new after 6 12 18 24 h: nature {v[0]} | forecast {v[1]}")
         show = [n for n in (1, 2, 3, 4, 8, 12, 20, 28, 40) if n <= S]
         print(f"  {g:11s} placed after " + ", ".join(f"{6 * n} h {r[n - 1, k].mean():.2f}" for n in show))
-    laws = ("together", "6 h later", "24 h later", "around")
+    names = ("together", "6 h later", "24 h later", "around")
     np.savez(os.path.join(d, f"{name}_law.npz"), **{f"{b}, {t}, {k}": x for (b, t), v in {**{(b, "nature"): v for b, v in nature.items()},
-                                                    **{(b, t): v for (t, b), v in bound.items()}}.items() for k, x in zip(laws, v)})
+                                                    **{(b, t): v for (t, b), v in bound.items()}}.items() for k, x in zip(names, v)})
     for (t, b), v in bound.items():
-        v = out["bound"][f"{t}, {b}"] = {k: bc.beside(p, n) for k, p, n in zip(laws, v, nature[b])}
-        print(f"  {t:10s} {b:8s} " + " | ".join(f"{k}: slope {s:.2f} correlation {c:.3f}" for k, (s, c) in v.items()), flush=True)
+        v, u = ({k: bc.beside(p, n) for k, p, n in zip(names, x, nature[b])} for x in (v, control[t, b]))
+        out["bound"][f"{t}, {b}"], out["bound"][f"{t}, {b}, nature's own days"] = v, u
+        print(f"  {t:10s} {b:8s} slope (correlation), nature's own days: " + " | ".join(
+            f"{k} {v[k][0]:.2f} ({v[k][1]:.3f}), {u[k][0]:.2f} ({u[k][1]:.3f})" for k in names), flush=True)
     json.dump(out, open(os.path.join(d, f"{name}_hours.json"), "w"), indent=1)
 
 
