@@ -297,7 +297,7 @@ def fit(a):
     ck = {"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
                 "to_grid": D["to_grid"], "to_modes": D["to_modes"], "land": D["land"], "height": D["height"], "when": "end",
-                **({k: D["f"][k] for k in ("tie", "lead")} if "tie" in D["f"] else {}), "lag1": D["f"]["lag1"],
+                **{k: D["f"][k] for k in D["f"] if k in ("tie", "lead") or k.startswith("places_")}, "lag1": D["f"]["lag1"],
                 "steps": a.steps}
     torch.save(ck, os.path.join(out, f"{a.name}.pt"))
     ck["trust"] = trust(flow, D)

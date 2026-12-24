@@ -254,8 +254,8 @@ def fit(a):
         nll = 0.5 * ((s + r.detach().square() * (-s).exp()) @ aw).mean()  # 0.5: every cell and day the same size
         return share, nll
 
-    block = (np.arange(len(year)) // 12) % 8 == 7
-    tr, held, te = np.where(D.train & ~block)[0], np.where(D.train & block)[0], np.where(year == a.year)[0]
+    own, block = D.train & np.isin(year, a.only or a.train), np.isin(np.arange(len(year)), held_out(D))
+    tr, held, te = np.where(own & ~block)[0], np.where(own & block)[0], np.where(year == a.year)[0]
     lr = a.lr or 2e-3 * 64 / a.width
     opt = torch.optim.AdamW(N.net.parameters(), lr, weight_decay=a.decay)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
@@ -297,7 +297,7 @@ def fit(a):
     N.net.eval()
     torch.save({"state": state, "cin": X.shape[1] + 6, "cout": 4 * P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
                 "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
-                "left": a.left, "collection": a.collection, "train": a.train}, os.path.join(out, f"{a.name}.pt"))
+                "left": a.left, "collection": a.collection, "train": a.train, "only": a.only or a.train}, os.path.join(out, f"{a.name}.pt"))
     # on the unseen year
     with torch.no_grad():
         got = [N.ask(j) for j in np.array_split(te, -(-len(te) // 32))]
@@ -435,12 +435,17 @@ def together(a):
     """Several networks (``--panels``, each after its ``predict``) as one panel: networks that were fitted for different things, or
     from other starting weights, are wrong in different places. The mean of a row and degree is the sum of theirs, each times the
     factor that suits the held-out days of the fitting years best (``factors``); ln σ² is the mean of theirs. Writes <name>.pt
-    (``panel.Panels``), <name>_mean.npy and <name>_lnvar.npy, and what is left on the other days by each and by all together."""
+    (``panel.Panels``), <name>_mean.npy and <name>_lnvar.npy, and what is left on the other days by each and by all together.
+
+    What a network leaves on the days that it was fitted on is not what it leaves on new ones: it has learnt some of their weather by
+    heart, first of all the deep structures of the storms, and a creation that is fitted there makes them too weak. So where some of
+    the networks have not seen a day (``--only``: each was fitted on a part of the years), the two files hold what these say of it."""
     import torch
     out = os.path.join(ROOT, a.out_dir)
     D = Days(a)
     m, s = ([np.load(os.path.join(out, f"{p}_{k}.npy"), mmap_mode="r") for p in a.panels] for k in ("mean", "lnvar"))
-    held, te = held_out(D), np.where(~D.train)[0]
+    held, te, apart = held_out(D), np.where(~D.train)[0], []
+    only = [torch.load(os.path.join(out, f"{p}.pt"), map_location="cpu", weights_only=False).get("only", a.train) for p in a.panels]
     g = factors([np.asarray(x[held]) for x in m], D.w[held], D.deg)
     torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g}, os.path.join(out, f"{a.name}.pt"))
     M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", x[0].dtype, x[0].shape) for k, x in (("mean", m), ("lnvar", s)))
@@ -448,6 +453,16 @@ def together(a):
     for i in np.array_split(np.arange(len(M)), -(-len(M) // 64)):
         M[i] = sum(x[i] * q for x, q in zip(m, f))
         V[i] = np.mean([x[i].astype(np.float32) for x in s], 0)
+    fresh = np.stack([~(D.train & np.isin([d.year for d in D.dates], q)) for q in only])  # [K, T]
+    fresh[:, held] = True
+    for some in np.unique(fresh[:, ~fresh.all(0) & fresh.any(0)], axis=1).T:
+        k, day = np.where(some)[0], np.where((fresh == some[:, None]).all(0))[0]
+        q = factors([np.asarray(m[j][day[::2]]) for j in k], D.w[day[::2]], D.deg)[:, :, D.deg].astype(np.float32)
+        for i in np.array_split(day, -(-len(day) // 64)):
+            M[i] = sum(m[j][i] * u for j, u in zip(k, q))
+            V[i] = np.mean([s[j][i].astype(np.float32) for j in k], 0)
+        print(f"{len(day)} days of {sorted({D.dates[i].year for i in day})} told by {', '.join(a.panels[j] for j in k)}")
+        apart.append((f"{D.dates[day[0]].year}–{D.dates[day[-1]].year}", day))
     M.flush(), V.flush()
     print(f"factor of {', '.join(a.panels)} by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days by each → by all together   " + "   ".join(BANDS))
     v, every = D.w[te], [*(np.asarray(x[te]) for x in m), np.asarray(M[te])]
@@ -461,7 +476,7 @@ def together(a):
             c.append(" ".join(f"{x[q][:, lo:hi + 1].mean():.2f}" for x in g) + " | " + " ".join(f"{x:.3f}" for x in left[:-1]) + f" → {left[-1]:.3f}")
         print(f"  {k:9s} " + "   ".join(c), flush=True)
     count = Counted(a, D, COUNTS[a.counts])
-    for name, ix in (("held-out days", held), (str(a.year), te)):
+    for name, ix in (("held-out days", held), (str(a.year), te), *apart):
         for p, x in (*zip(a.panels, m), (a.name, M)):
             q = [{k: float(u) * len(j) for k, u in count.left(torch.from_numpy(D.w[j] - z)).items()} for j in np.array_split(ix, -(-len(ix) // 32)) for z in (np.asarray(x[j]), 0.0)]
             print(f"share left by the mean, {name}, {p}: " + "  ".join(f"{k} {sum(r[k] for r in q[::2]) / sum(r[k] for r in q[1::2]):.4f}" for k in count.what), flush=True)
@@ -504,12 +519,68 @@ def balanced(w, on, at, rows, z, S, ridge=1e-4):
     return S, tie, lead
 
 
+def laws(w, on, at, rows, z, balance: bool, xyz=None, K: int = 0) -> dict:
+    """The law of the draws, as ``day_operator.Creation`` takes it: from the rows w on the days ``on``. With ``K`` a covariance
+    for every band of scales on so many places of the mesh ``xyz`` [V, 3] (``ncore.stochastic.places``)."""
+    import torch
+    from ncore.stochastic import places
+    from ncore.stochastic.annihilation import Blocks
+    S = np.zeros((len(at), w.shape[1], w.shape[1]))
+    for n in range(1, len(at)):
+        v = w[..., at[n]][on].astype(np.float64).transpose(1, 0, 2).reshape(w.shape[1], -1)
+        S[n] = v @ v.T / v.shape[1]
+    law = dict(zip(("S", "tie", "lead"), balanced(w, on, at, rows, z, S))) if balance else {"S": S}
+    if not K:
+        return law
+    blocks = Blocks(z["inv"], z["fwd"], z["deg"])
+
+    def beside(i):  # the rows without what goes with the vorticity
+        x = w[i]
+        if balance:
+            b = blocks(torch.from_numpy(x[:, law["lead"]])).numpy()
+            for n in range(1, len(at)):
+                x[..., at[n]] -= law["tie"][n].astype(np.float32) @ b[..., at[n]]
+        return x
+
+    return {**law, **{f"places_{k}": v for k, v in places.fit(beside, np.where(on)[0], xyz, z["inv"], z["fwd"], z["deg"], K).items()}}
+
+
+def heights(D, w, size, law, days):
+    """Prints, by latitude and degree, the variance of what ``law`` draws over that of what the ``days`` really lacked (``w`` in units of
+    ``size(i)`` [n, 2P, V]), at the end of the day: the heights of 500 hPa that temperature and surface pressure make (hydrostatic),
+    and the temperature."""
+    import torch
+    from ncore.stochastic.day_operator import Creation
+    P, z, lev = D.P, D.z, np.array([int(p) for p in D.z["levels"]])
+    inv, fwd, la, t0, ps = z["inv"].astype(np.float32), z["fwd"].astype(np.float32), np.rad2deg(np.arcsin(D.xyz[:, 2])), D.rows["temp"][0], D.rows["lnps"][0]
+    low = lev >= 500
+    dlnp = np.zeros(len(lev))
+    dlnp[low] = np.convolve(np.pad(np.diff(np.log(lev[low])), 1), [0.5, 0.5], "valid")
+    draw = Creation.of(law)(torch.randn(len(days), 2 * P, len(D.deg), generator=torch.Generator().manual_seed(0))).numpy()
+    belts = {"|φ| < 20°": np.abs(la) < 20, "30–60°": (np.abs(la) > 30) & (np.abs(la) < 60), "over 60°": np.abs(la) > 60}
+    var = {}
+    for k, i in enumerate(np.array_split(np.arange(len(days)), -(-len(days) // 32))):
+        s = size(days[i])[:, :P]
+        for name, x in (("nature", w[days[i]]), ("drawn", draw[i])):
+            y = ((x[:, :P] @ inv) * s) @ fwd
+            what = {"z500": 287.0 * (np.einsum("l,tlm->tm", dlnp, y[:, t0:t0 + len(lev)]) + 285.0 * y[:, ps]), "t850": y[:, t0 + list(lev).index(850)], "t500": y[:, t0 + list(lev).index(500)]}
+            for v, c in what.items():
+                for b, (lo, hi) in BANDS.items():
+                    m = (D.deg >= lo) & (D.deg <= hi)
+                    f = (c[:, m] @ inv[m]) ** 2
+                    for r, on in belts.items():
+                        var[name, v, r, b] = var.get((name, v, r, b), 0) + float(f[:, on].mean(1).sum())
+    print("variance of what is created over what the days lacked, n " + " ".join(BANDS) + ": " + "; ".join(
+        f"{v} {r} " + " ".join(f"{var['drawn', v, r, b] / max(var['nature', v, r, b], 1e-300):.2f}" for b in BANDS) for v in ("z500", "t850", "t500") for r in belts), flush=True)
+
+
 def creation(a):
     """What is created at random: ŵ = (w − m) / σ, a Gaussian with one covariance S(n) for every degree over the rows of the
     day's end and of the mean of the day and with its memory from one day to the next. Without ``--panel`` m = 0 and σ = 1. What
     is left on the days that D and the panel were fitted on is less than on any other day, so those days are brought to the
     variance that the year ``--year`` has, row by row and degree by degree. Writes the operator's file and the world
-    ``--name``: what a learned operator has to beat."""
+    ``--name``: what a learned operator has to beat. ``--places``: a covariance
+    for every place and band of scales instead of one per degree."""
     import torch
     from day_noise import tables_of
     from ncore.stochastic.annihilation import slices
@@ -537,18 +608,15 @@ def creation(a):
             w[i] *= f
     pos = {d: i for i, d in enumerate(D.dates)}
     pair = np.array([(pos[d - dt.timedelta(days=1)], i) for i, d in enumerate(D.dates) if on[i] and d - dt.timedelta(days=1) in pos])
-    S, lag, per = np.zeros((len(at), 2 * P, 2 * P)), np.zeros((2, len(at))), np.zeros((2, 2 * P, len(at)))
+    lag, per = np.zeros((2, len(at))), np.zeros((2, 2 * P, len(at)))
     for n in range(1, len(at)):
         x = w[..., at[n]].astype(np.float64)
-        v = x[on].transpose(1, 0, 2).reshape(2 * P, -1)
-        S[n] = v @ v.T / v.shape[1]
-        d = np.diag(S[n])
+        d = (x[on] ** 2).mean((0, 2))
         for k, h in enumerate((slice(0, P), slice(P, 2 * P))):
             lag[k, n] = ((x[pair[:, 0]][:, h] * x[pair[:, 1]][:, h]).mean((0, 2)) / d[h]).mean()
         per[0, :, n], per[1, :, n] = d, (x[~on] ** 2).mean((0, 2)) if (~on).any() else np.nan
-    tie, lead = None, []
-    if a.balanced:
-        S, tie, lead = balanced(w, on, at, D.rows, z, S)
+
+    drawn = laws(w, on, at, D.rows, z, a.balanced, D.xyz, a.places)
     print(f"fitted on {sorted(set(year[on].tolist()))}; variance on the other years over it: " + "; ".join(
         f"{g} " + " ".join(f"{np.mean([(per[1][q][:, lo:hi + 1] / per[0][q][:, lo:hi + 1]).mean() for q in [np.asarray(q)]]):.2f}" for lo, hi in BANDS.values())
         for g, q in groups(D.rows)))
@@ -556,7 +624,9 @@ def creation(a):
         print(f"correlation from one day to the next, {h}, degree 1 …: " + " ".join(f"{v:.2f}" for v in lag[k, 1:]))
     file = f"runs/topo/day_operator/{a.name}.pt"
     os.makedirs(os.path.join(ROOT, "runs/topo/day_operator"), exist_ok=True)
-    keep = {"S": S, "lag1": lag.clip(0, 0.95), "inv": z["inv"], "deg": D.deg, "when": "end", **({} if tie is None else {"tie": tie, "lead": lead})}
+    keep = {**drawn, "lag1": lag.clip(0, 0.95), "inv": z["inv"], "deg": D.deg, "when": "end"}
+    if a.panel:
+        heights(D, w, lambda i: np.exp(0.5 * (s[i].astype(np.float32).reshape(len(i), 2 * P, -1) @ W.T)), keep, np.where(year == a.year)[0][::3])
     torch.save(keep, os.path.join(ROOT, file))
     if a.keep:  # for the operator's fit (day_operator.py --force)
         f = os.path.join(ROOT, a.collection, f"force_{a.name}")
@@ -582,12 +652,14 @@ def main():
     ap.add_argument("--name", default="e1")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--only", type=int, nargs="+", help="fit: the years among --train that the network sees")
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--width", type=int, default=64)
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)
     ap.add_argument("--epochs", type=int, default=24)
     ap.add_argument("--balanced", action="store_true", help="creation: the temperature and pressure that go with the created vorticity are drawn with it")
+    ap.add_argument("--places", type=int, default=0, help="creation: a covariance for every band of scales on so many places (162)")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="fit: the largest step (default 2e-3 · 64 / width: without normalisation layers the largest stable one falls with the width)")
     ap.add_argument("--decay", type=float, default=0.02)

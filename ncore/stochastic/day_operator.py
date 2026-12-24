@@ -129,9 +129,13 @@ class Creation:
 
     A covariance per degree knows no hemispheres. A cyclone has low pressure and a cold core on both sides of the equator, but
     vorticity of opposite signs, so the balance of mass and wind averages out of S: without the tie the wind and the mass
-    that are created have nothing to do with each other, and the core turns what does not fit into gravity waves."""
+    that are created have nothing to do with each other, and the core turns what does not fit into gravity waves.
 
-    def __init__(self, S, deg, inv=None, fwd=None, tie=None, lead=()):
+    ``places``: the law of ``places.Places``, a covariance for every place and band of scales in the place of ``S``: how the wind at
+    two heights, or the air of a deep layer and the surface pressure below it, err together is not the same in a storm track, over
+    a heated continent and in the trade winds, and the heights of 500 hPa hang on it."""
+
+    def __init__(self, S, deg, inv=None, fwd=None, tie=None, lead=(), places=None):
         from ncore.stochastic.response import cholesky
         self.L, deg = cholesky(np.asarray(S)), np.asarray(deg)
         at = [np.where(deg == n)[0] for n in range(int(deg.max()) + 1)]
@@ -139,18 +143,26 @@ class Creation:
         if tie is not None:
             from ncore.stochastic.annihilation import Blocks
             self.tie, self.blocks = torch.as_tensor(np.asarray(tie)).float(), Blocks(inv, fwd, deg)
+        self.places = None
+        if places:
+            from ncore.stochastic.places import Places
+            self.places = Places(places, inv, fwd, deg)
 
     @classmethod
     def of(cls, ck, fwd=None):
         """From what ``day_end.py creation`` or ``day_noise.py`` keeps."""
         inv = np.asarray(ck["inv"], np.float64)
         has = "tie" in ck and ck["tie"] is not None
-        return cls(ck["S"], ck["deg"], inv, np.linalg.pinv(inv) if fwd is None else fwd, ck["tie"] if has else None, ck["lead"] if has else ())
+        places = {k.removeprefix("places_"): ck[k] for k in ck if k.startswith("places_")}
+        return cls(ck["S"], ck["deg"], inv, np.linalg.pinv(inv) if fwd is None else fwd, ck["tie"] if has else None, ck["lead"] if has else (), places)
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:
-        g = torch.zeros_like(h)
-        for n in range(1, len(self.modes)):
-            g[..., self.modes[n]] = torch.matmul(self.L[n], h[..., self.modes[n]])
+        if self.places is not None:
+            g = self.places(h)
+        else:
+            g = torch.zeros_like(h)
+            for n in range(1, len(self.modes)):
+                g[..., self.modes[n]] = torch.matmul(self.L[n], h[..., self.modes[n]])
         if self.tie is not None:
             b = self.blocks(g[:, self.lead])
             for n in range(1, len(self.modes)):
