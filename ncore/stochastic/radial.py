@@ -1,7 +1,9 @@
 """The radial law of the attractor (design.md §65.52): annihilation that grows with the distance from the middle.
 
-How far out a state is, is told by its power: for every row of the state and band of degrees P = Σ a² over the modes, and its place among
-nature's days of the season. On nature's days ln P comes back from outside, and the more the further out it is. A world whose tables were fitted
+How far out a state is, is told by its power: for every coordinate of the state and band of degrees P = Σ a² over the modes, and its place among
+nature's days of the season. The coordinates are nature's own, the principal components of the rows of the state: the attractor is thick in some
+directions and thin in others, where winds, temperatures and the pressure below them belong together in one way only. A forecast that leaves it does so
+through the thin ones, and row by row all looks well for a long time. On nature's days ln P comes back from outside, and the more the further out it is. A world whose tables were fitted
 on single days need not come back: what the last day needed is read by the next day's annihilation, a loop that no fit of one day has seen, and
 in the stratosphere it gives the largest scales more than the core loses. The further out the more so: the middle repels. ``scripts/topo/day_radial.py``
 measures both drifts, nature's on its days and the world's in free forecasts, and ``Radial`` takes the difference from the end of every day,
@@ -21,8 +23,9 @@ BANDS = ((0, 0), (1, 3), (4, 8), (9, 15), (16, 30))  # the degrees whose power i
 
 
 class Radial(nn.Module):
-    """``file``: {"bands", "knots" [days of the year, P, bands, 3]: ln P of nature's median, upper tenth and highest; "rate" [P, bands, 3]: κ
-    there; "mean": how much of what the day's end loses the mean of the day does}."""
+    """``file``: {"bands", "axes" [bands, P, P]: from the rows of a band's modes to nature's own coordinates (without it the rows are the coordinates);
+    "knots" [days of the year, P, bands, 3]: ln P of nature's median, upper tenth and highest; "rate" [P, bands, 3]: κ there; "mean": how much of what the
+    day's end loses the mean of the day does}."""
 
     def __init__(self, file, deg, inv, fwd):
         super().__init__()
@@ -31,9 +34,11 @@ class Radial(nn.Module):
         band = np.array([next((k for k, (lo, hi) in enumerate(bands) if lo <= n <= hi), -1) for n in deg])
         if (band < 0).any():
             raise ValueError(f"no band holds the degrees {sorted(set(deg[band < 0].tolist()))}")
-        self.mean, self.n_bands = float(ck["mean"]), len(bands)
-        self.register_buffer("band", torch.tensor(band), persistent=False)
-        for name, v in (("inv", inv), ("fwd", fwd), ("knots", ck["knots"]), ("rate", ck["rate"])):
+        if (np.diff(band) < 0).any():
+            raise ValueError("the modes do not go from degree to degree")
+        self.mean, self.at = float(ck["mean"]), [slice(int((band < b).sum()), int((band <= b).sum())) for b in range(len(bands))]
+        axes = np.eye(np.shape(ck["rate"])[0])[None].repeat(len(bands), 0) if ck.get("axes") is None else np.asarray(ck["axes"], np.float64)
+        for name, v in (("inv", inv), ("fwd", fwd), ("knots", ck["knots"]), ("rate", ck["rate"]), ("axes", axes), ("back", np.linalg.inv(axes))):
             self.register_buffer(name, torch.as_tensor(np.asarray(v)).double(), persistent=False)
         if (self.rate.diff(dim=-1) < 0).any() or (self.rate[..., 0] != 0).any() or (self.knots.diff(dim=-1) < 0).any():
             raise ValueError("the annihilation has to grow with the distance, from nothing at the median")
@@ -52,7 +57,7 @@ class Radial(nn.Module):
     def forward(self, x: torch.Tensor, doy) -> torch.Tensor:
         """[B, 2P, V]: what the rows x [B, P, V] of the day's end, departures from their yearly cycles, and of its mean are given."""
         a = x.double() @ self.fwd
-        p = a.new_zeros(*a.shape[:-1], self.n_bands).index_add_(-1, self.band, a.square())
-        s = torch.expm1(-0.5 * self.kappa(p, doy))[..., self.band]
-        d = (s * a) @ self.inv
+        y = [T @ a[..., m] for T, m in zip(self.axes, self.at)]
+        s = torch.expm1(-0.5 * self.kappa(torch.stack([v.square().sum(-1) for v in y], -1), doy))
+        d = torch.cat([T @ (s[..., b, None] * v) for b, (T, v) in enumerate(zip(self.back, y))], -1) @ self.inv
         return torch.cat([d, self.mean * d], 1).to(x)

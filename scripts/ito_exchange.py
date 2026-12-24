@@ -63,6 +63,14 @@ def powers_of(m):
     return (x.new_zeros(*x.shape[:-1], len(n)).index_add_(-1, deg, x.square()) / n).float().cpu().numpy()
 
 
+def states_of(m):
+    """[B, 2, P, modes] of the day that the core ``m`` has just handed out (``--save-states``)."""
+    P = m.arrival.shape[1]
+    before = m.arrival + m.created[:, :P] + (0.0 if m.known is None else m.known[:, :P])
+    after = before if m.returned is None else before + m.returned[:, :P]
+    return (torch.stack([before, after], 1) @ m.pi.fwd).float().cpu().numpy()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.environ.get("NCORE_DATA", "data/era5_5p625_daily"))
@@ -102,6 +110,9 @@ def main():
                     help="of a core that creates at the day's end: NAME.powers.npy [N, M, D, 3, 2 · rows, degrees], the mean square of a mode of every "
                          "degree of what panel 1 knew of the day and of what was created, in the rows of its end and of its mean, and third of the "
                          "day's end itself, its departure from the season, and of all that it needed (scripts/topo/day_level.py)")
+    ap.add_argument("--save-states", action="store_true",
+                    help="of a core that creates at the day's end: NAME.states.npy [N, M, D, 2, rows, modes], the day's ends as departures from the "
+                         "season, before the radial law of the attractor takes something from them and after (scripts/topo/day_radial.py)")
     ap.add_argument("--no-save-mean", action="store_true",
                     help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
                          "(kept by default: a Kalman graph world, design.md §19)")
@@ -276,15 +287,18 @@ def main():
             ci = [ch[c] if c in ch else allch[c] for c in a.save_fields]
             ends = [] if a.save_ends and ci and model.day_means else None
             rows = [] if a.save_rows and model.pi is not None and model.pi.annihilation is not None else None
-            powers = [] if a.save_powers and getattr(model, "operator", None) is not None and model.operator.at_end else None
+            creates = getattr(model, "operator", None) is not None and model.operator.at_end
+            powers, states = [] if a.save_powers and creates else None, [] if a.save_states and creates else None
 
-            def day_log(m, i0=i0, tm=tm, t_b=t_b, ends=ends, rows=rows, powers=powers, ci=ci):
+            def day_log(m, i0=i0, tm=tm, t_b=t_b, ends=ends, rows=rows, powers=powers, states=states, ci=ci):
                 if ends is not None:
                     ends.append(to_arr(model._last[2])[:, ci].cpu().numpy())
                 if rows is not None:
                     rows.append((torch.stack([model.handed[-1], model.held, model.needed], 1) @ model.pi.fwd).cpu().numpy())
                 if powers is not None:
                     powers.append(powers_of(model))
+                if states is not None:
+                    states.append(states_of(model))
                 if att is not None:  # the day of year of the equation's features moves with the lead
                     att.doy = day_of_year(tm + 86400.0 * int(m.split()[1].split("/")[0]))
                     att.eq.advance_noise(len(tm))  # and its noise patterns go one day on
@@ -320,7 +334,7 @@ def main():
                 ta[i0:i0 + n] = tr[:, :, ci]
                 del fa, ta
             boards = {} if carried is None else dict(board=carried.record, hours=carried.record_hours, maps=carried.record_maps, places=carried.record_places)
-            for what, x in (("ends", ends), ("rows", rows), ("powers", powers), *((k, v or None) for k, v in boards.items())):
+            for what, x in (("ends", ends), ("rows", rows), ("powers", powers), ("states", states), *((k, v or None) for k, v in boards.items())):
                 if x is not None:  # one array [n·M, …] a day → [N, M, D, …]
                     x = np.stack(x, 1)
                     p = os.path.join(a.out, f"{name}.{what}.npy")
