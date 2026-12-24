@@ -58,6 +58,11 @@ def legendre(top: int, lat) -> np.ndarray:
     return P
 
 
+def mixed(M, a):
+    """Σ_s M[n, r, s] a[b, s, m, n] of complex a and real M: the rows of every degree put together."""
+    return torch.view_as_complex(torch.einsum("nrs,bsmnc->brmnc", M, torch.view_as_real(a)).contiguous())
+
+
 class Sphere:
     """The harmonics up to the degree ``top`` on a grid of ``w`` longitudes whose first and last row are the poles, or lie half a row from them."""
 
@@ -73,24 +78,28 @@ class Sphere:
             p = P[m, m:] * area
             Q[m, m:] = np.linalg.solve(p @ P[m, m:].T + 1e-7 * np.eye(len(p)), p) * (1 if m == 0 else 2)
         self.area, self.w, self.top, self.lat = torch.as_tensor(area).float(), w, top, torch.as_tensor(np.asarray(lat, float)).float()
-        self.P, self.Q = torch.as_tensor(P).float(), torch.as_tensor(Q).float()
+        P *= np.where(np.arange(top + 1) == 0, 1.0, 0.5)[:, None, None]  # as a real Fourier sum counts them: every m but 0 twice
+        self.P, self.Q = (torch.as_tensor(np.where(np.abs(q) > 1e-20, q, 0.0)).float() for q in (P, Q))  # near the poles they fall below what a processor multiplies fast
         self.n = torch.arange(top + 1).float()
 
-    def coef(self, f):
-        """Fields […, h, w] → their coefficients […, m, n], complex: a − i b of P (a cos mλ + b sin mλ)."""
-        F = torch.fft.rfft(f, norm="forward")[..., : self.top + 1]
-        return torch.einsum("...lm,mnl->...mn", F, self.Q.to(F.dtype))
+    def coef(self, f, top: int | None = None):
+        """Fields […, h, w] → their coefficients […, m, n] up to ``top``, complex: a − i b of P (a cos mλ + b sin mλ)."""
+        k = slice(0, min(self.top if top is None else top, self.top) + 1)
+        F = torch.view_as_real(torch.fft.rfft(f.reshape(-1, *f.shape[-2:]), norm="forward")[..., k])  # [K, l, m, 2]; the two parts are summed side by side
+        K, h, m = F.shape[:3]
+        a = torch.bmm(F.permute(2, 0, 3, 1).reshape(m, 2 * K, h), self.Q[k, k].mT).view(m, K, 2, m)
+        return torch.view_as_complex(a.permute(1, 0, 3, 2).contiguous()).view(*f.shape[:-2], m, m)
 
     def grid(self, a):
-        F = torch.einsum("...mn,mnl->...lm", a * torch.where(torch.arange(self.top + 1) == 0, 1.0, 0.5)[:, None], self.P.to(a.dtype))
-        return torch.fft.irfft(F, n=self.w, norm="forward")
+        """Coefficients […, m, n], up to any degree that the sphere has, → the fields […, h, w]."""
+        m = a.shape[-1]
+        A = torch.view_as_real(a.reshape(-1, m, m))
+        F = torch.bmm(A.permute(1, 0, 3, 2).reshape(m, 2 * len(A), m), self.P[:m, :m]).view(m, len(A), 2, -1)
+        return torch.fft.irfft(torch.view_as_complex(F.permute(1, 3, 0, 2).contiguous()), n=self.w, norm="forward").view(*a.shape[:-2], -1, self.w)
 
     def low(self, f, top: int):
         """P f: the harmonics up to ``top`` of the fields […, h, w]."""
-        k = slice(0, top + 1)
-        a = torch.einsum("...lm,mnl->...mn", torch.fft.rfft(f, norm="forward")[..., k], self.Q[k, k].to(torch.complex64))
-        F = torch.einsum("...mn,mnl->...lm", a * torch.where(torch.arange(top + 1) == 0, 1.0, 0.5)[:, None], self.P[k, k].to(a.dtype))
-        return torch.fft.irfft(F, n=self.w, norm="forward")
+        return self.grid(self.coef(f, top))
 
     def power(self, a, b=None):
         """[…, n]: the part of every degree in the mean product of two fields over the sphere, from their coefficients."""
@@ -98,8 +107,8 @@ class Sphere:
 
     def wind(self, zeta, top: int = 40):
         """The rotational wind u, v [B, L, h, w] (m/s) of vorticities [B, L, h, w] (1/s)."""
-        n = self.n
-        return self.across(self.grid(self.coef(zeta) * torch.where((n > 0) & (n <= top), -(EARTH**2) / (n * (n + 1)).clamp_min(1), torch.zeros(()))))
+        n = self.n[: top + 1]
+        return self.across(self.grid(self.coef(zeta, top) * torch.where(n > 0, -(EARTH**2) / (n * (n + 1)).clamp_min(1), 0.0)))
 
     def across(self, psi):
         """The flow along the lines of ψ […, h, w] on a grid with poles: u = −∂ψ/∂φ, v = ∂ψ/∂λ / cos φ, both by the earth's radius."""
@@ -172,7 +181,7 @@ class Normal:
         N, R = self.root.shape[:2]
         e = torch.view_as_complex(torch.randn(B, R, N, N, 2, generator=generator))
         e[:, :, 0] = e[:, :, 0].real + 0j
-        return self.sphere.grid(torch.einsum("nrs,bsmn->brmn", self.root.to(e.dtype), e))
+        return self.sphere.grid(mixed(self.root, e))
 
 
 def patches(x):
@@ -293,16 +302,17 @@ class Refiner(nn.Module):
         a, (B, R) = self.brought(w, was, now, k["share"]), w.shape[:2]
         e = torch.view_as_complex(torch.randn(B, R, *a.shape[-2:], 2, generator=generator))
         e[:, :, 0] = e[:, :, 0].real + 0j
-        a = torch.einsum("nrs,bsmn->brmn", k["keep"].to(a.dtype), a) + torch.einsum("nrs,bsmn->brmn", k["root"].to(a.dtype), e)
+        a = mixed(k["keep"], a) + mixed(k["root"], e)
         return self.inside(self.sphere.grid(a) * self.sd)
 
     def way(self, w, t, c, turn=None):
         """dw/dt: the network's answer without what the core holds of it. ``turn`` [B]: it is asked in the mirrored world."""
         if turn is not None:
-            at = turn[:, None, None, None]
-            w, c = torch.where(at, w.flip(-2) * self.spin, w), torch.where(at, c[:, self.order].flip(-2) * self.sign, c)
+            w, c = w.clone(), c.clone()
+            for b in turn.nonzero()[:, 0].tolist():
+                w[b], c[b] = w[b].flip(-2) * self.spin, c[b][self.order].flip(-2) * self.sign
         v = self.flow(w, t, c)
-        return self.inside((v if turn is None else torch.where(at, v.flip(-2) * self.spin, v)) * self.sd * self.free)
+        return self.inside((v if turn is None else torch.where(turn[:, None, None, None], v.flip(-2) * self.spin, v)) * self.sd * self.free)
 
     def told(self, x, S, hour, z=None, guide: float = 1.0):
         """v(w, t) with all that is known of the coarse states x and their boards z; ``guide`` above 1: farther in the direction in which the board pulls."""

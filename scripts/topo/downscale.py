@@ -19,6 +19,8 @@
     python scripts/topo/downscale.py life --name y1 --train 2013 2014 2015 2016
     python scripts/topo/downscale.py link --year 2017 --maps MAPS.npz
     python scripts/topo/downscale.py forecast --name y1 --world runs/topo/w6_2017:w6
+
+A fit is a sixth faster where glibc keeps its memory: MALLOC_MMAP_MAX_=0 MALLOC_TRIM_THRESHOLD_=4000000000 MALLOC_TOP_PAD_=67108864.
 """
 from __future__ import annotations
 
@@ -65,7 +67,7 @@ class Analyses:
         x = np.stack([np.concatenate([f[i] for f in self.f[y]]) for y, i in at]).astype(np.float32)
         S, hour = season(at[:, 1] / 4).astype(np.float32), at[:, 1] % 4
         for b in range(len(at)):
-            x[b] -= np.tensordot(S[b], self.clim[hour[b]], 1)
+            x[b] -= sum(k * c for k, c in zip(S[b], self.clim[hour[b]]))  # a product of matrices would leave numpy's threads spinning beside torch's for 40 ms
         z = np.log1p(np.stack([self.z[y][i][:, :2] for y, i in at]).astype(np.float32))
         flat = lambda v: v.reshape(len(at), -1, *z.shape[-2:])  # noqa: E731
         z = np.concatenate([flat(z), flat(np.stack([self.p[y][i] for y, i in at])).astype(np.float32) / 254], 1)
