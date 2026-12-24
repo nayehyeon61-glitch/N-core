@@ -14,6 +14,13 @@ the scales that the mesh does hold, which is known and is put back. ε, what nei
 left, all fields and levels of one day together, so that the parts fit each other. There is one set for the end of the day, from
 which the next day's start is made, and one for the mean of the day, which is handed out.
 
+The whole column (§65.40): the way over the mesh is above all a way through the vertical, from the pressure levels to the core's
+layers and back, a linear interpolation twice. What it takes off a profile at one level shows in the levels beside it, in
+temperature and pressure together, and hangs on the ground below. So ε, what the factors leave, has a second law for every cell of
+the grid: linear in what is known in its column, ρ′ of the start and the state's own words of the start, of the day's mean and of its
+end, all fields and levels. That takes about a quarter off the squared error of the fine part of z500, T850 and the surface pressure:
+more of a member's fine part follows from its own state, less comes from another day.
+
 Putting back what a filter took is the approximate deconvolution of Stolz & Adams 1999 (Phys. Fluids 11, 1699); the draws are
 a residual bootstrap.
 """
@@ -26,7 +33,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ncore.stochastic.panel import season
+from ncore.stochastic.panel import season, within
 
 FIELDS = ("z", "t", "u", "v", "q", "sp")
 SCALE = {"z": 100.0, "t": 1.0, "u": 1.0, "v": 1.0, "q": 1e-3, "sp": 100.0}  # the units the fine part is kept in
@@ -83,6 +90,12 @@ class FinePart(nn.Module):
             reg(f"phi_{k}", np.asarray(ck["phi"][k])[:, deg])
             reg(f"beyond_{k}", np.asarray(ck["beyond"][k])[None, :, None])
         reg("rest_start", ck["rest"]["start"])
+        law = ck.get("columns")  # [lat · lon, 4 C, 2 C], half precision: the law of every cell on its column
+        self.register_buffer("columns", None if law is None else torch.as_tensor(np.asarray(law, np.float16)), persistent=False)
+        if law is not None:
+            reg("sd", np.asarray(ck["sd"])[None, :, None])
+            reg("own_start", ck["own"]["start"])
+            self.limit = ck["limit"]  # [4 C, lat]
         self.left = np.load(os.path.splitext(file)[0] + "_left.npy", mmap_mode="r") if self.draw else None
         self.days = np.asarray(ck["doy"])  # of the starts of the days in ``left``
 
@@ -109,12 +122,23 @@ class FinePart(nn.Module):
         c = a @ self.to_coef
         beyond = a - c @ self.to_grid
         e = self._draws(doy) if self.draw and random else None
-        out = []
-        for i, (k, y) in enumerate((("mean", mean), ("end", end))):
+        known, new = [a], []
+        for k, y in (("mean", mean), ("end", end)):
             word = stack(y) - rest  # the state's own
-            w = (word - at(getattr(self, f"own_{k}"), T)) @ self.to_coef
-            new = at(getattr(self, f"rest_{k}"), T) + (getattr(self, f"alpha_{k}") * c + getattr(self, f"phi_{k}") * w) @ self.to_grid + getattr(self, f"beyond_{k}") * beyond
-            f = unstack(word + new + (0 if e is None else e[:, i]), y)
+            u = word - at(getattr(self, f"own_{k}"), T)
+            known.append(u)
+            new.append(word + at(getattr(self, f"rest_{k}"), T) + (getattr(self, f"alpha_{k}") * c + getattr(self, f"phi_{k}") * (u @ self.to_coef)) @ self.to_grid
+                       + getattr(self, f"beyond_{k}") * beyond)
+        new = torch.stack(new, 1)  # [B, 2, C, lat · lon]
+        if self.columns is not None:
+            known.insert(1, stack(own) - at(self.own_start, S))
+            p = within((torch.cat(known, 1) / self.sd).unflatten(2, (len(self.limit[0]), -1)), self.limit).flatten(2)
+            new = new + torch.einsum("bkg,gkc->bcg", p, self.columns.float()).view_as(new)
+        if e is not None:
+            new = new + e
+        out = []
+        for i, y in enumerate((mean, end)):
+            f = unstack(new[:, i], y)
             f["q"] = f["q"].clamp_min(0)
             out.append({**y, **f})
         return out[0], out[1]
