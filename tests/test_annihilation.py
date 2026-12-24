@@ -410,3 +410,30 @@ def test_several_networks_make_one_panel(rows, tmp_path):  # noqa: F811
     (m1, s1), (m2, s2), (m, s) = (end_panel(pi, str(tmp_path / f"{k}.pt"), LEVELS)(*a) for k in ("one", "two", "both"))
     assert float((m1 - m2).abs().max()) > 0.01 and torch.allclose(m[:, 1], m1[:, 1], atol=1e-5)
     assert torch.allclose(m[:, 2:], 0.3 * m1[:, 2:] + 0.7 * m2[:, 2:], atol=1e-4) and torch.allclose(s, (s1 * s2) ** 0.5, rtol=1e-4)
+    torch.save({"panels": ["one.pt", "two.pt"], "weight": weight, "sized": [True, False]}, tmp_path / "both.pt")  # the second one tells its mean alone
+    both = end_panel(pi, str(tmp_path / "both.pt"), LEVELS)
+    n, t = both(*a)
+    assert torch.equal(n, m) and torch.allclose(t, s1, rtol=1e-5) and both.panels[0].to_modes is both.panels[1].to_modes
+
+
+def test_a_place_may_read_the_network_for_itself(rows, tmp_path):  # noqa: F811
+    """A readout of every place's own adds to the mean what it reads there, on the modes and with the factors by degree; the size stays."""
+    from test_day_parts import LEVELS
+
+    from ncore.stochastic.panel import EndPanel
+    plain, _, P, L = rows
+    pi = model(plain).pi
+    ck = torch.load(end_network(tmp_path / "net.pt", P, L, 5.0), weights_only=False)
+    F, HW = 2 * ck["width"] + 1, len(ck["lat"]) * len(ck["lon"])
+    W = torch.zeros(HW, F, 2 * P)
+    W[:, -1, 1] = torch.sin(torch.arange(HW) % len(ck["lon"]) * 2 * torch.pi / len(ck["lon"]))  # what is read off the map of ones: a wave around the globe
+    gain = np.ones((2 * P, int(pi.deg.max()) + 1))
+    gain[1] = 0.5
+    for name, more in (("plain", {}), ("placed", {"place": {"weight": 4 * W.half(), "unit": 4 * torch.ones(F), "gain": torch.full(gain.shape, 3.0)}})):
+        torch.save({**ck, "gain": gain, **more}, tmp_path / f"{name}.pt")
+    a = state(), torch.tensor([0, 0]), torch.randn(2, P, pi.inv.shape[1]), torch.randn(2, P, pi.inv.shape[1])
+    one, two = (EndPanel(pi, str(tmp_path / f"{k}.pt"), LEVELS) for k in ("plain", "placed"))
+    (m, s), (n, t) = one(*a), two(*a)
+    wave = 3 * 0.5 * (W[:, -1, 1] @ one.to_modes.float()) @ pi.inv.float() * float(ck["unit"][1])
+    assert torch.equal(s, t) and torch.allclose((n - m)[:, 1].float(), wave.expand(2, -1), atol=2e-3 * float(wave.abs().max()) + 1e-6 * float(m[:, 1].abs().max()))
+    assert float((n - m)[:, [0, 2]].abs().max()) == 0 and float(wave.abs().max()) > 0

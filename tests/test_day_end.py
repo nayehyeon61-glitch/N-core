@@ -132,7 +132,7 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     held, asked, says = de.held_out(D), [], {}
 
     class Net:  # a network that is there already
-        def __init__(self, D, X, width, blocks, drop, state):
+        def __init__(self, D, X, width, blocks, drop, state, place=None):
             self.net, self.name = types.SimpleNamespace(eval=lambda: None), state
 
         def ask(self, i):
@@ -143,7 +143,7 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     monkeypatch.setattr(de, "Net", Net)
     monkeypatch.setattr(de, "channels", lambda a, D: (None, {"limit": 3.0}))
     monkeypatch.setattr(de, "height", lambda a, D: (np.array([0.0, 1.0, 1.0]), 1.0))
-    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores")
+    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores", mean_only=False)
     for name, years in {"a": [2001, 2002], "b": [2003, 2004]}.items():
         own = np.isin(year, years)
         own[held] = False
@@ -162,4 +162,51 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     for years, other in (((2001, 2002), 1), ((2003, 2004), 0)):
         assert 1.0 < left[seen(*years)].mean() / new < 1.2 and (s[seen(*years)] == other).all()
     assert (s[held] == 0.5).all() and (s[year == 2005] == 0.5).all()
-    assert torch.load(tmp_path / "c.pt", weights_only=False)["panels"] == ["a.pt", "b.pt"]
+    c = torch.load(tmp_path / "c.pt", weights_only=False)
+    assert c["panels"] == ["a.pt", "b.pt"] and c["sized"] == [True, True]
+    # a third one of the years of the first, that tells its mean alone: the size is the word of the other two
+    says["d"], a.mean_only, a.panels = says["a"], True, ["a", "b", "d"]
+    torch.save({"only": [2001, 2002], "state": "a", "width": 1, "blocks": 1, "keep": {}}, tmp_path / "d.pt")
+    de.predict(types.SimpleNamespace(**vars(a), name="d"))
+    de.together(types.SimpleNamespace(**vars(a), name="e"))
+    assert not os.path.exists(tmp_path / "d_lnvar.npy") and torch.load(tmp_path / "e.pt", weights_only=False)["sized"] == [True, True, False]
+    assert np.array_equal(np.load(tmp_path / "e_lnvar.npy"), np.load(tmp_path / "c_lnvar.npy")) and np.allclose(np.load(tmp_path / "e_mean.npy")[held], np.load(tmp_path / "c_mean.npy")[held], atol=0.1)
+
+
+def test_a_readout_of_every_places_own():
+    """A network of random weights and days whose rows follow, at every place, a law of the place's own on the maps that its last layer reads:
+    the readout finds the laws, and knows days that it has not been fitted on. The fewer the days, the more its coefficients are held back, and
+    a row that follows no law is left alone."""
+    from ncore.stochastic.panel import start_signs
+    rng, P, H, W, T = np.random.default_rng(0), 2, 8, 16, 300
+    lat, lon = -90 + 180 * (np.arange(H) + 0.5) / H, 360.0 * np.arange(W) / W
+    modes = np.linalg.qr(np.concatenate([np.ones((H * W, 1)), rng.normal(size=(H * W, H * W - 1))], 1))[0].astype(np.float32)  # they hold every map on the grid
+    D = types.SimpleNamespace(P=P, rows={"zeta": [0, 1], "temp": [1, 2]}, deg=np.minimum(np.arange(H * W), 1), size=np.ones(2 * P), area=1.0, lat=lat, lon=lon, doy=np.arange(T) % 365,
+                              to_modes=modes, to_grid=modes.T, st={"land_sea_mask": np.zeros((H, W)), "geopotential_at_surface": np.zeros((H, W)), "lat": lat})
+    X = rng.normal(size=(T, len(start_signs()) + 2 * P, H, W)).astype(np.float32)
+    torch.manual_seed(0)
+    N = de.Net(D, X, 8, 1, 0.0)
+    torch.nn.init.normal_(N.net.last.weight, std=0.1)
+    N.net.eval()
+    count = types.SimpleNamespace(area=torch.full((H * W,), 1 / (H * W)))
+    away = lambda x: x - x.mean(-1, keepdim=True)  # noqa: E731 (a row's mean over the sphere is none of the network's business)
+    with torch.no_grad():
+        o, f = de.both_views(N.net, N.mirror, N.shown(np.arange(T)), hidden=True)
+        o = o.flatten(2)[:, : 2 * P]
+        assert f.shape == (T, 17, H * W) and bool((f[:, -1] == 1).all()) and torch.allclose(o, N.maps(np.arange(T))[0], atol=1e-6)
+        f = f / f.square().mean((0, 2)).sqrt()[None, :, None]
+        law = torch.randn(H * W, 17, 2 * P, generator=torch.Generator().manual_seed(1)) / 17**0.5 * torch.tensor([1.0, 1, 1, 0])
+        y = o + torch.einsum("bfc,cfr->brc", f, law)
+        y = away(y + 0.5 * torch.randn(y.shape, generator=torch.Generator().manual_seed(2)))  # a fifth of what is left is nobody's to know
+        left = lambda i: ((y[i] - away(N.maps(i)[0])).square().mean((0, 2)) / (y[i] - away(o[i])).square().mean((0, 2))).numpy()  # noqa: E731
+        got = {}
+        for days in (60, 200):
+            N.place = None
+            N.place = de.by_place(N, count, y.numpy(), np.arange(days), np.arange(200, 250))
+            assert N.place["weight"].dtype == torch.float16 and N.place["weight"].shape == (H * W, 17, 2 * P)
+            got[days] = left(np.arange(250, T)), N.place["ridge"].numpy(), N.place["gain"][:, 1].numpy()
+        assert got[200][0][:3].max() < 0.35 and got[200][0][3] < 1.02 and (got[200][0][:3] < got[60][0][:3]).all()
+        assert (got[200][1][:3] <= got[60][1][:3]).all() and got[200][1][3] == max(de.RIDGES) and got[200][2][:3].min() > 0.95 and got[200][2][3] < 0.5
+        i = np.arange(8)
+        assert torch.allclose(N.ask(i)[0] @ N.to_grid, away(N.maps(i)[0]), atol=1e-4)  # on the modes and on the grid
+        assert not torch.allclose(N.maps(i)[0], N.maps(i, False)[0])  # a view alone, as in a fit, has no such readout

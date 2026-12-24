@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from day_annihilation import BANDS, groups  # noqa: E402
-from ncore.stochastic.panel import Mirror, UNet, fixed_channels, grid_to_cells, limits, season, start_signs  # noqa: E402
+from ncore.stochastic.panel import Mirror, UNet, both_views, fixed_channels, grid_to_cells, limits, placed, season, start_signs  # noqa: E402
 
 ROOT = df.ROOT
 WHAT = ("day's end", "mean of the day")
@@ -195,11 +195,11 @@ class Counted:
 
 class Net:
     """The network with its inputs and units; ``ask`` gives m [B, 2P, M] in the modes and ln σ² [B, 2P, H · W] in units of
-    the rows' size on the sphere."""
+    the rows' size on the sphere. ``place``: a readout of every place's own (``by_place``)."""
 
-    def __init__(self, D, X, width, blocks, drop, mirror=True, state=None):
+    def __init__(self, D, X, width, blocks, drop, mirror=True, state=None, place=None):
         import torch
-        self.t, self.D, self.X = torch, D, X
+        self.t, self.D, self.X, self.place, self.deg = torch, D, X, place, torch.as_tensor(np.asarray(D.deg)).long()
         P = D.P
         self.net = UNet(X.shape[1] + 6, 4 * P, width, blocks, drop)
         if state is not None:
@@ -213,20 +213,35 @@ class Net:
         self.on = torch.tensor(D.deg > 0, dtype=torch.float32)
         self.to_modes, self.to_grid = torch.tensor(D.to_modes), torch.tensor(D.to_grid)
 
-    def maps(self, i, turned=None):
-        """The network's answer on the grid in units of the rows: the mean and ln σ² [B, 2P, H · W]."""
+    def shown(self, i):
+        """The maps [B, C, H, W] that the network is shown of the days ``i``."""
         t, (H, W), n = self.t, (len(self.D.lat), len(self.D.lon)), len(i)
-        x = t.cat([t.from_numpy(self.X[i].astype(np.float32)), self.fixed.expand(n, -1, -1, -1), t.tensor(self.ang[i])[:, :, None, None].expand(n, 2, H, W)], 1)
+        return t.cat([t.from_numpy(self.X[i].astype(np.float32)), self.fixed.expand(n, -1, -1, -1), t.tensor(self.ang[i])[:, :, None, None].expand(n, 2, H, W)], 1)
+
+    def said(self, i, turned=None):
+        """The network's answer on the grid in units of the rows, the mean and ln σ² [B, 2P, H · W], and what the readout of every place's
+        own adds to the mean, on the modes [B, 2P, M] (0 without one)."""
+        x, more = self.shown(i), 0.0
         if self.mirror is None or turned is False:
             o = self.net(x)
-        else:
+        elif turned:
             o = self.mirror.back(self.net(self.mirror.into(x)))
-            o = o if turned else 0.5 * (o + self.net(x))
-        return o.flatten(2).split([2 * self.D.P, 2 * self.D.P], 1)
+        elif self.place is None:
+            o = both_views(self.net, self.mirror, x)
+        else:
+            o, f = both_views(self.net, self.mirror, x, True)
+            more = (placed(f, self.place) @ self.to_modes) * self.place["gain"][:, self.deg]
+        return *o.flatten(2).split([2 * self.D.P, 2 * self.D.P], 1), more
+
+    def maps(self, i, turned=None):
+        """The mean and ln σ² [B, 2P, H · W] on the grid in units of the rows."""
+        m, s, more = self.said(i, turned)
+        return m if self.place is None or turned is not None else m + (more * self.on) @ self.to_grid, s
 
     def ask(self, i, turned=None):
-        m, s = self.maps(i, turned)
-        return (m @ self.to_modes) * self.on * self.unit, s
+        """The mean [B, 2P, M] on the modes, ln σ² [B, 2P, H · W] on the grid in units of the rows."""
+        m, s, more = self.said(i, turned)
+        return (m @ self.to_modes + more) * self.on * self.unit, s
 
 
 def on_the_grid(D, N):
@@ -297,7 +312,14 @@ def written(a, D, N, keep, only):
     import torch
     torch.save({"state": N.net.state_dict(), "cin": N.X.shape[1] + 6, "cout": 4 * D.P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
                 "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
-                "left": a.left, "collection": a.collection, "train": a.train, "only": only}, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
+                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place}, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
+
+
+def known(D, X, ck):
+    """The network of the file ``ck`` as it is asked."""
+    N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"], place=ck.get("place"))
+    N.net.eval()
+    return N
 
 
 def alike(p, q):
@@ -314,6 +336,8 @@ def begun(a, N, keep):
     ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.begin}.pt"), map_location="cpu", weights_only=False)
     if (ck["width"], ck["blocks"], ck["rows"]) != (a.width, a.blocks, N.D.rows) or not alike(ck["keep"], keep) or not np.allclose(ck["unit"], N.unit[0, :, 0], rtol=1e-3):
         raise SystemExit(f"{a.begin} is another network than the one asked for, or was shown its maps in other units")
+    if ck.get("place") is not None:
+        raise SystemExit(f"{a.begin} has a readout of every place's own already")
     N.net.load_state_dict(ck["state"])
     return list(ck.get("only") or ck["train"])
 
@@ -366,6 +390,48 @@ def fit(a):
     json.dump(res, open(os.path.join(out, f"{a.name}_{a.year}.json"), "w"), indent=1)
 
 
+RIDGES = (0.1, 0.2, 0.4, 0.8, 1.6, 3.2)
+
+
+def by_place(N, count, target, ix, held) -> dict:
+    """A readout of every place's own for the network ``N``, as ``panel.placed`` takes it: what the network leaves of the days ``ix``, which it must
+    not have seen, regressed on the maps that its last layer reads. The common layer tells the places apart by land, height and latitude
+    alone; what goes on in a storm track or behind a mountain has a law of its own. Every coefficient is held back by a ridge times what
+    its map has at the place, for every row the one of ``RIDGES`` that leaves least of the days ``held``; and what these days say is right
+    of every row and degree is the "gain" (at the small scales a place's own law holds more noise than law)."""
+    import torch
+    P, G = N.D.P, None
+
+    def read(days):
+        for i in np.array_split(days, -(-len(days) // 32)):
+            o, f = both_views(N.net, N.mirror, N.shown(i), hidden=True)
+            m = o.flatten(2)[:, : 2 * P]
+            yield f.permute(2, 1, 0), (torch.from_numpy(target[i].astype(np.float32)) - (m - (m @ count.area)[..., None])).permute(2, 0, 1)  # [H · W, F + 1, B], [H · W, B, 2P]
+
+    with torch.no_grad():
+        for f, r in read(ix):
+            if G is None:
+                G, b = torch.zeros(len(f), f.shape[1], f.shape[1]), torch.zeros(len(f), f.shape[1], 2 * P)
+            G.baddbmm_(f, f.transpose(1, 2))
+            b.baddbmm_(f, r)
+        unit = (G.diagonal(dim1=1, dim2=2).mean(0) / len(ix)).sqrt().clamp_min(1e-6)
+        own, days = G.diagonal(dim1=1, dim2=2).clone(), [(f.half(), r.half()) for f, r in read(held)]
+        W, w, least, ridge = torch.empty(b.shape, dtype=torch.float16), torch.empty_like(b), torch.full((2 * P,), torch.inf), torch.zeros(2 * P)
+        for k in RIDGES:
+            for c in torch.arange(len(G)).split(256):
+                w[c] = torch.cholesky_solve(b[c], torch.linalg.cholesky(G[c] + torch.diag_embed(k * own[c] + 1e-6 * own[c].mean(1, keepdim=True))))
+            left = 0.0
+            for f, r in days:
+                r = r.float() - f.float().transpose(1, 2) @ w
+                left = left + ((r - torch.einsum("cbr,c->br", r, count.area)).square().sum(1) * count.area[:, None]).sum(0)
+            better = left < least
+            W[..., better], ridge[better], least[better] = (w[..., better] * unit[None, :, None]).half(), k, left[better]
+        place = {"weight": W, "unit": unit, "ridge": ridge}
+        d, r = (torch.cat([v @ N.to_modes for v in x]).numpy() for x in ((placed(f.float().permute(2, 1, 0), place) for f, _ in days), (r.float().permute(1, 2, 0) for _, r in days)))
+        place["gain"] = torch.as_tensor(factors([d], r, N.D.deg)[0]).float()
+    return place
+
+
 def tell(a, D, N, count, days):
     """The share that the network's mean, with its factors by row and degree (``factors``) from the first of ``days``, leaves of
     every counted quantity, {name of the days: {quantity: share}}, printed."""
@@ -400,8 +466,7 @@ def score(a):
     ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.name}.pt"), map_location="cpu", weights_only=False)
     D = Days(a)
     X, _ = channels(a, D)
-    N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
-    N.net.eval()
+    N = known(D, X, ck)
     tell(a, D, N, Counted(a, D, COUNTS[a.counts]), {"held-out days": held_out(D), str(a.year): np.where(np.array([d.year for d in D.dates]) == a.year)[0]})
 
 
@@ -413,29 +478,31 @@ def predict(a):
     held out ("gain", kept with the network). Kept too: how far its inputs and ln σ² went at every latitude in those years
     ("limit", "range"), which a forecast that has moved away from nature may not leave (``panel.EndPanel``). A network that was
     fitted on some of the years only (``--only``) is not asked about them: the others tell those days (``together``), and the
-    files have holes there."""
+    files have holes there. ``--mean-only``: the second file, half of the disk's room, is not written; the others tell the size."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
     ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
     D = Days(a)
     X, keep = channels(a, D)
-    N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
-    N.net.eval()
+    N = known(D, X, ck)
     T, H, W = len(D.dates), len(D.lat), len(D.lon)
     m = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_mean.npy"), "w+", np.float16, (T, 2 * D.P, D.M))
     ck["said"] = (D.size / D.M**0.5).astype(np.float32)[:, None]  # what a mode of the row has
-    s = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
+    s = None if a.mean_only else np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
     only = ck.get("only", a.train)
     days = np.where(unseen(D, only) | (set(only) == set(a.train)))[0]
     with torch.no_grad():
         for i in np.array_split(days, -(-len(days) // 32)):
             x, y = N.ask(i)
-            m[i], s[i] = x.numpy() / ck["said"], y.view(len(i), -1, H, W).numpy()
-    s.flush()
+            m[i] = x.numpy() / ck["said"]
+            if s is not None:
+                s[i] = y.view(len(i), -1, H, W).numpy()
     ck["keep"]["limit"] = keep["limit"]  # what the network has been shown, and what it answered
-    y = np.asarray(s[days[D.train[days]]], np.float32)
-    ck["range"] = np.stack([y.min((0, 3)), y.max((0, 3))], -1)
+    if s is not None:
+        s.flush()
+        y = np.asarray(s[days[D.train[days]]], np.float32)
+        ck["range"] = np.stack([y.min((0, 3)), y.max((0, 3))], -1)
     torch.save(ck, os.path.join(out, f"{a.name}.pt"))
     gain(a, D, m, days)
 
@@ -499,7 +566,8 @@ def gain(a, D, m, days):
 def together(a):
     """Several networks (``--panels``, each after its ``predict``) as one panel: networks that were fitted for different things, or
     from other starting weights, are wrong in different places. The mean of a row and degree is the sum of theirs, each times the
-    factor that suits the held-out days of the fitting years best (``factors``); ln σ² is the mean of theirs. Writes <name>.pt
+    factor that suits the held-out days of the fitting years best (``factors``); ln σ² is the mean of theirs, of those that have
+    told it (``predict --mean-only``). Writes <name>.pt
     (``panel.Panels``), <name>_mean.npy and <name>_lnvar.npy, and what is left on the other days by each and by all together.
 
     What a network leaves on the days that it was fitted on is not what it leaves on new ones: it has learnt some of their weather by
@@ -508,24 +576,26 @@ def together(a):
     import torch
     out = os.path.join(ROOT, a.out_dir)
     D = Days(a)
-    m, s = [Told(a, p) for p in a.panels], [np.load(os.path.join(out, f"{p}_lnvar.npy"), mmap_mode="r") for p in a.panels]
+    size = [os.path.join(out, f"{p}_lnvar.npy") for p in a.panels]
+    m, s = [Told(a, p) for p in a.panels], [np.load(f, mmap_mode="r") if os.path.exists(f) else None for f in size]
+    first = next(x for x in s if x is not None)
     held, te, apart = held_out(D), np.where(~D.train)[0], []
     only = [torch.load(os.path.join(out, f"{p}.pt"), map_location="cpu", weights_only=False).get("only", a.train) for p in a.panels]
     g = factors([x[held] for x in m], D.w[held], D.deg)
-    torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g}, os.path.join(out, f"{a.name}.pt"))
-    M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", t, x.shape) for k, t, x in (("mean", np.float32, D.w), ("lnvar", s[0].dtype, s[0])))
+    torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g, "sized": [x is not None for x in s]}, os.path.join(out, f"{a.name}.pt"))
+    M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", t, x.shape) for k, t, x in (("mean", np.float32, D.w), ("lnvar", first.dtype, first)))
     f = g[:, :, D.deg].astype(np.float32)
     fresh = np.stack([unseen(D, q) for q in only])  # [K, T]
     part = ~fresh.all(0) & fresh.any(0)  # the days that some have seen and others have not
     for i in np.array_split(np.where(~part)[0], -(-int((~part).sum()) // 64)):
         M[i] = sum(x[i] * q for x, q in zip(m, f))
-        V[i] = np.mean([x[i].astype(np.float32) for x in s], 0)
+        V[i] = np.mean([x[i].astype(np.float32) for x in s if x is not None], 0)
     for some in np.unique(fresh[:, part], axis=1).T:
         k, day = np.where(some)[0], np.where((fresh == some[:, None]).all(0))[0]
         q = factors([m[j][day[::2]] for j in k], D.w[day[::2]], D.deg)[:, :, D.deg].astype(np.float32)
         for i in np.array_split(day, -(-len(day) // 64)):
             M[i] = sum(m[j][i] * u for j, u in zip(k, q))
-            V[i] = np.mean([s[j][i].astype(np.float32) for j in k], 0)
+            V[i] = np.mean([s[j][i].astype(np.float32) for j in k if s[j] is not None], 0)
         print(f"{len(day)} days of {sorted({D.dates[i].year for i in day})} told by {', '.join(a.panels[j] for j in k)}")
         apart.append((f"{D.dates[day[0]].year}–{D.dates[day[-1]].year}", day, k))
     M.flush(), V.flush()
@@ -737,6 +807,7 @@ def main():
     ap.add_argument("--panels", nargs="+", help="together: the networks that become one panel")
     ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
+    ap.add_argument("--mean-only", action="store_true", help="predict: only the mean, the size is told by the other networks of the panel")
     ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()

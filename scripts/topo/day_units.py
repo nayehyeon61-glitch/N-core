@@ -13,6 +13,7 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py make --collection runs/topo/frame/u3 --tables runs/topo/frame/pi_f7.pt --unit u3
     python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
+    python scripts/topo/day_units.py places --begin e3aw --units u3 u4 --name e3aw4    # its last layer read place by place
 """
 from __future__ import annotations
 
@@ -90,7 +91,8 @@ def put(a, ref, unit, dates, arrival, last, w):
 
 def reference(a):
     """What the units have in common, from the later years' collection: the cycles and units of the maps, the rows, what the loss is
-    counted in; and two units to judge a fit by, the held-out days ("held") and the unseen year."""
+    counted in; two units to judge a fit by, the held-out days ("held") and the unseen year; and with ``--parts`` the later years
+    themselves, in as many units as there are names, without the held-out days."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     D, like = de.Days(a), torch.load(os.path.join(ROOT, a.out_dir, f"{a.like}.pt"), map_location="cpu", weights_only=False)
@@ -102,7 +104,9 @@ def reference(a):
     ref["counts"] = {k: de.Counted(a, D, s).on_grid(D, torch.from_numpy(unit), OnGrid(D.w, ref, unit)) for k, s in de.COUNTS.items()}
     os.makedirs(os.path.join(ROOT, a.units_dir), exist_ok=True)
     torch.save(ref, os.path.join(ROOT, a.units_dir, "reference.pt"))
-    for name, i in (("held", de.held_out(D)), (str(a.year), np.where(np.array([d.year for d in D.dates]) == a.year)[0])):
+    held, year = de.held_out(D), np.array([d.year for d in D.dates])
+    own = [np.setdiff1d(np.where(np.isin(year, y))[0], held) for y in np.array_split(a.train, max(1, len(a.parts)))]
+    for name, i in (("held", held), (str(a.year), np.where(year == a.year)[0]), *zip(a.parts, own)):
         put(a, ref, name, [D.dates[k] for k in i], D.arrival[i], D.last[i], D.w[i])
 
 
@@ -200,8 +204,7 @@ def check(a):
             if {D.dates[i].year for i in ix} & set(ck.get("only") or ck["train"]):
                 print(f"  {name} has seen these years")
                 continue
-            N = de.Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
-            N.net.eval()
+            N = de.known(D, X, ck)
             print(f"  share left by {name}: " + "  ".join(f"{k} {v:.3f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
 
 
@@ -227,24 +230,50 @@ def fit(a):
               + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
 
 
+def places(a):
+    """The network ``--begin`` with a readout of every place's own (``day_end.by_place``) from the units ``--units``, which it has not seen: a
+    network like any other, that has seen its own years and theirs."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    ref, t0 = common(a), time.time()
+    X, target, D = of_units(a, ref, [*a.units, "held", str(a.year)])
+    tr, held, te = np.split(np.arange(len(D.dates)), X.at[-3:-1])
+    ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.begin}.pt"), map_location="cpu", weights_only=False)
+    a.width, a.blocks = ck["width"], ck["blocks"]
+    N, years, count = de.Net(D, X, a.width, a.blocks, 0.0), sorted({D.dates[i].year for i in tr}), ref["counts"]["scores"]
+    seen = de.begun(a, N, ref["keep"])
+    if set(seen) & set(years):
+        raise SystemExit(f"{a.begin} has seen some of the years {years}")
+    N.net.eval()
+    N.net.half = not a.full
+    said = lambda: "  |  ".join(f"{name}: " + "  ".join(f"{k} {v:.4f}" for k, v in left(N, count, target, ix).items()) for name, ix in (("held-out days", held), (str(a.year), te)))  # noqa: E731
+    print(f"share left by the mean of {a.begin} on the grid, without factors by degree, {said()}", flush=True)
+    N.place = de.by_place(N, count, target, tr, held)
+    print(f"with a readout of every place's own from {len(tr)} days of {years[0]}–{years[-1]}: {said()} ({time.time() - t0:.0f} s)\n  ridge, the median over the rows: "
+          + "  ".join(f"{k} {float(N.place['ridge'][[*q, *(ref['P'] + np.asarray(q))]].median()):.1f}" for k, q in de.groups(ref["rows"])), flush=True)
+    a.left, a.collection, a.train = ref["left"], ref["collection"], ref["train"]
+    de.written(a, D, N, ref["keep"], sorted({*years, *seen}))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["reference", "make", "check", "fit"])
+    ap.add_argument("mode", choices=["reference", "make", "check", "fit", "places"])
     ap.add_argument("--collection", default="runs/topo/frame/it1")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f7")
     ap.add_argument("--train", type=int, nargs="+", default=[2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016])
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--like", default="e3an", help="reference: a network of the later years, whose units the maps get")
+    ap.add_argument("--parts", nargs="+", default=[], help="reference: names for units of the later years themselves (u1 u2)")
     ap.add_argument("--tables", default="runs/topo/frame/pi_f7.pt", help="make: the tables with the annihilation")
     ap.add_argument("--unit", help="make, check: the unit's name")
     ap.add_argument("--nets", nargs="+", default=["e3an", "e3bn"], help="check: networks of the later years")
     ap.add_argument("--days", type=int, default=192, help="check: how many days of each are read")
-    ap.add_argument("--units", nargs="+", help="fit: the units it learns from")
+    ap.add_argument("--units", nargs="+", help="fit, places: the units it learns from")
     ap.add_argument("--units-dir", default="runs/topo/units")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--name", default="e4w")
-    ap.add_argument("--begin", help="fit: go on from the weights of this network instead of from nothing")
+    ap.add_argument("--begin", help="fit: go on from the weights of this network instead of from nothing; places: the network that gets the readout")
     ap.add_argument("--width", type=int, default=128)
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)
@@ -257,7 +286,7 @@ def main():
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"reference": reference, "make": make, "check": check, "fit": fit}[a.mode](a)
+    {"reference": reference, "make": make, "check": check, "fit": fit, "places": places}[a.mode](a)
 
 
 if __name__ == "__main__":

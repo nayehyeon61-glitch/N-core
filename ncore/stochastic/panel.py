@@ -58,11 +58,12 @@ class UNet(nn.Module):
         nn.init.zeros_(self.last.weight)
         nn.init.zeros_(self.last.bias)
 
-    def forward(self, x):
-        if not self.half:
-            return self.maps(x)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            return self.maps(x.to(memory_format=torch.channels_last)).float()
+    def forward(self, x, hidden: bool = False):
+        """The answer [B, cout, H, W]; with ``hidden`` also the maps [B, width, H, W] that its last layer reads it off."""
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=self.half):
+            h = self.maps(x.to(memory_format=torch.channels_last) if self.half else x)
+            y = self.last(h).float()
+        return (y, h.float()) if hidden else y
 
     def maps(self, x):
         x = self.first(x)
@@ -75,7 +76,7 @@ class UNet(nn.Module):
         for i in (1, 0):
             x = skip[i] + nn.functional.interpolate(self.finer[i](x), scale_factor=2, mode="nearest")
             x = self.up[i](x)
-        return self.last(nn.functional.gelu(x))
+        return nn.functional.gelu(x)
 
 
 def season(doy) -> np.ndarray:
@@ -150,6 +151,23 @@ class Mirror:
 
     def back(self, y):
         return y.flip(-2) * self.out
+
+
+def both_views(net, mirror, x, hidden: bool = False):
+    """What a network says of the maps x [B, C, H, W] in the world as it is and in the mirrored one, the mean of the two [B, cout, H, W].
+    ``hidden``: also the maps [B, F + 1, H · W] that a readout of every place's own reads: those that the last layer reads in both
+    views, the second one turned back, and one that is 1."""
+    if not hidden:
+        return 0.5 * (net(x) + mirror.back(net(mirror.into(x))))
+    (a, h), (b, g) = net(x, True), net(mirror.into(x), True)
+    return 0.5 * (a + mirror.back(b)), torch.cat([h, g.flip(-2), torch.ones_like(h[:, :1])], 1).flatten(2)
+
+
+def placed(f, place):
+    """What a readout of every place's own adds to the mean [B, R, H · W]: a regression at each place on the maps ``f`` of ``both_views``,
+    which finds what the last layer, the same everywhere, has missed there. ``place``: {"weight" [H · W, F + 1, R] in half precision,
+    "unit" [F + 1], "gain" [R, N + 1]: what of a row and degree of it is right}."""
+    return torch.einsum("bfc,cfr->brc", f / place["unit"][None, :, None], place["weight"].float())
 
 
 def grid_to_cells(lat, lon, xyz) -> np.ndarray:
@@ -231,8 +249,8 @@ def end_panel(pi, file: str, levels_hpa, **kw):
 
 class Panels(nn.Module):
     """Several networks as one panel 1 at the day's end. ``file``: what ``scripts/topo/day_end.py together`` keeps: "panels", their
-    files beside it, and "weight" [K, 2P, N + 1], the factor of every network's mean by row and degree. The means add up, ln σ²
-    is the mean of theirs; ``kw`` as in ``EndPanel``."""
+    files beside it, "weight" [K, 2P, N + 1], the factor of every network's mean by row and degree, and "sized" [K], whose word on
+    the size is asked for. The means add up, ln σ² is the mean of those; ``kw`` as in ``EndPanel``."""
 
     def __init__(self, pi, file: str, levels_hpa, **kw):
         super().__init__()
@@ -240,11 +258,15 @@ class Panels(nn.Module):
         self.panels = nn.ModuleList(EndPanel(pi, os.path.join(os.path.dirname(file), f), levels_hpa, **kw) for f in ck["panels"])
         for p, g in zip(self.panels, ck["weight"], strict=True):
             p.gain *= torch.as_tensor(g)[:, pi.deg.long()].to(p.gain)
+            for k in ("to_modes", "to_grid", "size_to_cells"):  # one copy of what is the same for all
+                if torch.equal(getattr(p, k), getattr(self.panels[0], k)):
+                    setattr(p, k, getattr(self.panels[0], k))
+        self.sized = ck.get("sized", [True] * len(self.panels))
 
     @torch.no_grad()
     def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
         mean, size = zip(*(p(x, doy, arrival, last) for p in self.panels))
-        return sum(mean), torch.stack(size).log().mean(0).exp()
+        return sum(mean), torch.stack([s for s, on in zip(size, self.sized, strict=True) if on]).log().mean(0).exp()
 
 
 class EndPanel(nn.Module):
@@ -272,7 +294,7 @@ class EndPanel(nn.Module):
         self.net.eval()
         for q in self.net.parameters():
             q.requires_grad_(False)
-        self.mirror = Mirror(ck["sign"], ck["out_signs"])
+        self.mirror, self.place = Mirror(ck["sign"], ck["out_signs"]), ck.get("place")
         lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
         self.shape = (len(lat), len(lon))
         reg = lambda k, v: self.register_buffer(k, torch.as_tensor(v).float(), persistent=False)  # noqa: E731
@@ -283,6 +305,7 @@ class EndPanel(nn.Module):
         reg("to_modes", W.T @ fwd)  # [H · W, M]
         gain = np.ones((2 * self.P, int(pi.deg.max()) + 1)) if ck.get("gain") is None else np.asarray(ck["gain"])
         reg("gain", torch.as_tensor(gain)[:, pi.deg.long()])
+        self.deg = pi.deg.long()
         reg("inv", pi.inv)
         reg("size_to_cells", W.T)
         reg("to_grid", modes @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)  # [V, H · W]
@@ -303,8 +326,12 @@ class EndPanel(nn.Module):
         c = {"start": ch, **{k: ((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for k, v, s in (("arrival", arrival, self.arrival), ("last", last, self.last))}}
         c = [v if self.limit is None else within(v, self.limit[k]) for k, v in c.items()]
         c = torch.cat([*c, self.fixed.expand(B, -1, -1, -1), ang], 1)
-        o = 0.5 * (self.net(c) + self.mirror.back(self.net(self.mirror.into(c))))
+        if self.place is None:
+            o, more = both_views(self.net, self.mirror, c), 0.0
+        else:
+            o, f = both_views(self.net, self.mirror, c, True)
+            more = (placed(f, self.place) @ self.to_modes) * self.place["gain"][:, self.deg]
         m, s = o.flatten(2).split([2 * self.P, 2 * self.P], 1)
         s = torch.minimum(torch.maximum(s, self.least), self.most)
         size = (0.5 * (s @ self.size_to_cells)).exp() if self.precision else torch.ones(B, 2 * self.P, self.size_to_cells.shape[1])
-        return (self.scale * ((m @ self.to_modes) * self.gain @ self.inv) * self.unit).to(self.dtype), size.to(self.dtype)
+        return (self.scale * ((m @ self.to_modes + more) * self.gain @ self.inv) * self.unit).to(self.dtype), size.to(self.dtype)
