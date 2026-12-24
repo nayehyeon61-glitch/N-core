@@ -228,8 +228,9 @@ def cycle_score(a):
 def starts(a):
     """``data/era5_5p625_<hour>utc``: the states of ``--hour`` UTC of every day of ``--years``, one record a day.
     ``--calm``: without what that hour of the day differs by from the daily mean in every year (mean, annual and
-    half-annual cycle of the difference over ``--tide-years``): the core has no sun that moves, so the tides and the
-    afternoon's warmth of the analysis would run off as waves; the forecasts are verified as means of the day."""
+    half-annual cycle of the difference over ``--tide-years``, or the one that ``--tide-from`` DIR keeps): the core has
+    no sun that moves, so the tides and the afternoon's warmth of the analysis would run off as waves; the forecasts are
+    verified as means of the day."""
     out = os.path.join(ROOT, a.out if a.out != "runs/topo/hourly" else f"data/era5_5p625_{a.hour:02d}utc" + ("_calm" if a.calm else ""))
     six = os.path.join(ROOT, a.six)
     record = lambda y, v: np.load(os.path.join(six, str(y), f"{v}.npy"), mmap_mode="r")  # noqa: E731
@@ -241,7 +242,9 @@ def starts(a):
     os.makedirs(out, exist_ok=True)
     kept = {}  # variable → [4 hours, 5, (levels,) lat, lon]
     for v in VARS6:
-        if a.calm:
+        if a.calm and a.tide_from:
+            kept[v] = np.stack([np.load(os.path.join(ROOT, a.tide_from, f"tide_{6 * j:02d}.npz"))[v] for j in range(4)])
+        elif a.calm:
             xx, xy = 0.0, 0.0
             for y in a.tide_years:
                 r = record(y, v)
@@ -558,6 +561,7 @@ def main():
     ap.add_argument("--hour", type=int, default=18, choices=[0, 6, 12, 18], help="starts: the UTC hour")
     ap.add_argument("--calm", action="store_true", help="starts: take out what that hour differs by from the daily mean in every year")
     ap.add_argument("--tide-years", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--tide-from", default="", help="starts --calm: the standing parts kept in this directory of starts, in place of --tide-years")
     ap.add_argument("--daily", default="data/era5_5p625_daily")
     ap.add_argument("--six", default="data/era5_5p625_6h")
     ap.add_argument("--world", default="runs/topo/subgrid/world.arg")

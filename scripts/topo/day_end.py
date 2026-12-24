@@ -229,23 +229,20 @@ class Net:
         return (m @ self.to_modes) * self.on * self.unit, s
 
 
-def fit(a):
+def on_the_grid(D, N):
+    """[T, 2P, H · W] (half precision): what is left of the days of ``D``, on the grid in units of its rows."""
     import torch
-    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
-    out = os.path.join(ROOT, a.out_dir)
-    os.makedirs(out, exist_ok=True)
-    D = Days(a)
-    X, keep = channels(a, D)
-    P, year = D.P, np.array([d.year for d in D.dates])
-    torch.manual_seed(a.seed)
-    rng = np.random.default_rng(a.seed)
-    N = Net(D, X, a.width, a.blocks, a.drop)
-    unit = N.unit[0, :, 0]
-    target = np.empty((len(D.w), 2 * P, len(D.lat) * len(D.lon)), np.float16)  # what is left, on the grid in units of its rows
+    target = np.empty((len(D.w), 2 * D.P, len(D.lat) * len(D.lon)), np.float16)
     for i in np.array_split(np.arange(len(target)), -(-len(target) // 32)):
         target[i] = (torch.from_numpy(D.w[i]) @ N.to_grid / N.unit).numpy()
-    count = Counted(a, D, COUNTS[a.counts]).on_grid(D, unit, target)
-    aw = count.area
+    return target
+
+
+def learn(a, N, count, target, tr, held):
+    """Fits the network ``N`` to ``target`` [T, 2P, H · W] on the days ``tr`` and leaves it with the weights of the epoch that did
+    best on the days ``held``; its loss there."""
+    import torch
+    rng, aw = np.random.default_rng(a.seed), count.area
 
     def loss(i, turned=None):
         m, s = N.maps(i, turned)
@@ -254,12 +251,9 @@ def fit(a):
         nll = 0.5 * ((s + r.detach().square() * (-s).exp()) @ aw).mean()  # 0.5: every cell and day the same size
         return share, nll
 
-    own, block = D.train & np.isin(year, a.only or a.train), np.isin(np.arange(len(year)), held_out(D))
-    tr, held, te = np.where(own & ~block)[0], np.where(own & block)[0], np.where(year == a.year)[0]
     lr = a.lr or 2e-3 * 64 / a.width
     opt = torch.optim.AdamW(N.net.parameters(), lr, weight_decay=a.decay)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
-    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels", flush=True)
 
     def mean(ix):
         with torch.no_grad():
@@ -295,9 +289,34 @@ def fit(a):
                   f"{seen[1] / len(tr):.4f}, {val[1]:.4f} (0.5 = the same everywhere) ({time.time() - t0:.0f} s)", flush=True)
     N.net.load_state_dict(state)
     N.net.eval()
-    torch.save({"state": state, "cin": X.shape[1] + 6, "cout": 4 * P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
+    return best
+
+
+def written(a, D, N, keep, only):
+    """The network of ``N`` in the file from which the core makes a panel (``panel.EndPanel``) and ``predict`` reads it."""
+    import torch
+    torch.save({"state": N.net.state_dict(), "cin": N.X.shape[1] + 6, "cout": 4 * D.P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
                 "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
-                "left": a.left, "collection": a.collection, "train": a.train, "only": a.only or a.train}, os.path.join(out, f"{a.name}.pt"))
+                "left": a.left, "collection": a.collection, "train": a.train, "only": only}, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
+
+
+def fit(a):
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    out = os.path.join(ROOT, a.out_dir)
+    os.makedirs(out, exist_ok=True)
+    D = Days(a)
+    X, keep = channels(a, D)
+    P, year = D.P, np.array([d.year for d in D.dates])
+    torch.manual_seed(a.seed)
+    N = Net(D, X, a.width, a.blocks, a.drop)
+    target = on_the_grid(D, N)
+    count = Counted(a, D, COUNTS[a.counts]).on_grid(D, N.unit[0, :, 0], target)
+    own, block = D.train & np.isin(year, a.only or a.train), np.isin(np.arange(len(year)), held_out(D))
+    tr, held, te = np.where(own & ~block)[0], np.where(own & block)[0], np.where(year == a.year)[0]
+    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels", flush=True)
+    best = learn(a, N, count, target, tr, held)
+    written(a, D, N, keep, a.only or a.train)
     # on the unseen year
     with torch.no_grad():
         got = [N.ask(j) for j in np.array_split(te, -(-len(te) // 32))]
@@ -314,7 +333,7 @@ def fit(a):
         res["share"][g] = c
         print(f"  {g:9s} " + "   ".join(f"{x:.3f} | {y:.3f}" for x, y in c))
     q = ((r @ D.to_grid) / N.unit.numpy()) ** 2
-    aw = aw.numpy()
+    aw = count.area.numpy()
     # the precision against the size that a place has in its season (a fit on the training years' q would do; here: of the row alone)
     print("precision: E[r² / σ²] over the days of a fifth of the cells, from the smallest σ to the largest, and σ² there in units of the row's")
     for g, k in groups(D.rows):

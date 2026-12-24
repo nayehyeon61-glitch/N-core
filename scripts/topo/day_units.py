@@ -1,0 +1,222 @@
+"""Panel 1 from many years: units of four years, one after the other on the disk (design.md §65.41).
+
+What a network of panel 1 (``day_end.py``) still lacks is days to learn from: the share of the error it leaves falls with every unit
+of four years. A unit's analyses, one-day forecasts and rows take 11 GB, thirty years of them fit neither on the disk nor in the
+memory. What a fit reads of a day is one megabyte: the maps the network is shown and the maps it is asked for, both in half
+precision. So a unit is collected (``day_frame.py collect --compact``), turned into these two files here, and removed again.
+
+The older units are for the networks alone. The annihilation, the yearly cycles and the units of the rows are those of the later
+years (``--tables``, ``--like``), and no network that is fitted on the older units has seen a day of the later ones, so all of these tell
+what the panel leaves of days it does not know, which is what the creation and the flow have to learn from (``day_end.py together``).
+
+    python scripts/topo/day_units.py reference --collection runs/topo/frame/it1 --left f7 --train 2009 … 2016 --like e3an
+    python scripts/topo/day_units.py make --collection runs/topo/frame/u3 --tables runs/topo/frame/pi_f7.pt --unit u3
+    python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import sys
+import time
+import types
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import day_end as de  # noqa: E402
+import day_frame as df  # noqa: E402
+from day_noise import offset_of, tables_of  # noqa: E402
+from ncore.stochastic.panel import season, start_channels  # noqa: E402
+
+ROOT = df.ROOT
+STATIC = ("land_sea_mask", "geopotential_at_surface", "lat")
+KEPT = ("P", "M", "rows", "deg", "size", "area", "lat", "lon", "to_modes", "to_grid", "cells_to_grid", "xyz")
+
+
+class Files:
+    """Arrays on the disk [T_k, …] read as one, by the day."""
+
+    def __init__(self, files):
+        self.m = [np.load(f, mmap_mode="r") for f in files]
+        self.at = np.cumsum([0] + [len(m) for m in self.m])
+        self.shape = (int(self.at[-1]), *self.m[0].shape[1:])
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, i):
+        i = np.asarray(i)
+        out = np.empty((len(i), *self.shape[1:]), self.m[0].dtype)
+        for k, m in enumerate(self.m):
+            on = np.where((i >= self.at[k]) & (i < self.at[k + 1]))[0]
+            order = on[np.argsort(i[on])]
+            out[order] = m[i[order] - self.at[k]]
+        return out
+
+
+class OnGrid:
+    """Rows on the modes [T, K, M] as maps [T, K, H · W] in units of ``unit`` [K], made when a day is asked for."""
+
+    def __init__(self, v, ref, unit):
+        self.v, self.G, self.unit = v, ref["to_grid"], unit[:, None].astype(np.float32)
+
+    def __getitem__(self, i):
+        return (self.v[i] @ self.G) / self.unit
+
+
+def put(a, ref, unit, dates, arrival, last, w):
+    """The files of a unit: X [T, C, H, W], what the network is shown (``day_end.channels``: the start's maps, the rows of the
+    arrival and of what the day before needed), and target [T, 2P, H · W], what it is asked for. ``arrival``, ``last``, ``w``: the
+    rows [T, …, M] on the modes."""
+    out, H, W, keep = os.path.join(ROOT, a.units_dir, unit), len(ref["lat"]), len(ref["lon"]), ref["keep"]
+    os.makedirs(out, exist_ok=True)
+    maps = {(y, v): np.load(os.path.join(ROOT, a.starts, str(y), f"{v}.npy"), mmap_mode="r") for y in sorted({d.year for d in dates}) for v in keep["start"]}
+    then = [OnGrid(arrival, ref, keep["arrival"]), OnGrid(last, ref, keep["last"])]
+    left, X, target = OnGrid(w, ref, ref["size"] / ref["area"] ** 0.5), None, None
+    for i in np.array_split(np.arange(len(dates)), -(-len(dates) // 64)):
+        yday = [dates[k].timetuple().tm_yday - 1 for k in i]
+        got = {v: np.stack([maps[dates[k].year, v][j] for k, j in zip(i, yday)]).astype(np.float32) for v in keep["start"]}
+        x = np.concatenate([start_channels(got, season(yday), keep["start"], ref["levels"]), *(v[i].reshape(len(i), -1, H, W) for v in then)], 1)
+        if X is None:
+            X, target = (np.lib.format.open_memmap(os.path.join(out, f"{k}.npy"), "w+", np.float16, (len(dates), *s)) for k, s in (("X", x.shape[1:]), ("target", (w.shape[1], H * W))))
+        X[i], target[i] = x, left[i]
+    X.flush(), target.flush()
+    np.savez(os.path.join(out, "days.npz"), dates=np.array([d.isoformat() for d in dates]))
+    print(f"{unit}: {len(dates)} days {dates[0]} … {dates[-1]}, X {X.shape}, target {target.shape}", flush=True)
+
+
+def reference(a):
+    """What the units have in common, from the later years' collection: the cycles and units of the maps, the rows, what the loss is
+    counted in; and two units to judge a fit by, the held-out days ("held") and the unseen year."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    D, like = de.Days(a), torch.load(os.path.join(ROOT, a.out_dir, f"{a.like}.pt"), map_location="cpu", weights_only=False)
+    unit = (D.size / D.area**0.5).astype(np.float32)
+    if like["train"] != a.train or not np.allclose(like["unit"], unit, rtol=1e-4):
+        raise SystemExit(f"{a.like} was fitted on other years or in other units")
+    ref = {**{k: getattr(D, k) for k in KEPT}, "st": {k: D.st[k] for k in STATIC}, "levels": [int(v) for v in D.st["levels"]], "keep": like["keep"],
+           "left": a.left, "collection": a.collection, "train": a.train}
+    ref["counts"] = {k: de.Counted(a, D, s).on_grid(D, torch.from_numpy(unit), OnGrid(D.w, ref, unit)) for k, s in de.COUNTS.items()}
+    os.makedirs(os.path.join(ROOT, a.units_dir), exist_ok=True)
+    torch.save(ref, os.path.join(ROOT, a.units_dir, "reference.pt"))
+    for name, i in (("held", de.held_out(D)), (str(a.year), np.where(np.array([d.year for d in D.dates]) == a.year)[0])):
+        put(a, ref, name, [D.dates[k] for k in i], D.arrival[i], D.last[i], D.w[i])
+
+
+def common(a):
+    import torch
+    return torch.load(os.path.join(ROOT, a.units_dir, "reference.pt"), map_location="cpu", weights_only=False)
+
+
+def make(a):
+    """The two files of a unit from its collection: the annihilation of ``--tables`` acts on the collected forecasts, what it leaves is
+    what the network is asked for. The first day of a run of days has none before it and is left out."""
+    import torch
+    from ncore.stochastic.annihilation import Blocks, slices
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    t0, ref = time.time(), common(a)
+    b = torch.load(os.path.join(ROOT, a.tables), map_location="cpu", weights_only=False)
+    law, z, P, M = b["annihilation"], df.load(a.collection, ()), ref["P"], ref["M"]
+    if np.abs(z["inv"] @ ref["cells_to_grid"].T - ref["to_grid"]).max() > 1e-4 * np.abs(ref["to_grid"]).max():
+        raise SystemExit("the unit was collected in another basis of the modes")
+    dates = [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+    S = season([d.timetuple().tm_yday - 1 for d in dates]).astype(np.float64)
+    fwd, xbar = torch.as_tensor(z["fwd"]).double(), torch.as_tensor(b["xbar"]).double()
+    xbar = torch.cat([xbar, torch.zeros(3, P - xbar.shape[1], xbar.shape[2], dtype=xbar.dtype)], 1)
+    modes = lambda c: (c.double() @ fwd).numpy()  # noqa: E731
+    own = offset_of(b, z["fwd"]) - offset_of(tables_of(z["world"])[0], z["fwd"])  # as in day_annihilation.py
+    own = np.concatenate([own, np.zeros((3, P - own.shape[1], M))], 1)
+    anomaly = lambda x, C: x - np.tensordot(S, C, 1).astype(np.float32)  # noqa: E731
+    rows = lambda name, h=None: df.rows_of(a.collection, name, h, True)[0]  # noqa: E731
+    need = [modes(law["rest"][h]) + own for h in range(4)]  # the yearly cycles of the errors and of the forecasts of the collection's world
+    said = [modes(law["forecast"][h] - xbar) - own for h in range(4)]
+    x, last = anomaly(rows("start"), modes(law["start"] - xbar)), anomaly(rows("err", 3), need[3])
+    at = {d: i for i, d in enumerate(dates)}
+    day = np.array([i for i, d in enumerate(dates) if d - dt.timedelta(days=1) in at])
+    prev = np.array([at[dates[i] - dt.timedelta(days=1)] for i in day])
+    last = last[prev]
+    deg, blocks = slices(z["deg"]), Blocks(z["inv"], z["fwd"], z["deg"])
+    w = np.zeros((len(day), 2 * P, M), np.float32)  # what is left: the day's end, the mean of the day
+    for h in range(4):
+        e, o = rows("err", h)[day], rows("truth", h)[day]
+        f = o - e - np.tensordot(S[day], said[h], 1).astype(np.float32)
+        e -= np.tensordot(S[day], need[h], 1).astype(np.float32)
+        for i in np.array_split(np.arange(len(day)), -(-len(day) // 64)):
+            c = torch.cat([blocks(torch.from_numpy(v)) for v in (f[i], x[day[i]], last[i])], 1)
+            y = torch.from_numpy(e[i])
+            for n in range(len(deg) - 1):
+                y[..., deg[n]] -= law["D"][h, n].float() @ c[..., deg[n]]
+            if h == 3:
+                w[i, :P] = y
+            w[i, P:] += y / 4
+        if h == 3:
+            arrival = o - np.tensordot(S[day], said[3] + need[3], 1).astype(np.float32) - w[:, :P]
+    print(f"what the annihilation leaves ({time.time() - t0:.0f} s)", flush=True)
+    put(a, ref, a.unit, [dates[i] for i in day], arrival, last, w)
+    size = (w.astype(np.float64) ** 2).sum(-1).mean(0) / ref["size"] ** 2
+    print("variance of what is left over that of the later years, day's end and mean of the day: "
+          + "  ".join(f"{k} {size[:P][r0:r1].mean():.2f} {size[P:][r0:r1].mean():.2f}" for k, (r0, r1) in ref["rows"].items()) + f" ({time.time() - t0:.0f} s)")
+
+
+def fit(a):
+    """A network from the units ``--units``; the held-out days of the later years choose its epoch, the unseen year is read at the end."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    os.makedirs(os.path.join(ROOT, a.out_dir), exist_ok=True)
+    ref, units = common(a), [*a.units, "held", str(a.year)]
+    file = lambda u, k: os.path.join(ROOT, a.units_dir, u, k)  # noqa: E731
+    X, target = (Files([file(u, k) for u in units]) for k in ("X.npy", "target.npy"))
+    dates = [dt.date.fromisoformat(str(d)) for u in units for d in np.load(file(u, "days.npz"))["dates"]]
+    D = types.SimpleNamespace(**{k: ref[k] for k in KEPT}, st=ref["st"], dates=dates, doy=np.array([d.timetuple().tm_yday - 1 for d in dates]))
+    tr, held, te = np.split(np.arange(len(dates)), X.at[-3:-1])
+    torch.manual_seed(a.seed)
+    N, count = de.Net(D, X, a.width, a.blocks, a.drop), ref["counts"][a.counts]
+    years = sorted({dates[i].year for i in tr})
+    print(f"{len(tr)} days of {years[0]}–{years[-1]} ({len(years)} years) fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels, "
+          f"{sum(p.numel() for p in N.net.parameters()) / 1e6:.2f} M weights", flush=True)
+    de.learn(a, N, count, target, tr, held)
+    a.left, a.collection, a.train = ref["left"], ref["collection"], ref["train"]
+    de.written(a, D, N, ref["keep"], years)
+    for name, ix in (("held-out days", held), (str(a.year), te)):
+        with torch.no_grad():
+            m = [N.maps(j)[0] for j in np.array_split(ix, -(-len(ix) // 32))]
+        m = [x - (x @ count.area)[..., None] for x in m]
+        left = {k: sum(float(c.square(k, torch.from_numpy(target[j].astype(np.float32)) - x).mean(1).sum()) for j, x in zip(np.array_split(ix, -(-len(ix) // 32)), m)) / len(ix)
+                for c in (ref["counts"]["scores"],) for k in c.share}
+        print(f"share left by the mean on the grid, without factors by degree, {name}: " + "  ".join(f"{k} {v:.4f}" for k, v in left.items()), flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["reference", "make", "fit"])
+    ap.add_argument("--collection", default="runs/topo/frame/it1")
+    ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
+    ap.add_argument("--left", default="f7")
+    ap.add_argument("--train", type=int, nargs="+", default=[2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016])
+    ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--like", default="e3an", help="reference: a network of the later years, whose units the maps get")
+    ap.add_argument("--tables", default="runs/topo/frame/pi_f7.pt", help="make: the tables with the annihilation")
+    ap.add_argument("--unit", help="make: the unit's name")
+    ap.add_argument("--units", nargs="+", help="fit: the units it learns from")
+    ap.add_argument("--units-dir", default="runs/topo/units")
+    ap.add_argument("--out-dir", default="runs/topo/day_end")
+    ap.add_argument("--name", default="e4w")
+    ap.add_argument("--width", type=int, default=128)
+    ap.add_argument("--blocks", type=int, default=1)
+    ap.add_argument("--drop", type=float, default=0.05)
+    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
+    ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--full", action="store_true", help="single instead of half precision")
+    ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
+    ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    {"reference": reference, "make": make, "fit": fit}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()
