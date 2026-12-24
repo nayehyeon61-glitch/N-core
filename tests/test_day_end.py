@@ -143,13 +143,13 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     monkeypatch.setattr(de, "Net", Net)
     monkeypatch.setattr(de, "channels", lambda a, D: (None, {"limit": 3.0}))
     monkeypatch.setattr(de, "height", lambda a, D: (np.array([0.0, 1.0, 1.0]), 1.0))
-    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores", mean_only=False)
+    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores", sized=None)
     for name, years in {"a": [2001, 2002], "b": [2003, 2004]}.items():
         own = np.isin(year, years)
         own[held] = False
         says[name] = np.where(own[:, None, None], 0.9 * w, known + 0.7 * rng.normal(size=known.shape))
         torch.save({"only": years, "state": name, "width": 1, "blocks": 1, "keep": {}}, tmp_path / f"{name}.pt")
-        de.predict(types.SimpleNamespace(**vars(a), name=name))
+        de.predict(types.SimpleNamespace(**{**vars(a), "panels": None}, name=name))
         assert (np.sort(np.concatenate([i for n, i in asked if n == name])) == np.where(~own)[0]).all()
         ck = torch.load(tmp_path / f"{name}.pt", weights_only=False)
         assert ck["keep"]["limit"] == 3.0 and ck["range"].shape == (2 * P, 2, 2) and not (np.load(tmp_path / f"{name}_mean.npy")[own]).any()
@@ -165,9 +165,10 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     c = torch.load(tmp_path / "c.pt", weights_only=False)
     assert c["panels"] == ["a.pt", "b.pt"] and c["sized"] == [True, True]
     # a third one of the years of the first, that tells its mean alone: the size is the word of the other two
-    says["d"], a.mean_only, a.panels = says["a"], True, ["a", "b", "d"]
-    torch.save({"only": [2001, 2002], "state": "a", "width": 1, "blocks": 1, "keep": {}}, tmp_path / "d.pt")
-    de.predict(types.SimpleNamespace(**vars(a), name="d"))
+    a.sized, a.panels = ["a", "b"], ["a", "b", "d"]
+    for name, years, like in (("a", [2001, 2002], "a"), ("b", [2003, 2004], "b"), ("d", [2001, 2002], "a")):
+        torch.save({"only": years, "state": like, "width": 1, "blocks": 1, "keep": {}}, tmp_path / f"{name}.pt")
+    de.predict(types.SimpleNamespace(**vars(a), name=""))  # one after the other
     de.together(types.SimpleNamespace(**vars(a), name="e"))
     assert not os.path.exists(tmp_path / "d_lnvar.npy") and torch.load(tmp_path / "e.pt", weights_only=False)["sized"] == [True, True, False]
     assert np.array_equal(np.load(tmp_path / "e_lnvar.npy"), np.load(tmp_path / "c_lnvar.npy")) and np.allclose(np.load(tmp_path / "e_mean.npy")[held], np.load(tmp_path / "c_mean.npy")[held], atol=0.1)

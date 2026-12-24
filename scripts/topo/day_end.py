@@ -478,18 +478,29 @@ def predict(a):
     held out ("gain", kept with the network). Kept too: how far its inputs and ln σ² went at every latitude in those years
     ("limit", "range"), which a forecast that has moved away from nature may not leave (``panel.EndPanel``). A network that was
     fitted on some of the years only (``--only``) is not asked about them: the others tell those days (``together``), and the
-    files have holes there. ``--mean-only``: the second file, half of the disk's room, is not written; the others tell the size."""
+    files have holes there. ``--panels``: these networks one after the other, instead of ``--name``; ``--sized``: only these write the
+    second file, half of the disk's room, and the others leave the size to them."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
-    out = os.path.join(ROOT, a.out_dir)
-    ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
     D = Days(a)
     X, keep = channels(a, D)
+    for name in a.panels or [a.name]:
+        t0, a.name = time.time(), name
+        print(f"{name}:", flush=True)
+        asked(a, D, X, keep["limit"], a.sized is None or name in a.sized)
+        print(f"({time.time() - t0:.0f} s)", flush=True)
+
+
+def asked(a, D, X, limit, size: bool):
+    """``predict`` for the network ``a.name``."""
+    import torch
+    out = os.path.join(ROOT, a.out_dir)
+    ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
     N = known(D, X, ck)
     T, H, W = len(D.dates), len(D.lat), len(D.lon)
     m = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_mean.npy"), "w+", np.float16, (T, 2 * D.P, D.M))
     ck["said"] = (D.size / D.M**0.5).astype(np.float32)[:, None]  # what a mode of the row has
-    s = None if a.mean_only else np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
+    s = None if not size else np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
     only = ck.get("only", a.train)
     days = np.where(unseen(D, only) | (set(only) == set(a.train)))[0]
     with torch.no_grad():
@@ -498,7 +509,7 @@ def predict(a):
             m[i] = x.numpy() / ck["said"]
             if s is not None:
                 s[i] = y.view(len(i), -1, H, W).numpy()
-    ck["keep"]["limit"] = keep["limit"]  # what the network has been shown, and what it answered
+    ck["keep"]["limit"] = limit  # what the network has been shown, and what it answered
     if s is not None:
         s.flush()
         y = np.asarray(s[days[D.train[days]]], np.float32)
@@ -567,7 +578,7 @@ def together(a):
     """Several networks (``--panels``, each after its ``predict``) as one panel: networks that were fitted for different things, or
     from other starting weights, are wrong in different places. The mean of a row and degree is the sum of theirs, each times the
     factor that suits the held-out days of the fitting years best (``factors``); ln σ² is the mean of theirs, of those that have
-    told it (``predict --mean-only``). Writes <name>.pt
+    told it (``predict --sized``). Writes <name>.pt
     (``panel.Panels``), <name>_mean.npy and <name>_lnvar.npy, and what is left on the other days by each and by all together.
 
     What a network leaves on the days that it was fitted on is not what it leaves on new ones: it has learnt some of their weather by
@@ -804,10 +815,10 @@ def main():
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--counts", choices=sorted(COUNTS), default="rows", help="fit: what the mean's loss is counted in (``Counted``)")
     ap.add_argument("--panel", help="creation: the network whose mean and precision come first (its predict)")
-    ap.add_argument("--panels", nargs="+", help="together: the networks that become one panel")
+    ap.add_argument("--panels", nargs="+", help="together: the networks that become one panel; predict: the networks that are asked")
     ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
-    ap.add_argument("--mean-only", action="store_true", help="predict: only the mean, the size is told by the other networks of the panel")
+    ap.add_argument("--sized", nargs="+", help="predict: the networks that tell the size too (default all)")
     ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
