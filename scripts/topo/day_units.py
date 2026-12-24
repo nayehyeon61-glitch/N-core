@@ -216,12 +216,12 @@ def fit(a):
     tr, held, te = np.split(np.arange(len(dates)), X.at[-3:-1])
     torch.manual_seed(a.seed)
     N, count = de.Net(D, X, a.width, a.blocks, a.drop), ref["counts"][a.counts]
-    years = sorted({dates[i].year for i in tr})
-    print(f"{len(tr)} days of {years[0]}–{years[-1]} ({len(years)} years) fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels, "
+    seen, years = de.begun(a, N, ref["keep"]) if a.begin else [], sorted({dates[i].year for i in tr})
+    print(f"{len(tr)} days of {years[0]}–{years[-1]} ({len(years)} years) fitted{f' from {a.begin}' if seen else ''}, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels, "
           f"{sum(p.numel() for p in N.net.parameters()) / 1e6:.2f} M weights", flush=True)
     de.learn(a, N, count, target, tr, held)
     a.left, a.collection, a.train = ref["left"], ref["collection"], ref["train"]
-    de.written(a, D, N, ref["keep"], years)
+    de.written(a, D, N, ref["keep"], sorted({*years, *seen}))
     for name, ix in (("held-out days", held), (str(a.year), te)):
         print(f"share left by the mean on the grid, without factors by degree, {name}: "
               + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
@@ -244,6 +244,7 @@ def main():
     ap.add_argument("--units-dir", default="runs/topo/units")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--name", default="e4w")
+    ap.add_argument("--begin", help="fit: go on from the weights of this network instead of from nothing")
     ap.add_argument("--width", type=int, default=128)
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)

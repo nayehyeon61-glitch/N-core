@@ -7,6 +7,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 import torch
 from test_annihilation import field
 from test_day_parts import rows  # noqa: F401 (a fixture)
@@ -55,7 +56,7 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
             ref["counts"] = {k: de.Counted(None, D, s).on_grid(D, torch.ones(2 * P), w @ ref["to_grid"]) for k, s in de.COUNTS.items()}
     torch.save(ref, tmp_path / "reference.pt")
     a = argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
-                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0)
+                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None)
     du.fit(a)
     ck = torch.load(tmp_path / "n.pt", weights_only=False)
     assert ck["only"] == [2001, 2002] and ck["train"] == [2009] and ck["left"] == "f"
@@ -73,6 +74,15 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("  ")]
     shares = [float(x.split("rows ")[1].split()[0]) for x in said if "share left" in x]
     assert len(said) == 4 and "has seen" in said[2] and len(shares) == 3 and shares[1] == shares[2] and all(0.45 < v < 0.9 for v in shares)
+    # another fit goes on from there and remembers all the years; it asks for the same network in the same units
+    a.units, a.name, a.begin, a.epochs, a.lr = ["u2"], "m", "n", 1, 1e-9
+    du.fit(a)
+    on = torch.load(tmp_path / "m.pt", weights_only=False)
+    assert on["only"] == [2001, 2002] and all(torch.allclose(v, ck["state"][k], atol=1e-6) for k, v in on["state"].items())
+    for k, v in (("width", 8), ("begin", "other")):
+        torch.save({**ck, "keep": {"last": np.ones(2)}}, tmp_path / "other.pt")
+        with pytest.raises(SystemExit):
+            du.fit(argparse.Namespace(**{**vars(a), k: v}))
 
 
 def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F811

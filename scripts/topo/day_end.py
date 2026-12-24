@@ -300,6 +300,24 @@ def written(a, D, N, keep, only):
                 "left": a.left, "collection": a.collection, "train": a.train, "only": only}, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
 
 
+def alike(p, q):
+    """Whether two nests of arrays hold the same numbers."""
+    if isinstance(p, dict):
+        return p.keys() == q.keys() and all(alike(p[k], q[k]) for k in p)
+    return np.shape(p) == np.shape(q) and np.allclose(p, q, rtol=1e-3, atol=1e-3 * np.abs(q).max())
+
+
+def begun(a, N, keep):
+    """Gives ``N`` the weights of the network ``--begin``, which has to have been shown the same maps in the same units; the years it
+    was fitted on."""
+    import torch
+    ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.begin}.pt"), map_location="cpu", weights_only=False)
+    if (ck["width"], ck["blocks"], ck["rows"]) != (a.width, a.blocks, N.D.rows) or not alike(ck["keep"], keep) or not np.allclose(ck["unit"], N.unit[0, :, 0], rtol=1e-3):
+        raise SystemExit(f"{a.begin} is another network than the one asked for, or was shown its maps in other units")
+    N.net.load_state_dict(ck["state"])
+    return list(ck.get("only") or ck["train"])
+
+
 def fit(a):
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
@@ -314,9 +332,10 @@ def fit(a):
     count = Counted(a, D, COUNTS[a.counts]).on_grid(D, N.unit[0, :, 0], target)
     own, block = D.train & np.isin(year, a.only or a.train), np.isin(np.arange(len(year)), held_out(D))
     tr, held, te = np.where(own & ~block)[0], np.where(own & block)[0], np.where(year == a.year)[0]
-    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels", flush=True)
+    seen = begun(a, N, keep) if a.begin else []
+    print(f"{len(tr)} days fitted, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels" + (f"; from {a.begin}, fitted on {len(seen)} years" if seen else ""), flush=True)
     best = learn(a, N, count, target, tr, held)
-    written(a, D, N, keep, a.only or a.train)
+    written(a, D, N, keep, sorted({*(a.only or a.train), *seen}))
     # on the unseen year
     with torch.no_grad():
         got = [N.ask(j) for j in np.array_split(te, -(-len(te) // 32))]
@@ -700,6 +719,7 @@ def main():
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--only", type=int, nargs="+", help="fit: the years among --train that the network sees")
+    ap.add_argument("--begin", help="fit: go on from the weights of this network (one of many years, day_units.py) instead of from nothing")
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--width", type=int, default=64)
     ap.add_argument("--blocks", type=int, default=1)
