@@ -128,3 +128,41 @@ def test_what_is_found_is_counted_one_for_one():
     both = lows([40, 60], [1, 180], [-30, -15], [0, 0])._replace(held=np.array([1, 0.5]))
     C = mb.kept({"nature": [[lows([40], [0], [-5], [0])]], "a member": [[[flat, nature]]], "mean of the boards": [[both]]}, 10, 700)
     assert C.tolist() == [[[0, 1], [1, 1]]]
+
+
+def test_the_best_mean_of_a_few_boards_is_proven():
+    """Against every way of parting the pairs of three small boards into groups with at most one pair of each board."""
+    from ncore.manifold.mean_board import best_mean, middle
+    rng = np.random.default_rng(3)
+
+    def some(n):
+        birth = -rng.uniform(1500, 4000, n)
+        return Board(at(rng.uniform(30, 60, n), rng.uniform(0, 40, n)), birth, birth + rng.uniform(500, 1500, n), rng.choice([1, 1, -1], n), np.ones(n))
+
+    def partings(signs):
+        """All lists of partners: a pair joins a group of the boards before it that has its sign and none of its board, or begins one."""
+        def go(m, k, now, groups):
+            if m == len(signs):
+                yield [np.array(v) for v in now]
+                return
+            if k == len(signs[m]):
+                yield from go(m + 1, 0, now, groups)
+                return
+            for g in range(len(groups) + 1):
+                if g < len(groups) and (groups[g][0] != signs[m][k] or m in groups[g][1]):
+                    continue
+                new = groups + [(signs[m][k], {m})] if g == len(groups) else groups[:g] + [(groups[g][0], groups[g][1] | {m})] + groups[g + 1:]
+                yield from go(m, k + 1, now[:m] + [now[m] + [g]] + now[m + 1:], new)
+        yield from go(0, 0, [[] for _ in signs], [])
+
+    dearer = 0
+    for _ in range(15):
+        boards = [some(n) for n in rng.integers(1, 4, 3)]
+        B, total, bound = best_mean(boards, 1500.0, 900.0)
+        assert np.isclose(total, bound, rtol=1e-7)  # the prices of the pairs prove it
+        least = min(sum(matched(A, middle(boards, mates, 9), 1500.0, 900.0)[1] for A in boards) for mates in partings([b.sign for b in boards]))
+        assert np.isclose(total, least, rtol=1e-7)
+        turned = mean(boards, 1500.0, 900.0)[1]
+        assert turned >= total * (1 - 1e-9)
+        dearer += turned > total * (1 + 1e-6)
+    assert dearer < 15

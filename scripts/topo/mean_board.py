@@ -1,8 +1,8 @@
 """The lows of an ensemble's mean, taken from the mean of the fields and from the mean of the boards (design.md §65.50).
 
 For every date and day of a forecast: the lows and highs (persistent pairs, as departures from the season) of nature, of every member, of the
-members' mean field, and the members' boards combined by the cheapest matching (``ncore.manifold.mean_board``). A low of nature is found if
-the board shows one of its own within ``--near`` kilometres, one for one. A mean field is flatter than weather and a board of four members has
+members' mean field, and of the board that is proven to be nearest to all the members' (``ncore.manifold.mean_board``). A low of nature is found
+if the board shows one of its own within ``--near`` kilometres, one for one. A mean field is flatter than weather and a board of four members has
 pairs of a quarter of the depth, so every kind of board is asked for its deepest lows, as many as nature has on that lead over all the dates:
 
     both / all = found / (nature's + shown − found)
@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_ends as de  # noqa: E402
 
 from ncore.manifold.combination import best  # noqa: E402
-from ncore.manifold.mean_board import board, mean, way  # noqa: E402
+from ncore.manifold.mean_board import best_mean, board, way  # noqa: E402
 from ncore.manifold.persistence import grid_edges  # noqa: E402
 
 ROWS = {"z500": 0, "sp": 4}  # of NAME.ends.npy
@@ -75,7 +75,7 @@ def read(run, name, field, starts, reach, unit, least, zone):
             f = np.asarray(x[n, :, k, ROWS[field]], np.float64) - clim
             members = [of(v) for v in f]
             for kind, b in zip(out, (lows(of(de.analysis(starts, field, [day], levels)[0] - clim)), [lows(b) for b in members], lows(of(f.mean(0))),
-                                     lows(mean(members, reach, unit)[0]))):
+                                     lows(best_mean(members, reach, unit)[0]))):
                 out[kind][n].append(b)
     return out
 
