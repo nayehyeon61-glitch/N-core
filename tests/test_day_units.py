@@ -57,6 +57,27 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     torch.save(ref, tmp_path / "reference.pt")
     a = argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
                            decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None)
+    # a fit that is stopped goes on from its last epoch to the same weights
+    b, save, left = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "drop": 0.1}), torch.save, [2]
+
+    def stopped(x, file):
+        save(x, file)
+        left[0] -= str(file).endswith(".part.new")
+        if not left[0]:
+            raise KeyboardInterrupt
+
+    du.fit(b)
+    b.name = "parts"
+    monkeypatch.setattr(torch, "save", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        du.fit(b)
+    monkeypatch.setattr(torch, "save", save)
+    os.replace(tmp_path / "parts.part.new", tmp_path / "parts.part")
+    capsys.readouterr()
+    du.fit(b)
+    assert "goes on after epoch 2" in capsys.readouterr().out and not os.path.exists(tmp_path / "parts.part")
+    x, y = (torch.load(tmp_path / f"{n}.pt", weights_only=False)["state"] for n in ("whole", "parts"))
+    assert all(torch.equal(x[k], y[k]) for k in x)
     du.fit(a)
     ck = torch.load(tmp_path / "n.pt", weights_only=False)
     assert ck["only"] == [2001, 2002] and ck["train"] == [2009] and ck["left"] == "f"

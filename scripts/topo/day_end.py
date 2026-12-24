@@ -255,9 +255,9 @@ def on_the_grid(D, N):
 
 def learn(a, N, count, target, tr, held):
     """Fits the network ``N`` to ``target`` [T, 2P, H · W] on the days ``tr`` and leaves it with the weights of the epoch that did
-    best on the days ``held``; its loss there."""
+    best on the days ``held``; its loss there. Where a fit of the same ``a`` was stopped it goes on from the last epoch (<name>.part)."""
     import torch
-    rng, aw = np.random.default_rng(a.seed), count.area
+    rng, aw, part = np.random.default_rng(a.seed), count.area, os.path.join(ROOT, a.out_dir, f"{a.name}.part")
 
     def loss(i, turned=None):
         m, s = N.maps(i, turned)
@@ -275,9 +275,17 @@ def learn(a, N, count, target, tr, held):
             s = [[float(v) * len(j) for v in loss(j)] for j in np.array_split(ix, -(-len(ix) // 32))]
         return np.sum(s, 0) / len(ix)
 
-    best, state, t0 = 1e9, None, time.time()
+    best, state, first, t0, asked = 1e9, None, 0, time.time(), {**vars(a), "days": len(tr)}
     N.net.to(memory_format=torch.channels_last)
-    for ep in range(a.epochs):
+    if os.path.exists(part):
+        was = torch.load(part, map_location="cpu", weights_only=False)
+        if was["asked"] == asked:
+            for k, x in (("net", N.net), ("opt", opt), ("sched", sched)):
+                x.load_state_dict(was[k])
+            rng.bit_generator.state, best, state, first = (was[k] for k in ("rng", "best", "state", "epochs"))
+            torch.set_rng_state(was["torch"])
+            print(f"  goes on after epoch {first}", flush=True)
+    for ep in range(first, a.epochs):
         N.net.train()
         N.net.half = not a.full
         perm, seen = rng.permutation(tr), np.zeros(2)
@@ -299,9 +307,13 @@ def learn(a, N, count, target, tr, held):
             raise FloatingPointError(f"the fit is lost in epoch {ep + 1}: held out {val}")
         if val[0] + a.precision * val[1] < best:
             best, state = val[0] + a.precision * val[1], {n: q.clone() for n, q in N.net.state_dict().items()}
+        torch.save({"asked": asked, "net": N.net.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": rng.bit_generator.state, "torch": torch.get_rng_state(),
+                    "best": best, "state": state, "epochs": ep + 1}, part + ".new")
+        os.replace(part + ".new", part)
         if ep % 3 == 2 or ep == 0:
             print(f"  epoch {ep + 1}: mean, share left: fitted {seen[0] / len(tr):.4f}, held out {val[0]:.4f} (1 = nothing known); precision, −ln p: "
                   f"{seen[1] / len(tr):.4f}, {val[1]:.4f} (0.5 = the same everywhere) ({time.time() - t0:.0f} s)", flush=True)
+    os.remove(part)
     N.net.load_state_dict(state)
     N.net.eval()
     return best
