@@ -288,12 +288,12 @@ class Kept:
         x0, x1, y0, y1 = (v.flatten()[m] for v, m in ((a, n - 1), (a, n), (b, n - 1), (b, n)))
         return (y0 + (y1 - y0) * ((u - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1)).clamp(0, 1)
 
-    def quantiles(self, k, u):
+    def quantiles(self, k, u, classes: int | None = None):
         """([classes, P], how many there are): those of the ranks u in every class k at the levels ``at``; what lies beyond the least and the greatest that
         was seen of a class goes on to 0 and 1, or of a small class every new extreme would become nature's deepest."""
         k, u = k.flatten(), u.flatten().clamp(0, 1)
         order = torch.argsort(2.0 * k + u.double())
-        u, n = u[order], torch.bincount(k, minlength=self.classes)
+        u, n = u[order], torch.bincount(k, minlength=classes or self.classes)
         first = (n.cumsum(0) - n)[:, None]
         x = first + self.at.double() * (n[:, None] - 1).clamp_min(0)
         lo, last = x.long().clamp(max=len(u) - 1), (first + n[:, None] - 1).clamp(0, len(u) - 1)
@@ -376,14 +376,20 @@ class Arranged(Kept):
     more than what it expects (``SAID``: the shares of the cells below each class). The change is made with the chance 1 − e^(−Δ) if Δ > 0, never else: boards that
     are combined as nature's are stay as they are.
 
+    Before that the draws are put right by the word of the network alone. They have nature's depths at every latitude, but not for a given word: too few pairs where
+    one is unlikely or all but certain, too many in between, too shallow ones where the word is strong. So within every class of how far what is expected of a cell lies
+    above a deep pair (``WORDS``, in σ) the draws' ranks are read as nature's.
+
     ``said`` [kinds · belts, C − 1]: where one class of what the network says ends and the next begins; ``laws`` [turns, classes, bins]: l at every turn, for the turns
-    before have changed the draws."""
+    before have changed the draws; ``right`` [2, kinds · belts · (len(WORDS) + 1), P]: the quantiles of the draws' ranks in the classes of the word, and of nature's."""
 
     SAID = (0.2, 0.4, 0.55, 0.7, 0.8, 0.87, 0.92, 0.95, 0.97, 0.985, 0.995)
     BINS, MOST = (0.5, 1.0, 1.5), 3.0  # in units of a deep pair; no l beyond ±MOST
+    WORDS = (-3.5, -2.5, -1.75, -1.25, -0.75, -0.25, 0.25, 0.75)
 
-    def __init__(self, lat, deep, levels, depths, many: int = 4, said=None, laws=()):
+    def __init__(self, lat, deep, levels, depths, many: int = 4, said=None, laws=(), right=None):
         super().__init__(lat, deep, levels, depths)
+        self.right = None if right is None else torch.as_tensor(np.asarray(right, np.float32))
         self.groups, self.before = self.classes // (self.before * self.now), len(self.SAID) + 1
         self.many, self.classes = int(many), self.groups * self.before * self.now
         self.said, self.laws = (None if said is None else torch.as_tensor(np.asarray(said, np.float32))), [torch.as_tensor(np.asarray(v, np.float32)) for v in laws]
@@ -421,13 +427,28 @@ class Arranged(Kept):
         new[:, a], new[:, b] = torch.where(change, v[:, b], v[:, a]), torch.where(change, v[:, a], v[:, b])
         z[..., r::2, c::4] = new.flatten(0, 1)
 
-    def ranked(self, z):
-        """The draws z with nature's depths at every latitude (``graded``)."""
-        return self._read(self.true, self.levels, self.rank(z), back=True).contiguous()
+    def expected(self, mean, spread):
+        """[B, K, H, W]: the class of kind, latitude and of how far above a deep pair what the network expects of the cell lies."""
+        return self.group * (len(self.WORDS) + 1) + torch.bucketize(((mean - self.deep) / spread.clamp_min(1e-6)).contiguous(), torch.tensor(self.WORDS))
+
+    def ranked(self, z, mean, spread):
+        """The draws z [B · many, K, H, W] with nature's depths at every latitude (``graded``) and in every class of the network's word."""
+        u = self.rank(z)
+        if self.right is not None:
+            u = self.through(u.contiguous(), self.expected(mean, spread).repeat_interleave(self.many, 0), *self.right).float()
+        return self._read(self.true, self.levels, u, back=True).contiguous()
+
+    def put_right(self, z, true, mean, spread):
+        """``right``, from the draws and nature's boards; a class of which either has too few cells stays as it is."""
+        u, none, k, n = self.rank(true, nature=True), true < 0.02 * self.deep, self.expected(mean, spread), self.groups * (len(self.WORDS) + 1)
+        u = torch.where(none, torch.rand_like(u) * none.float().mean((0, 3), keepdim=True), u)  # nothing orders the cells without a pair
+        (nature, m), (drawn, c) = self.quantiles(k, u, n), self.quantiles(k.repeat_interleave(self.many, 0), self.rank(z), n)
+        self.right = torch.stack([torch.where((torch.minimum(m, c) < 2 * self.ENOUGH)[:, None], nature, drawn), nature])
 
     def fit(self, z, true, mean, spread, generator, sweeps: int = 3):
         """The laws, from draws z [B · many, K, H, W] and nature's boards [B, K, H, W] at the same times, of which the network says ``mean`` and ``spread`` → the draws with them."""
-        word, z, self.laws = self.word(mean, spread, learn=True), self.ranked(z), []
+        self.put_right(z, true, mean, spread)
+        word, z, self.laws = self.word(mean, spread, learn=True), self.ranked(z, mean, spread), []
         nature = sum(self._count(self.given(true, word, r, c), true[..., r::2, c::4], r)[0] for r, c in self.EIGHT)  # the lattices are alike
         word = word.repeat_interleave(self.many, 0)
         for n in range(8 * sweeps):
@@ -435,12 +456,13 @@ class Arranged(Kept):
         return z
 
     def state(self):
-        return {"deep": self.deep[0, :, :, 0].numpy(), "levels": self.levels.numpy(), "many": self.many, "said": self.said.numpy(), "laws": torch.stack(self.laws).numpy()}
+        return {"deep": self.deep[0, :, :, 0].numpy(), "levels": self.levels.numpy(), "many": self.many, "said": self.said.numpy(), "laws": torch.stack(self.laws).numpy(),
+                "right": self.right.numpy()}
 
     def __call__(self, z, mean, spread, generator=None, whole=False):
         """The boards [B, K, H, W], ln(1 + depth), each one of ``many`` that were drawn beside it, z [B · many, K, H, W]; ``mean``, ``spread`` [B, K, H, W]: what the network has
         said of them. ``whole``: all of them."""
-        z, word = self.ranked(z), self.word(mean, spread).repeat_interleave(self.many, 0)
+        z, word = self.ranked(z, mean, spread), self.word(mean, spread).repeat_interleave(self.many, 0)
         for n in range(len(self.laws)):
             self.turn(n, z, word, generator)
         return z if whole else z[:: self.many]

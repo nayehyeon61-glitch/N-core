@@ -156,7 +156,7 @@ def test_the_combination_is_chosen_within_the_probabilities():
     many, g = 4, torch.Generator().manual_seed(3)
     r = arranged(*heard(1500, 10, many), many)
     now, m, s, z = heard(600, 11, many)  # other boards than those it has learnt from
-    plain, new = r.ranked(z), r(z, m, s, g, whole=True)
+    plain, new = r.ranked(z, m, s), r(z, m, s, g, whole=True)
     held = lambda v: v.view(len(now), many, K, H, W).sort(1).values  # noqa: E731
     assert torch.equal(held(plain), held(new))  # what a cell holds over the many boards is what the network has given it
     cells = lambda v: {tuple(x) for x in v.view(len(now), many, K, H, W)[0, :, :, 3, 5].tolist()}  # noqa: E731
@@ -175,5 +175,23 @@ def test_boards_combined_as_nature_does_stay_as_they_are():
     for whole in (False, True):
         r = arranged(*heard(1500, 12, many, whole), many)
         _, m, s, z = heard(400, 13, many, whole)
-        moved.append(float((r(z, m, s, g, whole=True) != r.ranked(z)).float().mean()))
+        moved.append(float((r(z, m, s, g, whole=True) != r.ranked(z, m, s)).float().mean()))
     assert moved[1] < 0.35 * moved[0], moved
+
+
+def test_the_draws_are_put_right_by_the_word_of_the_network():
+    """A flow that draws pairs too shallow where they are likely, and that has nature's depths at every latitude all the same."""
+    many = 4
+
+    def told(n, seed):
+        now, m, s, z = heard(n, seed, many)
+        return now, m, s, z * (1 - 0.4 * (m > 0.5).float()).repeat_interleave(many, 0)
+
+    r = arranged(*told(1500, 14), many)
+    now, m, s, z = told(600, 15)
+    k = (r.expected(m, s) % (len(r.WORDS) + 1)).flatten()
+    share = lambda v: (torch.bincount(k, (v.view(len(now), -1, K, H, W) > 0.9).float().mean(1).flatten(), minlength=9) / torch.bincount(k, minlength=9).clamp_min(1))  # noqa: E731
+    often = torch.bincount(k, minlength=9) > 2000
+    plain = r._read(r.true, r.levels, r.rank(z), back=True)
+    off = [float((share(v) - share(now))[often].abs().max()) for v in (plain, r.ranked(z, m, s))]
+    assert off[0] > 0.05 and off[1] < 0.025, off
