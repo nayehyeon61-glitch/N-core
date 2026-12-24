@@ -35,6 +35,18 @@ def test_what_is_not_known_is_created():
     assert np.allclose(known[:, 1:3] + on**2 * created[:, 1:3], need[:, 1:3])
 
 
+def test_the_later_days_go_on_from_the_first():
+    n = np.arange(9)
+    need, drawn = np.where(n > 0, 100.0 / (1 + n), 0.0)[None], np.where(n > 0, 60.0 / (1 + n) * np.array([1, 4, 2, 1, 1, 1, 1, 1, 1]), 0.0)[None]  # too much at the largest scales
+    old = {"need": need, "known": 0.4 * need, "drawn": drawn, "first": dl.factors(need, 0.4 * need, drawn)}
+    assert np.allclose(old["first"][0, 1:4], [0.5, 0.5**0.5, 1.0])
+    same = dl.goes_on(old, 0.4 * need, drawn, 2)
+    assert np.allclose(same[0, 1:], old["first"][0, 1:]) and same[0, 0] == 1.0
+    # half of the knowledge gone: .8 instead of .6 of the need is to be created, by a law that gives a tenth more
+    f = dl.goes_on(old, 0.2 * need, 1.1 * drawn, 2)
+    assert np.allclose((f / same)[0, 3:] ** 2, 0.8 / 0.6 / 1.1, rtol=0.02)
+
+
 def test_an_ensemble_keeps_what_was_known_and_created():
     from ito_exchange import powers_of
     P, M, gen = 2, len(DEG), torch.Generator().manual_seed(0)

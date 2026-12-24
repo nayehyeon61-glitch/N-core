@@ -12,7 +12,7 @@ level: "first", from the days of a year that the panel has not seen, as they wer
 (``ito_exchange.py --save-powers``).
 
     python scripts/topo/day_level.py first --panel e5c --law b5 --name b5l
-    python scripts/topo/day_level.py later --name b5l --powers runs/topo/w5_2017/w5.powers.npy   # a run without a level or with an earlier one (--with)
+    python scripts/topo/day_level.py later --name b5l --powers runs/topo/w5_2017/w5.powers.npy   # a run without a level, or with an earlier one (--used)
 """
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def first(a):
     left, at = np.load(os.path.join(C, f"left_{ref['left']}.npy"), mmap_mode="r"), {str(d)[:10]: i for i, d in enumerate(du.df.load(C, ())["dates"])}
     asked = [de.known(D, X, c) for c in nets]
     gain = [torch.as_tensor(np.asarray(c.get("gain", 1.0)) * g)[:, deg].float() for c, g in zip(nets, weight)]
-    gen, sums = torch.Generator().manual_seed(a.seed), {}
+    gen, sums, area = torch.Generator().manual_seed(a.seed), {}, fwd[:, 0] / fwd[:, 0].sum()
     days = np.arange(0, len(X), a.every)
     with torch.no_grad():
         for i in np.array_split(days, -(-len(days) // 16)):
@@ -97,14 +97,15 @@ def first(a):
                     s.append(torch.minimum(torch.maximum(y, lo), hi))
             size = (0.5 * (sum(s) / len(s)) @ to_cells).exp()
             w = torch.from_numpy(np.stack([left[at[str(D.dates[k])]] for k in i]).reshape(len(i), 2 * P, -1).astype(np.float32))
-            u = ((creation(torch.randn(len(i), 2 * P, len(deg), generator=gen)) @ inv) * size) @ fwd
-            for k, v in (("need", w), ("known", m), ("rest", w - m), ("drawn", u)):
+            u = creation(torch.randn(len(i), 2 * P, len(deg), generator=gen))
+            even = u * (size.square() @ area)[..., None].sqrt()  # with one size everywhere: what the law itself puts into a degree
+            for k, v in (("need", w), ("known", m), ("rest", w - m), ("even", even), ("drawn", ((u @ inv) * size) @ fwd)):
                 sums[k] = sums.get(k, 0.0) + power(v.numpy(), deg) * len(i) / len(days)
     f = factors(sums["rest"], 0.0, sums["drawn"])
     print(f"{len(days)} days of {a.year}, over what they need ({time.time() - t0:.0f} s)")
     for k, h in enumerate(de.WHAT):
         v = {q: p[k * P:(k + 1) * P] for q, p in sums.items()}
-        table(h, ref["rows"], *((q, v[q] / np.maximum(v["need"], 1e-30)) for q in ("known", "rest", "drawn")), ("factor", f[k * P:(k + 1) * P]))
+        table(h, ref["rows"], *((q, v[q] / np.maximum(v["need"], 1e-30)) for q in ("known", "rest", "even", "drawn")), ("factor", f[k * P:(k + 1) * P]))
     keep(a, first=f, need=sums["need"], known=sums["known"], drawn=sums["drawn"], later=f)
 
 
@@ -116,19 +117,28 @@ def keep(a, **new):
     print(f"→ {os.path.relpath(file, ROOT)}")
 
 
+def goes_on(old, known, created, half: int):
+    """The factors of the later days [rows, N + 1]: those of the first day, degree by degree, times what changes from there: how much more is not
+    ``known`` of the states that forecasts have made, and how much more or less the law gives them (``created``, without a level). Few dates tell
+    these two, so ``half`` neighbouring degrees on either side are read together. ``old``: "need", "known", "drawn" of nature's days."""
+    need, was, drawn = (smooth(old[k], half) for k in ("need", "known", "drawn"))
+    more = factors(need, smooth(known, half), smooth(created, half)) / factors(need, was, drawn)
+    return np.where(created > 0, np.clip(old["first"] * more, 0.5, 2.0), 1.0)
+
+
 def later(a):
     """From the powers that forecasts of that year kept [dates, members, days, known | created | state and need, 2P, N + 1], the days after the first."""
     import torch
-    old, ref = torch.load(os.path.join(ROOT, "runs/topo/day_operator", f"{a.name}.level.pt"), map_location="cpu", weights_only=False), du.common(a)
-    P, need = ref["P"], old["need"].double().numpy()
-    x = [np.load(f, mmap_mode="r") for f in a.powers]
-    known, created = (smooth(np.mean([np.asarray(v[:, :, 1:, k], np.float64).mean((0, 1, 2)) for v in x], 0), a.half) for k in (0, 1))
-    used = 1.0 if a.used is None else torch.load(os.path.join(ROOT, a.used), map_location="cpu", weights_only=False)["later"].double().numpy()
-    f = factors(smooth(need, a.half), known, created / np.square(used))
+    read = lambda f: {k: v.double().numpy() for k, v in torch.load(os.path.join(ROOT, f), map_location="cpu", weights_only=False).items()}  # noqa: E731
+    old, ref = read(f"runs/topo/day_operator/{a.name}.level.pt"), du.common(a)
+    P, x = ref["P"], [np.load(f, mmap_mode="r") for f in a.powers]
+    known, created = (np.mean([np.asarray(v[:, :, 1:, k], np.float64).mean((0, 1, 2)) for v in x], 0) for k in (0, 1))
+    created = created / (1.0 if a.used is None else read(a.used)["later"] ** 2)
+    f = goes_on(old, known, created, a.half)
     print(f"days 2 to {x[0].shape[2]} of {sum(v.shape[0] for v in x)} dates × {x[0].shape[1]} members, over what nature's days need")
     for k, h in enumerate(de.WHAT):
         i = slice(k * P, (k + 1) * P)
-        table(h, ref["rows"], ("known", known[i] / smooth(need, a.half)[i]), ("created", created[i] / smooth(need, a.half)[i]), ("factor", f[i]), ("over that of the first day", f[i] / old["first"].numpy()[i]))
+        table(h, ref["rows"], *((q, v[i] / np.maximum(old["need"][i], 1e-30)) for q, v in (("known", known), ("drawn without a level", created))), ("factor", f[i]), ("over the first day's", f[i] / old["first"][i]))
     keep(a, later=f)
 
 
