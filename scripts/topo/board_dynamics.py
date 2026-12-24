@@ -61,6 +61,7 @@ def main():
     ap.add_argument("--beside", nargs="*", default=[], help="boards of other forecasts for the same dates (``board_baseline.py``)")
     ap.add_argument("--board", default="runs/topo/board")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--independent", action="store_true", help="the members draw their boards independently (the bridge), not with noises that add up to nothing (the flow)")
     a = ap.parse_args()
     d, w = a.run.rsplit(":", 1)
     dates = [dt.date.fromisoformat(x) for x in json.load(open(os.path.join(d, "result.json")))["meta"]["dates"]]
@@ -100,7 +101,7 @@ def main():
         start = np.repeat(true[:, None, :1], f.shape[1], 1)
         return {"turnover": turnover(np.concatenate([start, f], 2)), "placed": along(f.mean(1)), "placed by one member": one, "crps": (c / s).tolist()}
 
-    own = score(f, True)
+    own = score(f, not a.independent)
     stayed = np.broadcast_to(true[:, None, :1], (N, 1, D, K, H, W))
     out = {"rows": ROWS, "cut": cut.ravel().tolist(), "days": D, "nature": turnover(true[:, None]), "forecast": own["turnover"], "placed": own["placed"],
            "placed by one member": own["placed by one member"], "stayed": score(stayed, False)["placed"], "crps": own["crps"], "beside": {}}

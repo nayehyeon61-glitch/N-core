@@ -199,6 +199,8 @@ class DayOperator(nn.Module):
     more slowly on the next day. The flow matching sets out from what has lived: its conditions tell of the day's end, and half a
     day in the core leaves little of where a draw had put its small scales. (Hamill & Whitaker 2011, MWR 139, 117: additive noise
     that knows nothing of the flow is what keeps an ensemble's spread from growing, and evolving it before it is added helps.)
+    "like" in it: the file of a map between the rows of every degree (``scripts/topo/day_inside.py``) which gives what the flow has made
+    of the draw the covariances between its rows that the law drew it with, and moves it least of all maps that do.
 
     ``refined``: the file of the board that every member's state has at the end of its day (``settle``); it takes the place of the
     flow's own part for the board, which is then left out of the ``order``."""
@@ -232,9 +234,13 @@ class DayOperator(nn.Module):
             at = np.array([[0, share]] if np.ndim(share) == 0 else share, float)
             return np.interp(np.arange(self.deg.max() + 1), at[:, 0], at[:, 1])
 
-        self.inside = None
+        self.inside = self.like = None
         if inside is not None:
             self.inside, self.share = float(inside["after"]), torch.tensor(by_degree(inside["share"])).float()
+            if inside.get("like") is not None:
+                self.like = torch.load(inside["like"], map_location="cpu", weights_only=False)["like"].float()  # [N + 1, rows, rows]
+                if self.like.shape != (len(self.share), self.rows, self.rows):
+                    raise ValueError(f"a map of {tuple(self.like.shape)} for {self.rows} rows in {len(self.share)} degrees")
         if np.any(lived):
             n = torch.tensor(self.deg, dtype=torch.float32)
             self.lived = by_degree(lived).tolist()
@@ -300,9 +306,14 @@ class DayOperator(nn.Module):
     def grown_inside(self, w, d):
         """The creation ``w`` [B, rows, V] with its ``share`` made of ``d``, what the day's flow has made of its rows of the state
         since they entered it. The flow changes their size too; what is created keeps the size it was drawn with: every row and
-        degree the variance ``w`` has there (over the batch and the neighbouring degrees)."""
+        degree the variance ``w`` has there (over the batch and the neighbouring degrees). With ``like`` what lies together in it does
+        so as in what was drawn: temperatures and a surface pressure of the right sizes still give half as much again of the
+        height of 500 hPa when the flow has lined them up."""
         w, d = ((v.double() @ self.fwd).float() for v in (w, d))
         deg, size = torch.as_tensor(self.deg), self._power(w)
+        if self.like is not None:
+            for n in range(1, len(self.like)):
+                d[..., deg == n] = self.like[n] @ d[..., deg == n]
         r = w * (1 - self.share).sqrt()[deg] + d * (self.share * size / self._power(d)).sqrt()[:, deg]
         r = r * (size / self._power(r)).sqrt()[:, deg] * (deg > 0)
         return self._on_mesh(r)
