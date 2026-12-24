@@ -29,6 +29,7 @@ import torch
 from torch import nn
 
 from ncore.manifold.persistence import MergeForest, grid_edges
+from ncore.stochastic.bridge import Bridge, Word
 from ncore.stochastic.chain import LEAST, Chain, cells
 from ncore.stochastic.panel import UNet, fixed_channels, within
 
@@ -531,9 +532,13 @@ class Motion:
         was = self.season(S, h - 1)
         before = was if before is None else before[:, : self.K]
         moved = self.carrier(before, wind) if pairs is None else self.chain.onto(pairs, len(before), self.K) + self.shallow(before, wind)
+        return torch.cat([(before - was) / self.unit, (moved - self.season(S, h)) / self.unit, self.hour(wind, h)], 1)
+
+    def hour(self, wind, h):
+        """[B, 8, H, W]: the ``wind`` in units of its size, and where the sun stands at the hour ``h``."""
         sun = self.lon + 0.5 * math.pi * h
         sun = torch.as_tensor(np.stack([np.cos(sun), np.sin(sun)])).float()[None, :, None].expand(len(wind), 2, *wind.shape[-2:])
-        return torch.cat([(before - was) / self.unit, (moved - self.season(S, h)) / self.unit, wind / self.wind_unit, sun], 1)
+        return torch.cat([wind / self.wind_unit, sun], 1)
 
 
 class RefinedBoard(nn.Module):
@@ -541,7 +546,8 @@ class RefinedBoard(nn.Module):
     departures from their yearly cycles, in the modes of ``inv``) → [B, K, H, W] as ln(1 + depth). ``before``: those of the day before
     (None: the season's), S [B, 3]: ``panel.season``. ``file``: what ``scripts/topo/day_board.py fit`` keeps. One that was fitted with
     ``--step 6`` goes on in steps of six hours: x is the state of the ``hour`` 0 … 3 of the day (0, 6, 12, 18 UTC), ``before`` the board six hours ago. With
-    ``--exact`` too a board is a chain (``chain.Chain``): ``before`` and what comes out are [B, 3K, H, W], with the places of the pairs in their cells."""
+    ``--exact`` too a board is a chain (``chain.Chain``): ``before`` and what comes out are [B, 3K, H, W], with the places of the pairs in their cells. The file
+    of ``scripts/topo/day_word.py`` has no flow: the state alone says a chain of probabilities, and the board takes the most likely way there (``led``)."""
 
     def __init__(self, file: str, steps: int | None = None):
         super().__init__()
@@ -561,21 +567,36 @@ class RefinedBoard(nn.Module):
         k = ck["own"]
         self.own, self.own_rows, self.scale = CoarsePairs(lat, lon, k["lat"], k["lon"], k["unit"]), list(k["rows"]), t(k["scale"])[None, :, None]
         self.own_mean, self.own_sd = (t(k[v])[None, :, None, None] for v in ("mean", "sd"))
-        self.nets = BoardNets(ck["n_c"], self.K, ck["width"], ck["blocks"], reach=ck["reach"])
-        self.nets.load_state_dict(ck["state"])
-        self.nets.eval().requires_grad_(False)
-        self.nets.panel.half = self.nets.flow.half = bool(ck.get("half", False))  # as when its rule was learnt
+        self.nets = self.word = None
+        if "word" in ck:  # what the state alone says of the board; the way there is solved
+            self.word, self.bridge = Word(**ck["word"]), Bridge(self.motion.chain, self.K)
+            self.word.net.half = True
+        else:
+            self.nets = BoardNets(ck["n_c"], self.K, ck["width"], ck["blocks"], reach=ck["reach"])
+            self.nets.load_state_dict(ck["state"])
+            self.nets.eval().requires_grad_(False)
+            self.nets.panel.half = self.nets.flow.half = bool(ck.get("half", False))  # as when its rule was learnt
         self.seeds = ck.get("seeds")  # ``sown``: how the pairs are bound to each other in the noise
         self.depths = None if ck.get("depths") is None else t(ck["depths"])  # [2, K, H, Q]: ``graded``
         self.kept = (Arranged if "laws" in ck["kept"] else Kept)(lat, depths=ck["depths"], **ck["kept"]) if "kept" in ck else None
 
     @torch.no_grad()
     def forward(self, x, before, S, generator=None, centred=lambda v: v, hour: int = 3):
-        maps, B = x @ self.to_grid, len(x)
-        own = self.own((maps[:, self.own_rows] * self.scale).view(B, -1, *self.shape))
-        rows = within((maps / self.size).view(B, -1, *self.shape), self.limit)
-        x, wind = torch.cat([rows, (own - self.own_mean) / self.own_sd], 1), None if self.motion is None else self.motion.wind(x, S, hour)
+        x, wind = self.maps(x), None if self.motion is None else self.motion.wind(x, S, hour)
         return self.told(x, before, S, generator, centred) if wind is None else self.goes_on(x, wind, before, S, generator, centred, hour)
+
+    def maps(self, x, own=None):
+        """[B, P + 18, H, W], what is told of the states x [B, P, M] themselves: their rows on the grid in units of their size, and the pairs that they have
+        when they are read as smooth fields (``own``, where these are known already)."""
+        maps, B = x @ self.to_grid, len(x)
+        if own is None:
+            own = self.own((maps[:, self.own_rows] * self.scale).view(B, -1, *self.shape))
+        return torch.cat([within((maps / self.size).view(B, -1, *self.shape), self.limit), (own - self.own_mean) / self.own_sd], 1)
+
+    def alone(self, x, wind, S, hour: int):
+        """All that the ``Word`` is told: the ``maps`` x of the states, the ``wind`` and the ``hour``, the places, the season."""
+        B = len(x)
+        return torch.cat([x, self.motion.hour(wind, hour), self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, *self.shape)], 1)
 
     @property
     def placed(self) -> bool:
@@ -587,9 +608,24 @@ class RefinedBoard(nn.Module):
         """The board six hours after the one ``before``, from what the networks are told of the states and the ``wind`` of the new hour. A chain goes on
         pair by pair: φ_# takes the pairs along, the networks are told what the cells are to expect of them, and the best combination of what they draw with
         what the wind has brought says which pair is which."""
+        if self.word is not None:
+            return self.led(self.word(self.alone(x, wind, S, hour)), wind, before, generator)
         pairs = self.motion.pairs(wind, before)
         z = self.told(x, None, S, generator, centred, self.motion(wind, before, S, hour, pairs), hour)
         return self.motion.chain.combined(pairs, z, generator) if self.placed else z
+
+    @torch.no_grad()
+    def led(self, word, wind, before, generator=None):
+        """The board six hours after the one ``before``, on the most likely way (``bridge.Bridge``) from what was known then of the board to what the new state's
+        ``word`` [B, K, C, H, W] says of it. What is known goes on with the board: [B, 3K + K Q, H, W], how likely every cell has a pair of each depth."""
+        n, K = self.word.classes.PARTS, self.K
+        deep = lambda v: v.reshape(len(v), K, -1, *self.shape).permute(0, 1, 3, 4, 2)  # noqa: E731
+        low, new = deep(word[:, :, :n]), deep(word[:, :, n:])
+        if before is None:
+            before = torch.zeros(len(word), 3 * K, *self.shape)
+        old = deep(before[:, 3 * K:]) if before.shape[1] > 3 * K else new  # a board that comes without it: as if the state had been the same
+        z = self.bridge.step(self.motion.pairs(wind, before[:, : 3 * K]), self.bridge.solve(old, new, wind), self.word.classes, low, generator)
+        return torch.cat([z, word[:, :, n:].flatten(1, 2)], 1)
 
     @torch.no_grad()
     def told(self, x, before, S, generator=None, centred=lambda v: v, was=None, hour: int = 3):

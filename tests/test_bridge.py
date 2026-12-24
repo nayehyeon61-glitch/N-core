@@ -106,3 +106,18 @@ def test_the_places_follow_the_wind():
     assert abs(float(y.mean())) < 0.07 and abs(float(x.mean())) < 0.07
     two = b.wide[Costs.group(np.array([6]), LAT[[18]], K)[0]] / b.chain.high
     assert abs(float(y.std()) / float((0.8 * two[0] ** 2 + 0.2 * two[1] ** 2 + (1.5 / 5.625) ** 2 / 12).sqrt()) - 1) < 0.2
+
+
+def test_the_noise_of_a_storm_changes_no_pair_s_law():
+    b, w, p, q, g = bridge(), wind(1), chain_of(1), chain_of(2), torch.Generator().manual_seed(4)
+    lnE, low, n = b.solve(p, q, w), torch.full((1, K, 32, 64, Classes.PARTS), 1.0), 24
+    had, both = torch.zeros(2, K, 32, 64), torch.zeros(2)
+    for m, share in enumerate((0.0, 1.0)):
+        b.way = b.birth = b.death = b.depth = share
+        for _ in range(3):
+            z = b.step(b.chain.carried(drawn(p, n, g), w.expand(n, -1, -1, -1), K), lnE.expand(n, -1, -1, -1, -1), classes(), low.expand(n, -1, -1, -1, -1), g)[:, :K] >= LEAST
+            had[m] += z.float().mean(0) / 3
+            both[m] += float((z[:, 6, 16:] & z[:, 9, 16:]).float().mean()) / 3  # warm air at 250 hPa and cold air at 500 hPa of one northern cyclone
+    asked = at_least(q)[0, ..., 0]
+    assert ((had[1].mean((1, 2)) / asked.mean((1, 2))) - 1).abs().max() < 0.06 and abs(float(had[1].mean() / had[0].mean()) - 1) < 0.02
+    assert both[1] > 1.6 * both[0]
