@@ -40,3 +40,39 @@ def test_cyclones_are_one_kind_on_both_halves():
     k = bc.as_kinds(z)
     assert (k[0, 0, [0, 3]] == 2).all() and (k[0, 1] == 0).all() and (k[0, 7, 0] == 5).all()
     assert (z[0, 1, 0] == 2).all()  # what was read is left as it was
+
+
+def test_a_forecast_in_steps_of_six_hours_is_read_beside_nature(tmp_path, monkeypatch, capsys):
+    """Boards on which a pair lives on for six hours seven times out of ten and goes one cell east: one member is nature itself, the other one has nature's
+    boards of another time. The first holds, bears and binds them as nature does and knows where they are."""
+    import datetime as dt
+    import json
+
+    import board_hours as bh
+    rng, H, W = np.random.default_rng(0), 8, 64
+    for y in (2001, 2002):
+        z = np.zeros((365 * 4, 6, 2, H, W), np.float16)
+        pairs = lambda: (rng.random((12, H, W)) < 0.2) * (1 + rng.random((12, H, W)))  # noqa: E731
+        x = pairs()
+        for t in range(len(z)):
+            x = np.where(rng.random(x.shape) < 0.7, np.roll(x, 1, -1), pairs())
+            z[t] = np.expm1(x).reshape(6, 2, H, W)
+        np.save(tmp_path / f"{y}.npy", z)
+    dates = [dt.date(2002, m, 5) for m in range(1, 12)]
+    at = lambda d, s: (d - dt.date(2002, 1, 1)).days * 4 + 3 + s  # noqa: E731
+    f = np.stack([[np.log1p(z[at(d, 1 + late): at(d, 13 + late)].astype(np.float32).reshape(12, 12, H, W)) for late in (0, 40)] for d in dates])
+    for name, q in (("same", f[:, :1]), ("other", f[:, 1:])):
+        os.makedirs(tmp_path / name)
+        np.save(tmp_path / name / "w.hours.npy", q)
+        json.dump({"meta": {"dates": [str(d) for d in dates]}}, open(tmp_path / name / "result.json", "w"))
+        monkeypatch.setattr(sys, "argv", ["board_hours.py", f"{tmp_path / name}:w", "--board", str(tmp_path), "--train", "2001"])
+        bh.main()
+    capsys.readouterr()
+    same, other = (json.load(open(tmp_path / n / "w_hours.json")) for n in ("same", "other"))
+    assert np.allclose(same["placed"], 1, atol=1e-3) and np.abs(np.mean(other["placed"])) < 0.05
+    for r in (same, other):
+        nature, own = (np.array(v, float) for v in r["born"])
+        born = np.nanmean(own, (0, 2))  # nothing stays in its cell, so a deep pair is new after any time
+        assert np.allclose(born, np.nanmean(nature, (0, 2)), atol=0.03) and (born > 0.9).all() and np.isnan(own[0, 1]).all()
+        assert abs(r["bound"]["days 2–3, outside"]["6 h later"][0] - 1) < 0.05 and r["bound"]["days 1–1, tropics"]["6 h later"][1] > 0.95
+    assert np.allclose(same["born"][0][5], same["born"][1][5])
