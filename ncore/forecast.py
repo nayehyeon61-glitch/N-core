@@ -781,19 +781,22 @@ class Forecaster:
     @staticmethod
     def _board(op, t0: torch.Tensor, back: int = 0):
         """The board of the refined analysis at the starts (18 UTC of the days ``t0``) or ``back`` days earlier: ln(1 + depth)
-        of the deepest high and low of the 1.5° field per cell and row (``scripts/topo/refined_board.py``), [n, 12, lat, lon];
-        None without one, and when the days before a start are not there."""
+        of the deepest high and low of the 1.5° field per cell and row (``scripts/topo/refined_board.py``), [n, 12, lat, lon], and for an
+        operator whose board is a chain where in their cells they lie, [n, 36, lat, lon]; None without one, and when the days before a start are not there."""
         if op.board_dir is None:
             return None
         root = op.board_dir if os.path.isabs(op.board_dir) else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), op.board_dir)
-        out = []
+        out, placed = [], op.refined is not None and op.refined.placed
         for t in t0.tolist():
             d = dt.datetime.fromtimestamp(t, dt.timezone.utc) - dt.timedelta(days=back)
             path = os.path.join(root, f"{d.year}.npy")
             if back and not os.path.exists(path):
                 return None
-            x = np.load(path, mmap_mode="r")[(d.timetuple().tm_yday - 1) * 4 + 3][:, :2]
+            n = (d.timetuple().tm_yday - 1) * 4 + 3
+            x = np.load(path, mmap_mode="r")[n][:, :2]
             out.append(np.log1p(np.abs(np.asarray(x, np.float32))).reshape(-1, *x.shape[-2:]))
+            if placed:  # 254 to a cell
+                out[-1] = np.concatenate([out[-1], np.load(path[:-4] + ".place.npy", mmap_mode="r")[n].reshape(-1, *x.shape[-2:]).astype(np.float32) / 254])
         return torch.from_numpy(np.stack(out))
 
     def _yesterdays_force(self, m, tp: torch.Tensor, now: torch.Tensor, members: int) -> torch.Tensor:

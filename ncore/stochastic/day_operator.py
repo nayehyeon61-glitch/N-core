@@ -353,7 +353,7 @@ class DayOperator(nn.Module):
     def _goes_on(self, before, z):
         self.z_before, self.z = before, z
         if self.record is not None:
-            self.record.append(z.half().numpy())
+            self.record.append(z[:, : self.refined.K if self.refined is not None else None].half().numpy())
 
     @property
     def by_hours(self) -> bool:
@@ -376,7 +376,7 @@ class DayOperator(nn.Module):
                 passed.append(z)
         self._goes_on(self.z, z)
         if self.record_hours is not None and passed:
-            self.record_hours.append(torch.stack(passed, 1).half().numpy())
+            self.record_hours.append(torch.stack(passed, 1)[:, :, : self.refined.K].half().numpy())  # not where in their cells the pairs lie
 
     def _conditions(self, x, S, z, before, rows):
         B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}
@@ -426,9 +426,9 @@ class DayOperator(nn.Module):
         base = g
         if self.flow is not None:
             clim = torch.tensor(np.tensordot(S, self.zclim, 1))  # the board the season has at the END of such a day
-            z = clim if self.z is None else self.z
+            z, before = clim if self.z is None else self.z[:, : self.K], None if self.z_before is None else self.z_before[:, : self.K]
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self._aside()))
-            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together, self.order)
+            g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if before is None else before, {"arrival": arrival, "last": last}), self.steps, self.together, self.order)
             if self.refined is None:
                 self._goes_on(z, (z1 * self.zsd + clim).clamp_min(0))
         self.g = drawn if self.flow is None else g

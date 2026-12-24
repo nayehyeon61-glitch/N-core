@@ -29,6 +29,7 @@ import torch
 from torch import nn
 
 from ncore.manifold.persistence import MergeForest, grid_edges
+from ncore.stochastic.chain import Chain
 from ncore.stochastic.panel import UNet, fixed_channels, within
 
 LEVELS = (250, 500, 850)
@@ -63,13 +64,15 @@ class Board:
         self.sd = t(np.repeat(np.asarray(sd)[:, :, None], len(lon), 2).reshape(len(sd), -1)).float()  # [R, V]
         self.mass = torch.zeros(self.C).index_add_(0, self.c, self.w)
 
-    def __call__(self, x):
+    def __call__(self, x, places: bool = False):
+        """With ``places`` also where in its cell the deepest high and the deepest low lies, to the north and to the east of the centre in cells:
+        [F, R, 2, 2, H, W], 0 where there is none (``chain.Chain``)."""
         F, R = x.shape[:2]
         f = torch.as_tensor(x).reshape(F, R, -1) / self.sd[None]
         V = f.shape[-1]
         g = f.reshape(F * R, V)
         out = torch.zeros(F * R, len(KEPT) if self.moments else 3, self.C)
-        owner = []
+        owner, where = [], torch.zeros(F * R, 2, 2, self.C)
         for k, sign in enumerate((-1.0, 1.0)):  # highs are the lows of −f
             t = self.forest.lows(sign * g)
             d = t.death - t.birth
@@ -78,6 +81,11 @@ class Board:
             slot = t.field * self.C + self.c[v]
             best = torch.zeros(F * R * self.C).scatter_reduce(0, slot, d.float(), "amax")
             out[:, k] = best.view(F * R, self.C)
+            if places:
+                n = torch.nonzero((d > 0) & (d.float() == best[slot]))[:, 0]
+                at = torch.zeros(F * R * self.C, 2)
+                at[slot[n]] = 0.5 * torch.stack([self.dy[v[n]], self.dx[v[n]]], 1)
+                where[:, k] = at.view(F * R, self.C, 2).transpose(1, 2)
             owner.append(d[t.node].view(F * R, V).float())  # the depth of the pair whose basin a point lies in
         own = torch.where(owner[0] >= owner[1], owner[0], -owner[1])
         mean = lambda y: torch.zeros(F * R, self.C).index_add_(1, self.c, y * self.w) / self.mass  # noqa: E731
@@ -86,7 +94,8 @@ class Board:
             m = mean(g)
             r = g - m[:, self.c]
             out[:, 3], out[:, 4], out[:, 5] = mean(r * self.dx), mean(r * self.dy), mean(r * r)
-        return out.view(F, R, -1, *self.shape)
+        out = out.view(F, R, -1, *self.shape)
+        return (out, where.view(F, R, 2, 2, *self.shape)) if places else out
 
 
 def _circle(at, n: int):
@@ -393,10 +402,12 @@ class BoardNets(nn.Module):
 class Motion:
     """What a board that goes on in steps of six hours is told beside the state of its hour (design.md §65.42): the board before as it was
     and as the wind has moved it, the wind, and the time of the day. ``clim`` [4, 3, K, H, W]: the season's boards at 0, 6, 12, 18 UTC;
-    ``mean_wind`` [4, 3, 6, H, W]: the wind's yearly cycles; ``wind_unit`` [6], ``unit`` [K]."""
+    ``mean_wind`` [4, 3, 6, H, W]: the wind's yearly cycles; ``wind_unit`` [6], ``unit`` [K]. With a ``chain`` (``chain.Chain``, design.md §65.45)
+    a board that knows the places of its pairs, [B, 3K, H, W], is moved pair by pair from where each of them is, not cell by cell."""
 
-    def __init__(self, carrier, zeta, clim, mean_wind, wind_unit, unit, lon):
+    def __init__(self, carrier, zeta, clim, mean_wind, wind_unit, unit, lon, chain=None):
         t = lambda v: torch.as_tensor(np.asarray(v, np.float32))  # noqa: E731
+        self.chain, self.K = chain, np.shape(clim)[2]
         self.carrier, self.zeta, self.clim, self.mean_wind = carrier, list(zeta), np.asarray(clim, np.float32), np.asarray(mean_wind, np.float32)
         self.wind_unit, self.unit, self.lon = t(wind_unit)[None, :, None, None], t(unit)[None, :, None, None], np.deg2rad(np.asarray(lon, float))
 
@@ -407,20 +418,26 @@ class Motion:
         """The wind [B, 6, H, W] (m/s) of the states x [B, P, M] at the hour ``h`` (0 … 3)."""
         return self.carrier.wind(x[:, self.zeta]) + torch.as_tensor(np.tensordot(S, self.mean_wind[h], 1)).float()
 
-    def __call__(self, wind, before, S, h):
-        """[B, 2K + 8, H, W] from the wind of the hour ``h`` and the board six hours ago (None: the season's)."""
+    def pairs(self, wind, before):
+        """The pairs of the board six hours ago where the wind has taken them (``Chain.carried``); None if their places are not known."""
+        return None if self.chain is None or before is None or before.shape[1] == self.K else self.chain.carried(before, wind)
+
+    def __call__(self, wind, before, S, h, pairs=None):
+        """[B, 2K + 8, H, W] from the wind of the hour ``h`` and the board six hours ago (None: the season's), whose ``pairs`` may have been carried."""
         was = self.season(S, h - 1)
-        before = was if before is None else before
+        before = was if before is None else before[:, : self.K]
+        moved = self.carrier(before, wind) if pairs is None else self.chain.onto(pairs, len(before), self.K)
         sun = self.lon + 0.5 * math.pi * h
         sun = torch.as_tensor(np.stack([np.cos(sun), np.sin(sun)])).float()[None, :, None].expand(len(wind), 2, *wind.shape[-2:])
-        return torch.cat([(before - was) / self.unit, (self.carrier(before, wind) - self.season(S, h)) / self.unit, wind / self.wind_unit, sun], 1)
+        return torch.cat([(before - was) / self.unit, (moved - self.season(S, h)) / self.unit, wind / self.wind_unit, sun], 1)
 
 
 class RefinedBoard(nn.Module):
     """``forward(x, before, S, generator)``: the boards of the refined fields of the states x [B, P, M] (the rows of the Π field as
     departures from their yearly cycles, in the modes of ``inv``) → [B, K, H, W] as ln(1 + depth). ``before``: those of the day before
     (None: the season's), S [B, 3]: ``panel.season``. ``file``: what ``scripts/topo/day_board.py fit`` keeps. One that was fitted with
-    ``--step 6`` goes on in steps of six hours: x is the state of the ``hour`` 0 … 3 of the day (0, 6, 12, 18 UTC), ``before`` the board six hours ago."""
+    ``--step 6`` goes on in steps of six hours: x is the state of the ``hour`` 0 … 3 of the day (0, 6, 12, 18 UTC), ``before`` the board six hours ago. With
+    ``--exact`` too a board is a chain (``chain.Chain``): ``before`` and what comes out are [B, 3K, H, W], with the places of the pairs in their cells."""
 
     def __init__(self, file: str, steps: int | None = None):
         super().__init__()
@@ -435,7 +452,8 @@ class RefinedBoard(nn.Module):
         self.step, self.motion = int(ck.get("step", 24)), None
         if self.step == 6:
             k = ck["motion"]
-            self.motion = Motion(Carrier(lat, lon, ck["deg"], ck["to_grid"], k["share"]), k["zeta"], self.clim, k["wind"], k["wind_unit"], ck["unit"], lon)
+            chain = Chain(lat, lon, k["share"], **k["chain"]) if "chain" in k else None
+            self.motion = Motion(Carrier(lat, lon, ck["deg"], ck["to_grid"], k["share"]), k["zeta"], self.clim, k["wind"], k["wind_unit"], ck["unit"], lon, chain)
         k = ck["own"]
         self.own, self.own_rows, self.scale = CoarsePairs(lat, lon, k["lat"], k["lon"], k["unit"]), list(k["rows"]), t(k["scale"])[None, :, None]
         self.own_mean, self.own_sd = (t(k[v])[None, :, None, None] for v in ("mean", "sd"))
@@ -451,8 +469,22 @@ class RefinedBoard(nn.Module):
         maps, B = x @ self.to_grid, len(x)
         own = self.own((maps[:, self.own_rows] * self.scale).view(B, -1, *self.shape))
         rows = within((maps / self.size).view(B, -1, *self.shape), self.limit)
-        was = None if self.motion is None else self.motion(self.motion.wind(x, S, hour), before, S, hour)
-        return self.told(torch.cat([rows, (own - self.own_mean) / self.own_sd], 1), before, S, generator, centred, was, hour)
+        x, wind = torch.cat([rows, (own - self.own_mean) / self.own_sd], 1), None if self.motion is None else self.motion.wind(x, S, hour)
+        return self.told(x, before, S, generator, centred) if wind is None else self.goes_on(x, wind, before, S, generator, centred, hour)
+
+    @property
+    def placed(self) -> bool:
+        """The board is a chain: its pairs have places."""
+        return self.motion is not None and self.motion.chain is not None
+
+    @torch.no_grad()
+    def goes_on(self, x, wind, before, S, generator=None, centred=lambda v: v, hour: int = 3):
+        """The board six hours after the one ``before``, from what the networks are told of the states and the ``wind`` of the new hour. A chain goes on
+        pair by pair: φ_# takes the pairs along, the networks are told what the cells are to expect of them, and the best combination of what they draw with
+        what the wind has brought says which pair is which."""
+        pairs = self.motion.pairs(wind, before)
+        z = self.told(x, None, S, generator, centred, self.motion(wind, before, S, hour, pairs), hour)
+        return self.motion.chain.combined(pairs, z, generator) if self.placed else z
 
     @torch.no_grad()
     def told(self, x, before, S, generator=None, centred=lambda v: v, was=None, hour: int = 3):

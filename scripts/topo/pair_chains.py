@@ -1,0 +1,198 @@
+"""The refined field's pairs as chains in time: which pair goes on as which (design.md §65.45).
+
+감자 (12-24 17:12, 17:15): the combination of the pairs is a topological operation, and the best combination is to be learned in that algebraic form.
+
+The pairs of an analysis at their exact places go with the wind for six hours, φ_# c, and the next analysis has the pairs c′ = φ_# c + ∂m + b − d. Of
+all moves m, births b and deaths d the best is wanted, but what a combination costs is not known: it is learned from the combinations themselves.
+``learn`` begins with rough costs, finds the best combination of every two analyses in a row (``manifold.combination.best``), takes from all of them how
+often a pair goes on, how its depth changes, how far from where the wind has taken it it lies and how many are born, and with these costs begins again,
+until the combinations stay (Viterbi training, or hard EM; each round makes the combinations of the analyses likelier). ``laws`` tells what they say of the
+life of the pairs, with the chance that two that have nothing to do with each other are taken for one: the pairs are combined with those of 28 days later.
+
+    python scripts/topo/pair_chains.py winds                       # of the true states of a collection (day_frame.py), as the operator has them
+    python scripts/topo/pair_chains.py learn --years 2013 … 2016   # → runs/topo/chains/costs.npz (day_board.py fit --exact, chain.Chain)
+    python scripts/topo/pair_chains.py laws --years 2017
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts", "topo")]
+from ncore.manifold.combination import best  # noqa: E402
+from ncore.stochastic.chain import LEAST, Chain, Costs  # noqa: E402
+from ncore.stochastic.refined import LEVELS, MOVES, ROWS, Carrier  # noqa: E402
+
+BELT = [f"{a:g}–{b:g}°" for a, b in zip((0, *Costs.BELTS), (*Costs.BELTS, 90))]
+
+
+def winds(a):
+    """The rotational wind at LEVELS of the true states 6, 12, 18 and 24 hours after the starts of a collection, on the coarse grid."""
+    import torch
+    import day_frame as df
+    import day_net as dn
+    from day_noise import tables_of
+    from ncore.stochastic.panel import season
+    z, st = df.load(a.collection, ()), np.load(os.path.join(ROOT, a.starts, "static.npz"))
+    lat, lon = st["lat"].astype(float), st["lon"].astype(float)
+    zeta = [z["rows"]["zeta"][0] + list(z["levels"]).index(p) for p in LEVELS]
+    to_grid = (z["inv"] @ dn.cells_to_grid(*dn.sphere(z["inv"].shape[1]), lat, lon).T).astype(np.float32)
+    carrier, dates = Carrier(lat, lon, z["deg"], to_grid), [dt.date.fromisoformat(str(d)) for d in z["dates"]]
+    mean = carrier.wind((torch.as_tensor(tables_of(z["world"])[0]["xbar"])[:, zeta].double() @ torch.as_tensor(z["fwd"]).double()).float()).numpy()
+    out, k = np.empty((len(dates), 4, 6, len(lat), len(lon)), np.float16), 0
+    S = season(np.array([d.timetuple().tm_yday - 1 for d in dates]))
+    for p in df.parts(a.collection):
+        n, (f, unit) = json.load(open(os.path.join(p, "state.json")))["done"], df.stored(p, "truth")
+        unit = np.ones((f.shape[2], 1), np.float32) * unit
+        for i in range(0, n, 64):
+            x = f[i: min(n, i + 64)][:, :, zeta].astype(np.float32) * unit[zeta]
+            u = carrier.wind(torch.from_numpy(x.reshape(-1, *x.shape[2:]))).numpy().reshape(len(x), *out.shape[1:])
+            out[k + i: k + i + len(x)] = u + np.tensordot(S[k + i: k + i + len(x)], mean, 1)[:, None]
+        k += n
+    when = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=6 * (h + 1)) for d in dates for h in range(4)]
+    os.makedirs(os.path.join(ROOT, a.out), exist_ok=True)
+    np.savez(os.path.join(ROOT, a.out, "wind.npz"), wind=out.reshape(-1, *out.shape[2:]), year=np.int16([t.year for t in when]), index=np.int16([(t.timetuple().tm_yday - 1) * 4 + t.hour // 6 for t in when]))
+    print(f"winds of {len(when)} times of {a.collection}")
+
+
+def boards(a, year):
+    """(z [T, K, H, W], ln(1 + depth); place [T, 2 K, H, W], in cells) of the analyses of a year."""
+    b = np.load(os.path.join(ROOT, a.board, f"{year}.npy"), mmap_mode="r")
+    p = np.load(os.path.join(ROOT, a.board, f"{year}.place.npy"), mmap_mode="r")
+    T, K = len(b), 2 * len(ROWS)
+    return (lambda i: np.log1p(np.asarray(b[i][:, :, :2], np.float32)).reshape(len(i), K, *b.shape[-2:])), (lambda i: p[i].reshape(len(i), 2 * K, *p.shape[-2:]).astype(np.float32) / 254), T
+
+
+def gathered(a, chain, years, every, later: int = 1):
+    """All moves that are possible between the analyses of the ``years`` (every ``every``-th time) and those ``later`` steps later, each pair carried by one step: what
+    ``learned`` needs of them."""
+    import torch
+    w = np.load(os.path.join(ROOT, a.out, "wind.npz"))
+    U, when = w["wind"], {(int(y), int(i)): n for n, (y, i) in enumerate(zip(w["year"], w["index"]))}
+    got, old, new, n0, n1, steps = [], [], [], 0, 0, 0
+    for y in years:
+        z, place, T = boards(a, y)
+        times = np.array([t for t in range(a.first, T - later, every) if (y, t + 1) in when])
+        for i in np.array_split(times, max(1, len(times) // 24)):
+            was = torch.from_numpy(np.concatenate([z(i), place(i)], 1))
+            now, at = torch.from_numpy(z(i + later)), torch.from_numpy(place(i + later))
+            pairs = chain.carried(was, torch.from_numpy(U[[when[y, t + 1] for t in i]].astype(np.float32)))
+            e, c, _, dy, dx = chain.edges(pairs, now, at)
+            (B, K, H, W), lat = now.shape, chain._lat(pairs[3])
+            there = torch.nonzero(now.reshape(-1) > LEAST)[:, 0]
+            nth = torch.full((now.numel(),), -1, dtype=torch.long)
+            nth[there] = torch.arange(len(there))
+            r, j = c // (H * W), c % (K * H * W)
+            off = at.view(B, K, 2, H, W).transpose(1, 2).reshape(B, 2, -1)
+            north = (dy - off[r // K, 0, j]) * chain.high
+            east = (dx - off[r // K, 1, j]) * chain.high * chain.dlon / chain.dlat * chain._cos(pairs[3][e])
+            got.append((e.numpy() + n0, nth[c].numpy() + n1, (north**2 + east**2).sqrt().numpy(), east.numpy(), north.numpy()))
+            old.append((Costs.group(pairs[1].numpy(), lat.numpy(), K), Costs.depth(pairs[2].numpy()), pairs[2].numpy(), lat.numpy()))
+            lats = chain._lat(torch.arange(H).float()).numpy()
+            new.append((Costs.group((there // (H * W) % K).numpy(), lats[(there // W % H).numpy()], K), Costs.depth(now.reshape(-1)[there].numpy()), now.reshape(-1)[there].numpy()))
+            n0, n1, steps = n0 + len(pairs[0]), n1 + len(there), steps + len(i)
+    return [np.concatenate(v) for v in zip(*got)], [np.concatenate(v) for v in zip(*old)], [np.concatenate(v) for v in zip(*new)], steps
+
+
+def combine(q, moves, old, new):
+    """The best combination of all gathered pairs at the costs q: (mate, gain of every move)."""
+    i, j, r = moves[:3]
+    way = np.exp(-0.5 * (r[:, None] / q.wide[old[0][i]]) ** 2) / (2 * np.pi * (q.wide[old[0][i]] / 1e3) ** 2)
+    gain = q.gain(old[0][i], old[1][i], new[1][j], new[0][j], way)
+    return best(i, j, gain, len(old[0]), len(new[0])), gain
+
+
+def learned(q, moves, old, new, mate, steps, area):
+    """The costs that the combinations ``mate`` speak for; what few of a class have shown leans on its neighbours in depth."""
+    G, Q = q.goes.shape
+    i, j, r = moves[:3]
+    on = mate[i] == j
+    i, j, r = i[on], j[on], r[on]
+    count = lambda g, d, w=None: np.bincount(g * Q + d, weights=w, minlength=G * Q).reshape(G, Q).astype(float)  # noqa: E731
+    lean = lambda v: v + 0.02 * (np.roll(v, 1, -1) * (np.arange(Q) > 0) + np.roll(v, -1, -1) * (np.arange(Q) < Q - 1))  # noqa: E731
+    all_, went = lean(count(old[0], old[1])), lean(count(old[0][i], old[1][i]))
+    goes = ((went + 1) / (all_ + 2)).clip(0.02, 0.995)
+    grows = np.bincount((old[0][i] * Q + old[1][i]) * Q + new[1][j], minlength=G * Q * Q).reshape(G, Q, Q).astype(float)
+    grows = lean(lean(grows).transpose(0, 2, 1)).transpose(0, 2, 1) + 0.05
+    born = lean(count(new[0], new[1]) - count(new[0][j], new[1][j]))
+    g, w1, w2 = old[0][i], q.wide[old[0][i], 0], q.wide[old[0][i], 1]
+    p1, p2 = q.near[g] * np.exp(-0.5 * (r / w1) ** 2) / w1**2, (1 - q.near[g]) * np.exp(-0.5 * (r / w2) ** 2) / w2**2
+    p = p1 / (p1 + p2 + 1e-300)
+    s = lambda w: np.bincount(g, weights=w, minlength=G) + 1e-3  # noqa: E731
+    wide = np.stack([np.sqrt(s(p * r**2) / 2 / s(p)), np.sqrt(s((1 - p) * r**2) / 2 / s(1 - p))], 1)
+    return Costs(goes, grows / grows.sum(-1, keepdims=True), (born + 0.5) / steps / area[:, None], wide.clip(30, 400), (s(p) / s(np.ones(len(p)))).clip(0.05, 0.95))
+
+
+def belts():
+    """[G]: the area (10⁶ km²) in which the pairs of a group are born, both hemispheres."""
+    edge = np.sin(np.deg2rad([0, *Costs.BELTS, 90]))
+    return np.tile(4 * np.pi * 6.371**2 * np.diff(edge), 2 * len(ROWS))
+
+
+def learn(a):
+    co, t0 = np.load(os.path.join(ROOT, a.starts, "static.npz")), time.time()
+    q = Costs.first(2 * len(ROWS))
+    chain = Chain(co["lat"].astype(float), co["lon"].astype(float), MOVES, costs=q.state())
+    moves, old, new, steps = gathered(a, chain, a.years, a.every)
+    print(f"{steps} steps of {a.years}: {len(old[0])} pairs, {len(new[0])} after them, {len(moves[0])} possible moves ({time.time() - t0:.0f} s)", flush=True)
+    last = None
+    for k in range(a.rounds):
+        mate, gain = combine(q, moves, old, new)
+        on = mate[moves[0]] == moves[1]
+        print(f"round {k}: gain {gain[on].sum() / steps:.1f} a step, {np.mean(mate >= 0):.4f} go on, {0.0 if last is None else np.mean(mate != last):.4f} of the pairs combined anew ({time.time() - t0:.0f} s)", flush=True)
+        q, last = learned(q, moves, old, new, mate, steps, belts()), mate
+    np.savez(os.path.join(ROOT, a.costs), **q.state())
+    told(q)
+
+
+def told(q):
+    name = [f"{r} {k}" for r in ROWS for k in ("high", "low")]
+    for g in range(len(q.near)):
+        print(f"  {name[g // len(BELT)]:10s} {BELT[g % len(BELT)]:7s} goes on by depth " + " ".join(f"{v:.2f}" for v in q.goes[g]) + f"; {q.wide[g, 0]:.0f} km ({q.near[g]:.2f}) and {q.wide[g, 1]:.0f} km"
+              f" from where the wind took it; deeper than .5 {4 * q.birth[g, 2:].sum():.2f} are born a day in 10⁶ km²")
+
+
+def laws(a):
+    """How long the pairs live, chance taken off."""
+    co, q = np.load(os.path.join(ROOT, a.starts, "static.npz")), np.load(os.path.join(ROOT, a.costs))
+    q = Costs(**{k: q[k] for k in q.files})
+    chain, on = Chain(co["lat"].astype(float), co["lon"].astype(float), MOVES, costs=q.state()), []
+    for later in (1, 113):  # the next analysis; that of the same hour 28 days after it
+        moves, old, new, _ = gathered(a, chain, a.years, a.every, later)
+        mate = combine(q, moves, old, new)[0]
+        deep = old[2] >= np.log1p(a.deep)
+        on.append([np.bincount(old[0][deep], weights=w, minlength=len(q.near)) for w in (1.0 * (mate[deep] >= 0), None)])
+    seen, chance = (u.reshape(len(ROWS), 2, -1).sum(1) / v.reshape(len(ROWS), 2, -1).sum(1) for u, v in on)
+    go = (seen - chance) / (1 - chance)
+    print(f"pairs deeper than {a.deep:g} of {a.years}: how many are still there six hours later, by chance alone, in truth; their mean life")
+    for r, row in enumerate(ROWS):
+        print(f"  {row:6s}" + "; ".join(f"{b} {seen[r, k]:.2f} {chance[r, k]:.2f} {go[r, k]:.2f}, {6 / (1 - go[r, k]):.0f} h" for k, b in enumerate(BELT)))
+    return go
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["winds", "learn", "laws"])
+    ap.add_argument("--collection", default="runs/topo/frame/it1")
+    ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
+    ap.add_argument("--board", default="runs/topo/board")
+    ap.add_argument("--out", default="runs/topo/chains")
+    ap.add_argument("--costs", default="runs/topo/chains/costs.npz")
+    ap.add_argument("--years", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
+    ap.add_argument("--every", type=int, default=13, help="every so many-th analysis and the one after it (13: all hours of the day in turn)")
+    ap.add_argument("--first", type=int, default=0)
+    ap.add_argument("--rounds", type=int, default=12)
+    ap.add_argument("--deep", type=float, default=0.8)
+    a = ap.parse_args()
+    {"winds": winds, "learn": learn, "laws": laws}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()

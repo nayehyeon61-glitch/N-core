@@ -15,7 +15,8 @@ departure's own rms at that latitude. Per 5.625° cell and row it keeps
     east, north, variance    moments of the refined field about its cell mean: its slopes and its variance (what a
                              refinement holds apart from the topology)
 
-written as half floats: <out>/<year>/board.npy [times, 6 rows, 6, 32, 64].
+written as half floats: <out>/<year>.npy [times, 6 rows, 6, 32, 64]; and where in its cell the deepest high and the deepest low lies (design.md §65.45), to
+the north and to the east of the centre, 254 to a cell: <out>/<year>.place.npy [times, 6 rows, 2, 2, 32, 64].
 
     python scripts/topo/refined_board.py fetch --years 2013 2014 …
     OMP_NUM_THREADS=1 python scripts/topo/refined_board.py board --years 2013 --part 0/4
@@ -129,24 +130,28 @@ def board(a):
         T = np.load(os.path.join(a.fine, str(y), "vo.npy"), mmap_mode="r").shape[0]
         lo, hi = T * p // n, T * (p + 1) // n
         path = os.path.join(a.out, f"{y}.p{p}of{n}")
-        if os.path.exists(path + ".npy"):
+        if os.path.exists(path + ".npy") and os.path.exists(path + ".place.npy"):
             continue
-        out = np.zeros((hi - lo, len(ROWS), len(KEPT), *B.shape), np.float16)
+        out, place = np.zeros((hi - lo, len(ROWS), len(KEPT), *B.shape), np.float16), np.zeros((hi - lo, len(ROWS), 2, 2, *B.shape), np.int8)
         t0 = time.time()
         for i in range(lo, hi, a.batch):
             j = min(hi, i + a.batch)
-            out[i - lo:j - lo] = B(anomaly(a, y, slice(i, j), clim)).numpy().astype(np.float16)
+            x, at = B(anomaly(a, y, slice(i, j), clim), places=True)
+            out[i - lo:j - lo], place[i - lo:j - lo] = x.numpy().astype(np.float16), (254 * at).round().to(torch.int8).numpy()
             if (i - lo) // a.batch % 20 == 0:
                 print(f"{y} part {a.part}: {j - lo}/{hi - lo} times ({time.time() - t0:.0f} s)", flush=True)
-        np.save(path + ".tmp.npy", out)
-        os.replace(path + ".tmp.npy", path + ".npy")
+        kept = {"": out, ".place": place}
+        for k, v in kept.items():
+            np.save(path + ".tmp.npy", v)
+            os.replace(path + ".tmp.npy", f"{path}{k}.npy")
         print(f"{y} part {a.part} done ({time.time() - t0:.0f} s)", flush=True)
-        ps = [os.path.join(a.out, f"{y}.p{k}of{n}.npy") for k in range(n)]
-        if all(os.path.exists(q) for q in ps):
-            whole = np.concatenate([np.load(q) for q in ps])
-            assert len(whole) == T
-            np.save(os.path.join(a.out, f"{y}.tmp.npy"), whole)
-            os.replace(os.path.join(a.out, f"{y}.tmp.npy"), os.path.join(a.out, f"{y}.npy"))
+        ps = [os.path.join(a.out, f"{y}.p{k}of{n}") for k in range(n)]
+        if all(os.path.exists(f"{q}{k}.npy") for q in ps for k in kept):
+            for k in kept:
+                whole = np.concatenate([np.load(f"{q}{k}.npy") for q in ps])
+                assert len(whole) == T
+                np.save(os.path.join(a.out, f"{y}.tmp.npy"), whole)
+                os.replace(os.path.join(a.out, f"{y}.tmp.npy"), os.path.join(a.out, f"{y}{k}.npy"))
             json.dump({"rows": ROWS, "kept": KEPT, "times": T}, open(os.path.join(a.out, "about.json"), "w"))
             print(f"{y} whole", flush=True)
 

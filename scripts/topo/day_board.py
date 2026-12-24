@@ -39,6 +39,7 @@ import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 import day_operator as dop  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, season  # noqa: E402
+from ncore.stochastic.chain import Chain  # noqa: E402
 from ncore.stochastic.refined import LEVELS, MOVES, ROWS, BoardNets, Carrier, CoarsePairs, Kept, Motion, path, sown  # noqa: E402
 
 ROOT = df.ROOT
@@ -81,14 +82,20 @@ def own_pairs(a, h, dates, x, keep):
 
 def motion_of(a, keep, z, days, doy, on):
     """What the board's steps of six hours need of the collection, as ``refined.Motion`` and, for the winds that it adds, the time-mean state's
-    vorticity [3, 3, M] (what the rows are departures from). The winds' yearly cycles are filled in with every hour, their units with the first."""
+    vorticity [3, 3, M] (what the rows are departures from). The winds' yearly cycles are filled in with every hour, their units with the first. With
+    ``--exact`` the pairs go one by one from where they are, and their combinations cost what ``--costs`` says."""
     import torch
     from day_noise import tables_of
     q, H, W = SimpleNamespace(board=a.board), len(keep["lat"]), len(keep["lon"])
     clim = np.stack([dn.seasonal_fit(dn.board_channels(q, [days[i] for i in on], -6 * (h + 1), PAIRS), doy[on]) for h in range(4)])
     zeta = keep["own"]["rows"][: len(LEVELS)]
     xbar = torch.as_tensor(tables_of(z["world"])[0]["xbar"])[:, zeta].double() @ torch.as_tensor(z["fwd"]).double()
-    move = Motion(Carrier(keep["lat"], keep["lon"], keep["deg"], keep["to_grid"]), range(3), clim, np.zeros((4, 3, 6, H, W)), np.ones(6), np.ones(len(PAIRS) * len(ROWS)), keep["lon"])
+    chain = None
+    if a.exact:
+        with np.load(os.path.join(ROOT, a.costs)) as c:
+            keep["chain"] = {"spread": a.spread, "costs": dict(c)}
+        chain = Chain(keep["lat"], keep["lon"], MOVES, **keep["chain"])
+    move = Motion(Carrier(keep["lat"], keep["lon"], keep["deg"], keep["to_grid"]), range(3), clim, np.zeros((4, 3, 6, H, W)), np.ones(6), np.ones(len(PAIRS) * len(ROWS)), keep["lon"], chain)
     return move, xbar.float()
 
 
@@ -140,6 +147,9 @@ def pairs_of(a, hours):
                 move, mean = motion_of(a, keep, z, days, doy[ok], on)
             clim, blows = move.clim[h], lambda i: move.wind(torch.from_numpy(vorticity[i]), S[i], h)  # noqa: B023, E731
             move.mean_wind[h] = move.carrier.wind(torch.from_numpy(cycle[:, keep["own"]["rows"][: len(LEVELS)]]).float() + mean).numpy()
+            before = torch.from_numpy(was)
+            if a.exact:
+                before = torch.cat([before, torch.from_numpy(dn.place_channels(q, days, a.step - 6 * (h + 1))).float()], 1)
         else:
             clim = dn.seasonal_fit(now[on], doy[ok][on])
             was -= np.tensordot(S, clim, 1)
@@ -153,13 +163,18 @@ def pairs_of(a, hours):
                 v = np.mean([(blows(i).numpy() ** 2 * w).mean((0, 2, 3)) for i in np.array_split(on[::7], 8)], 0) / w.mean()
                 v = np.sqrt(np.repeat(v.reshape(-1, 2).mean(1), 2))  # one unit for the two components of a level's wind
                 move.unit, move.wind_unit = (torch.as_tensor(np.float32(v))[None, :, None, None] for v in (keep["unit"], v))
-                keep["motion"] = {"share": MOVES, "zeta": keep["own"]["rows"][: len(LEVELS)], "wind": move.mean_wind, "wind_unit": np.float32(v)}
+                keep["motion"] = {"share": MOVES, "zeta": keep["own"]["rows"][: len(LEVELS)], "wind": move.mean_wind, "wind_unit": np.float32(v),
+                                  **({"chain": keep.pop("chain")} if a.exact else {})}
         keep["limit"] = np.maximum(keep.get("limit", 0), np.max([de.limits(x[i]) for i in np.array_split(on, -(-len(on) // 256))], 0))
         for i in np.array_split(np.arange(T), -(-T // 256)):
             j = k * T + i
             D["x"][j, :P], D["x"][j, P:] = x[i], (own[i] - keep["own"]["mean"][None, :, None, None]) / keep["own"]["sd"][None, :, None, None]
             D["z"][j] = now[i] / keep["unit"][None, :, None, None]
-            D["was"][j] = was[i] / keep["unit"][None, :, None, None] if a.step == 24 else move(blows(i), torch.from_numpy(was[i]), S[i], h).numpy()
+            if a.step == 24:
+                D["was"][j] = was[i] / keep["unit"][None, :, None, None]
+            else:
+                wind = blows(i)
+                D["was"][j] = move(wind, before[i], S[i], h, move.pairs(wind, before[i])).numpy()
     return D, keep
 
 
@@ -217,11 +232,13 @@ class Fitter:
                     seen[:] = 0
         net.eval()
 
-    def panel(self, tr):
-        """The networks, that of the mean and the size fitted on the times ``tr``."""
+    def panel(self, tr, state=None):
+        """The networks, that of the mean and the size fitted on the times ``tr``; both go on from ``state``."""
         t, a = self.t, self.a
         t.manual_seed(a.seed)
         nets = BoardNets(self.n_c, self.K, a.width, a.blocks, a.drop)
+        if state is not None:
+            nets.load_state_dict(state)
 
         def loss(i, mirrored):
             z, c = self.board(i), self.conditions(i, a.forget)
@@ -414,7 +431,7 @@ def seeds(a):
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
     ck, res = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False), json.load(open(os.path.join(out, f"{a.name}.json")))
-    a.collection, a.train, a.step = ck["collection"], ck["train"], ck.get("step", 24)
+    a.collection, a.train, a.step, a.exact = ck["collection"], ck["train"], ck.get("step", 24), "chain" in ck.get("motion", {})
     D, keep = pairs_of(a, ck["hours"])
     F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
     nets.load_state_dict(ck["state"])
@@ -451,7 +468,8 @@ def fit(a):
     F, train = Fitter(a, D, keep), np.isin(D["year"], a.train)
     tr, te = np.where(train & np.isin(D["hour"], a.hours))[0], np.where((D["year"] == a.year) & (D["hour"] == 3))[0]
     print(f"{len(tr)} times of {a.train} fitted, {len(te)} of {a.year} read; {F.n_c} conditions", flush=True)
-    nets = F.panel(tr)
+    begun = torch.load(os.path.join(out, f"{a.begin}.pt"), map_location="cpu", weights_only=False) if a.begin else {}
+    nets = F.panel(tr, begun.get("state"))
     said, res = F.said(nets, tr), {}
     some = np.arange(0, len(tr), max(1, len(tr) // 500))
     res["fitted"] = tell("fitted days", D, said[some], tr[some])
@@ -462,7 +480,7 @@ def fit(a):
     nets.panel.half = nets.flow.half = False
     if a.times:
         nets.reach = torch.as_tensor(reach, dtype=torch.float32)[:, None, :, None, None]
-        keep["seeds"] = sow(a, D, F, nets, a.hours, keep)
+        keep["seeds"] = sow(a, D, F, nets, a.hours, keep, begun.get("seeds"))
         keep.update(depths(a, D, F, nets, keep, a.hours, keep["seeds"]))
         nets.reach = None
     ck = {**{k: v for k, v in keep.items() if k != "rows"}, "rows": json.dumps(keep["rows"]), "state": nets.state_dict(), "n_c": F.n_c, "K": F.K, "width": a.width, "blocks": a.blocks, "reach": reach, "steps": a.steps,
@@ -551,13 +569,21 @@ def chain(a, D, S, res):
     winds = R.motion.wind_unit
 
     def on(z, i, h):
-        """The boards [n, K, H, W] after those ``z`` of six hours before, at the hour ``h`` of the days ``i`` [n]."""
+        """The boards [n, K, H, W] after those ``z`` of six hours before, at the hour ``h`` of the days ``i`` [n]; as chains with their places."""
         j = at[h][i]
         blow = torch.from_numpy(D["was"][j][:, 2 * K: 2 * K + 6].astype(np.float32)) * winds
-        return R.told(torch.from_numpy(D["x"][j].astype(np.float32)), None, S[j], gen, was=R.motion(blow, z, S[j], h), hour=h)
+        return R.goes_on(torch.from_numpy(D["x"][j].astype(np.float32)), blow, z, S[j], gen, hour=h)
+
+    def begun(i):
+        """The boards of the analyses at the ends of the days ``i``."""
+        z, j = torch.from_numpy(true(i, 3)), at[3][i]
+        if not R.placed:
+            return z
+        ends = [dt.date(int(y), 1, 1) + dt.timedelta(days=int(d) + 1) for y, d in zip(D["year"][j], D["doy"][j])]
+        return torch.cat([z, torch.from_numpy(dn.place_channels(SimpleNamespace(board=a.board), ends, 0)).float()], 1)
 
     t0, back = time.time(), 5
-    z = torch.from_numpy(true(days[:1] - 1, 3)).expand(M, -1, -1, -1) if days[0] else None
+    z = begun(days[:1] - 1).expand(M, -1, -1, -1) if days[0] else None
     area, was, born, gone, place, crps = np.zeros((2, K)), ([], []), np.zeros((2, back, K)), np.zeros((2, back, K)), np.zeros((3, K)), np.zeros((2, K))
     rng, mean = np.random.default_rng(0), lambda b: (b * w).mean((-2, -1))
     near = np.abs((D["doy"][at[3]][past][None] - D["doy"][at[3]][days][:, None] + 182) % 365 - 182) <= 10
@@ -567,12 +593,13 @@ def chain(a, D, S, res):
         z = on(z, i, h)
         c = np.tensordot(S[at[h][i[:1]]], R.clim[h], 1).astype(np.float32)
         now = true(i[:1], h)
-        d, y = (z.numpy() - c) / unit, (now - c) / unit
+        own = z[:, :K].numpy()
+        d, y = (own - c) / unit, (now - c) / unit
         other = D["z"][at[h][rng.choice(past[near[n]], M)]].astype(np.float32)
         crps += np.stack([mean(dop.fair_crps(v, y[0])) for v in (d, other)]) / len(steps)
         m = d.mean(0)
         place += np.stack([mean(m * y[0]), mean(m * m), mean(y[0] * y[0])])
-        for k, v in enumerate((now, z.numpy())):
+        for k, v in enumerate((now, own)):
             deep = v >= cut
             area[k] += mean(deep).mean(0)
             for b, old in enumerate(reversed(was[k])):
@@ -596,12 +623,12 @@ def chain(a, D, S, res):
     # from true boards
     starts = days[1:][:: max(1, len(days) // 40)]
     starts, told = starts[starts + 1 < len(at[3])], []
-    z = torch.from_numpy(np.repeat(true(starts - 1, 3), M, 0))
+    z = begun(starts - 1).repeat_interleave(M, 0)
     for n in range(8):
         h, i = n % 4, starts + n // 4
         z = on(z, np.repeat(i, M), h)
         y = D["z"][at[h][i]].astype(np.float32)
-        d = (z.numpy() - np.tensordot(S[at[h][np.repeat(i, M)]], R.clim[h], 1)) / unit
+        d = (z[:, :K].numpy() - np.tensordot(S[at[h][np.repeat(i, M)]], R.clim[h], 1)) / unit
         d = d.reshape(len(i), M, *d.shape[1:]).mean(1)
         told.append(mean(d * y).mean(0) / np.sqrt(mean(d * d).mean(0) * mean(y * y).mean(0)))
     print("  the members' mean and the truth, 6, 12 … 48 h after a true board: " + ", ".join(g(v) for v in told), flush=True)
@@ -618,7 +645,7 @@ def test(a):
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.name}.pt"), map_location="cpu", weights_only=False)
-    a.collection, a.train, a.step = ck["collection"], ck["train"], ck.get("step", 24)
+    a.collection, a.train, a.step, a.exact = ck["collection"], ck["train"], ck.get("step", 24), "chain" in ck.get("motion", {})
     D, _ = pairs_of(a, [3] if a.step == 24 else [0, 1, 2, 3])
     (score if a.step == 24 else chain)(a, D, season(D["doy"]), json.load(open(os.path.join(ROOT, a.out_dir, f"{a.name}.json"))))
 
@@ -634,6 +661,10 @@ def main():
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--hours", type=int, nargs="+", default=[0, 1, 2, 3])
     ap.add_argument("--step", type=int, choices=[6, 24], default=24, help="fit: hours from one board to the next; with 6 the wind carries it (``refined.Motion``)")
+    ap.add_argument("--exact", action="store_true", help="with --step 6: the board is a chain, its pairs go with the wind from their exact places (``chain.Chain``)")
+    ap.add_argument("--spread", type=float, default=90.0, help="with --exact: km, how far around where the wind takes it a pair is expected")
+    ap.add_argument("--costs", default="runs/topo/chains/costs.npz", help="with --exact: of the combinations (``pair_chains.py learn``)")
+    ap.add_argument("--begin", help="fit: the networks and the seeds go on from those of this board, which is told of the same things")
     ap.add_argument("--name", default="z1")
     ap.add_argument("--to", help="seeds: the name of the file with them")
     ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")

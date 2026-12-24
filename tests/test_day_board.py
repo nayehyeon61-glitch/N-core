@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 
+from ncore.stochastic.chain import LEAST, Costs
 from ncore.stochastic.day_operator import DayOperator
 from ncore.stochastic.fine import harmonics
 from ncore.stochastic.panel import season, within
@@ -48,7 +49,8 @@ def world(tmp_path, monkeypatch):
         np.save(tmp_path / f"{y}.npy", np.zeros(1))
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
     a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
-                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, reach=4000.0, members=4, days=30, seed=0, times=0, rounds=3)
+                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, reach=4000.0, members=4, days=30, seed=0, times=0, rounds=3,
+                        exact=False, spread=90.0, costs=None, begin=None)
     return a, truth, boards, basis, dates
 
 
@@ -147,6 +149,70 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
         assert z.shape == (3, K, H, W) and (seen[0] - torch.tensor(D["was"][at].astype(np.float32))).abs().max() < 0.02
         east = np.corrcoef(seen[0][:, K:2 * K, 2:-2].ravel(), seen[0][:, :K, 2:-2].roll(1, -1).ravel())[0, 1]
         assert east > 0.95  # carried by one cell
+    torch.set_num_threads(threads)
+
+
+def test_a_board_that_is_a_chain_of_pairs_at_their_places(world, monkeypatch, tmp_path, capsys):
+    """A planet that turns by two fifths of a cell in six hours, and pairs that live for 60 hours. Cell by cell the wind smears the board; pairs that know
+    where they are arrive in the right cell, and in the core as in the fit."""
+    a, truth, _, basis, dates = world
+    rng, T, threads, n = np.random.default_rng(2), len(dates), torch.get_num_threads(), (K, H, W)
+    lat, xbar = -90 + 180 * (np.arange(H) + 0.5) / H, np.zeros((3, 27, H * W))
+    for p, share in zip((250, 500, 850), MOVES):
+        xbar[0, LEVELS.index(p)] = (0.4 * 2 * (2 * np.pi / W / 21600) * np.sin(np.deg2rad(lat))[:, None] * np.ones(W)).ravel() / share
+    truth[:, :, :13] *= 1e-3  # hardly any wind but this
+
+    def fresh(share):
+        """[3, K, H, W]: depth, place to the north and to the east."""
+        return np.stack([rng.uniform(LEAST + 0.1, 1.5, n), *rng.uniform(-0.5, 0.5, (2, *n))]) * (rng.random(n) < share)
+
+    def later(b):
+        b = b * (rng.random(n) < 0.9)
+        b[2] += 0.4 * (b[0] > 0)
+        over = b[2] > 0.5
+        came = np.roll((b - np.array([0, 0, 1.0])[:, None, None, None]) * over, 1, -1)
+        out = fresh(0.03)
+        for v in (b * ~over, came):  # the deeper one is what a cell shows
+            out = np.where(v[0] > out[0], v, out)
+        return out
+
+    chains = np.zeros((T, HOURS + 1, 3, *n))
+    for i in range(T):
+        chains[i, 0] = chains[i - 1, 4] if i and dates[i] - dates[i - 1] == dt.timedelta(days=1) else fresh(0.2)
+        for h in range(HOURS):
+            chains[i, h + 1] = later(chains[i, h])
+
+    def at(d, back):
+        return chains[dates.index(d), -back // 6] if d in dates else chains[dates.index(d - dt.timedelta(days=1)), 4]
+
+    flat = lambda v: v[1:].swapaxes(0, 1).reshape(2 * K, H, W)  # noqa: E731
+    monkeypatch.setattr(script.dn, "board_channels", lambda a, days, back, kept: np.stack([at(d, back)[0] for d in days]).astype(np.float32))
+    monkeypatch.setattr(script.dn, "place_channels", lambda a, days, back: np.stack([flat(at(d, back)) for d in days]).astype(np.float16))
+    monkeypatch.setattr("day_noise.tables_of", lambda w: ({"xbar": torch.tensor(xbar)}, {}))
+    basis["world"] = "none"
+    np.savez(tmp_path / "costs.npz", **Costs.first(K).state())
+    a.step, a.hours, a.days, a.epochs, a.flow_epochs, a.costs = 6, [0, 1, 2, 3], 6, 1, 1, str(tmp_path / "costs.npz")
+    alike = lambda D: np.corrcoef(*(v[:, :, 2:-2].astype(np.float64).ravel() for v in (D["was"][:, K:2 * K], D["z"])))[0, 1]  # noqa: E731
+    cells = alike(script.pairs_of(a, a.hours)[0])
+    a.exact, a.name = True, "chain"
+    script.fit(a)
+    R, (D, keep) = RefinedBoard(str(Path(a.out_dir) / "chain.pt")), script.pairs_of(a, a.hours)
+    assert alike(D) > 0.8 and alike(D) > cells + 0.1
+    assert R.placed and "after a true board" in capsys.readouterr().out
+    for h in (0, 3):
+        ix = np.where((D["year"] == 2017) & (D["hour"] == h))[0][:3]
+        o, cycle = truth[:, h], _cycle(truth[:, h], {k: D[k][D["hour"] == h] for k in ("doy", "year")})
+        x, S, seen, told = torch.tensor(o[-30:][:3] - np.tensordot(season(D["doy"][ix]), cycle, 1)).float(), season(D["doy"][ix]), [], R.told
+        monkeypatch.setattr(R, "told", lambda c, before, S, g, centred, was, hour: seen.append(was) or told(c, before, S, g, centred, was, hour))  # noqa: B023
+        before = torch.tensor(np.stack([np.concatenate([v[0], flat(v)]) for v in chains[-30:][:3, h]])).float()
+        z = R(x, before, S, torch.Generator().manual_seed(0), hour=h)
+        monkeypatch.setattr(R, "told", told)
+        assert (seen[0] - torch.tensor(D["was"][ix].astype(np.float32))).abs().max() < 0.02
+        assert z.shape == (3, 3 * K, H, W) and z[:, K:].abs().max() <= 0.5 and not z[:, K:][(z[:, :K] <= LEAST).repeat_interleave(2, 1)].any()
+    # and another board's networks may go on from its own
+    a.lr = 1e-12
+    for u, v in zip(script.Fitter(a, D, keep).panel(np.arange(16), R.nets.state_dict()).state_dict().values(), R.nets.state_dict().values()):
+        assert torch.allclose(u, v, atol=1e-6)
     torch.set_num_threads(threads)
 
 

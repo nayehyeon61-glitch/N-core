@@ -1,0 +1,88 @@
+"""Which pair goes on as which, and what that costs, learned from the boards alone (scripts/topo/pair_chains.py, design.md §65.45)."""
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
+import pair_chains as pc  # noqa: E402
+
+LAT, LON, K, T = -87.1875 + 5.625 * np.arange(32), 5.625 * np.arange(64), 12, 160
+TURN, OFF, BORN = 0.4, 100.0, 0.05  # cells to the east in six hours; km that the wind leaves unsaid; births in 10⁶ km² and six hours
+A = 6371.0
+
+
+def chains(rng):
+    """The boards of pairs that turn with the planet: the flat ones live on with a chance of one half, the deep ones with nine tenths."""
+    pairs, out, place = np.zeros((0, 4)), np.zeros((T, 6, 6, 32, 64), np.float16), np.zeros((T, 6, 2, 2, 32, 64), np.int8)
+    for t in range(T):
+        k, z, y, x = pairs.T
+        on = rng.random(len(k)) < np.where(z < np.log(1.8), 0.5, 0.9)
+        north, east = OFF * rng.standard_normal((2, len(k)))
+        y2, x2 = y + np.degrees(north / A), (x + TURN * 5.625 + np.degrees(east / A / np.cos(np.deg2rad(y)).clip(0.05))) % 360
+        n = rng.poisson(BORN * 4 * np.pi * (A / 1e3) ** 2 * K)
+        new = np.stack([rng.integers(0, K, n), np.where(rng.random(n) < 0.5, np.log(1.6), np.log(2.8)), np.degrees(np.arcsin(rng.uniform(-1, 1, n))), rng.uniform(0, 360, n)], 1)
+        pairs = np.concatenate([np.stack([k, z, y2, x2], 1)[on & (np.abs(y2) < 90)], new])
+        k, z, y, x = pairs[np.argsort(pairs[:, 1])].T  # a cell shows the deepest, the last
+        k, j, i = k.astype(int), np.round((y - LAT[0]) / 5.625).astype(int).clip(0, 31), np.round(x / 5.625).astype(int)
+        out[t, k // 2, k % 2, j, i % 64] = np.expm1(z)
+        place[t, k // 2, k % 2, :, j, i % 64] = np.round(254 * np.stack([(y - LAT[j]) / 5.625, x / 5.625 - i], 1).clip(-0.5, 0.5))
+    return out, place
+
+
+def test_the_costs_are_learned_from_the_boards_alone(tmp_path, monkeypatch, capsys):
+    out, place = chains(np.random.default_rng(0))
+    np.save(tmp_path / "2016.npy", out)
+    np.save(tmp_path / "2016.place.npy", place)
+    np.savez(tmp_path / "static.npz", lat=LAT, lon=LON)
+    wind = np.zeros((T, 6, 32, 64), np.float16)
+    for m, share in enumerate(pc.MOVES):  # east, what a level's pairs go with is that share of it
+        wind[:, 2 * m] = (np.deg2rad(TURN * 5.625) * A * 1e3 / 21600 * np.cos(np.deg2rad(LAT)) / share)[None, :, None]
+    np.savez(tmp_path / "wind.npz", wind=wind, year=np.full(T, 2016, np.int16), index=np.arange(T, dtype=np.int16))
+    a = SimpleNamespace(starts=str(tmp_path), board=str(tmp_path), out=str(tmp_path), costs=str(tmp_path / "costs.npz"), years=[2016], every=1, first=0, rounds=6, deep=1.0)
+    pc.learn(a)
+    q = pc.Costs(**np.load(a.costs))
+    flat, deep = pc.Costs.depth(np.log([1.6, 2.8]))
+    seen = np.arange(len(q.near)) % 4 < 3  # the caps near the poles are small
+    assert abs(q.goes[seen, flat].mean() - 0.5) < 0.06 and abs(q.goes[seen, deep].mean() - 0.9) < 0.04
+    assert np.diagonal(q.grows[seen], 0, 1, 2)[:, [flat, deep]].min() > 0.8  # a pair keeps its depth
+    off = np.sqrt(q.near * q.wide[:, 0] ** 2 + (1 - q.near) * q.wide[:, 1] ** 2)
+    assert abs(off[seen].mean() / OFF - 1) < 0.2
+    assert abs(q.birth[seen][:, [flat, deep]].sum(1).mean() / BORN - 1) < 0.25
+    go = pc.laws(a)
+    assert np.abs(go[:, :3] - 0.9).max() < 0.05 and "by chance alone" in capsys.readouterr().out
+
+
+def test_the_winds_of_a_collection_are_those_of_the_operator(tmp_path, monkeypatch):
+    """Departures from the yearly mean state, in the units of every part, back on the grid with that mean and its season."""
+    import torch
+    import day_net as dn
+
+    from ncore.stochastic.fine import harmonics
+    from ncore.stochastic.panel import season
+
+    levels, rng = [50, 250, 500, 850], np.random.default_rng(1)
+    to_modes, to_grid, deg = (np.asarray(v).T if np.ndim(v) == 2 else v for v in harmonics(LAT, LON, 8))
+    V, unit = 32 * 64, np.array([1.0, 2.0, 4.0, 8.0, 1.0])[:, None]
+    zeta = rng.normal(size=(3, 4, 4, len(deg))) * 1e-5 * (deg > 0)  # [days, hours, rows, modes]
+    xbar = np.zeros((3, 4, V))
+    xbar[0] = 1e-5 * np.sin(np.deg2rad(LAT)).repeat(64)
+    truth = np.concatenate([zeta - (season(np.arange(3)) @ (xbar @ to_modes).reshape(3, -1)).reshape(3, 1, 4, -1), np.zeros((3, 4, 1, len(deg)))], 2)
+    part = tmp_path / "p"
+    part.mkdir()
+    json.dump({"done": 3}, open(part / "state.json", "w"))
+    monkeypatch.setattr("day_frame.load", lambda out, names=(): {"rows": {"zeta": [0, 4]}, "levels": np.array(levels), "inv": to_grid, "fwd": to_modes, "deg": deg, "world": "none",
+                                                                "dates": np.array(["2016-01-01", "2016-01-02", "2016-01-03"])})
+    monkeypatch.setattr("day_frame.parts", lambda out: [str(part)])
+    monkeypatch.setattr("day_frame.stored", lambda p, name: (truth / unit, unit))
+    monkeypatch.setattr("day_noise.tables_of", lambda w: ({"xbar": torch.tensor(xbar)}, {}))
+    monkeypatch.setattr(dn, "sphere", lambda V: (V, None))
+    monkeypatch.setattr(dn, "cells_to_grid", lambda V, faces, lat, lon: np.eye(V))
+    np.savez(tmp_path / "static.npz", lat=LAT, lon=LON)
+    pc.winds(SimpleNamespace(collection="c", starts=str(tmp_path), out=str(tmp_path)))
+    w = np.load(tmp_path / "wind.npz")
+    assert w["wind"].shape == (12, 6, 32, 64) and list(w["index"][:5]) == [4, 5, 6, 7, 8] and set(w["year"]) == {2016}
+    want = pc.Carrier(LAT, LON, deg, to_grid.astype(np.float32)).wind(torch.tensor(zeta[1, 2, 1:4][None]).float())[0]
+    assert np.abs(w["wind"][6] - want.numpy()).max() < 0.02 * np.abs(want.numpy()).max()

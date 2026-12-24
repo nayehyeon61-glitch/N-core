@@ -43,6 +43,40 @@ def test_every_pair_shows_its_depth_in_the_cell_of_its_centre():
     assert np.allclose(y[1, 3, 0], 0.5 * high, atol=1e-2) and not y[0, 1:].any() and not y[1, 0].any()
 
 
+def test_the_place_of_a_pair_in_its_cell(tmp_path, monkeypatch, capsys):
+    """Seen from the cell's centre, to the north and to the east; what ``board`` keeps of it in files is what a forecast starts with."""
+    from types import SimpleNamespace
+
+    import datetime as dt
+    import torch
+    from ncore.forecast import Forecaster
+
+    highs, low = {(30.0, 60.0): 5.0, (42.0, 150.0): 3.0, (-30.0, 240.0): 2.0}, (-40.5, 90.0)
+    x = np.zeros((3, 6, len(LAT), len(LON)), np.float32)
+    x[1, 4] = sum(bump(*at, h) for at, h in highs.items()) + bump(*low, -4.0) + bump(10.5, 300.0, -6.0)
+    B = rb.Board(LAT, LON, CLAT, CLON, np.ones((6, len(LAT))))
+    y, at = B(x, places=True)
+    assert np.array_equal(y.numpy(), B(x).numpy()) and at.shape == (3, 6, 2, 2, 32, 64) and at.abs().max() <= 0.5
+    for kind, (lat, lon) in ((0, (42.0, 150.0)), (0, (-30.0, 240.0)), (1, low)):
+        i, j = cell(lat, lon)
+        assert np.allclose(at[1, 4, kind, :, i, j], [(lat - CLAT[i]) / 5.625, (lon - CLON[j]) / 5.625], atol=1e-5)
+    assert not at[0].any() and not at[1, 4, 0][:, y[1, 4, 0] == 0].any()
+    # in two parts, as files
+    (tmp_path / "fine" / "2015").mkdir(parents=True)
+    np.savez(tmp_path / "fine" / "static.npz", lat=LAT, lon=LON)
+    np.savez(tmp_path / "static.npz", lat=CLAT, lon=CLON)
+    np.save(tmp_path / "fine" / "2015" / "vo.npy", np.zeros((8, 1)))  # January 1 and 2, the fields at 18 UTC of the second day
+    monkeypatch.setattr(rb, "reference", lambda a: (None, np.ones((6, len(LAT)))))
+    monkeypatch.setattr(rb, "anomaly", lambda a, year, i, clim: x[(np.arange(i.start, i.stop) == 7).astype(int)])
+    for part in ("0/2", "1/2"):
+        rb.board(SimpleNamespace(out=str(tmp_path / "board"), fine=str(tmp_path / "fine"), coarse=str(tmp_path), years=[2015], part=part, batch=4))
+    op = SimpleNamespace(board_dir=str(tmp_path / "board"), refined=SimpleNamespace(placed=True))
+    start = Forecaster._board(op, torch.tensor([dt.datetime(2015, 1, 2, 18, tzinfo=dt.timezone.utc).timestamp()]))
+    assert start.shape == (1, 36, 32, 64) and "2015 whole" in capsys.readouterr().out
+    assert np.allclose(start[0, :12], np.log1p(y[1, :, :2].numpy().reshape(12, 32, 64)), atol=1e-3)
+    assert np.allclose(start[0, 12:], at[1].numpy().reshape(24, 32, 64), atol=0.003)
+
+
 def test_the_moments_are_those_about_the_cell_s_mean():
     east = np.sin(np.deg2rad(LON))[None] * np.ones((len(LAT), 1))
     north = np.sin(np.deg2rad(LAT))[:, None] * np.ones((1, len(LON)))

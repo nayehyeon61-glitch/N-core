@@ -99,6 +99,17 @@ def board_channels(a, dates, back, kept):
     return np.where(signed, np.sign(x) * np.log1p(np.abs(x)), np.log1p(np.abs(x)))
 
 
+def place_channels(a, dates, back):
+    """Where in their cells the pairs of the refined field ``back`` hours before the starts lie, [T, 2 · 12, …] (half precision): of every kind to the north
+    and to the east of the cell's centre, in cells (``refined_board.py``)."""
+    when = [dt.datetime(d.year, d.month, d.day, 18) - dt.timedelta(hours=back) for d in dates]
+    maps = {y: np.load(os.path.join(ROOT, a.board, f"{y}.place.npy"), mmap_mode="r") for y in sorted({t.year for t in when})}
+    out = np.empty((len(when), 24, *next(iter(maps.values())).shape[-2:]), np.float16)
+    for n, t in enumerate(when):
+        out[n] = maps[t.year][(t - dt.datetime(t.year, 1, 1)).days * 4 + t.hour // 6].reshape(out.shape[1:]) / np.float32(254)
+    return out
+
+
 def fit(a):
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
