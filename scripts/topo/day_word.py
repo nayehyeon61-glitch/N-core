@@ -179,7 +179,16 @@ def main():
     net.net.to(memory_format=torch.channels_last)
     opt, rng, seen = muon.steps(net.net, a.steps, a.lr, a.decay, a.faster), np.random.default_rng(a.seed), []
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=-(-len(learn) // a.batch) * a.epochs, pct_start=0.15)
-    for ep in range(a.epochs):
+    first, part = 0, os.path.join(ROOT, a.dir, f"{a.name}.part")
+    if os.path.exists(part):  # the same fit was stopped: on from its last epoch
+        was = torch.load(part, map_location="cpu", weights_only=False)
+        if was["asked"] == vars(a):
+            for q, x in (("net", net.net), ("opt", opt), ("sched", sched)):
+                x.load_state_dict(was[q])
+            first, rng.bit_generator.state = was["epochs"], was["rng"]
+            torch.set_rng_state(was["torch"])
+            print(f"goes on after epoch {first}", flush=True)
+    for ep in range(first, a.epochs):
         net.train()
         for b in np.array_split(rng.permutation(learn), -(-len(learn) // a.batch)):
             b = [(b[b[:, 1] == h, 0], h) for h in range(4) if (b[:, 1] == h).any()]
@@ -196,8 +205,12 @@ def main():
         with torch.no_grad():
             print(f"epoch {ep + 1}: learnt {np.mean(seen):.4f}; {a.year}, {read(net, D, w, 5 if ep + 1 < a.epochs else 1)} ({time.time() - t0:.0f} s)", flush=True)
         seen.clear()
-        ck["word"] = {**k, "state": net.net.state_dict()}
-        torch.save({v: q for v, q in ck.items() if v not in ("seeds", "kept", "reach")}, file(a.name))
+        torch.save({"asked": vars(a), "net": net.net.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": rng.bit_generator.state, "torch": torch.get_rng_state(),
+                    "epochs": ep + 1}, part + ".new")
+        os.replace(part + ".new", part)
+    ck["word"] = {**k, "state": net.net.state_dict()}
+    torch.save({v: q for v, q in ck.items() if v not in ("seeds", "kept", "reach")}, file(a.name))
+    os.remove(part)
 
 
 if __name__ == "__main__":
