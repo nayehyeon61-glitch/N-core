@@ -821,7 +821,7 @@ class RiemannianGCM(nn.Module):
         # an analysis, balance and all: every day of a forecast is the day that they were fitted on.
         law = self.pi.annihilation
         P, start = law.P, law.pack(e0, doy)
-        held = start - law.pack(s0, doy)
+        held = self.held = start - law.pack(s0, doy)
         own = self.handed = [law.pack(s, doy) + held for s in passed]
         before = self.needed if follows else self.yesterday  # what the last day needed at its end
         gone = law(own, start, doy, before)

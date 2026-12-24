@@ -81,6 +81,10 @@ def main():
     ap.add_argument("--save-ends", action="store_true",
                     help="keep the channels of --save-fields at the end of every day too, NAME.ends.npy: a core that hands out the "
                          "mean of the day (day_means) has them, and only they can be set beside forecasts for one hour")
+    ap.add_argument("--save-rows", action="store_true",
+                    help="of a core with an annihilation at the day's end (design.md §65.32): keep that hour of every member on the "
+                         "modes, NAME.rows.npy [N, M, D, 3, rows, modes]: what the core says, with what the balance held back from the "
+                         "start, that part alone, and what annihilation, panel 1 and creation add")
     ap.add_argument("--no-save-mean", action="store_true",
                     help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
                          "(kept by default: a Kalman graph world, design.md §19)")
@@ -254,10 +258,13 @@ def main():
             allch = {f"{v}{p}": VARS.index(v) * L + lev.index(p) for v in VARS for p in lev}
             ci = [ch[c] if c in ch else allch[c] for c in a.save_fields]
             ends = [] if a.save_ends and ci and model.day_means else None
+            rows = [] if a.save_rows and model.pi is not None and model.pi.annihilation is not None else None
 
-            def day_log(m, i0=i0, tm=tm, t_b=t_b, ends=ends, ci=ci):
+            def day_log(m, i0=i0, tm=tm, t_b=t_b, ends=ends, rows=rows, ci=ci):
                 if ends is not None:
                     ends.append(to_arr(model._last[2])[:, ci].cpu().numpy())
+                if rows is not None:
+                    rows.append((torch.stack([model.handed[-1], model.held, model.needed], 1) @ model.pi.fwd).cpu().numpy())
                 if att is not None:  # the day of year of the equation's features moves with the lead
                     att.doy = day_of_year(tm + 86400.0 * int(m.split()[1].split("/")[0]))
                     att.eq.advance_noise(len(tm))  # and its noise patterns go one day on
@@ -291,17 +298,13 @@ def main():
                                                shape=(shp[0], *shp[2:]))
                 ta[i0:i0 + n] = tr[:, :, ci]
                 del fa, ta
-                if ends is not None:
-                    ep = os.path.join(a.out, f"{name}.ends.npy")
-                    ea = np.lib.format.open_memmap(ep, mode="r+" if os.path.exists(ep) and i0 > 0 else "w+", dtype=np.float32, shape=shp)
-                    ea[i0:i0 + n] = np.stack(ends, 1).reshape(n, M, D, len(ci), *out.shape[3:])
-                    del ea
-                if carried is not None:  # the board the operator carries on: [dates, M, D, pairs, H, W], ln(1 + depth)
-                    b = np.stack(carried.record, 1)
-                    bp = os.path.join(a.out, f"{name}.board.npy")
-                    ba = np.lib.format.open_memmap(bp, mode="r+" if os.path.exists(bp) and i0 > 0 else "w+", dtype=b.dtype, shape=(len(dates), M, *b.shape[1:]))
-                    ba[i0:i0 + n] = b.reshape(n, M, *b.shape[1:])
-                    del ba
+            for what, x in (("ends", ends), ("rows", rows), ("board", None if carried is None else carried.record)):
+                if x is not None:  # one array [n·M, …] a day → [N, M, D, …]
+                    x = np.stack(x, 1)
+                    p = os.path.join(a.out, f"{name}.{what}.npy")
+                    f = np.lib.format.open_memmap(p, mode="r+" if os.path.exists(p) and i0 > 0 else "w+", dtype=x.dtype, shape=(len(dates), M, *x.shape[1:]))
+                    f[i0:i0 + n] = x.reshape(n, M, *x.shape[1:])
+                    del f
             if model.exchange is not None:
                 bk = {k: v.reshape(n, M).mean(1) for k, v in model.exchange.budget(model.core, model.encode(
                     {**from_arr(torch.as_tensor(out[:, -1]), L), "t2m": xm["t2m"]})).items()}
