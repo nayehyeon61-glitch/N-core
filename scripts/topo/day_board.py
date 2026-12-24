@@ -281,48 +281,75 @@ def nearby(lat, W, reach):
     return np.where(r <= 1, inner, np.where(r < 2, outer, 0)).astype(np.float32)
 
 
-def sow(a, D, F, nets, hours, lat):
+def full(F, keep, hour, step, i, z):
+    """The boards ``z`` of the times ``i``, departures in units of a kind's size, as what they are: ln(1 + depth), with the season's and hour's mean."""
+    clim = np.asarray(keep["clim"], np.float32)
+    S = np.einsum("ts,tskyx->tkyx", F.S[i], clim[hour[i]] if step == 6 else clim[None].repeat(len(i), 0))
+    return z * F.t.as_tensor(np.float32(keep["unit"]))[None, :, None, None] + F.t.as_tensor(S).float()
+
+
+def sow(a, D, F, nets, hours, keep):
     """The flow sets out from noise in which every pair is by itself, and has to learn from the days what binds them: which kinds share a cell (a warm
-    pair at 250 hPa over a cold one at 500) and which lie beside each other. It learns that only in part. So the noise that it sets out from is given what
-    is missing: a factor of a covariance of all kinds and latitudes for every zonal wavenumber (``refined.sown``), moved ``--rounds`` times until the draws
-    at ``--times`` times of the fitted years are bound as what the panel leaves of them is; pairs farther apart than ``--reach`` km stay free."""
+    pair at 250 hPa over a cold one at 500) and which lie beside each other. It learns that only in part, and what it draws is smooth: it puts a deep pair
+    beside a deep one of its own kind, where nature's pairs take the room for themselves. So the noise that it sets out from is given what is missing: a
+    factor of a covariance of all kinds and latitudes for every zonal wavenumber (``refined.sown``), moved ``--rounds`` times until at ``--times`` times
+    of the fitted years the deep pairs of the draws (deeper than four fifths of nature's of the kind) are bound to each other as nature's are, and a kind has
+    the variance that the panel leaves of it. Pairs farther apart than ``--reach`` km stay free."""
     import torch
     ix, was = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
     ix, gen, (K, H, W) = np.sort(np.random.default_rng(a.seed).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed), D["z"].shape[1:]
     nets.panel.half = nets.flow.half = True
-    near, w, one = torch.as_tensor(nearby(lat, W, a.reach))[:, None, :, None], torch.as_tensor(D["w"][:, 0]) / H, torch.eye(K, dtype=torch.bool)
+    near, w, one = torch.as_tensor(nearby(keep["lat"], W, a.reach))[:, None, :, None], torch.as_tensor(D["w"][:, 0]) / H, torch.eye(K, dtype=torch.bool)
+    lags, rows = lambda C: torch.fft.irfft(C, n=W, dim=0).view(W, K, H, K, H), torch.arange(H)  # noqa: E731
 
-    def pull(L):
-        """how nature's and the drawn boards are bound where the panel has taken its part off: [2, W, K, H, K, H], by the columns between them"""
-        C = 0
+    def deep(v, level=None):
+        """(correlations [W, K, H, K, H], by the columns between them, of the deep pairs of the boards v [n, K, H, W], ``level``), the share [K, H] of a
+        latitude's cells that have none: nature's, and as many of what is drawn"""
+        x = torch.cat([v, *F.turned(v)]).permute(1, 2, 0, 3).flatten(2)
+        if level is None:
+            level = (x < torch.stack([torch.quantile(u[u > 1e-6][::7], 0.8) for u in x.flatten(1)])[:, None, None]).float().mean(-1)
+        k = (level * (x.shape[-1] - 1)).long()
+        d = (v > x.sort(-1).values.gather(-1, k[..., None])[None]).float() - (1 - level)[None, :, :, None]
+        c = lags(bound(d, F.kinds))
+        sd = torch.einsum("khkh->kh", c[0]).clamp_min(1e-4).sqrt()
+        return c / (sd[:, :, None, None] * sd), level
+
+    def drawn(L):
+        """the boards that are drawn, and the variance [2, K, H] of what the panel leaves in nature and in them"""
+        out, var = [], 0
         with torch.no_grad():
             for i in np.array_split(ix, -(-len(ix) // 32)):
                 c = F.conditions(i)
                 m, s = nets.guess(c)
                 e = torch.randn(m.shape, generator=gen)
                 z = nets.draw(e if L is None else sown(L, e), c, (m, s), a.steps)
-                C = C + torch.stack([bound((v - m) * (-0.5 * s).exp(), F.kinds) for v in (F.board(i), z)]) * (len(i) / len(ix))
-        return torch.fft.irfft(C, n=W, dim=1).view(2, W, K, H, K, H)
+                r = torch.stack([((v - m) * (-0.5 * s).exp()).square().mean((0, 3)) for v in (F.board(i), z)])
+                var = var + 0.5 * (r + r[:, F.kinds].flip(-1)) * (len(i) / len(ix))
+                out.append(full(F, keep, D["hour"], a.step, i, z))
+        return torch.cat(out), var
 
-    def correlations(C):
+    def told(c):
         """[4, K, K, H]: of a pair of kind k with one of kind l in the same cell, one and two cells farther west, one row farther south"""
-        sd, h = torch.einsum("khkh->kh", C[0]).sqrt(), torch.arange(H)
-        south = (h - 1).clamp_min(0)
-        c = torch.stack([C[x][:, h, :, y].permute(1, 2, 0) / (sd[:, None] * sd[None, :, y]) for x, y in ((0, h), (1, h), (2, h), (0, south))])
+        c = torch.stack([c[x][:, rows, :, y].permute(1, 2, 0) for x, y in ((0, rows), (1, rows), (2, rows), (0, (rows - 1).clamp_min(0)))])
         c[0] *= ~one[:, :, None]
         c[3, :, :, 0] = 0
         return c
 
-    L, S = None, torch.eye(K * H, dtype=torch.complex64).expand(W // 2 + 1, -1, -1).clone()
+    nature, level = deep(torch.cat([full(F, keep, D["hour"], a.step, i, F.board(i)) for i in np.array_split(ix, -(-len(ix) // 32))]))
+    L, S, x = None, torch.eye(K * H, dtype=torch.complex64).expand(W // 2 + 1, -1, -1).clone(), told(nature)
+    itself = torch.eye(K * H, dtype=torch.bool).view(K, H, K, H)
     for k in range(a.rounds + 1):
-        nature, drawn = pull(L)
-        x, y = correlations(nature), correlations(drawn)
-        size = lambda v: float((torch.einsum("khkh->kh", v[0]) * w).sum() / K)  # noqa: E731
+        z, var = drawn(L)
+        own = deep(z, level)[0]
+        y = told(own)
         slope, off = (((u * v * w).sum((1, 2, 3)) / n).tolist() for u, v, n in ((x, y, (x * x * w).sum((1, 2, 3))), (x - y, x - y, K * K)))
-        print(f"round {k}: slope of the drawn correlations on nature's for two kinds in one cell {slope[0]:.3f}, one cell beside {slope[1]:.3f}, two {slope[2]:.3f}, toward the pole "
-              f"{slope[3]:.3f}; rms difference " + " ".join(f"{v ** 0.5:.4f}" for v in off) + f"; variance {size(drawn):.3f}, nature's {size(nature):.3f} ({time.time() - F.t0:.0f} s)", flush=True)
-        if k < a.rounds:
-            S = S + torch.fft.rfft((nature - drawn) * near, dim=0).flatten(3, 4).flatten(1, 2)
+        print(f"round {k}: slope of the drawn correlations of deep pairs on nature's for two kinds in one cell {slope[0]:.3f}, one cell beside {slope[1]:.3f}, two {slope[2]:.3f}, "
+              f"toward the pole {slope[3]:.3f}; rms difference " + " ".join(f"{v ** 0.5:.4f}" for v in off)
+              + "; variance {1:.3f}, nature's {0:.3f}".format(*((var * w).sum((1, 2)) / K).tolist()) + f" ({time.time() - F.t0:.0f} s)", flush=True)
+        if k < a.rounds:  # a correlation of the noise is about halved in that of the deepest fifth
+            step = 2 * (nature - own) * near
+            step[0][itself] = (var[0] - var[1]).flatten()
+            S = S + torch.fft.rfft(step, dim=0).flatten(3, 4).flatten(1, 2)
             v, Q = torch.linalg.eigh(S.to(torch.complex128))
             L = ((Q * v.clamp_min(0.05).sqrt()[:, None]) @ Q.mH).to(torch.complex64)
     nets.panel.half, nets.flow.half = was
@@ -338,15 +365,13 @@ def depths(a, D, F, nets, keep, hours, L):
     import torch
     ix, half = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
     ix, gen, out = np.sort(np.random.default_rng(a.seed + 1).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed + 1), ([], [])
-    unit, clim = torch.as_tensor(np.float32(keep["unit"]))[None, :, None, None], np.asarray(keep["clim"], np.float32)
     nets.panel.half = nets.flow.half = True
     with torch.no_grad():
         for i in np.array_split(ix, -(-len(ix) // 32)):
             c = F.conditions(i)
             e = torch.randn(len(i), F.K, *c.shape[2:], generator=gen)
-            S = torch.as_tensor(np.einsum("ts,tskyx->tkyx", F.S[i], clim[D["hour"][i]] if a.step == 6 else clim[None].repeat(len(i), 0))).float()
             for q, v in zip(out, (nets.draw(e if L is None else sown(L, e), c, nets.guess(c), a.steps), F.board(i))):
-                v = v * unit + S
+                v = full(F, keep, D["hour"], a.step, i, v)
                 q.append(torch.cat([v, *F.turned(v)]).numpy())
     nets.panel.half, nets.flow.half = half
     out = [np.concatenate(q).transpose(1, 2, 0, 3) for q in out]
@@ -367,7 +392,7 @@ def seeds(a):
     F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
     nets.load_state_dict(ck["state"])
     nets.eval()
-    a.name, L = a.to, sow(a, D, F, nets, ck["hours"], ck["lat"])
+    a.name, L = a.to, sow(a, D, F, nets, ck["hours"], ck)
     torch.save({**ck, "seeds": L, "depths": depths(a, D, F, nets, ck, ck["hours"], L)}, os.path.join(out, f"{a.name}.pt"))
     (score if a.step == 24 else chain)(a, D, F.S, res)
 
@@ -410,7 +435,7 @@ def fit(a):
     nets.panel.half = nets.flow.half = False
     if a.times:
         nets.reach = torch.as_tensor(reach, dtype=torch.float32)[:, None, :, None, None]
-        keep["seeds"] = sow(a, D, F, nets, a.hours, keep["lat"])
+        keep["seeds"] = sow(a, D, F, nets, a.hours, keep)
         keep["depths"] = depths(a, D, F, nets, keep, a.hours, keep["seeds"])
         nets.reach = None
     ck = {**{k: v for k, v in keep.items() if k != "rows"}, "rows": json.dumps(keep["rows"]), "state": nets.state_dict(), "n_c": F.n_c, "K": F.K, "width": a.width, "blocks": a.blocks, "reach": reach, "steps": a.steps,
@@ -463,7 +488,7 @@ def score(a, D, S, res):
         print(f"  {name}: area with deep pairs {g(share[k, 0] / (len(te) - 1))}; new after a day {g(share[k, 1] / share[k, 0])}; gone after a day {g(share[k, 2] / share[k, 0])}")
     law = combined(np.concatenate(kept[0]), np.stack(kept[1]), (1,))
     print("  the law of the combinations, slope and correlation of the drawn on nature's: " + "; ".join(
-        f"{b}, together {x[0]:.2f} {x[1]:.3f}, a day later {y[0]:.2f} {y[1]:.3f}" for (_, b), (x, y) in law.items()))
+        f"{b}, together {x[0]:.2f} {x[1]:.3f}, around {z[0]:.2f} {z[1]:.3f}, a day later {y[0]:.2f} {y[1]:.3f}" for (_, b), (x, y, z) in law.items()))
     lv = (0.05, 0.25, 0.5, 0.75, 0.9, 0.99)
     print("  quantiles " + " ".join(str(v) for v in lv) + ": nature " + " ".join(f"{v:.2f}" for v in np.quantile(np.concatenate(q[0]), lv)) + ", drawn "
           + " ".join(f"{v:.2f}" for v in np.quantile(np.concatenate(q[1]), lv)), flush=True)
@@ -472,12 +497,12 @@ def score(a, D, S, res):
 
 def combined(true, drawn, lags):
     """Are the deep pairs of a chain bound to each other, and to those of the times before, as nature's are? ``true`` [T, K, H, W], ``drawn`` [T, M, K,
-    H, W] of zeros and ones → {(lag in steps, belt): [slope, correlation] of "together" and "follows"} (``board_combinations.py``)."""
+    H, W] of zeros and ones → {(lag in steps, belt): [slope, correlation] of "together", "follows" and "around"} (``board_combinations.py``)."""
     out = {}
     true, drawn = (bc.as_kinds(v).astype(np.float32) for v in (true, drawn))
     for b, area in bc.belts(true.shape[-2]).items():
         for n in lags:
-            nature, own = bc.law(true[:-n], true[n:], area), bc.law(drawn[:-n].reshape(-1, *true.shape[1:]), drawn[n:].reshape(-1, *true.shape[1:]), area)
+            nature, own = ((*bc.law(x, y, area), bc.around(y, area)) for x, y in ((true[:-n], true[n:]), (v.reshape(-1, *true.shape[1:]) for v in (drawn[:-n], drawn[n:]))))
             out[n, b] = [bc.beside(u, v) for u, v in zip(own, nature)]
     return out
 
@@ -540,7 +565,7 @@ def chain(a, D, S, res):
               + "; gone after 6 h " + g(gone[k, 0]))
     law = combined(np.concatenate(kept[0]), np.stack(kept[1]), (1, 4))
     print("  the law of the combinations, slope and correlation of the drawn on nature's: " + "; ".join(
-        f"{b}, {what} {v[0]:.2f} {v[1]:.3f}" for (n, b), (x, y) in law.items() for what, v in (("together", x),) * (n == 1) + ((f"{6 * n} h later", y),)))
+        f"{b}, {what} {v[0]:.2f} {v[1]:.3f}" for (n, b), (x, y, z) in law.items() for what, v in (("together", x), ("around", z)) * (n == 1) + ((f"{6 * n} h later", y),)))
     # from true boards
     starts = days[1:][:: max(1, len(days) // 40)]
     starts, told = starts[starts + 1 < len(at[3])], []
@@ -585,7 +610,7 @@ def main():
     ap.add_argument("--name", default="z1")
     ap.add_argument("--to", help="seeds: the name of the file with them")
     ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")
-    ap.add_argument("--rounds", type=int, default=3, help="how often the seeds are moved")
+    ap.add_argument("--rounds", type=int, default=5, help="how often the seeds are moved")
     ap.add_argument("--reach", type=float, default=4000.0, help="km: pairs farther apart are not bound by the seeds")
     ap.add_argument("--out-dir", default="runs/topo/day_operator")
     ap.add_argument("--width", type=int, default=64)

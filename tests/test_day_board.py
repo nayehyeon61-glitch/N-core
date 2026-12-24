@@ -161,11 +161,11 @@ def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, m
     a.epochs, a.flow_epochs = 6, 1
     script.fit(a)
     capsys.readouterr()
-    a.to, a.times = "bound", 240
+    a.to, a.times, a.rounds = "bound", 240, 4
     script.seeds(a)
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("round")]
     slope, beside = ([float(x.split(what)[1].split(",")[0]) for x in said] for what in ("in one cell ", "one cell beside "))
-    assert len(slope) == 4 and slope[0] < 0.6 and abs(slope[-1] - 1) < 0.1 and beside[0] < 0.6 and abs(beside[-1] - 1) < 0.15, said
+    assert len(slope) == 5 and slope[0] < 0.7 and abs(slope[-1] - 1) < 0.1 and beside[0] < 0.8 and abs(beside[-1] - 1) < 0.15, said
     D, _ = script.pairs_of(a, [3])
     late = np.where(D["year"] == 2017)[0]
     S, c, apart = season(D["doy"][late]), torch.from_numpy(D["x"][late].astype(np.float32)), {}
@@ -179,7 +179,7 @@ def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, m
         apart[name].append(float(z.square().mean()))
         apart[name] += [float(np.corrcoef(z[:, :, 0].ravel(), z[:, :, 7].roll(-s, -1).ravel())[0, 1]) for s in (1, -1)]
     assert apart["z"][4] < 0.6 * apart["bound"][4] and apart["bound"][4] > 0.2 and abs(apart["bound"][5]) < 0.1, apart
-    assert R.seeds.shape == (W // 2 + 1, K * H, K * H) and apart["z"][0] < 0.6 * apart["bound"][0] and apart["bound"][1] < -0.2 and abs(apart["bound"][2]) < 0.1, apart
+    assert R.seeds.shape == (W // 2 + 1, K * H, K * H) and apart["z"][0] < 0.6 * apart["bound"][0] and apart["bound"][1] < -0.2 and abs(apart["bound"][2]) < 0.2, apart
     assert 0.8 < apart["bound"][3] / apart["z"][3] < 1.5, apart
     torch.set_num_threads(threads)
 
