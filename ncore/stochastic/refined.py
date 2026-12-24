@@ -176,6 +176,11 @@ def path(x0, x1, t):
     return th.cos() * x0 + th.sin() * x1, 0.5 * math.pi * (th.cos() * x1 - th.sin() * x0)
 
 
+def sown(seeds, e):
+    """White noise e [B, K, H, W] with the K kinds of one cell bound to each other: ``seeds`` [H, K, K], a factor of their covariance at every latitude."""
+    return torch.einsum("hkl,blhw->bkhw", seeds, e)
+
+
 class BoardNets(nn.Module):
     """The two networks of the board: ``guess(c)`` → its mean and ln σ² [B, K, H, W] each, in units of every kind of pair's size;
     ``velocity(z_t, t, c, guess)`` of the flow that draws (z − m) / σ. ``reach`` [2, 2K]: how far the guesses went in the fit."""
@@ -257,6 +262,7 @@ class RefinedBoard(nn.Module):
         self.nets = BoardNets(ck["n_c"], self.K, ck["width"], ck["blocks"], reach=ck["reach"])
         self.nets.load_state_dict(ck["state"])
         self.nets.eval().requires_grad_(False)
+        self.seeds = None if ck.get("seeds") is None else t(ck["seeds"])  # [H, K, K]: how the kinds of pairs of a cell are bound to each other in the noise
 
     @torch.no_grad()
     def forward(self, x, before, S, generator=None, centred=lambda v: v, hour: int = 3):
@@ -275,5 +281,6 @@ class RefinedBoard(nn.Module):
         if was is None:
             was = torch.zeros(B, self.K, H, W) if before is None else (before - clim) / self.unit
         c = torch.cat([x, was, self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)], 1)
-        z = self.nets.draw(centred(torch.randn(B, self.K, H, W, generator=generator)), c, self.nets.guess(c), self.steps)
+        e = centred(torch.randn(B, self.K, H, W, generator=generator))
+        z = self.nets.draw(e if self.seeds is None else sown(self.seeds, e), c, self.nets.guess(c), self.steps)
         return (z * self.unit + clim).clamp_min(0)

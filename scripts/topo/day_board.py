@@ -39,7 +39,7 @@ import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 import day_operator as dop  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, season  # noqa: E402
-from ncore.stochastic.refined import LEVELS, MOVES, ROWS, BoardNets, Carrier, CoarsePairs, Motion, path  # noqa: E402
+from ncore.stochastic.refined import LEVELS, MOVES, ROWS, BoardNets, Carrier, CoarsePairs, Motion, path, sown  # noqa: E402
 
 ROOT = df.ROOT
 PAIRS = ("high", "low")
@@ -260,6 +260,68 @@ class Fitter:
         self.run(nets.flow, tr, a.flow_epochs, loss, "the flow")
 
 
+def bound(w, kinds):
+    """[H, K, K]: how the kinds of pairs of one cell go together at every latitude, the mean of w wᵀ over the times and longitudes of w [n, K, H, W]
+    in this world and in the mirrored one."""
+    import torch
+    C = torch.einsum("nkhw,nlhw->hkl", w, w) / (w.shape[0] * w.shape[3])
+    return 0.5 * (C + C.flip(0)[:, kinds][:, :, kinds])
+
+
+def sow(a, D, F, nets, hours):
+    """The flow sets out from noise in which every kind of pair is by itself, and has to learn from the days what binds them (a warm pair at 250 hPa
+    over a cold one at 500); outside the tropics it learns five sixths of it. So the noise that it sets out from is given what is missing:
+    [H, K, K], a factor of the covariance of the kinds in one cell at every latitude, moved ``--rounds`` times until the draws at ``--times`` times
+    of the fitted years are bound as what the panel leaves of them is."""
+    import torch
+    ix, was = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
+    ix, gen, H, eye = np.sort(np.random.default_rng(a.seed).permutation(ix)[: a.times]), torch.Generator().manual_seed(a.seed), D["z"].shape[2], torch.eye(F.K)
+    nets.panel.half = nets.flow.half = True
+
+    def pull(L):
+        """how nature's and the drawn boards are bound where the panel has taken its part off"""
+        C = torch.zeros(2, H, F.K, F.K)
+        with torch.no_grad():
+            for i in np.array_split(ix, -(-len(ix) // 32)):
+                c = F.conditions(i)
+                m, s = nets.guess(c)
+                e = torch.randn(m.shape, generator=gen)
+                z = nets.draw(e if L is None else sown(L, e), c, (m, s), a.steps)
+                for k, v in enumerate((F.board(i), z)):
+                    C[k] += bound((v - m) * (-0.5 * s).exp(), F.kinds) * len(i) / len(ix)
+        return C
+
+    L, S, w = None, eye.expand(H, -1, -1).clone(), torch.as_tensor(D["w"][:, 0])[:, None, None] / H
+    for k in range(a.rounds + 1):
+        nature, drawn = pull(L)
+        x, y = (v / torch.einsum("hii,hjj->hij", v, v).sqrt() * (1 - eye) for v in (nature, drawn))
+        size = lambda v: float((torch.diagonal(v, dim1=1, dim2=2) * w[:, 0]).sum() / F.K)  # noqa: E731
+        print(f"round {k}: two kinds of pairs in one cell, slope of the drawn correlations on nature's {float((x * y * w).sum() / (x * x * w).sum()):.3f}, rms difference "
+              f"{float(((x - y) ** 2 * w).sum() / (F.K * (F.K - 1))) ** 0.5:.4f}; variance {size(drawn):.3f}, nature's {size(nature):.3f} ({time.time() - F.t0:.0f} s)", flush=True)
+        if k < a.rounds:
+            S = S + nature - drawn
+            v, Q = torch.linalg.eigh(S.double())
+            L = torch.linalg.cholesky((Q * v.clamp_min(0.05)[:, None]) @ Q.transpose(1, 2)).float()
+    nets.panel.half, nets.flow.half = was
+    return L
+
+
+def seeds(a):
+    """``sow`` for a board that is there already, ``--name``: the same with "seeds", written as ``--to``, and scored."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    out = os.path.join(ROOT, a.out_dir)
+    ck, res = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False), json.load(open(os.path.join(out, f"{a.name}.json")))
+    a.collection, a.train, a.step = ck["collection"], ck["train"], ck.get("step", 24)
+    D, keep = pairs_of(a, ck["hours"])
+    F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
+    nets.load_state_dict(ck["state"])
+    nets.eval()
+    a.name = a.to
+    torch.save({**ck, "seeds": sow(a, D, F, nets, ck["hours"])}, os.path.join(out, f"{a.name}.pt"))
+    (score if a.step == 24 else chain)(a, D, F.S, res)
+
+
 def known(D, guesses, ix):
     """([K]: the share of the board's variance that the mean explains; the mean of (r / σ)² in the fifths of the cells from the smallest σ to
     the largest)."""
@@ -296,6 +358,10 @@ def fit(a):
     np.clip(said, reach[0][None, :, None, None], reach[1][None, :, None, None], out=said)
     F.draws(nets, tr, said)
     nets.panel.half = nets.flow.half = False
+    if a.times:
+        nets.reach = torch.as_tensor(reach, dtype=torch.float32)[:, None, :, None, None]
+        keep["seeds"] = sow(a, D, F, nets, a.hours)
+        nets.reach = None
     ck = {**{k: v for k, v in keep.items() if k != "rows"}, "rows": json.dumps(keep["rows"]), "state": nets.state_dict(), "n_c": F.n_c, "K": F.K, "width": a.width, "blocks": a.blocks, "reach": reach, "steps": a.steps,
           "collection": a.collection, "train": a.train, "hours": a.hours, "step": a.step}
     torch.save(ck, os.path.join(out, f"{a.name}.pt"))
@@ -456,7 +522,7 @@ def test(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["pairs", "fit", "test"])
+    ap.add_argument("mode", choices=["pairs", "fit", "seeds", "test"])
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--board", default="runs/topo/board")
@@ -466,6 +532,9 @@ def main():
     ap.add_argument("--hours", type=int, nargs="+", default=[0, 1, 2, 3])
     ap.add_argument("--step", type=int, choices=[6, 24], default=24, help="fit: hours from one board to the next; with 6 the wind carries it (``refined.Motion``)")
     ap.add_argument("--name", default="z1")
+    ap.add_argument("--to", help="seeds: the name of the file with them")
+    ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")
+    ap.add_argument("--rounds", type=int, default=3, help="how often the seeds are moved")
     ap.add_argument("--out-dir", default="runs/topo/day_operator")
     ap.add_argument("--width", type=int, default=64)
     ap.add_argument("--blocks", type=int, default=1)
@@ -482,7 +551,7 @@ def main():
     ap.add_argument("--days", type=int, default=120, help="of the unseen year, in a row, for the draws")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"pairs": lambda a: pairs_of(a, a.hours), "fit": fit, "test": test}[a.mode](a)
+    {"pairs": lambda a: pairs_of(a, a.hours), "fit": fit, "seeds": seeds, "test": test}[a.mode](a)
 
 
 if __name__ == "__main__":

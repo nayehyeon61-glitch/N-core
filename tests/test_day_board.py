@@ -48,7 +48,7 @@ def world(tmp_path, monkeypatch):
         np.save(tmp_path / f"{y}.npy", np.zeros(1))
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
     a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
-                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, members=4, days=30, seed=0)
+                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, members=4, days=30, seed=0, times=0, rounds=3)
     return a, truth, boards, basis, dates
 
 
@@ -125,7 +125,7 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
     monkeypatch.setattr(script.dn, "board_channels", lambda a, days, back, kept: np.stack([3 + boards[dates.index(d), -back // 6] for d in days]).astype(np.float32))
     monkeypatch.setattr("day_noise.tables_of", lambda w: ({"xbar": torch.tensor(xbar)}, {}))
     basis["world"] = "none"
-    a.step, a.hours, a.name, a.days = 6, [0, 1, 2, 3], "six", 29
+    a.step, a.hours, a.name, a.days, a.times, a.rounds = 6, [0, 1, 2, 3], "six", 29, 96, 1
     script.fit(a)
     said, res = capsys.readouterr().out, json.load(open(Path(a.out_dir) / "six.json"))
     assert 0.3 < np.mean(res["2017"]["known"]) < 0.66, said  # 0.64 is all there is to know, and a small network finds half of it in some seconds
@@ -146,4 +146,36 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
         assert z.shape == (3, K, H, W) and (seen[0] - torch.tensor(D["was"][at].astype(np.float32))).abs().max() < 0.02
         east = np.corrcoef(seen[0][:, K:2 * K, 2:-2].ravel(), seen[0][:, :K, 2:-2].roll(1, -1).ravel())[0, 1]
         assert east > 0.95  # carried by one cell
+    torch.set_num_threads(threads)
+
+
+def test_the_noise_that_the_flow_sets_out_from_binds_the_kinds_of_pairs(world, monkeypatch, capsys):
+    """Two kinds of pairs that share something the state does not tell, and two that exclude each other. A flow that has hardly learnt that draws
+    them apart; seeds that are bound to each other put it right, on days that they were not fitted on, and leave each kind as it is."""
+    a, truth, boards, basis, dates = world
+    rng, threads = np.random.default_rng(3), torch.get_num_threads()
+    both = rng.normal(size=boards[:, :, 0].shape)
+    for k, sign in ((0, 1), (5, 1), (2, 1), (9, -1)):  # in the mirrored world 0 and 5 are other kinds (highs and lows of vorticity change places)
+        boards[:, :, k] += sign * 0.9 * (both if k in (0, 5) else np.roll(both, 7, -1))
+    a.epochs, a.flow_epochs = 6, 1
+    script.fit(a)
+    capsys.readouterr()
+    a.to, a.times = "bound", 240
+    script.seeds(a)
+    said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("round")]
+    slope = [float(x.split("nature's ")[1].split(",")[0]) for x in said]
+    assert len(slope) == 4 and slope[0] < 0.6 and abs(slope[-1] - 1) < 0.1, said
+    D, _ = script.pairs_of(a, [3])
+    late = np.where(D["year"] == 2017)[0]
+    S, c, apart = season(D["doy"][late]), torch.from_numpy(D["x"][late].astype(np.float32)), {}
+    for name in ("z", "bound"):
+        R = RefinedBoard(str(Path(a.out_dir) / f"{name}.pt"))
+        R.told(c[:1], None, S[:1], torch.Generator().manual_seed(0))
+        with torch.no_grad():
+            z = torch.stack([R.told(c, None, S, torch.Generator().manual_seed(k)) for k in range(8)])
+        z = (z - z.mean(0))[..., 2:-2, :]
+        apart[name] = [float(np.corrcoef(z[:, :, i].ravel(), z[:, :, j].ravel())[0, 1]) for i, j in ((0, 5), (2, 9), (0, 1))]
+        apart[name].append(float(z.square().mean()))
+    assert R.seeds.shape == (H, K, K) and apart["z"][0] < 0.6 * apart["bound"][0] and apart["bound"][1] < -0.2 and abs(apart["bound"][2]) < 0.1, apart
+    assert 0.8 < apart["bound"][3] / apart["z"][3] < 1.5, apart
     torch.set_num_threads(threads)
