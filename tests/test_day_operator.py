@@ -387,3 +387,47 @@ def test_how_far_a_fitted_flow_is_trusted(capsys):
     assert np.allclose(t["board"], [1.0, 0.25], atol=0.02)
     said = capsys.readouterr().out
     assert "unseen year" in said and "zeta" in said
+
+
+def test_a_fit_from_the_days_to_the_core(tmp_path, monkeypatch, capsys):
+    """Made-up days whose evening board follows from the one of the start, and whose force nobody can know: the fit finds the
+    first, its losses and factors say so, and its file runs in the core's operator."""
+    import json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
+    import day_operator as script
+    rng, h, w, n_max, kinds, rows = np.random.default_rng(0), 16, 32, 14, 12, {"zeta": [0, 13], "lnps": [13, 14]}
+    lat, lon = -90 + 180 * (np.arange(h) + 0.5) / h, np.arange(w) * 360 / w
+    to_modes, to_grid, deg = (np.asarray(v).T if np.ndim(v) == 2 else v for v in sphere(lat, lon, n_max))
+    T, P2, on = 216, 28, deg > 0
+    train, c = np.arange(T) < 192, rng.normal(size=(T, kinds, h, w)).astype(np.float32)
+    z = 0.9 * c + math.sqrt(1 - 0.81) * rng.normal(size=c.shape).astype(np.float32)
+    # the days the fit does not see are rougher ones: nothing is known of their force either
+    g = (rng.normal(size=(T, P2, len(deg))) * on * np.where(script.held_out({"dates": range(T)}), 1.3, 1.0)[:, None, None]).astype(np.float32)
+    t = lambda x: torch.tensor(np.asarray(x), dtype=torch.float32)  # noqa: E731
+    area = np.cos(np.deg2rad(lat))[:, None] * np.ones((1, w))
+    size = np.stack([(g[:, :, (deg >= lo) & (deg <= hi)] ** 2).sum(-1).mean(0) for lo, hi in script.STAGES])
+    D = {"dates": range(T), "train": train, "test": ~train, "deg": deg, "rows": rows, "g": g, "z": z, "C": c.astype(np.float16), "fixed": torch.zeros(1, 4, h, w),
+         "ang": np.zeros((T, 2), np.float32), "before": None, "w": t(area / area.mean()), "creation": lambda x: x * torch.tensor(on), "size": t(size),
+         "row_rms": np.full(P2, ((on.sum()) / (4 * math.pi)) ** 0.5), "to_grid": t(to_grid), "to_modes": t(to_modes), "turn": t(script.turned_modes(to_grid, to_modes, deg, h)),
+         "at": {"pairs": slice(0, kinds)}, "cond sets": "pairs", "f": {"lag1": np.zeros((2, n_max + 1))}, "S": np.stack([np.eye(P2)] * (n_max + 1)), "zsd": np.ones(kinds),
+         "zclim": np.stack([np.full((kinds, h, w), 3.0)] + [np.zeros((kinds, h, w))] * 2), "keep": {"pairs": {"mean": np.full(kinds, 3.0), "sd": np.ones(kinds)}},
+         "lat": lat, "lon": lon, "inv": to_grid, "land": np.zeros((h, w)), "height": np.zeros((h, w))}
+    monkeypatch.setattr(script, "prepare", lambda a: D)
+    script.fit(SimpleNamespace(out_dir=str(tmp_path), sets="pairs", force="made_up.npy", name="t", train=[2016], year=2017, width=8, blocks=1, drop=0.0, lr=6e-3,
+                               decay=0.02, batch=16, epochs=14, say=7, ema=0.9, forget=0.1, mirror=True, board_weight=0.5, steps=4, seed=0))
+    said, result = capsys.readouterr().out, json.load(open(tmp_path / "t.json"))
+    ck = torch.load(tmp_path / "t.pt", weights_only=False)
+    large, small, board = result["test loss"]
+    assert board < 0.75 and 0.97 < large < 1.1 and 0.97 < small < 1.1, said  # √(1 − 0.81) = 0.44 is all there is to know
+    assert result["without"]["pairs"][2] > 0.95 and ck["trust"]["board"].min() > 0.6 and ck["trust"]["force"].mean() < 0.4
+    held = [float(x) for x in said.split("one after the other:")[-1].split("(")[0].split() if x[0].isdigit()]
+    assert held[0] < 1.1 and held[1] < 1.1  # in units of the same days, not of the quieter ones that were fitted
+    op = DayOperator(SimpleNamespace(members=4, generator=torch.Generator().manual_seed(0), P=14, inv=torch.zeros(1)), str(tmp_path / "t.pt"), LEVELS)
+    start = torch.tensor(rng.normal(size=(1, kinds, h, w))).float() + 3
+    op.begin(start, None)
+    op.reset()
+    a, b = op({}, torch.full((4,), 10))
+    assert a.shape == b.shape == (4, 14, h * w) and torch.isfinite(a).all()
+    assert float(torch.corrcoef(torch.stack([op.z.mean(0).ravel(), start.ravel()]))[0, 1]) > 0.6

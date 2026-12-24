@@ -129,7 +129,7 @@ def prepare(a):
             "cond sets": "+".join(s for s in sets if s != "force"), "rows": rows, "f": f, "days": np.array(ok), "turn": t(turned_modes(to_grid, to_modes, deg, len(lat))), "lat": lat, "lon": lon, "inv": f["inv"], "S": S, "land": st["land_sea_mask"], "height": st["geopotential_at_surface"] / 9.81e3}
 
 
-def given(D, i):
+def conditions_of(D, i):
     """[n, conditions, lat, lon] of the days ``i``, as the flow reads them."""
     import torch
     n, (H, W) = len(i), D["z"].shape[2:]
@@ -179,9 +179,10 @@ def fit(a):
     parts, names = flow.parts, ("large scales", "small scales", "board")
 
     def loss(i, gen=None, t=None, mirrored=False, without=None):
-        """[n, parts]: the error of the velocity of every part, in units of what a velocity of zero costs a Gaussian of
-        its size (rows alike); a part that is given (time 1) costs nothing. ``without``: the sets of conditions that are
-        withheld (default: each from ``--forget`` of the days)."""
+        """Two times [n, parts]: the error of the velocity of every part, in units of what a velocity of zero costs a Gaussian
+        of its size (rows alike), and that of a velocity of zero on these very days, which may have been larger or smaller ones;
+        a part that is given (time 1) costs nothing. ``without``: the sets of conditions that are withheld (default: each from
+        ``--forget`` of the days)."""
         n = len(i)
         if t is None:  # every part at a time of its own, a sixth of them not begun and a sixth of them given
             t = (1.5 * torch.rand(n, parts, generator=gen) - 0.25).clamp(0, 1)
@@ -189,15 +190,18 @@ def fit(a):
         g0, z0 = base(n, gen)
         gt, vg = path(g0, torch.tensor(D["g"][i]) * on, tg)
         zt, vz = path(z0, torch.tensor(D["z"][i]), tz)
-        c = given(D, i)
+        c = conditions_of(D, i)
         for k, s in D["at"].items():
             c[:, s] *= (torch.rand(n, generator=gen) >= a.forget)[:, None, None, None] if without is None else float(k not in without)
         if mirrored:
             gt, zt, vg, vz, c = turned(gt, zt, vg, vz, c)
         pg, pz = flow(gt, zt, t, c)
-        e = [((pg - vg)[..., s].square().sum(-1) / D["size"][k]).mean(1) for k, s in enumerate(flow.at)]
-        e.append(((pz - vz).square() * D["w"]).mean((1, 2, 3)))
-        return torch.stack(e, 1) * (t < 1) / (math.pi / 2) ** 2
+
+        def cost(g, z):
+            e = [(g[..., s].square().sum(-1) / D["size"][k]).mean(1) for k, s in enumerate(flow.at)]
+            return torch.stack([*e, (z.square() * D["w"]).mean((1, 2, 3))], 1) * (t < 1) / (math.pi / 2) ** 2
+
+        return cost(pg - vg, pz - vz), cost(vg, vz)
 
     opt = torch.optim.AdamW(flow.net.parameters(), a.lr, weight_decay=a.decay)
     block = held_out(D)
@@ -207,20 +211,20 @@ def fit(a):
     rng = np.random.default_rng(a.seed)
 
     def score(ix, part, given=(), without=()):
-        """The loss of a part with the parts ``given`` known, those that are neither not begun, and all conditions but
-        ``without``; the same noises and times every time it is asked."""
+        """The loss of a part over that of a velocity of zero on the same days, with the parts ``given`` known, those that are
+        neither not begun, and all conditions but ``without``; the same noises and times every time it is asked."""
         flow.eval()
         gen = torch.Generator().manual_seed(1234 + part)
-        s = 0.0
+        s = np.zeros(2)
         with torch.no_grad():
             for j in range(0, len(ix), 32):
                 i = ix[j:j + 32]
                 t = torch.zeros(len(i), parts)
                 t[:, list(given)] = 1.0
                 t[:, part] = (torch.arange(len(i)) + torch.rand(len(i), generator=gen)) / len(i)
-                s += float(loss(i, gen, t, without=without)[:, part].sum())
+                s += [float(e[:, part].sum()) for e in loss(i, gen, t, without=without)]
         flow.train()
-        return s / len(ix)
+        return s[0] / s[1]
 
     def as_drawn(ix, without=()):
         """[parts]: every part as it is drawn, those before it in ``ORDER`` given."""
@@ -235,18 +239,18 @@ def fit(a):
     flow.net.to(memory_format=torch.channels_last)
     flow.net.half = True  # half precision, 2.5 × faster; the scores too, all in the same one
     for ep in range(a.epochs):
-        perm, seen = rng.permutation(tr), np.zeros(parts)
+        perm, seen = rng.permutation(tr), np.zeros((2, parts))
         for j in range(0, len(perm), a.batch):
             i = perm[j:j + a.batch]
             opt.zero_grad()
-            e = loss(i, mirrored=a.mirror and bool(rng.integers(2)))
+            e, zero = loss(i, mirrored=a.mirror and bool(rng.integers(2)))
             (e * weight).sum(1).mean().backward()
             if torch.isfinite(torch.nn.utils.clip_grad_norm_(flow.net.parameters(), 1.0)):
                 opt.step()
                 step += 1
                 for k, q in flow.net.state_dict().items():
                     kept[k].lerp_(q, 1 - min(a.ema, step / (step + 9)))
-                seen += e.detach().sum(0).numpy()
+                seen += torch.stack([e.detach().sum(0), zero.sum(0)]).numpy()
             else:  # taken, this step would make every weight NaN
                 print(f"  epoch {ep + 1}, step {j // a.batch}: a gradient that is not finite, left out", flush=True)
             sched.step()
@@ -260,7 +264,7 @@ def fit(a):
             if m < best:
                 best, state = m, {k: q.clone() for k, q in flow.state_dict().items()}
             flow.net.load_state_dict(own)
-            print(f"  epoch {ep + 1}: fitted {say(seen / len(tr) / (5 / 6))} | held out, one after the other: {say(v)} ({time.time() - t0:.0f} s)", flush=True)
+            print(f"  epoch {ep + 1}: fitted {say(seen[0] / seen[1])} | held out, one after the other: {say(v)} ({time.time() - t0:.0f} s)", flush=True)
     flow.load_state_dict(state)
     ck = {"state": flow.state_dict(), "sets": asked, "width": a.width, "blocks": a.blocks, "n_c": n_c, "K": K, "P": P, "row_rms": D["row_rms"], "S": D["S"],
                 "zsd": D["zsd"], "zclim": D["zclim"], "keep": D["keep"], "lat": D["lat"], "lon": D["lon"], "force": a.force, "inv": D["inv"], "deg": D["deg"],
@@ -308,7 +312,7 @@ def products(flow, D, ix, order, draws=1, seed=99):
             g, vg = path(D["creation"](torch.randn(n, P, M, generator=gen)), torch.tensor(D["g"][i]) * (deg > 0), tg)
             z, vz = path(torch.randn(n, K, H, W, generator=gen), torch.tensor(D["z"][i]), tz)
             with torch.no_grad():
-                a, b = flow(g, z, t, given(D, i))
+                a, b = flow(g, z, t, conditions_of(D, i))
             if k == flow.parts - 1:
                 board += torch.stack([(x * y * D["w"]).double().sum((0, 2, 3)) for x, y in ((b, vz), (b, b), (vz, vz))])
             else:
