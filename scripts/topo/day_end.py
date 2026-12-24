@@ -368,7 +368,8 @@ def score(a):
 
 
 def predict(a):
-    """m [T, 2P, M] and ln σ² [T, 2P, H, W] of every day of the collection → <name>_mean.npy, <name>_lnvar.npy. The mean of a
+    """m [T, 2P, M] and ln σ² [T, 2P, H, W] of every day of the collection → <name>_mean.npy, <name>_lnvar.npy, both in half
+    precision, the mean in units of its rows ("said", kept with the network; ``Told`` reads it). The mean of a
     row is fitted as a whole, so where a row has little (its largest scales) it may hold more of the network's noise than
     of what is there: every row and degree gets the factor that suits it best on the days of the fitting years that were
     held out ("gain", kept with the network). Kept too: how far its inputs and ln σ² went at every latitude in those years
@@ -384,14 +385,15 @@ def predict(a):
     N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
     N.net.eval()
     T, H, W = len(D.dates), len(D.lat), len(D.lon)
-    m = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_mean.npy"), "w+", np.float32, (T, 2 * D.P, D.M))
+    m = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_mean.npy"), "w+", np.float16, (T, 2 * D.P, D.M))
+    ck["said"] = (D.size / D.M**0.5).astype(np.float32)[:, None]  # what a mode of the row has
     s = np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
     only = ck.get("only", a.train)
     days = np.where(unseen(D, only) | (set(only) == set(a.train)))[0]
     with torch.no_grad():
         for i in np.array_split(days, -(-len(days) // 32)):
             x, y = N.ask(i)
-            m[i], s[i] = x.numpy(), y.view(len(i), -1, H, W).numpy()
+            m[i], s[i] = x.numpy() / ck["said"], y.view(len(i), -1, H, W).numpy()
     s.flush()
     ck["keep"]["limit"] = keep["limit"]  # what the network has been shown, and what it answered
     y = np.asarray(s[days[D.train[days]]], np.float32)
@@ -418,23 +420,36 @@ def factors(xs, w, deg):
     return f.clip(0, 3)
 
 
+class Told:
+    """The mean [T, 2P, M] that ``predict`` has written for a network, read by the day."""
+
+    def __init__(self, a, name):
+        import torch
+        out = os.path.join(ROOT, a.out_dir)
+        self.m = np.load(os.path.join(out, f"{name}_mean.npy"), mmap_mode="r")
+        self.unit = torch.load(os.path.join(out, f"{name}.pt"), map_location="cpu", weights_only=False)["said"]
+
+    def __getitem__(self, i):
+        return self.m[i] * self.unit
+
+
 def gain(a, D, m, days):
     """The factors of a network's mean, kept with it and laid on what it says of the ``days``."""
     import torch
     file = os.path.join(ROOT, a.out_dir, f"{a.name}.pt")
     ck = torch.load(file, map_location="cpu", weights_only=False)
-    held = held_out(D)
-    g = ck["gain"] = factors([np.asarray(m[held])], D.w[held], D.deg)[0]
+    held, told = held_out(D), Told(a, a.name)
+    g = ck["gain"] = factors([told[held]], D.w[held], D.deg)[0]
     torch.save(ck, file)
     te = np.where(~D.train)[0]
-    v = D.w[te]
+    v, x = D.w[te], told[te]
     print(f"factor on the mean by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days without it → with it   " + "   ".join(BANDS))
     f = g[:, D.deg].astype(np.float32)
     for k, q in groups(D.rows):
         c = []
         for lo, hi in BANDS.values():
             sel = np.where((D.deg >= lo) & (D.deg <= hi))[0]
-            y, u = v[:, q][..., sel], np.asarray(m[te][:, q][..., sel])
+            y, u = v[:, q][..., sel], x[:, q][..., sel]
             pw = lambda z: (z.astype(np.float64) ** 2).sum((0, 2))  # noqa: E731
             c.append(f"{g[q][:, lo:hi + 1].mean():.2f} | {(pw(y - u) / pw(y)).mean():.3f} → {(pw(y - u * f[q][:, sel]) / pw(y)).mean():.3f}")
         print(f"  {k:9s} " + "   ".join(c), flush=True)
@@ -455,12 +470,12 @@ def together(a):
     import torch
     out = os.path.join(ROOT, a.out_dir)
     D = Days(a)
-    m, s = ([np.load(os.path.join(out, f"{p}_{k}.npy"), mmap_mode="r") for p in a.panels] for k in ("mean", "lnvar"))
+    m, s = [Told(a, p) for p in a.panels], [np.load(os.path.join(out, f"{p}_lnvar.npy"), mmap_mode="r") for p in a.panels]
     held, te, apart = held_out(D), np.where(~D.train)[0], []
     only = [torch.load(os.path.join(out, f"{p}.pt"), map_location="cpu", weights_only=False).get("only", a.train) for p in a.panels]
-    g = factors([np.asarray(x[held]) for x in m], D.w[held], D.deg)
+    g = factors([x[held] for x in m], D.w[held], D.deg)
     torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g}, os.path.join(out, f"{a.name}.pt"))
-    M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", x[0].dtype, x[0].shape) for k, x in (("mean", m), ("lnvar", s)))
+    M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", t, x.shape) for k, t, x in (("mean", np.float32, D.w), ("lnvar", s[0].dtype, s[0])))
     f = g[:, :, D.deg].astype(np.float32)
     fresh = np.stack([unseen(D, q) for q in only])  # [K, T]
     part = ~fresh.all(0) & fresh.any(0)  # the days that some have seen and others have not
@@ -469,7 +484,7 @@ def together(a):
         V[i] = np.mean([x[i].astype(np.float32) for x in s], 0)
     for some in np.unique(fresh[:, part], axis=1).T:
         k, day = np.where(some)[0], np.where((fresh == some[:, None]).all(0))[0]
-        q = factors([np.asarray(m[j][day[::2]]) for j in k], D.w[day[::2]], D.deg)[:, :, D.deg].astype(np.float32)
+        q = factors([m[j][day[::2]] for j in k], D.w[day[::2]], D.deg)[:, :, D.deg].astype(np.float32)
         for i in np.array_split(day, -(-len(day) // 64)):
             M[i] = sum(m[j][i] * u for j, u in zip(k, q))
             V[i] = np.mean([s[j][i].astype(np.float32) for j in k], 0)
@@ -477,7 +492,7 @@ def together(a):
         apart.append((f"{D.dates[day[0]].year}–{D.dates[day[-1]].year}", day, k))
     M.flush(), V.flush()
     print(f"factor of {', '.join(a.panels)} by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days by each → by all together   " + "   ".join(BANDS))
-    v, every = D.w[te], [*(np.asarray(x[te]) for x in m), np.asarray(M[te])]
+    v, every = D.w[te], [x[te] for x in (*m, M)]
     for k, q in groups(D.rows):
         c = []
         for lo, hi in BANDS.values():

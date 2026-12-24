@@ -128,7 +128,7 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     year, T = np.array([d.year for d in dates]), len(dates)
     known = rng.normal(size=(T, 2 * P, len(deg)))
     w = (known + rng.normal(size=known.shape)).astype(np.float32)
-    D = types.SimpleNamespace(w=w, P=P, M=len(deg), deg=deg, dates=dates, train=year < 2005, rows={"zeta": (0, 1), "temp": (1, 2), "lnps": (2, 3)}, lat=np.zeros(2), lon=np.zeros(3))
+    D = types.SimpleNamespace(w=w, P=P, M=len(deg), deg=deg, dates=dates, train=year < 2005, rows={"zeta": (0, 1), "temp": (1, 2), "lnps": (2, 3)}, lat=np.zeros(2), lon=np.zeros(3), size=np.sqrt((w.astype(np.float64) ** 2).sum(-1).mean(0)))
     held, asked, says = de.held_out(D), [], {}
 
     class Net:  # a network that is there already
