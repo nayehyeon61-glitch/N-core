@@ -283,7 +283,7 @@ class EndPanel(nn.Module):
 
     def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True):
         super().__init__()
-        ck = torch.load(file, map_location="cpu", weights_only=False)
+        ck = torch.load(file, map_location="cpu", weights_only=False, mmap=True)  # the readouts of every place (80 MB each) once for all processes
         self.keep, self.levels = ck["keep"]["start"], [int(x) for x in levels_hpa]
         self.scale, self.precision, self.dtype = float(scale), bool(precision), pi.inv.dtype
         self.P = pi.P if getattr(pi, "annihilation", None) is None else pi.annihilation.P  # with the vapour's rows, if it has them
