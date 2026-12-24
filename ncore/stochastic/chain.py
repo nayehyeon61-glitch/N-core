@@ -268,22 +268,29 @@ class Chain:
         north, east = self.at[0][cell // self.W % self.H], self.at[1][cell % self.W]
         return torch.where(torch.isfinite(north[:, :, None] + east[:, None]), 0.0, -math.inf).flatten(1)
 
-    def going(self, pairs, z):
-        """Of the pairs that go on in the best combination of the carried ``pairs`` with the new boards z: (c [n], goes [n, P Q], gain [n], g [n]): the cell, ln
-        of how likely such a pair lies at each of the points in it, by the two normal laws around the place where the wind has taken it, what the
-        combination gains by it, and its group."""
-        (a, c, _, dy, dx), gain, mate = self.match(pairs, z)
-        on = torch.nonzero(torch.as_tensor(mate)[a] == c)[:, 0]
-        a, c, dy, dx = a[on], c[on], dy[on], dx[on]
-        north, east = self.at[0][c // self.W % self.H].nan_to_num(posinf=0.0), self.at[1][c % self.W].nan_to_num(posinf=0.0)
-        g = self.costs.group(pairs[1][a].numpy(), self._lat(pairs[3][a]).numpy(), z.shape[1])
+    def near_by(self, pairs, a, c, g):
+        """[n, P Q]: ln of how likely the a-th [n] of the carried ``pairs``, of the group g, lies at each of the points of the refined field in the cell c [n], by the
+        two normal laws around the place where the wind has taken it."""
+        W, y = self.W, pairs[3][a]
+        dy, dx = y - c // W % self.H, (pairs[4][a] - c % W + W // 2) % W - W // 2
+        north, east = self.at[0][c // W % self.H].nan_to_num(posinf=0.0), self.at[1][c % W].nan_to_num(posinf=0.0)
         near, km = torch.as_tensor(self.costs.near[g]).float(), torch.as_tensor(self.costs.wide[g]).float()
-        wide, two = self._wide(pairs[3][a]), []
+        wide, two = self._wide(y), []
         for share, s in ((near, km[:, 0]), (1 - near, km[:, 1])):
             sy, sx = (s**2 / w**2 + pairs[5][a, d] for d, w in enumerate((torch.full_like(wide, self.high), wide)))  # cells²
             r2 = ((north - dy[:, None]) ** 2 / sy[:, None])[:, :, None] + ((east - dx[:, None]) ** 2 / sx[:, None])[:, None]
             two.append(torch.log(share / (sy * sx).sqrt())[:, None, None] - 0.5 * r2)
-        return c, (torch.logaddexp(*two).flatten(1) + self._free(c)).log_softmax(1), torch.as_tensor(gain[on.numpy()]).float(), g
+        return torch.logaddexp(*two).flatten(1)
+
+    def going(self, pairs, z):
+        """Of the pairs that go on in the best combination of the carried ``pairs`` with the new boards z: (c [n], goes [n, P Q], gain [n], g [n]): the cell, ln
+        of how likely such a pair lies at each of the points in it, by the two normal laws around the place where the wind has taken it, what the
+        combination gains by it, and its group."""
+        (a, c, *_), gain, mate = self.match(pairs, z)
+        on = torch.nonzero(torch.as_tensor(mate)[a] == c)[:, 0]
+        a, c = a[on], c[on]
+        g = self.costs.group(pairs[1][a].numpy(), self._lat(pairs[3][a]).numpy(), z.shape[1])
+        return c, (self.near_by(pairs, a, c, g) + self._free(c)).log_softmax(1), torch.as_tensor(gain[on.numpy()]).float(), g
 
     def laws(self, pairs, z):
         """Where in its cell every pair of the new boards z may lie: (cell [n], p [n, P Q]), the cell, counted through all boards and kinds, and ln of how likely
