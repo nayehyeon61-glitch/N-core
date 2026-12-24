@@ -268,7 +268,7 @@ class Kept:
         return (here * 2 + near) * 2 + (torch.maximum(self._around(old), old) >= 1).long()
 
     def given(self, z, was, r, c):
-        """The class of every cell of the lattice (r, c) of the boards z: its kind and latitude, what was there and what lies around it now."""
+        """The class of every cell of the lattice (r, c) of the boards z: its kind and latitude, what ``was`` there (one of ``before`` classes), what lies around it now."""
         H, W = z.shape[-2:]
         p = nn.functional.pad(torch.cat([z[..., -2:], z, z[..., :2]], -1), (0, 0, 1, 1), value=-1.0)
         cell = lambda dy, dx: p[..., 1 + r + dy: r + dy + H: 2, 2 + c + dx: c + dx + W: 4]  # noqa: E731
@@ -356,6 +356,94 @@ class Kept:
     def __call__(self, z, before, moved):
         """The boards z of the flow [B, K, H, W], ln(1 + depth), after the board ``before`` and as the wind has ``moved`` that."""
         return self._even(self._turned(z, self.was(before, moved)))
+
+
+class Arranged(Kept):
+    """The combination of the pairs, chosen within the probabilities of the network (design.md §65.45 (10)).
+
+    ``Kept`` gives the boards of a flow the exclusion and conservation of nature's pairs by changing how deep they are, and with that how likely a pair is in a cell: in
+    a chain of days the boards then know less of the truth than the network does. Here no cell's law is touched. ``many`` boards are drawn under the same
+    conditions, and at one cell after the other two of them change what they have there, all kinds at once (those are bound to each other), when nature would rather have
+    it so. In the terms of chains: what the network says is a chain with real coefficients, a board one with whole ones, and the boards beside each other are one way of
+    writing the first as a mean of such. Their sum stays as it is to the last digit; only how it is divided among them is chosen. One of them, no matter
+    which, goes on.
+
+    Two boards whose cells hold u and v and lie in the surroundings a and b gain by the change
+
+        Δ = l(v | a) + l(u | b) − l(u | a) − l(v | b),    l = ln (how often nature has a depth of this one of the ``BINS`` there) − ln (how often the draws have it),
+
+    summed over the kinds. The surroundings are those of ``Kept.given``, with what the network says of the cell in the place of what was there: by how many σ a deep pair is
+    more than what it expects (``SAID``: the shares of the cells below each class). The change is made with the chance 1 − e^(−Δ) if Δ > 0, never else: boards that
+    are combined as nature's are stay as they are.
+
+    ``said`` [kinds · belts, C − 1]: where one class of what the network says ends and the next begins; ``laws`` [turns, classes, bins]: l at every turn, for the turns
+    before have changed the draws."""
+
+    SAID = (0.2, 0.4, 0.55, 0.7, 0.8, 0.87, 0.92, 0.95, 0.97, 0.985, 0.995)
+    BINS, MOST = (0.5, 1.0, 1.5), 3.0  # in units of a deep pair; no l beyond ±MOST
+
+    def __init__(self, lat, deep, levels, depths, many: int = 4, said=None, laws=()):
+        super().__init__(lat, deep, levels, depths)
+        self.groups, self.before = self.classes // (self.before * self.now), len(self.SAID) + 1
+        self.many, self.classes = int(many), self.groups * self.before * self.now
+        self.said, self.laws = (None if said is None else torch.as_tensor(np.asarray(said, np.float32))), [torch.as_tensor(np.asarray(v, np.float32)) for v in laws]
+
+    def word(self, mean, spread, learn=False):
+        """[B, K, H, W]: the class of what the network has said of the cell, its ``mean`` and ``spread`` as ln(1 + depth); ``learn``: where the classes end, from these."""
+        x, group = (mean - self.deep) / spread.clamp_min(1e-6), self.group[0, :, :, 0]
+        if learn:
+            self.said = torch.zeros(self.groups, len(self.SAID))
+            for k in torch.unique(group).tolist():
+                v = x.transpose(0, 1).transpose(1, 2)[group == k].flatten().sort().values
+                self.said[k] = v[(torch.tensor(self.SAID) * len(v)).long()]
+        return sum((x >= self.said[group][None, :, :, None, c]).long() for c in range(len(self.SAID)))
+
+    def _count(self, k, z, r):
+        """How often the classes k have a depth in each of the ``BINS``, and which one the depths z of the rows r, r + 2, … are in."""
+        x, C = sum((z >= v * self.deep[:, :, r::2]).long() for v in self.BINS), len(self.BINS) + 1
+        return torch.bincount((k * C + x).flatten(), minlength=self.classes * C).view(-1, C).double(), x
+
+    def turn(self, n, z, word, generator, nature=None):
+        """The ``n``-th turn, in place: the boards z [B · many, K, H, W] on one lattice. ``nature``: how often it has every class and bin; then l is learnt from the draws as they are."""
+        (r, c), N, C = self.EIGHT[n % 8], self.many, len(self.BINS) + 1
+        k, v = self.given(z, word, r, c), z[..., r::2, c::4]
+        own, x = self._count(k, v, r)
+        if nature is not None:
+            share = [(q + 1e-3 * q.sum(1, keepdim=True) + 0.5) / (1.004 * q.sum(1, keepdim=True) + 2) for q in (nature, own)]
+            seen = torch.minimum(nature.sum(1) / 8, own.sum(1)) >= self.ENOUGH
+            self.laws.append(((share[0] / share[1]).log().clamp(-self.MOST, self.MOST) * seen[:, None]).float())
+        law = self.laws[n].flatten()
+        k, x, v = (q.reshape(-1, N, *q.shape[1:]) for q in (k * C, x, v))
+        order = torch.randperm(N, generator=generator)
+        a, b = order[0::2][: N // 2], order[1::2]
+        gain = (law[k[:, a] + x[:, b]] + law[k[:, b] + x[:, a]] - law[k[:, a] + x[:, a]] - law[k[:, b] + x[:, b]]).sum(2, keepdim=True)
+        change, new = torch.rand(gain.shape, generator=generator) < 1 - torch.exp(-gain), v.clone()
+        new[:, a], new[:, b] = torch.where(change, v[:, b], v[:, a]), torch.where(change, v[:, a], v[:, b])
+        z[..., r::2, c::4] = new.flatten(0, 1)
+
+    def ranked(self, z):
+        """The draws z with nature's depths at every latitude (``graded``)."""
+        return self._read(self.true, self.levels, self.rank(z), back=True).contiguous()
+
+    def fit(self, z, true, mean, spread, generator, sweeps: int = 3):
+        """The laws, from draws z [B · many, K, H, W] and nature's boards [B, K, H, W] at the same times, of which the network says ``mean`` and ``spread`` → the draws with them."""
+        word, z, self.laws = self.word(mean, spread, learn=True), self.ranked(z), []
+        nature = sum(self._count(self.given(true, word, r, c), true[..., r::2, c::4], r)[0] for r, c in self.EIGHT)  # the lattices are alike
+        word = word.repeat_interleave(self.many, 0)
+        for n in range(8 * sweeps):
+            self.turn(n, z, word, generator, nature)
+        return z
+
+    def state(self):
+        return {"deep": self.deep[0, :, :, 0].numpy(), "levels": self.levels.numpy(), "many": self.many, "said": self.said.numpy(), "laws": torch.stack(self.laws).numpy()}
+
+    def __call__(self, z, mean, spread, generator=None, whole=False):
+        """The boards [B, K, H, W], ln(1 + depth), each one of ``many`` that were drawn beside it, z [B · many, K, H, W]; ``mean``, ``spread`` [B, K, H, W]: what the network has
+        said of them. ``whole``: all of them."""
+        z, word = self.ranked(z), self.word(mean, spread).repeat_interleave(self.many, 0)
+        for n in range(len(self.laws)):
+            self.turn(n, z, word, generator)
+        return z if whole else z[:: self.many]
 
 
 class BoardNets(nn.Module):
@@ -454,9 +542,10 @@ class RefinedBoard(nn.Module):
         self.nets = BoardNets(ck["n_c"], self.K, ck["width"], ck["blocks"], reach=ck["reach"])
         self.nets.load_state_dict(ck["state"])
         self.nets.eval().requires_grad_(False)
+        self.nets.panel.half = self.nets.flow.half = bool(ck.get("half", False))  # as when its rule was learnt
         self.seeds = ck.get("seeds")  # ``sown``: how the pairs are bound to each other in the noise
         self.depths = None if ck.get("depths") is None else t(ck["depths"])  # [2, K, H, Q]: ``graded``
-        self.kept = Kept(lat, depths=ck["depths"], **ck["kept"]) if "kept" in ck else None
+        self.kept = (Arranged if "laws" in ck["kept"] else Kept)(lat, depths=ck["depths"], **ck["kept"]) if "kept" in ck else None
 
     @torch.no_grad()
     def forward(self, x, before, S, generator=None, centred=lambda v: v, hour: int = 3):
@@ -489,9 +578,14 @@ class RefinedBoard(nn.Module):
         if was is None:
             was = torch.zeros(B, self.K, H, W) if before is None else (before - clim) / self.unit
         c = torch.cat([x, was, self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)], 1)
-        e = centred(torch.randn(B, self.K, H, W, generator=generator))
-        z = self.nets.draw(e if self.seeds is None else sown(self.seeds, e), c, self.nets.guess(c), self.steps)
-        z = z * self.unit + clim
+        guess, many = self.nets.guess(c), getattr(self.kept, "many", 1)
+        e, more = centred(torch.randn(B, self.K, H, W, generator=generator)), lambda v: v.repeat_interleave(many, 0)
+        if many > 1:  # the others are drawn beside, so that the members' own draws stay what ``centred`` makes of them
+            e = torch.cat([e[:, None], torch.randn(B, many - 1, self.K, H, W, generator=generator)], 1).flatten(0, 1)
+        z = self.nets.draw(e if self.seeds is None else sown(self.seeds, e), more(c), tuple(more(g) for g in guess), self.steps)
+        z = z * self.unit + more(clim)
+        if many > 1:
+            return self.kept(z, guess[0] * self.unit + clim, (0.5 * guess[1]).exp() * self.unit, generator)
         if self.kept is not None:
             own = lambda v, h: (v * self.unit + self.motion.season(S, h)).clamp_min(0)  # noqa: E731
             return self.kept(z, own(was[:, : self.K], hour - 1), own(was[:, self.K: 2 * self.K], hour))

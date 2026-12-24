@@ -13,7 +13,7 @@ from ncore.stochastic.chain import LEAST, Bonds, Costs
 from ncore.stochastic.day_operator import DayOperator
 from ncore.stochastic.fine import harmonics
 from ncore.stochastic.panel import season, within
-from ncore.stochastic.refined import MOVES, RefinedBoard, graded
+from ncore.stochastic.refined import MOVES, Arranged, RefinedBoard, graded
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
 import day_board as script  # noqa: E402
@@ -48,7 +48,7 @@ def world(tmp_path, monkeypatch):
     for y in (2016, 2017):
         np.save(tmp_path / f"{y}.npy", np.zeros(1))
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
-    a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
+    a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", many=1, train=[2016], year=2017,
                         hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, reach=4000.0, members=4, days=30, seed=0, times=0, rounds=3,
                         exact=False, open=0.0, spread=90.0, costs=None, bonds=None, begin=None)
     return a, truth, boards, basis, dates
@@ -127,7 +127,7 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
     monkeypatch.setattr(script.dn, "board_channels", lambda a, days, back, kept: np.stack([3 + boards[dates.index(d), -back // 6] for d in days]).astype(np.float32))
     monkeypatch.setattr("day_noise.tables_of", lambda w: ({"xbar": torch.tensor(xbar)}, {}))
     basis["world"] = "none"
-    a.step, a.hours, a.name, a.days, a.times, a.rounds, a.ruled = 6, [0, 1, 2, 3], "six", 29, 96, 1, 160
+    a.step, a.hours, a.name, a.days, a.times, a.rounds, a.ruled, a.many = 6, [0, 1, 2, 3], "six", 29, 96, 1, 160, 1
     script.fit(a)
     said, res = capsys.readouterr().out, json.load(open(Path(a.out_dir) / "six.json"))
     assert 0.3 < np.mean(res["2017"]["known"]) < 0.66, said  # 0.64 is all there is to know, and a small network finds half of it in some seconds
@@ -139,6 +139,13 @@ def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, ca
     assert abs(here) < 0.02 and abs(moved - 0.8) < 0.02
     assert R.step == 6 and np.allclose(R.motion.wind_unit[0, ::2, 0, 0], R.motion.wind_unit[0, 1::2, 0, 0])
     assert R.kept.nature.shape == (R.kept.classes, len(R.kept.at)) and len(R.kept.turns) == 16 and "the rule of exclusion and conservation from 160 times" in said
+    a.on, a.rounds, a.ruled, a.many, a.to = True, 0, 60, 4, "beside"  # the same networks and seeds, and boards drawn four beside each other
+    script.seeds(a)
+    said, other = capsys.readouterr().out, RefinedBoard(str(Path(a.out_dir) / "beside.pt"))
+    assert isinstance(other.kept, Arranged) and other.kept.many == 4 and len(other.kept.laws) == 24 and "the choice among 4 boards from 60 times: 24 turns" in said
+    assert all(torch.equal(v, other.nets.state_dict()[k]) for k, v in R.nets.state_dict().items()) and torch.equal(other.seeds, R.seeds)
+    knows = np.array(json.load(open(Path(a.out_dir) / "beside.json"))["chain"]["after a true board"]).mean(-1)
+    assert abs(knows[0] - after[0]) < 0.05 and knows[3] > after[3] - 0.05, (knows, after)
     for h in (0, 3):
         at = np.where((D["year"] == 2017) & (D["hour"] == h))[0][:3]
         o, cycle = truth[:, h], _cycle(truth[:, h], {k: D[k][D["hour"] == h] for k in ("doy", "year")})

@@ -1,9 +1,10 @@
-"""Exclusion and conservation of the pairs (ncore/stochastic/refined.py ``Kept``, design.md §65.44)."""
+"""Exclusion and conservation of the pairs (ncore/stochastic/refined.py ``Kept``, design.md §65.44), and their combination chosen within a network's
+probabilities (``Arranged``, §65.45 (10))."""
 import numpy as np
 import pytest
 import torch
 
-from ncore.stochastic.refined import Kept
+from ncore.stochastic.refined import Arranged, Kept
 
 K, H, W = 4, 8, 16
 LAT, LEVELS = -90 + 180 * (np.arange(H) + 0.5) / H, np.linspace(0, 1, 201)
@@ -121,3 +122,58 @@ def test_the_eight_lattices_cover_every_cell_once_and_look_at_no_cell_of_their_o
 def test_a_cyclone_is_one_kind_on_both_halves():
     k = Kept.kinds(LAT, 12)
     assert k[:, 0].tolist() == [1, 0, 3, 2, 5, 4, 6, 7, 8, 9, 10, 11] and k[:, -1].tolist() == list(range(12))
+
+
+def heard(n, seed, many, whole=False):
+    """(nature's boards, the mean and the spread that a network says which hears of every cell how likely it is to have a pair, ``many`` draws for each board):
+    in nature no pair has another of its kind in the eight cells around; the network draws every cell for itself. ``whole``: the draws are other boards of
+    nature, of which the network hears the same."""
+    g = torch.Generator().manual_seed(seed)
+    told = torch.randn((n, K, H, W), generator=g)
+
+    def nature(told):
+        p = 0.8 * told + 0.6 * torch.randn(told.shape, generator=g)
+        return ((p > 0.9) & (p > around(p))).float() * (1 + torch.rand(p.shape, generator=g))
+
+    now, ends = nature(told), torch.linspace(-2, 3, 21)
+    a, b = (torch.searchsorted(ends, v.contiguous()) for v in (told, around(told)))  # it has learnt what a cell's own word and the loudest beside it mean
+    k = (a * 22 + b).flatten()
+    seen = torch.zeros(484).index_add_(0, k, torch.ones(k.numel())).clamp_min(1)
+    mean, square = (torch.zeros(484).index_add_(0, k, v.flatten()) / seen for v in (now, now**2))
+    m, s = mean[k].view(now.shape), (square - mean**2).clamp_min(1e-4).sqrt()[k].view(now.shape)
+    more = lambda v: v.repeat_interleave(many, 0)  # noqa: E731
+    return now, m, s, nature(more(told)) if whole else more(m) + more(s) * torch.randn((n * many, K, H, W), generator=g)
+
+
+def arranged(now, m, s, z, many):
+    q = of(z, now)
+    r = Arranged(LAT, np.full((K, H), 0.9), LEVELS, q, many)
+    r.fit(z, now, m, s, torch.Generator().manual_seed(2))
+    return Arranged(LAT, depths=q, **r.state())  # as a file has it
+
+
+def test_the_combination_is_chosen_within_the_probabilities():
+    many, g = 4, torch.Generator().manual_seed(3)
+    r = arranged(*heard(1500, 10, many), many)
+    now, m, s, z = heard(600, 11, many)  # other boards than those it has learnt from
+    plain, new = r.ranked(z), r(z, m, s, g, whole=True)
+    held = lambda v: v.view(len(now), many, K, H, W).sort(1).values  # noqa: E731
+    assert torch.equal(held(plain), held(new))  # what a cell holds over the many boards is what the network has given it
+    cells = lambda v: {tuple(x) for x in v.view(len(now), many, K, H, W)[0, :, :, 3, 5].tolist()}  # noqa: E731
+    assert cells(plain) == cells(new)  # and all kinds of a cell go together
+    beside = [float(((v > 0.9) & (around(v) > 0.9)).sum() / (v > 0.9).sum()) for v in (now, plain, new)]
+    assert beside[0] == 0 and beside[1] > 0.2 and beside[2] < 0.6 * beside[1], beside
+    one = r(z, m, s, torch.Generator().manual_seed(3))
+    assert torch.equal(one, new[::many])  # the board that goes on is one of them
+    told = [float(np.corrcoef(v.ravel(), now.ravel())[0, 1]) for v in (plain[::many], one)]
+    assert abs(told[1] - told[0]) < 0.01, told
+
+
+def test_boards_combined_as_nature_does_stay_as_they_are():
+    many, g = 4, torch.Generator().manual_seed(4)
+    moved = []
+    for whole in (False, True):
+        r = arranged(*heard(1500, 12, many, whole), many)
+        _, m, s, z = heard(400, 13, many, whole)
+        moved.append(float((r(z, m, s, g, whole=True) != r.ranked(z)).float().mean()))
+    assert moved[1] < 0.35 * moved[0], moved

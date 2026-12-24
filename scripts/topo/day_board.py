@@ -40,7 +40,7 @@ import day_net as dn  # noqa: E402
 import day_operator as dop  # noqa: E402
 from ncore.stochastic.panel import Mirror, fixed_channels, season  # noqa: E402
 from ncore.stochastic.chain import Chain  # noqa: E402
-from ncore.stochastic.refined import LEVELS, MOVES, ROWS, BoardNets, Carrier, CoarsePairs, Kept, Motion, path, sown  # noqa: E402
+from ncore.stochastic.refined import LEVELS, MOVES, ROWS, Arranged, BoardNets, Carrier, CoarsePairs, Kept, Motion, path, sown  # noqa: E402
 
 ROOT = df.ROOT
 PAIRS = ("high", "low")
@@ -319,19 +319,37 @@ def full(F, keep, hour, step, i, z):
     return z * F.t.as_tensor(np.float32(keep["unit"]))[None, :, None, None] + F.t.as_tensor(S).float()
 
 
+def measured(D, F, keep, i, z):
+    """(nature's boards of the times ``i``; the ``depths`` of the boards z that are drawn there and of nature's; from which depth on a pair is deep [K, H])"""
+    import torch
+    K, H = F.K, len(keep["lat"])
+    true = torch.cat([full(F, keep, D["hour"], 6, j, F.board(j)) for j in np.array_split(i, -(-len(i) // 32))])
+    q = [np.quantile(torch.cat([v, *F.turned(v)]).permute(1, 2, 0, 3).reshape(K, H, -1).numpy(), LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0).astype(np.float32) for v in (z, true)]
+    kind, y = Kept.kinds(keep["lat"], K).numpy(), true.numpy()
+    deep = np.float32([np.quantile(v[v > 0.02], 0.8) for v in (np.concatenate([y[:, c, kind[c] == k].ravel() for c in range(K)]) for k in range(K))])  # as board_combinations.py
+    return true, np.stack(q), deep[kind]
+
+
 def ruled(a, D, F, keep, i, z, again=None):
     """(what ``refined.Kept`` keeps of the exclusion and conservation of the pairs, its ``depths``, the boards with it) of the boards z that are drawn
     at the times ``i`` after the true boards of six hours before; ``again``: other draws there, which are then the boards with it."""
     import torch
-    parts, K, H = np.array_split(i, -(-len(i) // 32)), F.K, len(keep["lat"])
-    true = torch.cat([full(F, keep, D["hour"], 6, j, F.board(j)) for j in parts])
-    was = [torch.cat([full(F, keep, (D["hour"] - 1 + n) % 4, 6, j, torch.from_numpy(D["was"][j, n * K: n * K + K].astype(np.float32))) for j in parts]) for n in range(2)]
-    q = [np.quantile(torch.cat([v, *F.turned(v)]).permute(1, 2, 0, 3).reshape(K, H, -1).numpy(), LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0).astype(np.float32) for v in (z, true)]
-    kind, y = Kept.kinds(keep["lat"], K).numpy(), true.numpy()
-    deep = np.float32([np.quantile(v[v > 0.02], 0.8) for v in (np.concatenate([y[:, c, kind[c] == k].ravel() for c in range(K)]) for k in range(K))])  # as board_combinations.py
-    rule = Kept(keep["lat"], deep[kind], LEVELS_OF_DEPTH, np.stack(q))
+    true, q, deep = measured(D, F, keep, i, z)
+    was = [torch.cat([full(F, keep, (D["hour"] - 1 + n) % 4, 6, j, torch.from_numpy(D["was"][j, n * F.K: (n + 1) * F.K].astype(np.float32))) for j in np.array_split(i, -(-len(i) // 32))])
+           for n in range(2)]
+    rule = Kept(keep["lat"], deep, LEVELS_OF_DEPTH, q)
     z = rule.fit(z, true, rule.was(*was), again=again)
-    return rule.state(), np.stack(q), z
+    return rule.state(), q, z
+
+
+def arranged(a, D, F, keep, i, z, said):
+    """The same of ``refined.Arranged``, for boards z of which ``--many`` are drawn beside each other at every one of the times ``i``: their combination is chosen
+    within what the networks have ``said``, a mean and a spread [len(i), K, H, W] each."""
+    import torch
+    true, q, deep = measured(D, F, keep, i, z)
+    rule = Arranged(keep["lat"], deep, LEVELS_OF_DEPTH, q, a.many)
+    z = rule.fit(z, true, *said, torch.Generator().manual_seed(a.seed + 2))
+    return rule.state(), q, z
 
 
 def sow(a, D, F, nets, hours, keep, start=None):
@@ -409,28 +427,34 @@ LEVELS_OF_DEPTH = np.concatenate([np.linspace(0, 0.96, 49), 1 - np.geomspace(0.0
 
 def depths(a, D, F, nets, keep, hours, L):
     """{"depths" [2, K, H, Q]: the quantiles ``LEVELS_OF_DEPTH``, at every latitude, of the boards that are drawn at ``--times`` times of the fitted years and
-    of nature's boards then (``refined.graded``); a latitude has the days of the other half too, mirrored}; in steps of six hours with "kept", ``ruled``,
-    from ``--ruled`` times."""
+    of nature's boards then (``refined.graded``); a latitude has the days of the other half too, mirrored}; in steps of six hours with "kept", from ``--ruled``
+    times: ``ruled``, or with ``--many`` boards beside each other ``arranged``."""
     import torch
     ix, half = np.where(np.isin(D["year"], a.train) & np.isin(D["hour"], hours))[0], (nets.panel.half, nets.flow.half)
-    n = a.times if a.step == 24 else a.ruled
-    ix, gen, out = np.sort(np.random.default_rng(a.seed + 1).permutation(ix)[:n]), torch.Generator().manual_seed(a.seed + 1), ([], [], [])
+    n, many = (a.times, 1) if a.step == 24 else (a.ruled, a.many)
+    ix, gen, out, said = np.sort(np.random.default_rng(a.seed + 1).permutation(ix)[:n]), torch.Generator().manual_seed(a.seed + 1), ([], [], []), ([], [])
     nets.panel.half = nets.flow.half = True
     with torch.no_grad():
-        for i in np.array_split(ix, -(-len(ix) // 32)):
-            c = F.conditions(i)
-            e = [torch.randn(len(i), F.K, *c.shape[2:], generator=gen) for _ in range(1 if a.step == 24 else 2)]  # the rule is tried on draws of their own
-            z = [nets.draw(v if L is None else sown(L, v), c, nets.guess(c), a.steps) for v in e]
-            for q, v in zip(out, (F.board(i), *z)):
-                v = full(F, keep, D["hour"], a.step, i, v)
+        for i in np.array_split(ix, -(-len(ix) * many // 32)):
+            c, j = F.conditions(i), np.repeat(i, many)
+            guess, more = nets.guess(c), lambda v: v if many == 1 else v.repeat_interleave(many, 0)  # noqa: B023
+            e = [torch.randn(len(j), F.K, *c.shape[2:], generator=gen) for _ in range(2 if a.step == 6 and many == 1 else 1)]  # ``Kept`` is tried on draws of their own
+            z = [nets.draw(v if L is None else sown(L, v), more(c), tuple(more(g) for g in guess), a.steps) for v in e]
+            for q, k, v in zip(out, (i, j, j), (F.board(i), *z)):
+                v = full(F, keep, D["hour"], a.step, k, v)
                 q.append(v if a.step == 6 else torch.cat([v, *F.turned(v)]).numpy())
+            if many > 1:
+                said[0].append(full(F, keep, D["hour"], a.step, i, guess[0]))
+                said[1].append((0.5 * guess[1]).exp() * torch.as_tensor(np.float32(keep["unit"]))[None, :, None, None])
     nets.panel.half, nets.flow.half = half
     if a.step == 6:
-        rule, q, z = ruled(a, D, F, keep, ix, *(torch.cat(v) for v in out[1:]))
+        z = [torch.cat(v) for v in out[1:] if v]
+        rule, q, z = ruled(a, D, F, keep, ix, *z) if many == 1 else arranged(a, D, F, keep, ix, *z, [torch.cat(v) for v in said])
         area = [np.average((v >= torch.as_tensor(rule["deep"])[None, :, :, None]).float().mean((0, 3)), weights=D["w"][:, 0], axis=1) for v in (torch.cat(out[0]), z)]
-        print(f"the rule of exclusion and conservation from {len(ix)} times: {len(rule['nature'])} classes, {len(rule['turns'])} turns; area with deep pairs, vorticity and temperature: nature "
+        what = (f"the choice among {many} boards", "") if many > 1 else ("the rule of exclusion and conservation", f"{len(rule['nature'])} classes, ")
+        print(f"{what[0]} from {len(ix)} times: {what[1]}{len(rule['turns' if many == 1 else 'laws'])} turns; area with deep pairs, vorticity and temperature: nature "
               + ", with it ".join(f"{v[: F.K // 2].mean():.3f} {v[F.K // 2:].mean():.3f}" for v in area) + f" ({time.time() - F.t0:.0f} s)", flush=True)
-        return {"depths": q, "kept": rule}
+        return {"depths": q, "kept": rule, "half": many > 1}  # boards beside each other cost as many times the networks' time: half precision, as here
     out = [np.concatenate(q).transpose(1, 2, 0, 3) for q in (out[1], out[0])]
     q = np.stack([np.quantile(v.reshape(*v.shape[:2], -1), LEVELS_OF_DEPTH, axis=-1).transpose(1, 2, 0) for v in out]).astype(np.float32)
     say = lambda v: f"mean {np.average(v.mean((2, 3)), weights=D['w'][:, 0], axis=1).mean():.3f}, without a pair {(v <= 1e-6).mean():.3f}, 0.999 {np.quantile(v[:, :, ::7], 0.999):.2f}, largest {v.max():.2f}"  # noqa: E731
@@ -440,7 +464,7 @@ def depths(a, D, F, nets, keep, hours, L):
 
 def seeds(a):
     """``sow`` and ``depths`` for a board that is there already, ``--name``: the same with new "seeds" and "depths", written as ``--to``, and scored.
-    ``--on``: the seeds go on from those that it has."""
+    ``--on``: the seeds go on from those that it has; with ``--rounds 0`` they stay as they are, and only the ranks and the rule are learnt anew."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     out = os.path.join(ROOT, a.out_dir)
@@ -450,7 +474,7 @@ def seeds(a):
     F, nets = Fitter(a, D, keep), BoardNets(ck["n_c"], ck["K"], ck["width"], ck["blocks"], reach=ck["reach"])
     nets.load_state_dict(ck["state"])
     nets.eval()
-    a.name, L = a.to, sow(a, D, F, nets, ck["hours"], ck, ck.get("seeds") if a.on else None)
+    a.name, L = a.to, ck.get("seeds") if a.on and not a.rounds else sow(a, D, F, nets, ck["hours"], ck, ck.get("seeds") if a.on else None)
     torch.save({**ck, "seeds": L, **depths(a, D, F, nets, ck, ck["hours"], L)}, os.path.join(out, f"{a.name}.pt"))
     (score if a.step == 24 else chain)(a, D, F.S, res)
 
@@ -702,7 +726,9 @@ def main():
     ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")
     ap.add_argument("--rounds", type=int, default=5, help="how often the seeds are moved")
     ap.add_argument("--on", action="store_true", help="seeds: go on from the seeds that are there")
-    ap.add_argument("--ruled", type=int, default=1600, help="with --step 6: how many times of the fitted years are drawn for ``refined.Kept``")
+    ap.add_argument("--ruled", type=int, default=1600, help="with --step 6: how many times of the fitted years are drawn for ``refined.Kept`` or ``refined.Arranged``")
+    ap.add_argument("--many", type=int, default=1, help="with --step 6: so many boards are drawn beside each other, and their pairs are combined within the networks' probabilities "
+                    "(``refined.Arranged``); 1: ``refined.Kept``")
     ap.add_argument("--reach", type=float, default=4000.0, help="km: pairs farther apart are not bound by the seeds")
     ap.add_argument("--out-dir", default="runs/topo/day_operator")
     ap.add_argument("--width", type=int, default=64)
