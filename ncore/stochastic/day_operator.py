@@ -11,7 +11,9 @@ of the deepest high and low of the persistent homology in every 5.625° cell, 6 
     (g, z′) ~ p( · | x, z, g₋₁),        then z ← z′, g₋₁ ← g.
 
 So the topology is a variable of the forecast: it starts from the refined analysis, it conditions what the day creates,
-and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses.
+and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses. What that law can know
+of the place of a pair a day ahead is mostly told by the pairs that the state the day arrives at has itself, once it is read
+as a smooth field (the set ``evening``, ``refined.CoarsePairs``).
 
 The parts are drawn one after the other, each knowing those before it (``STAGES``, ``ORDER``): what is created on the large
 scales first, then the board that goes with it, i.e. which highs and lows of the refined field will be there and how deep,
@@ -36,6 +38,7 @@ import torch
 from torch import nn
 
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels, within
+from ncore.stochastic.refined import CoarsePairs
 
 TIME = 4  # sin and cos of πt/2 and of πt, as maps, for every part
 STAGES = ((1, 12), (13, 999))  # the degrees of the first two parts of what is created; the third part is the board
@@ -227,7 +230,7 @@ class DayOperator(nn.Module):
         if ck.get("state") is None:
             return
         self.sets = [s.strip() for s in ck["sets"].split("+")]
-        known = {"start", "pairs", "pairs-24", "force"} | ({"arrival", "last"} if self.at_end else set())
+        known = {"start", "pairs", "pairs-24", "force"} | ({"arrival", "last", "evening"} if self.at_end else set())
         if set(self.sets) - known:
             raise ValueError(f"the operator reads {sorted(set(self.sets) - known)}: not known in the core")
         self.keep, self.levels = ck["keep"], [int(x) for x in levels_hpa]
@@ -241,6 +244,9 @@ class DayOperator(nn.Module):
         self.flow.eval()
         for q in self.flow.parameters():
             q.requires_grad_(False)
+        if "evening" in self.sets:
+            k = self.keep["evening"]
+            self.evening = CoarsePairs(lat, lon, k["lat"], k["lon"], k["unit"])
         self.register_buffer("fixed", torch.tensor(fixed_channels(ck["land"], ck["height"], lat, len(lon)))[None], persistent=False)
         self.zsd, self.zclim = torch.as_tensor(np.asarray(ck["zsd"])).float()[None, :, None, None], np.asarray(ck["zclim"], np.float32)
         self.rms = torch.as_tensor(np.asarray(ck["row_rms"])).float()[None, :, None]
@@ -325,6 +331,7 @@ class DayOperator(nn.Module):
 
     def _conditions(self, x, S, z, before, rows):
         B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}
+        on_grid = lambda v: (v.double() @ self.fwd).float() @ self.flow.to_grid  # noqa: E731
         for name in self.sets:
             if name == "start":
                 c.append(torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep[name], self.levels)))
@@ -332,8 +339,12 @@ class DayOperator(nn.Module):
                 k = self.keep[name]
                 b = z if name == "pairs" else before
                 c.append((b - torch.as_tensor(k["mean"])[None, :, None, None]) / torch.as_tensor(k["sd"])[None, :, None, None])
+            elif name == "evening":  # the pairs that the state the day arrived at has, read as a smooth field
+                k = self.keep[name]
+                b = (on_grid(rows["arrival"][:, k["rows"]]) * torch.as_tensor(k["scale"])[None, :, None]).view(B, -1, H, W)
+                c.append((self.evening(b) - torch.as_tensor(k["mean"])[None, :, None, None]) / torch.as_tensor(k["sd"])[None, :, None, None])
             elif name in rows:  # rows of the Π field on the mesh: where the day arrived, what the day before needed
-                c.append((((rows[name].double() @ self.fwd).float() @ self.flow.to_grid) / torch.as_tensor(self.keep[name])[None, :, None]).view(B, -1, H, W))
+                c.append((on_grid(rows[name]) / torch.as_tensor(self.keep[name])[None, :, None]).view(B, -1, H, W))
             if name in limit:
                 c[-1] = within(c[-1], limit[name])
         c += [self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)]

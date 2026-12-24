@@ -6,7 +6,8 @@ what is created at the end of a day and in its mean, ŵ, and of the board z′ o
     z′   ``refined_board.py`` at the day's end: depth (ln(1 + d)) of the deepest high and low per cell, 6 rows, about the
          season's mean of the place
     c    ``--sets``: start, arrival (the state the day arrives at), last (what the day before needed), pairs (the board of the
-         refined field at the start), pairs-24 (a day earlier), force (yesterday's ŵ)
+         refined field at the start), pairs-24 (a day earlier), evening (the pairs that the state the day arrives at has itself,
+         read as a smooth field), force (yesterday's ŵ)
 
 The four years 2013–2016 are the training unit; 2017 is unseen. The parts are drawn one after the other (large scales of ŵ,
 board, small scales), so every part has its own time in the fit and its own loss, relative to a velocity of zero, which is
@@ -66,20 +67,47 @@ def turned_modes(to_grid, to_modes, deg, n_lat):
     return m
 
 
+def evening(a, x, size, basis, dates, train, st):
+    """The set ``evening``: highs, lows and basins of the state the day arrives at (``refined.CoarsePairs``), and what is needed to
+    make them again in the core. ``x``, ``size``: the channels of ``arrival`` and their units. Kept beside the collection."""
+    import torch
+    from ncore.stochastic.refined import LEVELS, CoarsePairs
+    rows, lev = json.loads(str(basis["rows"])), [int(p) for p in basis["levels"]]
+    k = {"rows": [rows[v][0] + lev.index(p) for v in ("zeta", "temp") for p in LEVELS], "scale": np.repeat(np.float32([1e5, 1.0]), len(LEVELS)),
+         "unit": np.load(os.path.join(ROOT, a.board, "reference.npz"))["sd"], **{v: np.load(os.path.join(ROOT, a.fine, "static.npz"))[v].astype(float) for v in ("lat", "lon")}}
+    path, days = os.path.join(ROOT, os.path.dirname(a.force), "evening.npz"), [d.isoformat() for d in dates]
+    if os.path.exists(path) and list((z := np.load(path))["dates"]) == days:
+        y = z["pairs"]
+    else:
+        make = CoarsePairs(st["lat"].astype(float), st["lon"].astype(float), k["lat"], k["lon"], k["unit"])
+        to = (size[k["rows"]] * k["scale"])[None, :, None, None]
+        y = np.concatenate([make(torch.tensor(x[i][:, k["rows"]].astype(np.float32) * to)).numpy() for i in np.array_split(np.arange(len(x)), -(-len(x) // 8))]).astype(np.float16)
+        np.savez(path + ".tmp.npz", pairs=y, dates=days)
+        os.replace(path + ".tmp.npz", path)
+    y = y.astype(np.float32)
+    o, g = dn.mirror_of("evening")
+    m, sd = y[train].mean((0, 2, 3)), y[train].std((0, 2, 3))
+    k["mean"], k["sd"] = 0.5 * (m + m[o] * g).astype(np.float32), np.sqrt(0.5 * (sd**2 + sd[o] ** 2))  # as in ``day_net.inputs``
+    return ((y - k["mean"][None, :, None, None]) / k["sd"][None, :, None, None]).astype(np.float16), k
+
+
 def conditions(a, sets, f, dates, ok, train, st):
     """[T, C, lat, lon] of ``sets`` in their order, what is needed to make them again in the core, and the channels of each."""
     C, keep = [np.zeros((len(dates), 0, len(st["lat"]), len(st["lon"])), np.float16)], {}
-    if {"start", "arrival", "last"} & set(sets):
+    if {"start", "arrival", "last", "evening"} & set(sets):
         q = SimpleNamespace(collection=os.path.dirname(a.force), starts=a.starts, left=str(f["left"]), train=a.train)
         D = de.Days(q)
         P = D.P
         x, k = de.channels(q, D)
         n = x.shape[1] - 2 * P
         x = {"start": x[ok, :n], "arrival": x[ok, n:n + P], "last": x[ok, n + P:]}
-        keep.update({s: k[s] for s in x if s in sets})
-        keep["limit"] = {s: k["limit"][s] for s in x if s in sets}
+        if "evening" in sets:
+            basis = np.load(os.path.join(df.parts(os.path.dirname(a.force))[0], "basis.npz"), allow_pickle=True)
+            x["evening"], keep["evening"] = evening(a, x["arrival"], k["arrival"], basis, dates, train, st)
+        keep.update({s: k[s] for s in k["limit"] if s in sets})
+        keep["limit"] = {s: v for s, v in k["limit"].items() if s in sets}
     for s in sets:
-        if s in ("start", "arrival", "last"):
+        if s in ("start", "arrival", "last", "evening"):
             C.append(x.pop(s))
         else:
             c, k = dn.inputs(SimpleNamespace(**{**vars(a), "sets": s}), dates, train, st)
@@ -511,6 +539,7 @@ def main():
     ap.add_argument("--panel-dir", default="runs/topo/day_end")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--board", default="runs/topo/board")
+    ap.add_argument("--fine", default="data/era5_1p5_topo", help="for the refined grid's points (static.npz)")
     ap.add_argument("--train", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--sets", default="start + arrival + last + pairs")

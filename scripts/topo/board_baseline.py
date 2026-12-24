@@ -5,7 +5,7 @@ refined field in every 5.625° cell (``refined_board.py``). Here the same boards
 field itself: ECMWF's HRES and Pangu-Weather in the 1.5° stores of WeatherBench2 (public, read over HTTPS). They come from
 the 12 UTC run of the start date, six hours before the start of the core's forecasts (18 UTC), so they are read 24k + 6 h
 ahead for day k, up to day 9. The vorticity is made of their 1.5° winds by Fourier series along the circles of latitude and
-the great circles over the poles; ``--check`` makes it of ERA5's 1.5° winds too and compares it with ERA5's own.
+the great circles over the poles.
 
 written: <out>/<model>_<year>.board.npy [dates, 1, 9, 12, 32, 64], as <world>.board.npy of an ensemble;
 ``board_dynamics.py DIR:world --beside FILE …`` scores them alike.

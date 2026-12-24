@@ -1,4 +1,5 @@
 """The operator of the day: flow matching of the day's force and the refined field's board (design.md §65.32)."""
+import datetime as dt
 import math
 from types import SimpleNamespace
 
@@ -24,7 +25,7 @@ def harmonics():
 
 def checkpoint(tmp_path, sets, seed=0):
     deg, to_grid, to_modes = harmonics()
-    n_c = {"start": 66 + 20, "pairs": K, "pairs-24": K, "force": P}
+    n_c = {"start": 66 + 20, "pairs": K, "pairs-24": K, "force": P, "evening": 18}
     c = sum(n_c[s.strip()] for s in sets.split("+")) + 6
     rms = np.array([1e-5, 1.0, 1e-3])
     torch.manual_seed(seed)
@@ -104,6 +105,33 @@ def test_the_past_is_read_and_the_board_moves_on(tmp_path):
     assert len(op.record) == 1 and np.array_equal(op.record[0], op.z.half().numpy())
     assert torch.isfinite(second).all() and not torch.allclose(second, got[4][0])
     assert (op.z >= 0).all()
+
+
+def test_the_evenings_pairs_are_the_same_in_the_fit_and_in_the_core(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
+    import day_operator as script
+    f, ck = checkpoint(tmp_path, "start + evening")
+    fine = {"lat": np.linspace(-90, 90, 25), "lon": np.arange(48) * 7.5}
+    np.savez(tmp_path / "static.npz", **fine)
+    np.savez(tmp_path / "reference.npz", sd=np.ones((6, 25), np.float32) * np.linspace(1, 2, 6)[:, None].astype(np.float32))
+    a = SimpleNamespace(board=str(tmp_path), fine=str(tmp_path), force=str(tmp_path / "force.npy"))
+    arrival = np.random.default_rng(3).normal(size=(5, P, len(ck["deg"]))) * ck["row_rms"][None, :, None]
+    size = np.float32([2e-5, 1.5, 2e-3])
+    x = ((arrival @ ck["to_grid"]) / size[None, :, None]).reshape(5, P, H, W).astype(np.float32)
+    basis = {"rows": '{"zeta": [0, 3], "temp": [0, 3]}', "levels": np.array([250, 500, 850])}
+    days, train = [dt.date(2016, 5, d + 1) for d in range(5)], np.arange(5) < 4
+    y, k = script.evening(a, x, size, basis, days, train, {"lat": ck["lat"], "lon": ck["lon"]})
+    again, _ = script.evening(a, 0 * x, size, basis, days, train, {"lat": ck["lat"], "lon": ck["lon"]})  # from the file of the first time
+    assert y.shape == (5, 18, H, W) and np.array_equal(y, again) and k["rows"] == [0, 1, 2, 0, 1, 2]
+    assert np.allclose(y[train].astype(float).std((0, 2, 3)).mean(), 1, atol=0.1) and k["sd"][0] == k["sd"][1] and k["mean"][2] == 0  # a high of vorticity is a low in the mirrored world
+    ck["keep"]["evening"], ck["when"] = k, "end"
+    torch.save(ck, f)
+    op = DayOperator(field(1), f, LEVELS)
+    c = op._conditions(state(5), season(np.arange(5)), None, None, {"arrival": torch.tensor(arrival @ ck["inv"])})
+    d = np.abs(c[:, 86:104].numpy() - y)  # the file is in half precision
+    assert c.shape[1] == 86 + 18 + 6 and d.max() < 0.05 and d.mean() < 1e-3
 
 
 def test_without_a_network_it_is_a_force_and_an_offset_with_memory(tmp_path):

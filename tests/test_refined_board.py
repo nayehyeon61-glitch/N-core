@@ -56,7 +56,9 @@ def test_the_moments_are_those_about_the_cell_s_mean():
 
 
 def test_every_point_belongs_to_the_nearest_cell():
-    c, dx, dy, w = rb.cells(LAT, LON, CLAT, CLON)
+    from ncore.stochastic.refined import cells
+
+    c, dx, dy, w = cells(LAT, LON, CLAT, CLON)
     assert np.abs(dx).max() <= 1 + 1e-9 and (np.abs(dy).reshape(121, 240)[1:-1] <= 1 + 1e-9).all()
     k = 60 * 240 + 100  # the equator, 150° E
     assert divmod(int(c[k]), 64)[1] == cell(0.0, 150.0)[1] and abs(CLAT[c[k] // 64]) < 2.82 and (w > 0).all()
@@ -120,3 +122,26 @@ def test_scores_of_a_board_and_of_what_stands_beside_it(tmp_path, monkeypatch, c
     assert a("stays_2017", "placed").shape == (2, 12) and np.allclose(a("stays_2017", "placed"), np.asarray(out["stayed"])[:2], atol=1e-3)
     assert a("stays_2017", "turnover", "born").max() == 0 and np.abs(np.asarray(out["stayed"])).max() < 0.35 and a("stays_2017", "crps").min() > 1.1
     assert "   -" in capsys.readouterr().out  # what a forecast does not reach is left empty
+
+
+def test_a_coarse_field_read_as_a_smooth_one():
+    import torch
+    from ncore.stochastic.refined import CoarsePairs, Finer
+
+    def f(lat, lon):  # spherical harmonics, one of them different on the two sides of a pole
+        a, b = np.deg2rad(lat)[:, None], np.deg2rad(lon)[None]
+        return np.cos(a) ** 5 * np.cos(5 * b) + np.sin(a) * np.cos(a) * np.sin(b) + np.sin(a) ** 3
+
+    y = Finer(CLAT, CLON, LAT, LON)(torch.tensor(f(CLAT, CLON)))
+    assert np.abs(y.numpy() - f(LAT, LON)).max() < 1e-5
+    # the pairs of the smooth field are those that the field itself has on the fine grid, though the coarse one has a 14th of the points
+    rng = np.random.default_rng(0)
+    parts = [(np.degrees(np.arcsin(rng.uniform(-1, 1))), rng.uniform(0, 360), rng.normal()) for _ in range(200)]  # no flat places: there a rounding decides whose basin it is
+    points = lambda lat, lon: sum(h * np.exp((np.sin(np.deg2rad(lat))[:, None] * np.sin(np.deg2rad(p)) + np.cos(np.deg2rad(lat))[:, None] * np.cos(np.deg2rad(p))  # noqa: E731
+                                                * np.cos(np.deg2rad(lon[None] - q)) - 1) / np.deg2rad(12.0) ** 2) for p, q, h in parts)
+    one = np.ones((6, len(LAT)))
+    z = CoarsePairs(CLAT, CLON, LAT, LON, one)(torch.tensor(np.stack([np.stack([points(CLAT, CLON)] * 6)]))).numpy()
+    want = rb.Board(LAT, LON, CLAT, CLON, one)(np.stack([np.stack([points(LAT, LON)] * 6)]).astype(np.float32)).numpy()[:, :, :3].reshape(1, 18, 32, 64)
+    want = np.sign(want) * np.log1p(np.abs(want))
+    assert z.shape == want.shape and (want[0, 0] > 0.1).sum() > 3
+    assert np.abs(z - want)[:, [0, 1, 3, 4]].max() < 1e-3 and (np.abs(z - want) > 0.02).mean() < 0.01  # rounding can still move a border

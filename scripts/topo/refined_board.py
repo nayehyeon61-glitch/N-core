@@ -32,9 +32,8 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-LEVELS = (250, 500, 850)
-ROWS = tuple(f"{v}{p}" for v in ("vo", "t") for p in LEVELS)
-KEPT = ("high", "low", "owner", "east", "north", "variance")
+from ncore.stochastic.refined import KEPT, LEVELS, ROWS, Board  # noqa: E402
+
 STORED = {"vo": ("vorticity", 1e5, 0.0), "t": ("temperature", 1.0, -250.0)}  # stored = value · scale + shift (half floats)
 
 
@@ -116,58 +115,6 @@ def anomaly(a, year, i, clim):
     k = np.arange(i.start, i.start + len(x))
     S = season(k / 4).astype(np.float32)
     return x - np.stack([np.tensordot(S[j], clim[k[j] % 4], 1) for j in range(len(x))])
-
-
-def cells(lat, lon, clat, clon):
-    """For every point of the fine grid: its coarse cell, its offset from the cell's centre (in half widths) to the
-    east and north, its area."""
-    j = np.clip(np.round((lat - clat[0]) / (clat[1] - clat[0])).astype(int), 0, len(clat) - 1)
-    i = np.round((lon - clon[0]) / (clon[1] - clon[0])).astype(int) % len(clon)
-    dy = (lat - clat[j]) / (clat[1] - clat[0]) * 2
-    dx = ((lon - clon[i] + 180) % 360 - 180) / (clon[1] - clon[0]) * 2
-    area = np.cos(np.deg2rad(lat)).clip(0.005)
-    J, I = np.meshgrid(j, i, indexing="ij")
-    return (J * len(clon) + I).ravel(), np.broadcast_to(dx, J.shape).ravel(), np.broadcast_to(dy[:, None], J.shape).ravel(), np.broadcast_to(area[:, None], J.shape).ravel()
-
-
-class Board:
-    """The fields of a batch of times [F, 6, lat, lon] → what every coarse cell shows of their pairs and moments."""
-
-    def __init__(self, lat, lon, clat, clon, sd):
-        import torch
-        from ncore.manifold.persistence import MergeForest, grid_edges
-        self.shape, self.C = (len(clat), len(clon)), len(clat) * len(clon)
-        self.forest = MergeForest(grid_edges(len(lat), len(lon)), len(lat) * len(lon))
-        c, dx, dy, w = cells(lat, lon, clat, clon)
-        t = lambda x: torch.as_tensor(np.ascontiguousarray(x))  # noqa: E731
-        self.c, self.dx, self.dy, self.w = t(c), t(dx).float(), t(dy).float(), t(w).float()
-        self.sd = t(np.repeat(np.asarray(sd)[:, :, None], len(lon), 2).reshape(len(sd), -1)).float()  # [6, V]
-        self.mass = torch.zeros(self.C).index_add_(0, self.c, self.w)
-
-    def __call__(self, x):
-        import torch
-        F, R = x.shape[:2]
-        f = torch.as_tensor(x).reshape(F, R, -1) / self.sd[None]
-        V = f.shape[-1]
-        g = f.reshape(F * R, V)
-        out = torch.zeros(F * R, len(KEPT), self.C)
-        owner = []
-        for k, sign in enumerate((-1.0, 1.0)):  # highs are the lows of −f
-            t = self.forest.lows(sign * g)
-            d = t.death - t.birth
-            d = torch.where(torch.isfinite(d), d, torch.zeros_like(d))  # the oldest component never dies: no depth
-            v = t.vertex
-            slot = t.field * self.C + self.c[v]
-            best = torch.zeros(F * R * self.C).scatter_reduce(0, slot, d.float(), "amax")
-            out[:, k] = best.view(F * R, self.C)
-            owner.append(d[t.node].view(F * R, V).float())  # the depth of the pair whose basin a point lies in
-        own = torch.where(owner[0] >= owner[1], owner[0], -owner[1])
-        mean = lambda y: torch.zeros(F * R, self.C).index_add_(1, self.c, y * self.w) / self.mass  # noqa: E731
-        out[:, 2] = mean(own)
-        m = mean(g)
-        r = g - m[:, self.c]
-        out[:, 3], out[:, 4], out[:, 5] = mean(r * self.dx), mean(r * self.dy), mean(r * r)
-        return out.view(F, R, len(KEPT), *self.shape)
 
 
 def board(a):

@@ -314,7 +314,7 @@ def mirror_of(sets, rows=27):
             g = np.where(np.arange(rows) < 13, -1.0, 1.0)
             o = np.arange(rows)
         else:
-            kept = SETS[s]
+            kept = SETS["board" if s == "evening" else s]  # the evening's own pairs (``day_operator.py``) have the board's kinds
             o, g = [], []
             for r in range(6):
                 spin = r < 3  # the vorticity rows
