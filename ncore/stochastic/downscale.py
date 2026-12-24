@@ -18,7 +18,16 @@ which is right at every scale and has no structure of its own, and shapes it alo
 
 so the coarse state stays what it is to the last digit on the whole way. Were nature's small scales normal and unrelated to x and z, v would be 0: all that the network
 learns is structure. It is also taught without the board: then the same network tells what the board adds, and the difference of its two answers says in which
-direction the board pulls (``guide``)."""
+direction the board pulls (``guide``).
+
+The way can be gone backwards: ``noise_of`` says which noise ε a known field was made of. That noise has a life of its own (``live``): it rides the wind as the board's
+pairs do and forgets a part of itself on the way, the wind makes small scales out of the larger ones, and the rest is created anew,
+
+    ε(t + 6 h) = G (φ_# ε(t), (1 − P) φ_# x(t)) + η,        cov η = C − G D Gᵀ,        D the covariance of what the wind has brought, C nature's,
+
+degree by degree: what is lost and what is created keep nature's strength, the noise's own balance of creation and annihilation. So a forecast begins with the small
+scales that were there, and they go on in time. (Without a flow, and without what comes from the larger scales, this is the autoregression of scales in Lagrangian
+coordinates of STEPS, Bowler, Pierce & Seed 2006, doi 10.1256/qj.04.100.)"""
 from __future__ import annotations
 
 import math
@@ -50,19 +59,20 @@ def legendre(top: int, lat) -> np.ndarray:
 
 
 class Sphere:
-    """The harmonics up to the degree ``top`` on a grid of ``w`` longitudes whose first and last row are the poles."""
+    """The harmonics up to the degree ``top`` on a grid of ``w`` longitudes whose first and last row are the poles, or lie half a row from them."""
 
     def __init__(self, lat, w: int, top: int = 119):
         P, h = legendre(top, lat), len(lat)
-        k, th = np.arange(0, h - 1, 2), np.pi * np.arange(h) / (h - 1)  # Clenshaw–Curtis: exact for polynomials of the degree h − 1 in sin φ
-        b = np.where((k == 0) | (k == h - 1), 0.5, 1.0) * 2 / (1.0 - k * k)
-        area = np.cos(np.outer(th, k)) @ b / (h - 1) * np.where((np.arange(h) == 0) | (np.arange(h) == h - 1), 0.5, 1.0)
+        ends = abs(abs(float(lat[0])) - 90) < 1e-6
+        k, th = np.arange(0, h, 2), np.pi * (np.arange(h) + 0.5 * (not ends)) / (h - ends)  # Clenshaw–Curtis, Fejér: exact for polynomials of the degree h − 1 in sin φ
+        b = np.where((k == 0) | (ends & (k == h - 1)), 0.5, 1.0) * 2 / (1.0 - k * k)
+        area = np.cos(np.outer(th, k)) @ b * np.where(ends & ((np.arange(h) == 0) | (np.arange(h) == h - 1)), 0.5, 1.0)
         area /= area.sum()  # the share of the sphere of every row
         Q = np.zeros_like(P)  # least squares: products of two harmonics above the degree h − 1 are no longer summed up exactly by the areas
         for m in range(top + 1):
             p = P[m, m:] * area
             Q[m, m:] = np.linalg.solve(p @ P[m, m:].T + 1e-7 * np.eye(len(p)), p) * (1 if m == 0 else 2)
-        self.area, self.w, self.top = torch.as_tensor(area).float(), w, top
+        self.area, self.w, self.top, self.lat = torch.as_tensor(area).float(), w, top, torch.as_tensor(np.asarray(lat, float)).float()
         self.P, self.Q = torch.as_tensor(P).float(), torch.as_tensor(Q).float()
         self.n = torch.arange(top + 1).float()
 
@@ -100,6 +110,33 @@ class Sphere:
         k = torch.arange(G.shape[-2]).float() * (torch.arange(G.shape[-2]) < r // 2)
         u = -torch.fft.irfft(G * 1j * k[:, None], n=r, dim=-2)[..., :h, :] / EARTH
         return u, v
+
+
+def over(x, k: int = 3):
+    """[…, h, w] with poles → the grid gone on over them by ``k`` rows and around by ``k`` columns."""
+    h, half = x.shape[-2], x.shape[-1] // 2
+    x = torch.cat([x[..., 1 : k + 1, :].flip(-2).roll(half, -1), x, x[..., h - 1 - k : h - 1, :].flip(-2).roll(half, -1)], -2)
+    return torch.cat([x[..., -k:], x, x[..., :k]], -1)
+
+
+def carried(lat, f, u, v, seconds: float = 21600.0, sub: int = 3):
+    """φ_# f: the fields f [B, R, h, w] after ``seconds`` in the winds u, v [B, R, h, w] (m/s), read where the air comes from. A grid with poles."""
+    (B, R, h, w), k = f.shape, 3
+    la, lo = torch.deg2rad(lat)[:, None].expand(h, w), (2 * math.pi / w * torch.arange(w))[None].expand(h, w)
+    out = torch.stack([la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()])
+    east, north = torch.stack([-lo.sin(), lo.cos(), torch.zeros(h, w)]), torch.stack([-la.sin() * lo.cos(), -la.sin() * lo.sin(), la.cos()])
+    V = over(((u[:, :, None] * east + v[:, :, None] * north) / EARTH).flatten(0, 1), k)  # as vectors in space they go on over the poles
+
+    def read(x, q, mode):
+        row = (torch.asin(q[:, 2].clamp(-1, 1)) - torch.deg2rad(lat[0])) / torch.deg2rad(lat[1] - lat[0]) + k
+        col = torch.atan2(q[:, 1], q[:, 0]).remainder(2 * math.pi) * w / (2 * math.pi) + k
+        return nn.functional.grid_sample(x, torch.stack([2 * col / (w + 2 * k - 1) - 1, 2 * row / (h + 2 * k - 1) - 1], -1), mode=mode, align_corners=True)
+
+    q, dt = out[None].expand(B * R, -1, -1, -1), seconds / sub
+    for _ in range(sub):
+        half = nn.functional.normalize(q - 0.5 * dt * read(V, q, "bilinear"), dim=1)
+        q = nn.functional.normalize(q - dt * read(V, half, "bilinear"), dim=1)
+    return read(over(f, k).flatten(0, 1)[:, None], q, "bicubic").view(B, R, h, w)
 
 
 class Normal:
@@ -148,7 +185,8 @@ class Refiner(nn.Module):
         t = lambda v: torch.as_tensor(np.asarray(v)).float()  # noqa: E731
         self.rows, R, self.top = ck["rows"], len(ck["rows"]), int(ck["top"])
         self.sphere = Sphere(ck["lat"], len(ck["lon"]))
-        self.noise = Normal(self.sphere, np.where(np.arange(len(ck["power"]))[:, None, None] > self.top, ck["power"], 0.0))
+        self.covariance = torch.as_tensor(np.where(np.arange(len(ck["power"]))[:, None, None] > self.top, ck["power"], 0.0)).double()
+        self.noise = Normal(self.sphere, self.covariance)
         self.clim, self.sd, self.free = t(ck["clim"]), t(ck["sd"])[:, :, None], t(ck["free"])[:, None, None]  # [4, 3, R, h, w], [R, h, 1], [R, 1, 1]
         self.full, self.static, self.lon = t(ck["full"])[:, :, None, None], t(ck["static"]), t(ck["lon"])  # the whole fields' mean and size [2, R, 1, 1]; [S, h, w]
         cell, _, _, _ = cells(*(np.asarray(ck[k], float) for k in ("lat", "lon", "clat", "clon")))
@@ -162,6 +200,7 @@ class Refiner(nn.Module):
         self.flow = FieldFlow(R, len(self.order), **ck["net"])
         if "state" in ck:
             self.flow.load_state_dict(ck["state"])
+        self.lives = {n: self.life(**k) for n, k in ck.get("lives", {}).items()}
 
     def climate(self, S, hour):
         """[B, R, h, w] of the seasons S [B, 3] and the hours 0 … 3 (00, 06, 12, 18 UTC)."""
@@ -193,6 +232,39 @@ class Refiner(nn.Module):
         """(1 − P) y₀ in units of its size."""
         return self.inside(self.noise(B, generator) * self.sd)
 
+    def sky(self, x, S, hour):
+        """What rides and what carries: the whole coarse states x with the earth's own turn [B, R, h, w], and the rotational winds u, v [B, 3, h, w] of the levels."""
+        whole = x + self.climate(S, hour)
+        turn = 2 * 7.292 * torch.sin(torch.deg2rad(self.sphere.lat))[:, None] * (self.spin < 0)  # 1e-5/s, of the rows of vorticity
+        return whole + turn, *self.sphere.wind(whole[:, :3] * 1e-5)
+
+    def life(self, share, S, D):
+        """How the noise goes on for six hours, from what was seen: ``share`` [R] of the wind that takes a row along, and by degree the products S [n, R, 2 R] of the later
+        noise with what the wind has ``brought``, D [n, 2 R, 2 R] of the latter with itself."""
+        S, D, n = torch.as_tensor(np.asarray(S)).double(), torch.as_tensor(np.asarray(D)).double(), (torch.arange(len(S)) > self.top)[:, None, None]
+        one = torch.eye(D.shape[-1], dtype=torch.float64)
+        G = torch.where(n, torch.linalg.solve(torch.where(n, D + 1e-9 * one, one), S.mT).mT, 0.0)
+        e, V = torch.linalg.eigh(self.covariance - G @ D @ G.mT)  # what has to be created anew
+        return dict(share=torch.as_tensor(np.asarray(share)).float()[:, None, None], keep=G.float(),
+                    root=(V * e.clamp_min(0).sqrt()[:, None] / (2 * torch.arange(len(S)).double() + 1).sqrt()[:, None, None]).float())
+
+    def brought(self, w, was, now, share):
+        """The coefficients [B, 2 R, m, n] of what six hours of wind have made of the noise w [B, R, h, w] and of the coarse state; ``was``, ``now``: the ``sky`` before
+        and after."""
+        R, two = w.shape[1], [k % 3 for k in range(w.shape[1])]
+        u, v = (0.5 * (p + q)[:, two] * share for p, q in zip(was[1:], now[1:]))
+        f = carried(self.sphere.lat, torch.cat([w * self.sd * self.free, was[0]], 1), torch.cat([u, u], 1), torch.cat([v, v], 1))
+        return self.sphere.coef(torch.cat([f[:, :R], f[:, R:] - now[0]], 1) / self.sd.repeat(2, 1, 1))
+
+    def live(self, w, was, now, life: str = "noise", generator=None):
+        """The noise w six hours later."""
+        k = self.lives[life]
+        a, (B, R) = self.brought(w, was, now, k["share"]), w.shape[:2]
+        e = torch.view_as_complex(torch.randn(B, R, *a.shape[-2:], 2, generator=generator))
+        e[:, :, 0] = e[:, :, 0].real + 0j
+        a = torch.einsum("nrs,bsmn->brmn", k["keep"].to(a.dtype), a) + torch.einsum("nrs,bsmn->brmn", k["root"].to(a.dtype), e)
+        return self.inside(self.sphere.grid(a) * self.sd)
+
     def way(self, w, t, c, turn=None):
         """dw/dt: the network's answer without what the core holds of it. ``turn`` [B]: it is asked in the mirrored world."""
         if turn is not None:
@@ -201,20 +273,50 @@ class Refiner(nn.Module):
         v = self.flow(w, t, c)
         return self.inside((v if turn is None else torch.where(at, v.flip(-2) * self.spin, v)) * self.sd * self.free)
 
-    @torch.no_grad()
-    def draw(self, x, S, hour, z=None, steps: int = 6, generator=None, guide: float = 1.0, start=None):
-        """Refined fields [B, R, h, w] (departures from the climate) of the coarse states x [B, R, h, w]; ``guide`` above 1: farther in the direction in which the
-        board pulls; Heun's method."""
+    def told(self, x, S, hour, z=None, guide: float = 1.0):
+        """v(w, t) with all that is known of the coarse states x and their boards z; ``guide`` above 1: farther in the direction in which the board pulls."""
         known = self.known(x, S, hour, z)
         none = None if z is None or guide == 1.0 else self.known(x, S, hour)
 
-        def at(w, t):
+        def at(w, t: float):
+            t = torch.full((len(x),), t)
             v = self.way(w, t, known)
             return v if none is None else (1 - guide) * self.way(w, t, none) + guide * v
+        return at
 
-        w, h = self.start(len(x), generator) if start is None else start, 1.0 / steps
+    @torch.no_grad()
+    def draw(self, x, S, hour, z=None, steps: int = 6, generator=None, guide: float = 1.0, start=None):
+        """Refined fields [B, R, h, w] (departures from the climate) of the coarse states x [B, R, h, w] from the noise ``start`` (None: a new one); Heun's method."""
+        at, w, h = self.told(x, S, hour, z, guide), self.start(len(x), generator) if start is None else start, 1.0 / steps
         for k in range(steps):
-            t = torch.full((len(x),), k * h)
-            a = at(w, t)
-            w = w + 0.5 * h * (a + at(w + h * a, t + h))
+            a = at(w, k * h)
+            w = w + 0.5 * h * (a + at(w + h * a, (k + 1) * h))
         return x + w * self.sd * self.free
+
+    @torch.no_grad()
+    def noise_of(self, y, S, hour, z=None, steps: int = 6):
+        """The noise of which ``draw`` makes the refined fields y, with their own coarse states: the same way backwards."""
+        at, w, h = self.told(self.low(y), S, hour, z), self.inside(y), 1.0 / steps
+        for k in reversed(range(steps)):
+            a = at(w, (k + 1) * h)
+            w = w - 0.5 * h * (a + at(w - h * a, k * h))
+        return w
+
+
+class Reading:
+    """The coarse state on the refined grid, read from the maps of the core: every degree of a row by a factor of its own (the core's cells are means, and its winds were
+    those of a coarse grid), and the difference of the two climates. ``file``: what ``scripts/topo/downscale.py link`` keeps."""
+
+    def __init__(self, file, sphere: Sphere):
+        ck = np.load(file) if isinstance(file, str) else file
+        self.sphere, self.coarse, self.n = sphere, Sphere(ck["lat"], len(ck["lon"]), 30), ck["gain"].shape[-1]
+        self.gain, self.size = torch.as_tensor(ck["gain"]).float(), torch.as_tensor(ck["size"]).float()[:, None, None]
+        self.offset = torch.as_tensor(ck["offset"]).to(torch.complex64)  # [4, 3, R, m, n]
+
+    def __call__(self, maps, S, hour):
+        """maps [B, R, H, W]: the rows of the Π field in units of their size, as the board's networks are told them → x [B, R, h, w] (1e-5/s, K)."""
+        a = self.coarse.coef(maps * self.size)[..., : self.n, : self.n] * self.gain[:, None]
+        a = a + torch.stack([torch.tensordot(s.to(a.dtype), self.offset[int(h)], 1) for s, h in zip(S, hour)])
+        out = torch.zeros(*a.shape[:-2], self.sphere.top + 1, self.sphere.top + 1, dtype=a.dtype)
+        out[..., : self.n, : self.n] = a
+        return self.sphere.grid(out)

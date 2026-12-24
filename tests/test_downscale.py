@@ -102,3 +102,47 @@ def test_the_mirrored_world_is_told_as_the_true_one_would_be():
     assert torch.equal(a[:, -13:, inside], b[:, -13:, inside])
     w, t = r.start(1, g), torch.tensor([0.3])
     assert torch.allclose(r.way(w, t, a, torch.tensor([False])), r.way(w, t, a))
+
+
+def test_fields_ride_the_wind(sphere):
+    lat, lon = torch.deg2rad(sphere.lat)[:, None], 2 * np.pi * torch.arange(240) / 240
+    spin, seconds = 2 * np.pi / (10 * 86400), 21600.0  # once around in ten days
+    u = (spin * ds.EARTH * lat.cos()).expand(1, 1, 121, 240)
+    f = lambda t: (torch.cos(9 * (lon - spin * t)) * lat.cos() ** 9 + lat.sin()).expand(1, 1, 121, 240)  # noqa: E731
+    assert float((ds.carried(sphere.lat, f(0), u, 0 * u, seconds) - f(seconds)).abs().max()) < 3e-3
+    north = (spin * ds.EARTH * lon.cos()).expand(1, 1, 121, 240)  # over the poles: a turn about the axis 90° W – 90° E
+    east = (spin * ds.EARTH * lon.sin() * lat.sin()).expand(1, 1, 121, 240)
+    x = lambda a: torch.stack([lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin() * torch.ones(240)])[a]  # noqa: E731
+    c, s = np.cos(spin * seconds), np.sin(spin * seconds)
+    g = ds.carried(sphere.lat, x(2).expand(1, 1, 121, 240), east, north, seconds)
+    assert float((g - (c * x(2) - s * x(0))).abs().max()) < 3e-3
+
+
+def test_the_noise_keeps_its_strength_while_it_lives():
+    r, g = small(), torch.Generator().manual_seed(2)
+    C, none = r.covariance, torch.zeros(120, 6, 6, dtype=torch.float64)
+    D = torch.cat([torch.cat([C, none], 2), torch.cat([none, torch.eye(6).double().expand(120, 6, 6)], 2)], 1)
+    r.lives["noise"] = r.life(np.ones(6), torch.cat([0.6 * C, none], 2), D)
+    w, still = r.start(8, g), r.sky(torch.zeros(8, 6, 121, 240), torch.zeros(8, 3), [0] * 8)
+    old, size = w, float(w.square().mean())
+    for _ in range(3):
+        w = r.live(w, still, still, generator=g)
+    assert abs(float(w.square().mean()) / size - 1) < 0.1 and abs(float((w * old).mean()) / size - 0.6**3) < 0.05
+
+
+def test_the_way_back_finds_the_noise():
+    r, g = small(), torch.Generator().manual_seed(4)
+    x, S, z = r.low(torch.randn(1, 6, 121, 240, generator=g)), torch.tensor([[1.0, 0.0, 1.0]]), torch.rand(1, 12, 32, 64, generator=g)
+    w = r.start(1, g)
+    y = r.draw(x, S, [2], z, steps=6, start=w)
+    assert float((r.noise_of(y, S, [2], z, steps=6) - w).std()) < 0.03 * float(w.std())
+
+
+def test_the_core_s_maps_are_read_on_the_refined_grid(sphere):
+    g, core = torch.Generator().manual_seed(1), ds.Sphere(CLAT, 64, 30)
+    a = torch.view_as_complex(torch.randn(2, 2, 31, 31, 2, generator=g)) * (torch.arange(31) >= torch.arange(31)[:, None])
+    a[:, :, 0] = a[:, :, 0].real + 0j
+    assert torch.allclose(core.coef(core.grid(a)), a, atol=2e-3)
+    ck = dict(lat=CLAT, lon=CLON, gain=np.full((2, 26), 2.0), size=np.array([1.0, 3.0]), offset=np.zeros((4, 3, 2, 26, 26), complex))
+    x = ds.Reading(ck, sphere)(core.grid(a), torch.ones(2, 3), [0, 1])
+    assert torch.allclose(sphere.coef(x)[..., :26, :26], a[..., :26, :26] * 2 * torch.tensor([1.0, 3.0])[:, None, None], atol=1e-2)
