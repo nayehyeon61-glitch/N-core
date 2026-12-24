@@ -260,7 +260,7 @@ def main():
                 if att.eq.noise is not None:
                     att.eq.noise_gen = torch.Generator().manual_seed(a.seed * 100003 + i0 + 13)
                     att.eq.advance_noise(len(tm), restart=True)
-            carried = model.operator if a.save_fields and model.operator is not None and model.operator.flow is not None else None
+            carried = model.operator if a.save_fields and model.operator is not None and (model.operator.flow or model.operator.refined) is not None else None
             if carried is not None:
                 carried.record = []
             out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]

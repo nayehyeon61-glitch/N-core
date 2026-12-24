@@ -11,9 +11,10 @@ of the deepest high and low of the persistent homology in every 5.625° cell, 6 
     (g, z′) ~ p( · | x, z, g₋₁),        then z ← z′, g₋₁ ← g.
 
 So the topology is a variable of the forecast: it starts from the refined analysis, it conditions what the day creates,
-and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses. What that law can know
-of the place of a pair a day ahead is mostly told by the pairs that the state the day arrives at has itself, once it is read
-as a smooth field (the set ``evening``, ``refined.CoarsePairs``).
+and it has a stochastic law of motion of its own, learned from four years of 6-hourly 1.5° analyses. What can be known of the
+place of a pair is told by the coarse state of its own hour. With ``refined`` the board therefore comes last: when a member's
+evening state is settled, the board of its refined field is inferred from it (``refined.RefinedBoard``), and the flow of the
+next day's creation reads it.
 
 The parts are drawn one after the other, each knowing those before it (``STAGES``, ``ORDER``): what is created on the large
 scales first, then the board that goes with it, i.e. which highs and lows of the refined field will be there and how deep,
@@ -38,7 +39,7 @@ import torch
 from torch import nn
 
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels, within
-from ncore.stochastic.refined import CoarsePairs
+from ncore.stochastic.refined import CoarsePairs, RefinedBoard
 
 TIME = 4  # sin and cos of πt/2 and of πt, as maps, for every part
 STAGES = ((1, 12), (13, 999))  # the degrees of the first two parts of what is created; the third part is the board
@@ -185,11 +186,14 @@ class DayOperator(nn.Module):
     real forecast lacks arises all day long and has followed the flow when the day ends; a draw at the end has not, and grows
     more slowly on the next day. The flow matching sets out from what has lived: its conditions tell of the day's end, and half a
     day in the core leaves little of where a draw had put its small scales. (Hamill & Whitaker 2011, MWR 139, 117: additive noise
-    that knows nothing of the flow is what keeps an ensemble's spread from growing, and evolving it before it is added helps.)"""
+    that knows nothing of the flow is what keeps an ensemble's spread from growing, and evolving it before it is added helps.)
+
+    ``refined``: the file of the board that every member's state has at the end of its day (``settle``); it takes the place of the
+    flow's own part for the board, which is then left out of the ``order``."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0,
-                 inside: dict | None = None):
+                 inside: dict | None = None, refined: str | None = None):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
@@ -205,6 +209,11 @@ class DayOperator(nn.Module):
         self.register_buffer("inv", torch.tensor(inv), persistent=False)
         self.register_buffer("fwd", torch.tensor(np.linalg.pinv(inv)), persistent=False)
         self.creation = Creation.of(ck, self.fwd)
+        self.refined = None if refined is None else RefinedBoard(refined)
+        if self.refined is not None:
+            if not self.at_end or self.refined.inv.shape != inv.shape or np.abs(self.refined.inv - inv).max() > 1e-5 * np.abs(inv).max():
+                raise ValueError("the refined board reads the state of a day's end in the modes of what is created there")
+            self.order = tuple(k for k in self.order if k < len(STAGES))
         self.lived, self.breed, self.along, self.first = None, int(breed), float(along), None
 
         def by_degree(share):
@@ -292,10 +301,10 @@ class DayOperator(nn.Module):
         q = torch.zeros(v.shape[1], int(deg.max()) + 1).index_add_(1, deg, (v * (deg > 0)).square().sum(0))
         return torch.nn.functional.avg_pool1d(torch.nn.functional.pad(q[None], (2, 2), mode="replicate"), 5, 1)[0].clamp_min(1e-30)
 
-    def _aside(self):
+    def _aside(self, k: int = 0):
         """A generator that sets out from where the force's stands and does not move it: whatever the board draws, the force's
         draws are those of the same world without an operator, and two such worlds can be compared pair by pair."""
-        return torch.Generator().manual_seed(zlib.crc32(self.pi[0].generator.get_state().numpy().tobytes()))
+        return torch.Generator().manual_seed(zlib.crc32(self.pi[0].generator.get_state().numpy().tobytes(), k))
 
     def _on_mesh(self, g):
         return (g.double() @ self.inv).to(self.pi[0].inv.dtype)
@@ -328,6 +337,17 @@ class DayOperator(nn.Module):
             c[..., m] *= k.sqrt().repeat_interleave(M, 0)[..., None]
             g[..., m] = c[..., m] + g[..., m] * (1 - k / ratio.clamp_min(1e-30)).sqrt().repeat_interleave(M, 0)[..., None]
         return g
+
+    def _goes_on(self, before, z):
+        self.z_before, self.z = before, z
+        if self.record is not None:
+            self.record.append(z.half().numpy())
+
+    def settle(self, x, doy):
+        """Every member's state at the end of the day is settled: its rows x [B, P, V], departures from their yearly cycles. With a
+        ``refined`` board, that of its refined field takes the place of the day before's."""
+        if self.refined is not None:
+            self._goes_on(self.z, self.refined((x.double() @ self.fwd).float(), self.z, season(doy.cpu().numpy()), self._aside(1), self._centred))
 
     def _conditions(self, x, S, z, before, rows):
         B, (H, W), c, limit = len(S), self.shape, [], self.keep.get("limit") or {}
@@ -380,9 +400,8 @@ class DayOperator(nn.Module):
             z = clim if self.z is None else self.z
             z0 = self._centred(torch.randn(B, self.K, *self.shape, generator=self._aside()))
             g, z1 = carry(self.flow, g, z0, self._conditions(x, S, z, z if self.z_before is None else self.z_before, {"arrival": arrival, "last": last}), self.steps, self.together, self.order)
-            self.z_before, self.z = z, (z1 * self.zsd + clim).clamp_min(0)
-            if self.record is not None:
-                self.record.append(self.z.half().numpy())
+            if self.refined is None:
+                self._goes_on(z, (z1 * self.zsd + clim).clamp_min(0))
         self.g = drawn if self.flow is None else g
         M = self.members
         if (self.scale, self.mean) != (1.0, 1.0) and B % M == 0:

@@ -1,0 +1,105 @@
+"""The board that every member's evening state has: fitted on true states and boards, inferred in the core (design.md §65.37)."""
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from ncore.stochastic.day_operator import DayOperator
+from ncore.stochastic.fine import harmonics
+from ncore.stochastic.panel import season, within
+from ncore.stochastic.refined import RefinedBoard
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
+import day_board as script  # noqa: E402
+
+LEVELS = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)
+H, W, P, K, HOURS = 16, 32, 40, 12, 4
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """A collection of made-up states whose boards follow from them: where the vorticity or temperature of a row is high there are deep
+    highs and flat lows. The mesh is the grid itself."""
+    rng = np.random.default_rng(0)
+    lat, lon = -90 + 180 * (np.arange(H) + 0.5) / H, np.arange(W) * 360 / W
+    to_modes, to_grid, deg = (np.asarray(v).T if np.ndim(v) == 2 else v for v in harmonics(lat, lon, 10))
+    dates = [dt.date(2016, 1, 1) + dt.timedelta(days=3 * i) for i in range(120)] + [dt.date(2017, 1, 1) + dt.timedelta(days=i) for i in range(30)]
+    T, rms = len(dates), np.where(np.arange(P) < 13, 2e-5, np.where(np.arange(P) < 26, 3.0, 1e-2))
+    truth = rng.normal(size=(T, HOURS, P, len(deg))).astype(np.float32) * (deg > 0) * rms[:, None].astype(np.float32)
+    own = [LEVELS.index(p) + 13 * v for v in (0, 1) for p in (250, 500, 850)]
+    u = (truth[:, :, own] @ to_grid).reshape(T, HOURS, 6, H, W) / (rms[own] * ((deg > 0).sum() / 4 / np.pi) ** 0.5)[None, None, :, None, None]
+    boards = 3 + 0.8 * np.stack([u, -u], 3).reshape(T, HOURS, K, H, W) + 0.6 * rng.normal(size=(T, HOURS, K, H, W))
+    basis = {"dates": np.array([d.isoformat() for d in dates]), "inv": to_grid, "fwd": to_modes, "deg": deg, "levels": np.array(LEVELS), "rows": {"zeta": [0, 13], "temp": [13, 26], "lnps": [26, 27]}}
+    monkeypatch.setattr(script.df, "load", lambda out, names=(): basis)
+    monkeypatch.setattr(script.df, "rows_of", lambda out, name, hour, vapour: (truth[:, hour].copy(), {**basis["rows"], "q": [27, 40]}))
+    monkeypatch.setattr(script.dn, "sphere", lambda V: (V, None))
+    monkeypatch.setattr(script.dn, "cells_to_grid", lambda V, faces, lat, lon: np.eye(V))
+    monkeypatch.setattr(script.dn, "board_channels", lambda a, days, back, kept: np.stack([boards[dates.index(d), -back // 6 - 1] if back < 0 else 3 + rng.normal(size=(K, H, W)) for d in days]).astype(np.float32))
+    np.savez(tmp_path / "static.npz", lat=lat, lon=lon, land_sea_mask=np.zeros((H, W)), geopotential_at_surface=np.zeros((H, W)))
+    (tmp_path / "fine").mkdir()
+    np.savez(tmp_path / "fine" / "static.npz", lat=np.linspace(-90, 90, 25), lon=np.arange(48) * 7.5)
+    np.savez(tmp_path / "reference.npz", sd=np.ones((6, 25), np.float32))
+    for y in (2016, 2017):
+        np.save(tmp_path / f"{y}.npy", np.zeros(1))
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
+                        hours=[1, 3], width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, members=4, days=30, seed=0)
+    return a, truth, boards, basis, dates
+
+
+def test_the_board_follows_from_the_state(world, capsys):
+    a, truth, boards, basis, dates = world
+    threads = torch.get_num_threads()
+    script.fit(a)
+    said, res = capsys.readouterr().out, json.load(open(Path(a.out_dir) / "z.json"))
+    assert np.mean(res["2017"]["known"]) > 0.4, said  # 0.64 is all there is to know
+    assert abs(np.mean(res["2017"]["sizes"]) - 1) < 0.15 and abs(np.mean(res["fitted"]["sizes"]) - 1) < 0.1, said
+    assert np.mean(res["draws"]["crps over the season's"]) < 0.8 and np.mean(res["draws"]["placed"]) > 0.6, said
+    held = np.array(res["draws"]["held, born, gone (nature, drawn)"])
+    assert np.allclose(held[1, 1], held[0, 1], atol=0.12), said  # as many of the deep pairs are new after a day as in nature
+    script.test(a)
+    # the core tells the networks of a state what the fit told them
+    R, (D, _) = RefinedBoard(str(Path(a.out_dir) / "z.pt")), script.pairs_of(a, [3])
+    late = np.where(D["year"] == 2017)[0][:3]
+    x = torch.tensor(truth[late, 3] - np.tensordot(season(D["doy"][late]), _cycle(truth[:, 3], D), 1)).float()
+    seen = []
+    told = R.told
+    R.told = lambda c, *rest: seen.append(c) or told(c, *rest)
+    S = season(D["doy"][late])
+    z = R(x, torch.full((3, K, H, W), 3.0), S, torch.Generator().manual_seed(0))
+    assert z.shape == (3, K, H, W) and (z >= 0).all()
+    fitted = torch.tensor(D["x"][late].astype(np.float32))
+    assert (seen[0][:, :P] - within(fitted[:, :P], R.limit)).abs().max() < 0.01  # half precision, and never farther out than the fitted years went
+    assert (seen[0][:, P:] - fitted[:, P:]).abs().mean() < 5e-3
+    # and in the operator the board is that of the state that is settled, member by member
+    N = basis["deg"].max()
+    sd = np.concatenate([np.where(np.arange(P) < 13, 2e-5, 1.0)] * 2)
+    torch.save({"S": np.stack([np.diag(sd**2)] * (N + 1)), "inv": basis["inv"], "deg": basis["deg"], "when": "end"}, Path(a.out_dir) / "g.pt")
+    pi = SimpleNamespace(members=2, generator=torch.Generator().manual_seed(0), P=27, inv=torch.zeros(1), annihilation=SimpleNamespace(P=P))
+    op = DayOperator(pi, str(Path(a.out_dir) / "g.pt"), LEVELS, refined=str(Path(a.out_dir) / "z.pt"))
+    op.begin(torch.full((3, K, H, W), 3.0), None)
+    op.reset()
+    op.record = []
+    state = pi.generator.get_state().clone()
+    rows = torch.tensor(x.numpy() @ basis["inv"]).repeat_interleave(2, 0)
+    op.settle(rows, torch.tensor(D["doy"][late]).repeat_interleave(2))
+    assert torch.equal(pi.generator.get_state(), state)  # the draws of the creation are those of the world without a board
+    assert op.z.shape == (6, K, H, W) and len(op.record) == 1 and torch.equal(op.z_before, torch.full((6, K, H, W), 3.0))
+    mean, true = op.z.view(3, 2, K, H, W).mean(1).numpy(), boards[[dates.index(dt.date(2017, 1, 1) + dt.timedelta(days=int(i))) for i in range(3)], 3]
+    assert np.corrcoef(mean.ravel(), true.ravel())[0, 1] > 0.6
+    first = op.z.clone()
+    op.settle(-rows, torch.tensor(D["doy"][late]).repeat_interleave(2))
+    assert torch.equal(op.z_before, first) and np.corrcoef(op.z.numpy().ravel(), first.numpy().ravel())[0, 1] < 0  # highs where the lows were
+    torch.set_num_threads(threads)
+
+
+def _cycle(o, D):
+    """The yearly cycle that the fit takes off the rows of one hour, over the days of its training years."""
+    doy, on = np.concatenate([D["doy"][D["year"] == y] for y in (2016, 2017)]), np.r_[np.ones(120, bool), np.zeros(30, bool)]
+    S = season(doy).astype(float)
+    return np.linalg.lstsq(S[on], o[on].reshape(on.sum(), -1).astype(float), rcond=None)[0].reshape(3, *o.shape[1:])
