@@ -19,11 +19,42 @@ FULL = (250, 500, 700, 850, 925)  # hPa: the levels whose full wind, temperature
 YEAR_DAYS = 365.25
 
 
-def pad(x):
-    """One row and column around [B, C, lat, lon]: periodic in longitude, over a pole the row across (180° on)."""
-    n = x.shape[-1] // 2
-    x = torch.cat([torch.roll(x[:, :, :1], n, -1), x, torch.roll(x[:, :, -1:], n, -1)], 2)
-    return torch.cat([x[..., -1:], x, x[..., :1]], 3)
+class Around(torch.autograd.Function):
+    """One row and column around [B, C, lat, lon]: periodic in longitude, over a pole the row across (180° on). Its way back is
+    written out: left to the pieces that the maps are put together from, it sums gradients of different memory layouts, which
+    took a third of the time of a fit."""
+
+    @staticmethod
+    def layout(x):
+        last = x.is_contiguous(memory_format=torch.channels_last) and not x.is_contiguous()
+        return torch.channels_last if last else torch.contiguous_format
+
+    @staticmethod
+    def forward(ctx, x):
+        (B, C, H, W), n = x.shape, x.shape[-1] // 2
+        y = torch.empty((B, C, H + 2, W + 2), dtype=x.dtype, device=x.device, memory_format=Around.layout(x))
+        y[:, :, 1:-1, 1:-1] = x
+        for a in (0, -1):
+            y[:, :, a, 1:n + 1], y[:, :, a, n + 1:-1] = x[:, :, a, -n:], x[:, :, a, :-n]
+        y[..., 0], y[..., -1] = y[..., -2], y[..., 1]
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        n = (g.shape[-1] - 2) // 2
+        x = g[:, :, 1:-1, 1:-1].clone(memory_format=Around.layout(g))
+        x[..., -1] += g[:, :, 1:-1, 0]
+        x[..., 0] += g[:, :, 1:-1, -1]
+        for a in (0, -1):
+            t = g[:, :, a, 1:-1].clone()
+            t[..., -1] += g[:, :, a, 0]
+            t[..., 0] += g[:, :, a, -1]
+            x[:, :, a, -n:] += t[..., :n]
+            x[:, :, a, :-n] += t[..., n:]
+        return x
+
+
+pad = Around.apply
 
 
 class Block(nn.Module):

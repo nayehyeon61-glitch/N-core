@@ -175,7 +175,7 @@ class Counted:
             self.maps[k] = [rows, unit[rows] if one else C[:, rows] * unit[rows], one, K]
         on = np.where(D.train)[0]
         for k, q in self.maps.items():
-            size = sum(self.square(k, torch.from_numpy(target[i].astype(np.float32))).double().sum(0) for i in np.array_split(on, -(-len(on) // 64))) / len(on)
+            size = sum(self.square(k, torch.from_numpy(target[i]).float()).double().sum(0) for i in np.array_split(on, -(-len(on) // 64))) / len(on)
             q[1] = q[1] / (size.sqrt().float() if q[2] else size.sqrt().float()[:, None])
         return self
 
@@ -216,7 +216,7 @@ class Net:
     def shown(self, i):
         """The maps [B, C, H, W] that the network is shown of the days ``i``."""
         t, (H, W), n = self.t, (len(self.D.lat), len(self.D.lon)), len(i)
-        return t.cat([t.from_numpy(self.X[i].astype(np.float32)), self.fixed.expand(n, -1, -1, -1), t.tensor(self.ang[i])[:, :, None, None].expand(n, 2, H, W)], 1)
+        return t.cat([t.from_numpy(self.X[i]).float(), self.fixed.expand(n, -1, -1, -1), t.tensor(self.ang[i])[:, :, None, None].expand(n, 2, H, W)], 1)
 
     def said(self, i, turned=None):
         """The network's answer on the grid in units of the rows, the mean and ln σ² [B, 2P, H · W], and what the readout of every place's
@@ -262,7 +262,7 @@ def learn(a, N, count, target, tr, held):
 
     def loss(i, turned=None):
         m, s = N.maps(i, turned)
-        r = torch.from_numpy(target[i].astype(np.float32)) - (m - (m @ aw)[..., None])
+        r = torch.from_numpy(target[i]).float() - (m - (m @ aw)[..., None])
         share = count(r)  # 1: nothing known
         nll = 0.5 * ((s + r.detach().square() * (-s).exp()) @ aw).mean()  # 0.5: every cell and day the same size
         return share, nll
@@ -422,7 +422,7 @@ def by_place(N, count, target, ix, held) -> dict:
         for i in np.array_split(days, -(-len(days) // 32)):
             o, f = both_views(N.net, N.mirror, N.shown(i), hidden=True)
             m = o.flatten(2)[:, : 2 * P]
-            yield f.permute(2, 1, 0), (torch.from_numpy(target[i].astype(np.float32)) - (m - (m @ count.area)[..., None])).permute(2, 0, 1)  # [H · W, F + 1, B], [H · W, B, 2P]
+            yield f.permute(2, 1, 0), (torch.from_numpy(target[i]).float() - (m - (m @ count.area)[..., None])).permute(2, 0, 1)  # [H · W, F + 1, B], [H · W, B, 2P]
 
     with torch.no_grad():
         for f, r in read(ix):
