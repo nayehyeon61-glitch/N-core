@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from ncore.stochastic.chain import LEAST, Costs
+from ncore.stochastic.chain import LEAST, Bonds, Costs
 from ncore.stochastic.day_operator import DayOperator
 from ncore.stochastic.fine import harmonics
 from ncore.stochastic.panel import season, within
@@ -50,7 +50,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
     a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
                         hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, reach=4000.0, members=4, days=30, seed=0, times=0, rounds=3,
-                        exact=False, spread=90.0, costs=None, begin=None)
+                        exact=False, spread=90.0, costs=None, bonds=None, begin=None)
     return a, truth, boards, basis, dates
 
 
@@ -209,6 +209,12 @@ def test_a_board_that_is_a_chain_of_pairs_at_their_places(world, monkeypatch, tm
         monkeypatch.setattr(R, "told", told)
         assert (seen[0] - torch.tensor(D["was"][ix].astype(np.float32))).abs().max() < 0.02
         assert z.shape == (3, 3 * K, H, W) and z[:, K:].abs().max() <= 0.5 and not z[:, K:][(z[:, :K] <= LEAST).repeat_interleave(2, 1)].any()
+    # where in their cells the pairs lie may be settled between them: the same pairs in the same cells
+    np.savez(tmp_path / "bonds.npz", table=3 * rng.normal(size=Bonds.SHAPE(K)))
+    a.bonds, a.sweeps, a.to = str(tmp_path / "bonds.npz"), 2, "bound"
+    script.bonded(a)
+    y = RefinedBoard(str(Path(a.out_dir) / "bound.pt"))(x, before, S, torch.Generator().manual_seed(0), hour=h)
+    assert torch.equal(y[:, :K], z[:, :K]) and 0.1 < (y[:, K:] != z[:, K:])[(z[:, :K] > LEAST).repeat_interleave(2, 1)].float().mean() < 0.9
     # and another board's networks may go on from its own
     a.lr = 1e-12
     for u, v in zip(script.Fitter(a, D, keep).panel(np.arange(16), R.nets.state_dict()).state_dict().values(), R.nets.state_dict().values()):

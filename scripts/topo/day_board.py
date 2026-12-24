@@ -93,7 +93,7 @@ def motion_of(a, keep, z, days, doy, on):
     chain = None
     if a.exact:
         with np.load(os.path.join(ROOT, a.costs)) as c:
-            keep["chain"] = {"spread": a.spread, "costs": dict(c)}
+            keep["chain"] = {"spread": a.spread, "costs": dict(c), **bonds_of(a)}
         chain = Chain(keep["lat"], keep["lon"], MOVES, **keep["chain"])
     move = Motion(Carrier(keep["lat"], keep["lon"], keep["deg"], keep["to_grid"]), range(3), clim, np.zeros((4, 3, 6, H, W)), np.ones(6), np.ones(len(PAIRS) * len(ROWS)), keep["lon"], chain)
     return move, xbar.float()
@@ -441,6 +441,20 @@ def seeds(a):
     (score if a.step == 24 else chain)(a, D, F.S, res)
 
 
+def bonds_of(a):
+    """What settles the places of the pairs of a chain between them (``chain.Bonds``), if ``--bonds`` says so."""
+    return {} if a.bonds is None else {"bonds": np.load(os.path.join(ROOT, a.bonds))["table"], "sweeps": a.sweeps}
+
+
+def bonded(a):
+    """The chain ``--name`` with ``--bonds``, written as ``--to``. The networks stay as they are: they know nature's pairs, which are bound."""
+    import torch
+    out = os.path.join(ROOT, a.out_dir)
+    ck = torch.load(os.path.join(out, f"{a.name}.pt"), map_location="cpu", weights_only=False)
+    ck["motion"]["chain"].update(bonds_of(a))
+    torch.save(ck, os.path.join(out, f"{a.to}.pt"))
+
+
 def known(D, guesses, ix):
     """([K]: the share of the board's variance that the mean explains; the mean of (r / σ)² in the fifths of the cells from the smallest σ to
     the largest)."""
@@ -652,7 +666,7 @@ def test(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["pairs", "fit", "seeds", "test"])
+    ap.add_argument("mode", choices=["pairs", "fit", "seeds", "bonds", "test"])
     ap.add_argument("--collection", default="runs/topo/frame/it0")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--board", default="runs/topo/board")
@@ -664,9 +678,11 @@ def main():
     ap.add_argument("--exact", action="store_true", help="with --step 6: the board is a chain, its pairs go with the wind from their exact places (``chain.Chain``)")
     ap.add_argument("--spread", type=float, default=90.0, help="with --exact: km, how far around where the wind takes it a pair is expected")
     ap.add_argument("--costs", default="runs/topo/chains/costs.npz", help="with --exact: of the combinations (``pair_chains.py learn``)")
+    ap.add_argument("--bonds", help="with --exact, or mode bonds: what holds near pairs at their places (``pair_chains.py bonds``)")
+    ap.add_argument("--sweeps", type=int, default=2, help="with --bonds: how often every pair looks for its place")
     ap.add_argument("--begin", help="fit: the networks and the seeds go on from those of this board, which is told of the same things")
     ap.add_argument("--name", default="z1")
-    ap.add_argument("--to", help="seeds: the name of the file with them")
+    ap.add_argument("--to", help="seeds, bonds: the name of the file with them")
     ap.add_argument("--times", type=int, default=640, help="how many times of the fitted years are drawn for the noise's ``sow`` (0: every kind by itself)")
     ap.add_argument("--rounds", type=int, default=5, help="how often the seeds are moved")
     ap.add_argument("--on", action="store_true", help="seeds: go on from the seeds that are there")
@@ -688,7 +704,7 @@ def main():
     ap.add_argument("--days", type=int, default=120, help="of the unseen year, in a row, for the draws")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"pairs": lambda a: pairs_of(a, a.hours), "fit": fit, "seeds": seeds, "test": test}[a.mode](a)
+    {"pairs": lambda a: pairs_of(a, a.hours), "fit": fit, "seeds": seeds, "bonds": bonded, "test": test}[a.mode](a)
 
 
 if __name__ == "__main__":

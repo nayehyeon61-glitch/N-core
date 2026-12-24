@@ -29,7 +29,7 @@ import torch
 from torch import nn
 
 from ncore.manifold.persistence import MergeForest, grid_edges
-from ncore.stochastic.chain import Chain
+from ncore.stochastic.chain import Chain, cells
 from ncore.stochastic.panel import UNet, fixed_channels, within
 
 LEVELS = (250, 500, 850)
@@ -37,18 +37,6 @@ ROWS = tuple(f"{v}{p}" for v in ("vo", "t") for p in LEVELS)
 KEPT = ("high", "low", "owner", "east", "north", "variance")
 EARTH = 6.371e6
 MOVES = (0.55, 0.8, 0.9)  # the share of its level's wind that a pair moves with (design.md §65.42)
-
-
-def cells(lat, lon, clat, clon):
-    """For every point of the fine grid: its coarse cell, its offset from the cell's centre (in half widths) to the
-    east and north, its area."""
-    j = np.clip(np.round((lat - clat[0]) / (clat[1] - clat[0])).astype(int), 0, len(clat) - 1)
-    i = np.round((lon - clon[0]) / (clon[1] - clon[0])).astype(int) % len(clon)
-    dy = (lat - clat[j]) / (clat[1] - clat[0]) * 2
-    dx = ((lon - clon[i] + 180) % 360 - 180) / (clon[1] - clon[0]) * 2
-    area = np.cos(np.deg2rad(lat)).clip(0.005)
-    J, I = np.meshgrid(j, i, indexing="ij")
-    return (J * len(clon) + I).ravel(), np.broadcast_to(dx, J.shape).ravel(), np.broadcast_to(dy[:, None], J.shape).ravel(), np.broadcast_to(area[:, None], J.shape).ravel()
 
 
 class Board:
@@ -452,7 +440,7 @@ class RefinedBoard(nn.Module):
         self.step, self.motion = int(ck.get("step", 24)), None
         if self.step == 6:
             k = ck["motion"]
-            chain = Chain(lat, lon, k["share"], **k["chain"]) if "chain" in k else None
+            chain = Chain(lat, lon, k["share"], fine=(ck["own"]["lat"], ck["own"]["lon"]), **k["chain"]) if "chain" in k else None
             self.motion = Motion(Carrier(lat, lon, ck["deg"], ck["to_grid"], k["share"]), k["zeta"], self.clim, k["wind"], k["wind_unit"], ck["unit"], lon, chain)
         k = ck["own"]
         self.own, self.own_rows, self.scale = CoarsePairs(lat, lon, k["lat"], k["lon"], k["unit"]), list(k["rows"]), t(k["scale"])[None, :, None]

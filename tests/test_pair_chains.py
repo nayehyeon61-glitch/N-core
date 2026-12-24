@@ -55,6 +55,48 @@ def test_the_costs_are_learned_from_the_boards_alone(tmp_path, monkeypatch, caps
     assert np.abs(go[:, :3] - 0.9).max() < 0.05 and "by chance alone" in capsys.readouterr().out
 
 
+def test_what_binds_the_pairs_is_learned_from_their_places(tmp_path, capsys):
+    """Boards whose pairs have settled where they lie by known bonds: warm air at 250 hPa next to cold air at 500 hPa, and two warm pairs of one kind apart."""
+    import torch
+    out, _ = chains(np.random.default_rng(1))
+    row, east = np.meshgrid(np.arange(-pc.Bonds.ROWS, pc.Bonds.ROWS + 1), np.arange(-pc.Bonds.HALF, pc.Bonds.HALF + 1) * pc.Bonds.STEP, indexing="ij")
+    phi = np.zeros(pc.Bonds.SHAPE(K), np.float32)
+    phi[1, :, 6, 9] = 2.5 * np.exp(-0.5 * ((row + 1) ** 2 + ((east - 100) / 150) ** 2))
+    phi[1, :, 6, 6] = -2.0 * (np.hypot(row * 167, east) < 450)
+    np.savez(tmp_path / "static.npz", lat=LAT, lon=LON)
+    (tmp_path / "fine").mkdir()
+    np.savez(tmp_path / "fine" / "static.npz", lat=np.linspace(-90, 90, 121), lon=1.5 * np.arange(240))
+    wind, q = np.zeros((T, 6, 32, 64), np.float32), pc.Costs.first(K)
+    np.savez(tmp_path / "wind.npz", wind=wind, year=np.full(T, 2016, np.int16), index=np.arange(T, dtype=np.int16))
+    np.savez(tmp_path / "costs.npz", **q.state())
+    chain, z, rng = pc.Chain(LAT, LON, pc.MOVES, costs=q.state(), bonds=phi, sweeps=4), torch.tensor(np.log1p(out[:, :, :2]).reshape(T, K, 32, 64)).float(), torch.Generator().manual_seed(0)
+    z[:, [k for k in range(K) if k not in (0, 6, 9)]] = 0  # of the others there is nothing to learn, a cyclone's kind shall stay free
+    first = chain.combined(None, z[:-1], rng)  # every board goes on from one whose pairs lie as they do by the same bonds
+    then = chain.combined(chain.carried(first, torch.zeros(T - 1, 6, 32, 64)), z[1:], rng)
+    boards = {t: (first[t: t + 1], then[t: t + 1]) for t in range(T - 1)}
+    a = SimpleNamespace(starts=str(tmp_path), fine=str(tmp_path / "fine"), out=str(tmp_path), board="", costs=str(tmp_path / "costs.npz"), bonds=str(tmp_path / "bonds.npz"), years=[0], unseen=[0], every=1, first=0,
+                        worth=0.1, lean=2.0, rate=0.6, turns=4, epochs=24)
+    parts = []
+    for i in np.array_split(np.arange(T - 1), 40):
+        was, now = (torch.cat([boards[t][n] for t in i]) for n in (0, 1))
+        cell, p = chain.laws(chain.carried(was, torch.zeros(len(i), 6, 32, 64)), now[:, :K])
+        point = chain.points(cell, now[:, K:].reshape(len(i), K, 2, 32, 64).permute(0, 1, 3, 4, 2).reshape(-1, 2)[cell])
+        parts.append((cell, p, point, now[:, :K]))
+    pc.settling, kept = (lambda *_: parts), pc.settling
+    try:
+        pc.bonds(a)
+    finally:
+        pc.settling = kept
+    got, at = np.load(a.bonds)["table"], phi != 0
+    assert (at.any((-1, -2)) == (got != 0).any((-1, -2))).mean() > 0.99, np.argwhere((got != 0).any((-1, -2)))  # only the laws that are there
+    row, east, on = row[2:-2, 3:-3], east[2:-2, 3:-3], (got != 0).any((-1, -2))
+    pull, push = (np.stack([v[1, :, 6, k][on[1, :, 6, k]].mean(0)[2:-2, 3:-3] for v in (got, phi)]) for k in (9, 6))
+    assert np.corrcoef(pull.reshape(2, -1))[0, 1] > 0.85 and abs(pull[0].max() - 2.5) < 0.8
+    assert push[0][(np.abs(row) <= 1) & (np.abs(east) <= 300)].mean() < -0.8  # where so few couples are left it comes near its −2 slowly
+    said = [float(x.split("gained by the bonds ")[1].split()[0]) for x in capsys.readouterr().out.splitlines() if x.startswith("round")]
+    assert said[-1] > 0.9 * float(torch.cat([pc.told_by_bonds(chain, q) for q in parts]).mean()) > 0
+
+
 def test_the_winds_of_a_collection_are_those_of_the_operator(tmp_path, monkeypatch):
     """Departures from the yearly mean state, in the units of every part, back on the grid with that mean and its season."""
     import torch

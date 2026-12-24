@@ -9,9 +9,15 @@ often a pair goes on, how its depth changes, how far from where the wind has tak
 until the combinations stay (Viterbi training, or hard EM; each round makes the combinations of the analyses likelier). ``laws`` tells what they say of the
 life of the pairs, with the chance that two that have nothing to do with each other are taken for one: the pairs are combined with those of 28 days later.
 
+``bonds`` learns what holds near pairs of different kinds together at their exact places, and what keeps those of one kind apart (``chain.Bonds``): the places on
+the analyses' boards are drawn again and again from the law of all pairs together, and what a couple gains at an offset is raised where the analyses have more
+couples than were drawn and lowered where they have fewer. That difference is the gradient of the likelihood (stochastic approximation; in molecular modelling
+the iterative Boltzmann inversion of Reith, Pütz & Müller-Plathe 2003).
+
     python scripts/topo/pair_chains.py winds                       # of the true states of a collection (day_frame.py), as the operator has them
     python scripts/topo/pair_chains.py learn --years 2013 … 2016   # → runs/topo/chains/costs.npz (day_board.py fit --exact, chain.Chain)
     python scripts/topo/pair_chains.py laws --years 2017
+    python scripts/topo/pair_chains.py bonds --years 2013 … 2016 --unseen 2017   # → runs/topo/chains/bonds.npz
 """
 from __future__ import annotations
 
@@ -27,7 +33,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts", "topo")]
 from ncore.manifold.combination import best  # noqa: E402
-from ncore.stochastic.chain import LEAST, Chain, Costs  # noqa: E402
+from ncore.stochastic.chain import LEAST, Bonds, Chain, Costs  # noqa: E402
 from ncore.stochastic.refined import LEVELS, MOVES, ROWS, Carrier  # noqa: E402
 
 BELT = [f"{a:g}–{b:g}°" for a, b in zip((0, *Costs.BELTS), (*Costs.BELTS, 90))]
@@ -177,9 +183,88 @@ def laws(a):
     return go
 
 
+def settling(a, chain, years, every):
+    """What is to be settled on the analyses' boards, a few at a time: the pairs' cells, ln p of the points in them by the wind alone (``Chain.laws``), the points where
+    they lie, and the boards."""
+    import torch
+    w = np.load(os.path.join(ROOT, a.out, "wind.npz"))
+    U, when, out = w["wind"], {(int(y), int(i)): n for n, (y, i) in enumerate(zip(w["year"], w["index"]))}, []
+    for y in years:
+        z, place, T = boards(a, y)
+        times = np.array([t for t in range(a.first, T - 1, every) if (y, t + 1) in when])
+        for i in np.array_split(times, max(1, len(times) // 4)):
+            was, now = torch.from_numpy(np.concatenate([z(i), place(i)], 1)), torch.from_numpy(z(i + 1))
+            (B, K, H, W), at = now.shape, torch.from_numpy(place(i + 1))
+            cell, p = chain.laws(chain.carried(was, torch.from_numpy(U[[when[y, t + 1] for t in i]].astype(np.float32))), now)
+            out.append((cell, p.half(), chain.points(cell, at.view(B, K, 2, H, W).permute(0, 1, 3, 4, 2).reshape(-1, 2)[cell]).to(torch.uint8), now.half()))
+    return out
+
+
+def counted(chain, cell, point, z, used=None):
+    """[``Bonds.SHAPE``]: how many couples of the pairs lie at each of the offsets of the table (shared between the two hats that an offset lies between)."""
+    import torch
+    a, c, law, up, km = chain.couples(cell, z, used)
+    Q, n = chain.at[1].shape[1], torch.arange(len(a))
+    rows, east = (v[n, q] for v, q in zip(chain.offsets(cell, point, a, c, up, km), (point[a] // Q, point[a] % Q)))
+    s = (a < c) & (rows.abs() < Bonds.ROWS) & (east.abs() < Bonds.REACH)
+    u, shape = east[s] / Bonds.STEP + Bonds.HALF, Bonds.SHAPE(z.shape[1])
+    i = u.long()
+    at = (law[s] * (2 * Bonds.ROWS + 1) + rows[s] + Bonds.ROWS) * (2 * Bonds.HALF + 1) + i
+    size = int(np.prod(shape))
+    return (torch.bincount(at, 1 - (u - i), size) + torch.bincount(at + 1, u - i, size)).view(shape).double()
+
+
+def told_by_bonds(chain, part):
+    """[n]: how much likelier, ln, the pairs of a ``part`` (``settling``) are to lie where they do by the bonds and the wind than by the wind alone, each given where
+    all others are (the pseudo-likelihood of the places, Besag 1975)."""
+    (cell, p, point, z), B = part, chain.bonds
+    p, point, z = p.float(), point.long(), z.float()
+    a, c, law, up, km = chain.couples(cell, z, B.used)
+    both = p.index_add(0, a, Bonds.gain(B.table, law, *chain.offsets(cell, point, a, c, up, km)).flatten(1))
+    return (both.log_softmax(1) - p.log_softmax(1)).gather(1, point[:, None])[:, 0]
+
+
+def bonds(a):
+    import torch
+    co, fine, t0 = np.load(os.path.join(ROOT, a.starts, "static.npz")), np.load(os.path.join(ROOT, a.fine, "static.npz")), time.time()
+    with np.load(os.path.join(ROOT, a.costs)) as c:
+        chain = Chain(co["lat"].astype(float), co["lon"].astype(float), MOVES, costs=dict(c), fine=(fine["lat"], fine["lon"]), sweeps=1)
+    parts, unseen = (settling(a, chain, y, e) for y, e in ((a.years, a.every), (a.unseen, 37)))
+    rng, load = torch.Generator().manual_seed(0), lambda part: (part[0], part[1].float(), part[2].long(), part[3].float())
+    of, free, at, B = [0] * a.turns, [0] * a.turns, [], sum(len(p[3]) for p in parts)
+    for i, part in enumerate(parts):
+        cell, p, point, z = load(part)
+        at.append(chain._drawn(p, torch.rand(len(cell), generator=rng)))
+        of[i % a.turns], free[i % a.turns] = of[i % a.turns] + counted(chain, cell, point, z), free[i % a.turns] + counted(chain, cell, at[-1], z)
+    # a law is worth having if what each half of the boards says of it holds for the other half: ln of how much likelier its couples are by it
+    holds, halves = 0, [(sum(of[h::2]), sum(free[h::2])) for h in (0, 1)]
+    for (n, m), (others, drawn) in (halves, halves[::-1]):
+        phi = torch.log((n + a.lean) / (m + a.lean))
+        holds = holds + (others * phi - drawn * (phi.exp() - 1)).flatten(4).sum(-1)
+    worth, nature, free = holds > a.worth * B, sum(of), sum(free)
+    print(f"{B} boards of {a.years}: {sum(len(p[0]) for p in parts)} pairs, {int(nature.sum())} couples; {int(worth.sum())} laws of {worth.numel()} are worth having, "
+          f"{holds[worth].sum() / B:.1f} nats a board, all others {holds[~worth].clamp_min(0).sum() / B:.1f} ({time.time() - t0:.0f} s)", flush=True)
+    table = (worth[..., None, None] * torch.log((nature + a.lean) / (free + a.lean))).float() * 0.5
+    for k in range(a.epochs):
+        chain.bonds, drawn, t = Bonds(table), 0, k % a.turns
+        for i in range(t, len(parts), a.turns):
+            cell, p, _, z = load(parts[i])
+            at[i] = chain.settled(cell, p, at[i], z, rng)
+            drawn = drawn + counted(chain, cell, at[i], z, worth.flatten())
+        off = torch.log((of[t] + a.lean) / (drawn + a.lean))
+        rms = float((off**2 * of[t])[worth].sum() / of[t][worth].sum()) ** 0.5
+        table = chain.bonds.table.view(table.shape) + (worth[..., None, None] * off * a.rate / (1 + k / a.turns)).float()
+        if k % a.turns == a.turns - 1:
+            chain.bonds = Bonds(table)
+            p, on = torch.cat([told_by_bonds(chain, q) for q in unseen]), torch.cat([torch.where(torch.isfinite(q[1]), q[1], 0).abs().sum(1) > 0 for q in unseen])
+            print(f"round {(k + 1) // a.turns}: the numbers of couples are off by {rms:.4f} (ln); unseen {a.unseen}: gained by the bonds {p.mean():.4f} nats a pair (born {p[~on].mean():.4f}, gone on {p[on].mean():.4f})"
+                  f" ({time.time() - t0:.0f} s)", flush=True)
+    np.savez(os.path.join(ROOT, a.bonds), table=Bonds(table).table.view(table.shape).numpy())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["winds", "learn", "laws"])
+    ap.add_argument("mode", choices=["winds", "learn", "laws", "bonds"])
     ap.add_argument("--collection", default="runs/topo/frame/it1")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--board", default="runs/topo/board")
@@ -190,8 +275,16 @@ def main():
     ap.add_argument("--first", type=int, default=0)
     ap.add_argument("--rounds", type=int, default=12)
     ap.add_argument("--deep", type=float, default=0.8)
+    ap.add_argument("--bonds", default="runs/topo/chains/bonds.npz")
+    ap.add_argument("--unseen", type=int, nargs="+", default=[2017], help="bonds: the years on which they are tried")
+    ap.add_argument("--fine", default="data/era5_1p5_topo", help="bonds: the refined field")
+    ap.add_argument("--worth", type=float, default=0.5, help="bonds: what a law must tell of the couples of boards that it has not seen, nats a board")
+    ap.add_argument("--lean", type=float, default=30.0, help="bonds: couples' worth of belief at every offset that there is nothing to gain")
+    ap.add_argument("--rate", type=float, default=0.6)
+    ap.add_argument("--turns", type=int, default=4, help="bonds: the boards are drawn again in so many turns")
+    ap.add_argument("--epochs", type=int, default=40, help="bonds: how many turns")
     a = ap.parse_args()
-    {"winds": winds, "learn": learn, "laws": laws}[a.mode](a)
+    {"winds": winds, "learn": learn, "laws": laws, "bonds": bonds}[a.mode](a)
 
 
 if __name__ == "__main__":

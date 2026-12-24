@@ -4,7 +4,7 @@ import math
 import numpy as np
 import torch
 
-from ncore.stochastic.chain import EARTH, LEAST, Chain, Costs
+from ncore.stochastic.chain import EARTH, LEAST, Bonds, Chain, Costs, cells
 
 LAT, LON, K = -87.1875 + 5.625 * np.arange(32), 5.625 * np.arange(64), 12
 
@@ -78,6 +78,77 @@ def test_pairs_that_go_on_keep_their_place_and_new_ones_get_one():
     assert off.abs().median() * 625 < 90 and not out[:, K:][~on].any()  # what the wind leaves unsaid, not anywhere in the cell
     alone = chain.combined(tuple(v[:0] for v in pairs), board[:, :K], torch.Generator().manual_seed(1))[:, K:][on]
     assert abs(float(alone.std()) - 1 / math.sqrt(12)) < 0.02
+
+
+def test_the_points_of_a_cell_are_those_of_the_refined_field():
+    chain, lat, lon = Chain(LAT, LON, (1, 1, 1)), np.linspace(-90, 90, 121), 1.5 * np.arange(240)
+    own, east, north, _ = cells(lat, lon, LAT, LON)
+    r, q = np.meshgrid(np.arange(121), np.arange(240), indexing="ij")
+    place = 0.5 * torch.as_tensor(np.stack([north, east], 1)).float()
+    cell = torch.as_tensor(own)
+    n = chain.points(cell, place)
+    assert torch.allclose(chain._places(cell, n), place, atol=1e-6)
+    P, Q = (v.shape[1] for v in chain.at)
+    assert (chain.first[0][cell // 64] + n // Q == torch.as_tensor(r.ravel())).all() and ((chain.first[1][cell % 64] + n % Q) % 240 == torch.as_tensor(q.ravel())).all()
+    assert int(torch.isfinite(chain.at[0][:, :, None, None] + chain.at[1]).sum()) == 121 * 240  # each in one cell
+
+
+def table(seed=0, scale=1.5):
+    return scale * torch.randn(Bonds.SHAPE(K), generator=torch.Generator().manual_seed(seed))
+
+
+def gained(phi, up, east):
+    """φ, read off the table of a law by another way: 0 beyond its edge."""
+    row = np.zeros(17) if abs(up) >= 5 else np.r_[0.0, phi[up + 5, 1:-1], 0.0]
+    return np.interp(east / 100.0, np.arange(-8, 9), row)
+
+
+def test_the_places_come_from_the_law_of_all_pairs_together():
+    # a deep warm one at 250 hPa and a flat cold one at 500 hPa in the next cell to the east; two deep warm ones near the pole with a cell between them
+    for row, one, two, step, deep in ((25, 6, 9, 1, 1), (27, 6, 6, 2, 2)):
+        phi, chain = table().numpy()[1, deep, one, two], Chain(LAT, LON, (1, 1, 1), bonds=table(), sweeps=12)
+        phi = 0.5 * (phi + phi[::-1, ::-1]) if one == two else phi
+        B, i = 300, torch.arange(0, 64, 8)  # eight such couples on every board
+        z = torch.zeros(B, K, 32, 64)
+        z[:, two, row, i + step], z[:, one, row, i] = (1.0 if deep == 2 else 0.5), 1.0
+        out = chain.combined(None, z, torch.Generator().manual_seed(3))
+        at = [out[:, K + 2 * k: K + 2 * k + 2, row, i + n].permute(0, 2, 1).reshape(-1, 2) for k, n in ((one, 0), (two, step))]
+        a, c = (chain.points(torch.full((B * 8,), row * 64 + n), v).numpy() for n, v in zip((0, step), at))
+        lat, lon = 1.5 * np.arange(121) - 90, 1.5 * np.arange(-2, 12)
+        rows = np.where(np.abs(lat - LAT[row]) < 2.8125)[0]
+        here, there = np.where(np.abs(lon) < 2.8125)[0], np.where(np.abs(lon - 5.625 * step) < 2.8125)[0]
+        km = math.pi / 180 * EARTH / 1e3 * math.cos(math.radians(LAT[row]))
+        want = np.array([[gained(phi, r2 - r1, (lon[q2] - lon[q1]) * km) for r2 in rows for q2 in there] for r1 in rows for q1 in here])
+        p = np.exp(want)
+        p /= p.sum()
+        Q = chain.at[1].shape[1]
+        n = np.zeros(p.shape)
+        np.add.at(n, (a // Q * len(here) + a % Q, c // Q * len(there) + c % Q), 1)
+        chi2 = ((n - B * 8 * p) ** 2 / (B * 8 * p)).sum() / (p.size - 1)
+        assert 0.6 < chi2 < 1.4, (one, two, chi2)  # each couple of places comes as often as it should
+        even = ((n - n.sum() / p.size) ** 2 / (n.sum() / p.size)).sum() / (p.size - 1)
+        assert even > 2, (one, two, even)  # and that is not evenly
+
+
+def test_the_mirrored_world_has_the_mirrored_bonds():
+    chain, z = Chain(LAT, LON, (1, 1, 1), bonds=table(1)), torch.zeros(1, K, 32, 64)
+    z[0, 0, 24, 10], z[0, 6, 25, 11], z[0, 0, 24, 11] = 1.0, 1.0, 0.4  # a cyclone in the north, warm air to the north-east, another cyclone beside it
+    z[0, 1, 7, 10], z[0, 6, 6, 11], z[0, 1, 7, 11] = 1.0, 1.0, 0.4  # the same in the south, where a cyclone is a low
+    cell = torch.nonzero(z.reshape(-1) > LEAST)[:, 0]
+    Q = chain.at[1].shape[1]
+    j, i = cell // 64 % 32, cell % 64
+    # (row, column) of the refined field, the southern ones mirrored at the equator
+    row = torch.where(j == 24, 92, torch.where(j == 25, 97, torch.where(j == 7, 28, 23)))
+    column = torch.where(i == 10, 37, 42)
+    point = (row - chain.first[0][j]) * Q + column - chain.first[1][i]
+    a, c, law, up, km = chain.couples(cell, z)
+    rows, east = chain.offsets(cell, point, a, c, up, km)
+    g = Bonds.gain(chain.bonds.table, law, rows, east)
+    own = g[torch.arange(len(a)), point[a] // Q, point[a] % Q]
+    south = j[a] < 16
+    assert len(a) == 12 and torch.allclose(own[~south].sort().values, own[south].sort().values, atol=1e-4) and own.abs().max() > 0.1
+    both = {(int(m), int(n)): float(v) for m, n, v in zip(a, c, own)}
+    assert all(abs(v - both[n, m]) < 1e-4 for (m, n), v in both.items())  # what one gains by the other, the other gains by it
 
 
 def test_the_costs_are_those_of_the_mirrored_kind_in_the_south():
