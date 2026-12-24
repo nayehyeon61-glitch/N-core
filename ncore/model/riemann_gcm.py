@@ -126,6 +126,7 @@ class RiemannianGCM(nn.Module):
         # day starts from the grid state again (encode, balance), so the grid ↔ mesh maps act on every increment.
         self.continuous_mesh = bool(continuous_mesh)
         self._last = None
+        self.lead = 0  # the day of the forecast that is under way, from 0
         self.passed = []
         self.offset = None
         # output_remap="face" (design.md §32): the mesh increments go to the grid through a cubic inside every face
@@ -707,6 +708,7 @@ class RiemannianGCM(nn.Module):
                 bc["t_ref_p"] = self.t_clim_mesh[day_of_year(forcings["time"]).to(self.t_clim_mesh.device)]
                 bc["ln_p"] = self.ln_p_levels
         follows = self.continuous_mesh and self._last is not None and x is self._last[0]
+        self.lead = self.lead + 1 if follows else 0
         if follows and not self.restarts:
             s0 = seen = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
             if self.day_means:  # what was handed out is the mean of the day: that end on the grid, and what of the
@@ -863,7 +865,7 @@ class RiemannianGCM(nn.Module):
             if op is not None and grown is not None:
                 grown = op.departures(grown) / (1.0 if size is None else size)
         if op is not None:
-            level = 1.0 if op.level is None else op.level[int(follows)]
+            level = 1.0 if op.level is None else op.level[min(self.lead, len(op.level) - 1)]
             sized = lambda w: w if size is None else ((w * size) @ self.pi.fwd * level) @ self.pi.inv  # noqa: E731
             if op.inside is None:
                 w = sized(torch.cat(op(x, doy, arrival, before, grown), 1))

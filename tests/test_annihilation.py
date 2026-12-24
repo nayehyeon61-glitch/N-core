@@ -288,19 +288,19 @@ def test_the_creation_is_brought_to_its_level(rows, tmp_path):  # noqa: F811
     torch.save(ck, net)
     f = {"first": 1 + torch.rand(2 * P, N, generator=gen), "later": 1 + torch.rand(2 * P, N, generator=gen)}
 
-    def days(**kw):
+    def days(n=2, **kw):
         m = model(str(tmp_path / "a.pt"), end_panel={"file": net}, operator={"file": str(tmp_path / "op.pt"), **kw})
         m.pi.generator, out = torch.Generator().manual_seed(0), []
         with torch.no_grad():
             y = state()
-            for _ in range(2):
+            for _ in range(n):
                 y = m(y, FORCE)
                 out.append(m.created @ m.pi.fwd)
         return out
 
-    def level(first, later):
+    def level(first, later, n=2):
         torch.save({"first": first, "later": later}, tmp_path / "level.pt")
-        return days(level=str(tmp_path / "level.pt"))
+        return days(n, level=str(tmp_path / "level.pt"))
 
     at, plain_days, same = pi.deg.long(), days(), lambda a, b: torch.allclose(a, b, atol=1e-5 * float(b.abs().max()))  # noqa: E731
     assert all(float(d[:, L:2 * L].abs().max()) > 0 for d in plain_days)
@@ -310,6 +310,9 @@ def test_the_creation_is_brought_to_its_level(rows, tmp_path):  # noqa: F811
     assert same(level(f["first"], one)[0], plain_days[0] * f["first"].to(b)[:, at])
     with pytest.raises(ValueError):
         level(one[:P], one[:P])
+    # a table for the second day and one for all that follow it
+    c, d = level(one, torch.stack([one, f["later"]]), 4), days(4)
+    assert torch.equal(c[1], d[1]) and same(c[2], d[2] * f["later"].to(b)[:, at]) and float((c[3] - d[3]).abs().max()) > 1e-3 * float(d[3].abs().max())
 
 
 def test_the_vapour_has_rows_of_its_own(rows, tmp_path):  # noqa: F811
