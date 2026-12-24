@@ -4,6 +4,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from test_day_parts import FORCE, model, rows, state  # noqa: F401 (rows: a fixture)
 
@@ -269,6 +270,46 @@ def test_panel_and_creation_act_on_the_end_and_the_mean_of_the_day(rows, tmp_pat
         # what goes on is the end, not the mean of the day
         z = [m(q, FORCE) for m, q in zip((m0, m2), (y[0], y[2]))]
         assert torch.isfinite(z[1]["t"]).all() and not torch.equal(z[0]["t"], z[1]["t"])
+
+
+def test_the_creation_is_brought_to_its_level(rows, tmp_path):  # noqa: F811
+    """Factors by row and degree on the size of the creation, those of a forecast's first day and those of the days after it."""
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 12 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * P, 2 * P))
+    S[1:, range(L, 2 * L), range(L, 2 * L)] = S[1:, range(P + L, P + 2 * L), range(P + L, P + 2 * L)] = 0.01 * 4 * np.pi * 6.371e6**2 / len(pi.deg)
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, tmp_path / "op.pt")
+    net, gen, one = end_network(tmp_path / "net.pt", P, L, 0.05), torch.Generator().manual_seed(2), torch.ones(2 * P, N)
+    ck = torch.load(net, weights_only=False)
+    ck["unit"][:L] = ck["unit"][P:P + L] = 1e-7  # 1/s: a wind that the next day can start from
+    torch.save(ck, net)
+    f = {"first": 1 + torch.rand(2 * P, N, generator=gen), "later": 1 + torch.rand(2 * P, N, generator=gen)}
+
+    def days(**kw):
+        m = model(str(tmp_path / "a.pt"), end_panel={"file": net}, operator={"file": str(tmp_path / "op.pt"), **kw})
+        m.pi.generator, out = torch.Generator().manual_seed(0), []
+        with torch.no_grad():
+            y = state()
+            for _ in range(2):
+                y = m(y, FORCE)
+                out.append(m.created @ m.pi.fwd)
+        return out
+
+    def level(first, later):
+        torch.save({"first": first, "later": later}, tmp_path / "level.pt")
+        return days(level=str(tmp_path / "level.pt"))
+
+    at, plain_days, same = pi.deg.long(), days(), lambda a, b: torch.allclose(a, b, atol=1e-5 * float(b.abs().max()))  # noqa: E731
+    assert all(float(d[:, L:2 * L].abs().max()) > 0 for d in plain_days)
+    assert all(torch.equal(a, b) for a, b in zip(level(one, one), plain_days))
+    a, b = level(one, f["later"])  # the first day is what it was, and so is the state that the next one sets out from
+    assert torch.equal(a, plain_days[0]) and same(b, plain_days[1] * f["later"].to(b)[:, at]) and not same(b, plain_days[1])
+    assert same(level(f["first"], one)[0], plain_days[0] * f["first"].to(b)[:, at])
+    with pytest.raises(ValueError):
+        level(one[:P], one[:P])
 
 
 def test_the_vapour_has_rows_of_its_own(rows, tmp_path):  # noqa: F811

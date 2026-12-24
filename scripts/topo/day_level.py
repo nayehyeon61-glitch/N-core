@@ -1,0 +1,154 @@
+"""The level of the creation (design.md §65.48 (9)): what panel 1 does not know of a day has to be created, no more and no less.
+
+After the annihilation nature's days need so much variance in every row and degree. The mean of panel 1 gives what it knows of it, and
+the creation has to give the rest, or the scale that gets too little grows quiet from day to day and the one that gets too much loud:
+
+    created(row, n) = needed(row, n) − known(row, n).
+
+The law of the creation is right for numbers of size one. The size that panel 1 gives them at every place multiplies the field, which
+carries some of the small scales' variance over to the largest; and of a state that a forecast has made the panel knows less than of an
+analysis, while the size it gives does not grow by as much. Two tables of factors [2P, N + 1] on the created rows bring them to their
+level: "first", from the days of a year that the panel has not seen, as they were, and "later", from the days that forecasts have made
+(``ito_exchange.py --save-powers``).
+
+    python scripts/topo/day_level.py first --panel e5c --law b5 --name b5l
+    python scripts/topo/day_level.py later --name b5l --powers runs/topo/w5_2017/w5.powers.npy   # a run without a level or with an earlier one (--with)
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import day_end as de  # noqa: E402
+import day_units as du  # noqa: E402
+
+ROOT = du.ROOT
+BANDS = ((1, 5), (6, 10), (11, 15), (16, 20), (21, 25), (26, 30))
+
+
+def power(x, deg):
+    """[rows, N + 1]: the mean square of a mode of every degree, over what comes before the rows of x [..., rows, M]."""
+    p = (x.reshape(-1, *x.shape[-2:]).astype(np.float64) ** 2).mean(0)
+    n = np.bincount(deg)
+    return np.stack([np.bincount(deg, v) / n for v in p])
+
+
+def smooth(p, half: int):
+    """Every degree from 1 on with its neighbours, each counted as often as it has modes (at the ends fewer of them)."""
+    if half == 0:
+        return p
+    n = np.arange(p.shape[1])
+    w = (np.abs(n[:, None] - n) <= half) * (2.0 * n + 1) * (n > 0) * (n[:, None] > 0)
+    return np.where(n > 0, p @ (w / np.maximum(w.sum(1, keepdims=True), 1)).T, p)
+
+
+def factors(need, known, created, most: float = 2.0):
+    """What the created rows are to be multiplied with [rows, N + 1]: 1 where nothing is created, none beyond ``most`` or below its inverse."""
+    on = created > 0
+    f = np.sqrt(np.clip((need - known) / np.where(on, created, 1), most**-2, most**2))
+    return np.where(on, f, 1.0)
+
+
+def table(name, rows, *columns):
+    """Prints the columns [(what, [rows, N + 1])] by kind of row and band of degrees."""
+    for what, v in columns:
+        print(f"  {name} {what:28s}" + "   ".join(f"{k} " + " ".join(f"{v[r0:r1, lo:hi + 1].mean():.2f}" for lo, hi in BANDS) for k, (r0, r1) in rows.items()), flush=True)
+
+
+def first(a):
+    """From the year ``--year`` of the units: panel and law are asked about its days as nature has made them."""
+    import torch
+    from ncore.stochastic.day_operator import Creation
+    from ncore.stochastic.panel import grid_to_cells
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    t0, ref, out = time.time(), du.common(a), os.path.join(ROOT, a.out_dir)
+    X, _, D = du.of_units(a, ref, [str(a.year)])
+    P, deg = ref["P"], np.asarray(ref["deg"]).astype(int)
+    ck = torch.load(os.path.join(out, f"{a.panel}.pt"), map_location="cpu", weights_only=False)
+    if "panels" in ck:
+        nets, weight, sized = [torch.load(os.path.join(out, f), map_location="cpu", weights_only=False) for f in ck["panels"]], ck["weight"], ck["sized"]
+    else:
+        nets, weight, sized = [ck], np.ones((1, 2 * P, deg.max() + 1)), [True]
+    if any(str(a.year) in map(str, c.get("only") or c["train"]) for c in nets):
+        raise SystemExit(f"the panel has seen {a.year}")
+    law = torch.load(os.path.join(ROOT, f"runs/topo/day_operator/{a.law}.pt"), map_location="cpu", weights_only=False)
+    inv = torch.as_tensor(np.asarray(law["inv"])).float()
+    fwd = torch.as_tensor(np.linalg.pinv(np.asarray(law["inv"], np.float64)))
+    creation, fwd, to_cells = Creation.of(law, fwd), fwd.float(), torch.tensor(grid_to_cells(D.lat, D.lon, np.asarray(ref["xyz"], float))).float().T
+    C = os.path.join(ROOT, ref["collection"])
+    left, at = np.load(os.path.join(C, f"left_{ref['left']}.npy"), mmap_mode="r"), {str(d)[:10]: i for i, d in enumerate(du.df.load(C, ())["dates"])}
+    asked = [de.known(D, X, c) for c in nets]
+    gain = [torch.as_tensor(np.asarray(c.get("gain", 1.0)) * g)[:, deg].float() for c, g in zip(nets, weight)]
+    gen, sums = torch.Generator().manual_seed(a.seed), {}
+    days = np.arange(0, len(X), a.every)
+    with torch.no_grad():
+        for i in np.array_split(days, -(-len(days) // 16)):
+            m, s = 0.0, []
+            for N, g, c, on in zip(asked, gain, nets, sized):
+                x, y = N.ask(i)
+                m = m + x * g
+                if on:
+                    lo, hi = (torch.as_tensor(np.repeat(np.asarray(c["range"], np.float32)[..., k], len(D.lon), 1)) for k in (0, 1))
+                    s.append(torch.minimum(torch.maximum(y, lo), hi))
+            size = (0.5 * (sum(s) / len(s)) @ to_cells).exp()
+            w = torch.from_numpy(np.stack([left[at[str(D.dates[k])]] for k in i]).reshape(len(i), 2 * P, -1).astype(np.float32))
+            u = ((creation(torch.randn(len(i), 2 * P, len(deg), generator=gen)) @ inv) * size) @ fwd
+            for k, v in (("need", w), ("known", m), ("rest", w - m), ("drawn", u)):
+                sums[k] = sums.get(k, 0.0) + power(v.numpy(), deg) * len(i) / len(days)
+    f = factors(sums["rest"], 0.0, sums["drawn"])
+    print(f"{len(days)} days of {a.year}, over what they need ({time.time() - t0:.0f} s)")
+    for k, h in enumerate(de.WHAT):
+        v = {q: p[k * P:(k + 1) * P] for q, p in sums.items()}
+        table(h, ref["rows"], *((q, v[q] / np.maximum(v["need"], 1e-30)) for q in ("known", "rest", "drawn")), ("factor", f[k * P:(k + 1) * P]))
+    keep(a, first=f, need=sums["need"], known=sums["known"], drawn=sums["drawn"], later=f)
+
+
+def keep(a, **new):
+    import torch
+    file = os.path.join(ROOT, "runs/topo/day_operator", f"{a.name}.level.pt")
+    old = torch.load(file, map_location="cpu", weights_only=False) if os.path.exists(file) and a.mode == "later" else {}
+    torch.save({**old, **{k: torch.as_tensor(np.asarray(v)).float() for k, v in new.items()}}, file)
+    print(f"→ {os.path.relpath(file, ROOT)}")
+
+
+def later(a):
+    """From the powers that forecasts of that year kept [dates, members, days, known | created | state and need, 2P, N + 1], the days after the first."""
+    import torch
+    old, ref = torch.load(os.path.join(ROOT, "runs/topo/day_operator", f"{a.name}.level.pt"), map_location="cpu", weights_only=False), du.common(a)
+    P, need = ref["P"], old["need"].double().numpy()
+    x = [np.load(f, mmap_mode="r") for f in a.powers]
+    known, created = (smooth(np.mean([np.asarray(v[:, :, 1:, k], np.float64).mean((0, 1, 2)) for v in x], 0), a.half) for k in (0, 1))
+    used = 1.0 if a.used is None else torch.load(os.path.join(ROOT, a.used), map_location="cpu", weights_only=False)["later"].double().numpy()
+    f = factors(smooth(need, a.half), known, created / np.square(used))
+    print(f"days 2 to {x[0].shape[2]} of {sum(v.shape[0] for v in x)} dates × {x[0].shape[1]} members, over what nature's days need")
+    for k, h in enumerate(de.WHAT):
+        i = slice(k * P, (k + 1) * P)
+        table(h, ref["rows"], ("known", known[i] / smooth(need, a.half)[i]), ("created", created[i] / smooth(need, a.half)[i]), ("factor", f[i]), ("over that of the first day", f[i] / old["first"].numpy()[i]))
+    keep(a, later=f)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["first", "later"])
+    ap.add_argument("--name", required=True, help="runs/topo/day_operator/<name>.level.pt")
+    ap.add_argument("--panel", default="e5c")
+    ap.add_argument("--law", default="b5", help="the file of the creation (day_end.py creation)")
+    ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--every", type=int, default=3, help="first: every so many days of it")
+    ap.add_argument("--units-dir", default="runs/topo/units")
+    ap.add_argument("--out-dir", default="runs/topo/day_end")
+    ap.add_argument("--powers", nargs="+", help="later: NAME.powers.npy of ito_exchange.py --save-powers")
+    ap.add_argument("--used", help="later: the level those forecasts ran with (none: without one)")
+    ap.add_argument("--half", type=int, default=2, help="later: so many degrees on either side are read together")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    {"first": first, "later": later}[a.mode](a)
+
+
+if __name__ == "__main__":
+    main()

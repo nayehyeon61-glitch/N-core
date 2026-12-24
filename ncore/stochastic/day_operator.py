@@ -203,11 +203,16 @@ class DayOperator(nn.Module):
     of the draw the covariances between its rows that the law drew it with, and moves it least of all maps that do.
 
     ``refined``: the file of the board that every member's state has at the end of its day (``settle``); it takes the place of the
-    flow's own part for the board, which is then left out of the ``order``."""
+    flow's own part for the board, which is then left out of the ``order``.
+
+    ``level``: the file of factors [rows, N + 1] on the size of what is created, "first" for a forecast's first day and "later" for every day after
+    it (``scripts/topo/day_level.py``). Nature's days need so much variance in every row and degree; what panel 1 does not know of it is to be
+    created, no more and no less. The law of the draws holds for numbers of size one: the size that panel 1 gives them at every place carries
+    some of the small scales' variance over to the largest, and of a state that a forecast has made panel 1 knows less than of an analysis."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0,
-                 inside: dict | None = None, refined: str | None = None):
+                 inside: dict | None = None, refined: str | None = None, level: str | None = None):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
@@ -241,6 +246,13 @@ class DayOperator(nn.Module):
                 self.like = torch.load(inside["like"], map_location="cpu", weights_only=False)["like"].float()  # [N + 1, rows, rows]
                 if self.like.shape != (len(self.share), self.rows, self.rows):
                     raise ValueError(f"a map of {tuple(self.like.shape)} for {self.rows} rows in {len(self.share)} degrees")
+        self.level = None
+        if level is not None:
+            t = torch.load(level, map_location="cpu", weights_only=False)
+            t = torch.stack([torch.as_tensor(t[k]) for k in ("first", "later")]).to(pi.inv.dtype)
+            if t.shape[1:] != (self.rows, int(self.deg.max()) + 1):
+                raise ValueError(f"factors {tuple(t.shape[1:])} for {self.rows} rows in {int(self.deg.max()) + 1} degrees")
+            self.level = t[..., torch.as_tensor(self.deg)]  # [2, rows, M]
         if np.any(lived):
             n = torch.tensor(self.deg, dtype=torch.float32)
             self.lived = by_degree(lived).tolist()

@@ -438,7 +438,7 @@ class RiemannianGCM(nn.Module):
             root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
             def rooted(kw):
-                away = {k: kw[k] for k in ("file", "refined") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
+                away = {k: kw[k] for k in ("file", "refined", "level") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
                 return {**kw, **{k: os.path.join(root, v) for k, v in away.items()}}
 
             if panel is not None:
@@ -851,7 +851,7 @@ class RiemannianGCM(nn.Module):
         if self.end_panel is None and op is None:
             return None
         made = size = None
-        arrival = end - self.pi.seasonal(self.pi.annihilation.forecast[-1].to(end), doy)
+        arrival = self.arrival = end - self.pi.seasonal(self.pi.annihilation.forecast[-1].to(end), doy)
         before = torch.zeros_like(end) if before is None else before
         if self.end_panel is not None:
             made, size = self.end_panel(x, doy, arrival, before)
@@ -863,7 +863,8 @@ class RiemannianGCM(nn.Module):
             if op is not None and grown is not None:
                 grown = op.departures(grown) / (1.0 if size is None else size)
         if op is not None:
-            sized = lambda w: w if size is None else ((w * size) @ self.pi.fwd) @ self.pi.inv  # noqa: E731
+            level = 1.0 if op.level is None else op.level[int(follows)]
+            sized = lambda w: w if size is None else ((w * size) @ self.pi.fwd * level) @ self.pi.inv  # noqa: E731
             if op.inside is None:
                 w = sized(torch.cat(op(x, doy, arrival, before, grown), 1))
             else:
@@ -877,7 +878,7 @@ class RiemannianGCM(nn.Module):
 
                 moved = torch.cat(op(x, doy, arrival, before, grown, live), 1)
                 w = w + sized(moved)
-            self.created, made = w, w if made is None else made + w
+            self.known, self.created, made = made, w, w if made is None else made + w
             op.settle(self._settled(hours, made, doy) if op.by_hours else [arrival + made[:, :arrival.shape[1]]], doy)
         return made
 
