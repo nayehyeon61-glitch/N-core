@@ -32,12 +32,14 @@ memory, g = ρ(n) g₋₁ + √(1 − ρ²) g₀: what a learned one has to beat
 from __future__ import annotations
 
 import math
+import os
 import zlib
 
 import numpy as np
 import torch
 from torch import nn
 
+from ncore.stochastic.matched import MatchedCreation
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels, within
 from ncore.stochastic.radial import Radial
 from ncore.stochastic.refined import CoarsePairs, RefinedBoard
@@ -212,11 +214,14 @@ class DayOperator(nn.Module):
     created, no more and no less. The law of the draws holds for numbers of size one: the size that panel 1 gives them at every place carries
     some of the small scales' variance over to the largest, and of a state that a forecast has made panel 1 knows less than of an analysis.
 
-    ``radial``: the file of the radial law of the attractor, annihilation that grows with the distance from the middle (``ncore/stochastic/radial.py``)."""
+    ``radial``: the file of the radial law of the attractor, annihilation that grows with the distance from the middle (``ncore/stochastic/radial.py``).
+
+    ``matched``: the file of the flow that takes a draw of the creation's law to where it belongs on the day (``ncore/stochastic/matched.py``), in the place of
+    ``inside``: it has learnt from what real days lacked, and that has arisen all day long. It goes there in ``steps`` steps, 4 if not said."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0,
-                 inside: dict | None = None, refined: str | None = None, level: str | None = None, radial: str | None = None):
+                 inside: dict | None = None, refined: str | None = None, level: str | None = None, radial: str | None = None, matched: str | None = None):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
@@ -243,6 +248,12 @@ class DayOperator(nn.Module):
         if radial is not None and not self.at_end:
             raise ValueError("the radial law acts on the state of a day's end")
         self.radial = None if radial is None else Radial(radial, self.deg, inv, projection(inv))
+        self.matched = None
+        if matched is not None:
+            self.matched = MatchedCreation(pi, matched, levels_hpa, steps or 4)
+            own = os.path.splitext(os.path.basename(file))[0]
+            if inside is not None or np.any(lived) or not self.at_end or self.rows != 2 * self.P or self.matched.creation != own:
+                raise ValueError(f"a flow that has learnt to move draws of {self.matched.creation} at the day's end, not those of {own} or what the day has made of them")
 
         def by_degree(share):
             at = np.array([[0, share]] if np.ndim(share) == 0 else share, float)

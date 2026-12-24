@@ -439,7 +439,7 @@ class RiemannianGCM(nn.Module):
             root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
             def rooted(kw):
-                away = {k: kw[k] for k in ("file", "refined", "level", "radial") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
+                away = {k: kw[k] for k in ("file", "refined", "level", "radial", "matched") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
                 return {**kw, **{k: os.path.join(root, v) for k, v in away.items()}}
 
             if panel is not None:
@@ -452,6 +452,8 @@ class RiemannianGCM(nn.Module):
                 self.operator = DayOperator(pi, levels_hpa=levels_hpa, **rooted(operator))
                 if self.operator.at_end and pi.annihilation is None:
                     raise ValueError("what the operator draws belongs to the day's end, after an annihilation: the tables have none")
+                if self.operator.matched is not None and self.end_panel is None:
+                    raise ValueError("the flow is shown what panel 1 knows of the day: there is none")
             if fine is not None:
                 if pi.annihilation is None:
                     raise ValueError("the fine part is renewed at the end of a day that closes with an annihilation: the tables have none")
@@ -869,6 +871,8 @@ class RiemannianGCM(nn.Module):
             sized = lambda w: w if size is None else ((w * size) @ self.pi.fwd * level) @ self.pi.inv  # noqa: E731
             if op.inside is None:
                 w = sized(torch.cat(op(x, doy, arrival, before, grown), 1))
+                if op.matched is not None:  # to where it belongs on that day
+                    w = op.matched(x, doy, arrival, before, made, self.end_panel.said, size, w)
             else:
                 w = None
 
