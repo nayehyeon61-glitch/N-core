@@ -34,6 +34,8 @@ from ncore.stochastic.panel import UNet, fixed_channels, within
 LEVELS = (250, 500, 850)
 ROWS = tuple(f"{v}{p}" for v in ("vo", "t") for p in LEVELS)
 KEPT = ("high", "low", "owner", "east", "north", "variance")
+EARTH = 6.371e6
+MOVES = (0.55, 0.8, 0.9)  # the share of its level's wind that a pair moves with (design.md §65.42)
 
 
 def cells(lat, lon, clat, clon):
@@ -128,6 +130,46 @@ class CoarsePairs:
         return y.sign() * y.abs().log1p()
 
 
+class Carrier:
+    """Boards taken along by the wind (design.md §65.42): what a cell shows after ``hours`` is what was where its air comes from. What of a board is
+    not that has been born, has died or has changed.
+
+    The pairs of a level move with a share of its wind (``MOVES``, measured): those of 850 hPa nearly with it, those of the jet's level with half
+    of it, because a storm goes as a whole at the speed of the air in its middle. The wind is the rotational one, from the vorticity at ``LEVELS``
+    in the modes whose maps are ``to_grid`` [M, H · W], of the degrees ``deg``."""
+
+    def __init__(self, lat, lon, deg, to_grid, share=MOVES, hours: float = 6.0, reach: int = 8):
+        deg, self.shape, self.reach = np.asarray(deg, float), (len(lat), len(lon)), reach
+        lap = np.where(deg > 0, -(EARTH**2) / np.maximum(deg * (deg + 1), 1), 0.0)
+        self.psi = torch.as_tensor(lap[:, None] * np.asarray(to_grid, float)).float()
+        H, W = self.shape
+        self.cos = torch.as_tensor(np.cos(np.deg2rad(np.asarray(lat, float)))).float()[:, None]
+        self.kx, self.ky = torch.arange(W // 2 + 1).float() * (torch.arange(W // 2 + 1) < W // 2), torch.arange(H + 1).float() * (torch.arange(H + 1) < H)
+        s = torch.as_tensor(share).float()[:, None, None] * hours * 3600 / EARTH
+        self.by = (s / (2 * math.pi / W), s / (math.pi / H))  # cells to the east and to the north per m/s
+
+    def wind(self, zeta):
+        """[B, 6, H, W]: u, v at 250, 500, 850 hPa (m/s) of the vorticity zeta [B, 3, M] (1/s)."""
+        H, W = self.shape
+        psi = (zeta.float() @ self.psi).view(-1, H, W)
+        v = torch.fft.irfft(torch.fft.rfft(psi) * 1j * self.kx, W) / (EARTH * self.cos)
+        circle = torch.cat([psi, psi.flip(-2).roll(W // 2, -1)], -2)  # a meridian goes on over the pole on the other side
+        u = -torch.fft.irfft(torch.fft.rfft(circle, dim=-2) * 1j * self.ky[:, None], 2 * H, -2)[:, :H] / EARTH
+        return torch.stack([u, v], 1).view(-1, 6, H, W)
+
+    def __call__(self, z, wind):
+        """z [B, 12, H, W] (the kinds of ``ROWS``, highs and lows) as it is once the wind [B, 6, H, W] has moved it."""
+        (H, W), B, r = self.shape, len(z), self.reach + 1
+        dx = (-wind[:, 0::2] * self.by[0] / self.cos).clamp(-self.reach, self.reach)
+        dy = -wind[:, 1::2] * self.by[1]
+        x = (torch.arange(W).float() + dx + r) * 2 / (W + 2 * r - 1) - 1
+        y = (torch.arange(H).float()[:, None] + dy).clamp(0, H - 1) * 2 / (H - 1) - 1
+        k = z.view(B, 2, 3, 2, H, W).transpose(1, 2).reshape(3 * B, 4, H, W)  # all kinds of a level go the same way
+        k = torch.cat([k[..., -r:], k, k[..., :r]], -1)
+        k = nn.functional.grid_sample(k, torch.stack([x, y], -1).view(3 * B, H, W, 2), align_corners=True, padding_mode="border")
+        return k.view(B, 3, 2, 2, H, W).transpose(1, 2).reshape(B, 12, H, W)
+
+
 def path(x0, x1, t):
     """(x_t, dx_t/dt) of the trigonometric path from the noise x₀ to the data x₁; t [B]."""
     th = 0.5 * math.pi * t.view(-1, *[1] * (x0.dim() - 1))
@@ -163,10 +205,37 @@ class BoardNets(nn.Module):
         return guess[0] + (0.5 * guess[1]).exp() * z
 
 
+class Motion:
+    """What a board that goes on in steps of six hours is told beside the state of its hour (design.md §65.42): the board before as it was
+    and as the wind has moved it, the wind, and the time of the day. ``clim`` [4, 3, K, H, W]: the season's boards at 0, 6, 12, 18 UTC;
+    ``mean_wind`` [4, 3, 6, H, W]: the wind's yearly cycles; ``wind_unit`` [6], ``unit`` [K]."""
+
+    def __init__(self, carrier, zeta, clim, mean_wind, wind_unit, unit, lon):
+        t = lambda v: torch.as_tensor(np.asarray(v, np.float32))  # noqa: E731
+        self.carrier, self.zeta, self.clim, self.mean_wind = carrier, list(zeta), np.asarray(clim, np.float32), np.asarray(mean_wind, np.float32)
+        self.wind_unit, self.unit, self.lon = t(wind_unit)[None, :, None, None], t(unit)[None, :, None, None], np.deg2rad(np.asarray(lon, float))
+
+    def season(self, S, h):
+        return torch.as_tensor(np.tensordot(S, self.clim[h % 4], 1)).float()
+
+    def wind(self, x, S, h):
+        """The wind [B, 6, H, W] (m/s) of the states x [B, P, M] at the hour ``h`` (0 … 3)."""
+        return self.carrier.wind(x[:, self.zeta]) + torch.as_tensor(np.tensordot(S, self.mean_wind[h], 1)).float()
+
+    def __call__(self, wind, before, S, h):
+        """[B, 2K + 8, H, W] from the wind of the hour ``h`` and the board six hours ago (None: the season's)."""
+        was = self.season(S, h - 1)
+        before = was if before is None else before
+        sun = self.lon + 0.5 * math.pi * h
+        sun = torch.as_tensor(np.stack([np.cos(sun), np.sin(sun)])).float()[None, :, None].expand(len(wind), 2, *wind.shape[-2:])
+        return torch.cat([(before - was) / self.unit, (self.carrier(before, wind) - self.season(S, h)) / self.unit, wind / self.wind_unit, sun], 1)
+
+
 class RefinedBoard(nn.Module):
     """``forward(x, before, S, generator)``: the boards of the refined fields of the states x [B, P, M] (the rows of the Π field as
     departures from their yearly cycles, in the modes of ``inv``) → [B, K, H, W] as ln(1 + depth). ``before``: those of the day before
-    (None: the season's), S [B, 3]: ``panel.season``. ``file``: what ``scripts/topo/day_board.py fit`` keeps."""
+    (None: the season's), S [B, 3]: ``panel.season``. ``file``: what ``scripts/topo/day_board.py fit`` keeps. One that was fitted with
+    ``--step 6`` goes on in steps of six hours: x is the state of the ``hour`` 0 … 3 of the day (0, 6, 12, 18 UTC), ``before`` the board six hours ago."""
 
     def __init__(self, file: str, steps: int | None = None):
         super().__init__()
@@ -178,6 +247,10 @@ class RefinedBoard(nn.Module):
         self.register_buffer("to_grid", t(ck["to_grid"]), persistent=False)
         self.register_buffer("fixed", t(fixed_channels(ck["land"], ck["height"], lat, len(lon)))[None], persistent=False)
         self.size, self.unit, self.clim = t(ck["size"])[None, :, None], t(ck["unit"])[None, :, None, None], np.asarray(ck["clim"], np.float32)
+        self.step, self.motion = int(ck.get("step", 24)), None
+        if self.step == 6:
+            k = ck["motion"]
+            self.motion = Motion(Carrier(lat, lon, ck["deg"], ck["to_grid"], k["share"]), k["zeta"], self.clim, k["wind"], k["wind_unit"], ck["unit"], lon)
         k = ck["own"]
         self.own, self.own_rows, self.scale = CoarsePairs(lat, lon, k["lat"], k["lon"], k["unit"]), list(k["rows"]), t(k["scale"])[None, :, None]
         self.own_mean, self.own_sd = (t(k[v])[None, :, None, None] for v in ("mean", "sd"))
@@ -186,18 +259,21 @@ class RefinedBoard(nn.Module):
         self.nets.eval().requires_grad_(False)
 
     @torch.no_grad()
-    def forward(self, x, before, S, generator=None, centred=lambda v: v):
-        x, B = x @ self.to_grid, len(x)
-        own = self.own((x[:, self.own_rows] * self.scale).view(B, -1, *self.shape))
-        rows = within((x / self.size).view(B, -1, *self.shape), self.limit)
-        return self.told(torch.cat([rows, (own - self.own_mean) / self.own_sd], 1), before, S, generator, centred)
+    def forward(self, x, before, S, generator=None, centred=lambda v: v, hour: int = 3):
+        maps, B = x @ self.to_grid, len(x)
+        own = self.own((maps[:, self.own_rows] * self.scale).view(B, -1, *self.shape))
+        rows = within((maps / self.size).view(B, -1, *self.shape), self.limit)
+        was = None if self.motion is None else self.motion(self.motion.wind(x, S, hour), before, S, hour)
+        return self.told(torch.cat([rows, (own - self.own_mean) / self.own_sd], 1), before, S, generator, centred, was, hour)
 
     @torch.no_grad()
-    def told(self, x, before, S, generator=None, centred=lambda v: v):
-        """The same from what the networks are told of the states: their rows on the grid in units of their size, and the pairs they have themselves."""
+    def told(self, x, before, S, generator=None, centred=lambda v: v, was=None, hour: int = 3):
+        """The same from what the networks are told of the states: their rows on the grid in units of their size, and the pairs they have themselves.
+        ``was``: what they are told of the board before (``Motion``, for steps of six hours)."""
         B, (H, W) = len(x), self.shape
-        clim = torch.tensor(np.tensordot(S, self.clim, 1))
-        was = torch.zeros(B, self.K, H, W) if before is None else (before - clim) / self.unit
+        clim = torch.tensor(np.tensordot(S, self.clim if self.motion is None else self.clim[hour], 1))
+        if was is None:
+            was = torch.zeros(B, self.K, H, W) if before is None else (before - clim) / self.unit
         c = torch.cat([x, was, self.fixed.expand(B, -1, -1, -1), torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)], 1)
         z = self.nets.draw(centred(torch.randn(B, self.K, H, W, generator=generator)), c, self.nets.guess(c), self.steps)
         return (z * self.unit + clim).clamp_min(0)

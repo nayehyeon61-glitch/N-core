@@ -12,7 +12,7 @@ import torch
 from ncore.stochastic.day_operator import DayOperator
 from ncore.stochastic.fine import harmonics
 from ncore.stochastic.panel import season, within
-from ncore.stochastic.refined import RefinedBoard
+from ncore.stochastic.refined import MOVES, RefinedBoard
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "topo"))
 import day_board as script  # noqa: E402
@@ -48,7 +48,7 @@ def world(tmp_path, monkeypatch):
         np.save(tmp_path / f"{y}.npy", np.zeros(1))
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
     a = SimpleNamespace(mode="fit", collection=str(tmp_path), starts=str(tmp_path), fine=str(tmp_path / "fine"), board=str(tmp_path), out_dir=str(tmp_path), name="z", train=[2016], year=2017,
-                        hours=[1, 3], width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, members=4, days=30, seed=0)
+                        hours=[1, 3], step=24, width=8, blocks=1, drop=0.0, epochs=12, flow_epochs=8, batch=16, lr=6e-3, decay=0.02, precision=0.5, forget=0.1, steps=4, members=4, days=30, seed=0)
     return a, truth, boards, basis, dates
 
 
@@ -87,13 +87,13 @@ def test_the_board_follows_from_the_state(world, capsys):
     op.record = []
     state = pi.generator.get_state().clone()
     rows = torch.tensor(x.numpy() @ basis["inv"]).repeat_interleave(2, 0)
-    op.settle(rows, torch.tensor(D["doy"][late]).repeat_interleave(2))
+    op.settle([rows], torch.tensor(D["doy"][late]).repeat_interleave(2))
     assert torch.equal(pi.generator.get_state(), state)  # the draws of the creation are those of the world without a board
     assert op.z.shape == (6, K, H, W) and len(op.record) == 1 and torch.equal(op.z_before, torch.full((6, K, H, W), 3.0))
     mean, true = op.z.view(3, 2, K, H, W).mean(1).numpy(), boards[[dates.index(dt.date(2017, 1, 1) + dt.timedelta(days=int(i))) for i in range(3)], 3]
     assert np.corrcoef(mean.ravel(), true.ravel())[0, 1] > 0.6
     first = op.z.clone()
-    op.settle(-rows, torch.tensor(D["doy"][late]).repeat_interleave(2))
+    op.settle([-rows], torch.tensor(D["doy"][late]).repeat_interleave(2))
     assert torch.equal(op.z_before, first) and np.corrcoef(op.z.numpy().ravel(), first.numpy().ravel())[0, 1] < 0  # highs where the lows were
     torch.set_num_threads(threads)
 
@@ -103,3 +103,47 @@ def _cycle(o, D):
     doy, on = np.concatenate([D["doy"][D["year"] == y] for y in (2016, 2017)]), np.r_[np.ones(120, bool), np.zeros(30, bool)]
     S = season(doy).astype(float)
     return np.linalg.lstsq(S[on], o[on].reshape(on.sum(), -1).astype(float), rcond=None)[0].reshape(3, *o.shape[1:])
+
+
+def test_in_steps_of_six_hours_the_wind_carries_the_board(world, monkeypatch, capsys):
+    """A planet that turns as a whole, by one cell in six hours at the speed of every level's pairs: what a board shows is what the cell to the west
+    showed, four fifths of it, and something new. The fit finds that, the chain keeps the pairs as long as nature does, and the core tells the
+    networks what the fit told them."""
+    a, truth, _, basis, dates = world
+    rng, T, threads = np.random.default_rng(1), len(dates), torch.get_num_threads()
+    lat = -90 + 180 * (np.arange(H) + 0.5) / H
+    turn = 2 * (2 * np.pi / W / 21600) * np.sin(np.deg2rad(lat))[:, None] * np.ones(W)
+    xbar = np.zeros((3, 27, H * W))
+    for p, share in zip((250, 500, 850), MOVES):
+        xbar[0, LEVELS.index(p)] = turn.ravel() / share
+    truth[:, :, :13] *= 0.01  # hardly any wind but this
+    boards = np.zeros((T, HOURS + 1, K, H, W))
+    for i in range(T):
+        boards[i, 0] = boards[i - 1, 4] if i and dates[i] - dates[i - 1] == dt.timedelta(days=1) else rng.normal(size=(K, H, W))
+        for h in range(HOURS):
+            boards[i, h + 1] = 0.8 * np.roll(boards[i, h], 1, -1) + 0.6 * rng.normal(size=(K, H, W))
+    monkeypatch.setattr(script.dn, "board_channels", lambda a, days, back, kept: np.stack([3 + boards[dates.index(d), -back // 6] for d in days]).astype(np.float32))
+    monkeypatch.setattr("day_noise.tables_of", lambda w: ({"xbar": torch.tensor(xbar)}, {}))
+    basis["world"] = "none"
+    a.step, a.hours, a.name, a.days = 6, [0, 1, 2, 3], "six", 29
+    script.fit(a)
+    said, res = capsys.readouterr().out, json.load(open(Path(a.out_dir) / "six.json"))
+    assert 0.3 < np.mean(res["2017"]["known"]) < 0.66, said  # 0.64 is all there is to know, and a small network finds half of it in some seconds
+    assert np.shape(res["chain"]["born"]) == (2, 5, K) and np.isclose(np.mean(res["chain"]["born"][0]), 0.8, atol=0.02), said  # what moves on is new to every cell
+    after = np.array(res["chain"]["after a true board"]).mean(-1)
+    assert after[0] > 0.5 and (np.diff(after[:4]) < 0).all(), said
+    R, (D, _) = RefinedBoard(str(Path(a.out_dir) / "six.pt")), script.pairs_of(a, [0, 1, 2, 3])
+    here, moved = (np.corrcoef(D["was"][:, k: k + K, 1:-1].astype(np.float64).ravel(), D["z"][:, :, 1:-1].astype(np.float64).ravel())[0, 1] for k in (0, K))
+    assert abs(here) < 0.02 and abs(moved - 0.8) < 0.02
+    assert R.step == 6 and np.allclose(R.motion.wind_unit[0, ::2, 0, 0], R.motion.wind_unit[0, 1::2, 0, 0])
+    for h in (0, 3):
+        at = np.where((D["year"] == 2017) & (D["hour"] == h))[0][:3]
+        o, cycle = truth[:, h], _cycle(truth[:, h], {k: D[k][D["hour"] == h] for k in ("doy", "year")})
+        x, S, seen, told = torch.tensor(o[-30:][:3] - np.tensordot(season(D["doy"][at]), cycle, 1)).float(), season(D["doy"][at]), [], R.told
+        monkeypatch.setattr(R, "told", lambda c, before, S, g, centred, was, hour: seen.append(was) or told(c, before, S, g, centred, was, hour))  # noqa: B023
+        z = R(x, torch.tensor(3 + boards[-30:][:3, h]).float(), S, torch.Generator().manual_seed(0), hour=h)
+        R.told = told
+        assert z.shape == (3, K, H, W) and (seen[0] - torch.tensor(D["was"][at].astype(np.float32))).abs().max() < 0.02
+        east = np.corrcoef(seen[0][:, K:2 * K, 2:-2].ravel(), seen[0][:, :K, 2:-2].roll(1, -1).ravel())[0, 1]
+        assert east > 0.95  # carried by one cell
+    torch.set_num_threads(threads)

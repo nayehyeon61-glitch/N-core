@@ -878,8 +878,17 @@ class RiemannianGCM(nn.Module):
                 moved = torch.cat(op(x, doy, arrival, before, grown, live), 1)
                 w = w + sized(moved)
             self.created, made = w, w if made is None else made + w
-            op.settle(arrival + made[:, :arrival.shape[1]], doy)
+            op.settle(self._settled(hours, made, doy) if op.by_hours else [arrival + made[:, :arrival.shape[1]]], doy)
         return made
+
+    def _settled(self, hours, made, doy):
+        """The rows [B, P, V] of the day's states ``hours`` once ``made`` [B, 2P, V] is in them, departures from their yearly cycles. It is known
+        for the day's end and for its mean: what enters grows in step with the time, and a parabola that vanishes at both ends of the day gives
+        it its mean."""
+        (end, mean), H = made.chunk(2, 1), len(hours)
+        t = [(h + 1) / H for h in range(H)]
+        hump, middle = [H * v * (1 - v) / sum(u * (1 - u) for u in t) for v in t], sum(t) / H
+        return [x - self.pi.seasonal(self.pi.annihilation.forecast[h].to(x), doy) + t[h] * end + hump[h] * (mean - middle * end) for h, x in enumerate(hours)]
 
 
 def day_of_year(t) -> torch.Tensor:

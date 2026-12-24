@@ -278,7 +278,7 @@ def main():
                     att.eq.advance_noise(len(tm), restart=True)
             carried = model.operator if a.save_fields and model.operator is not None and (model.operator.flow or model.operator.refined) is not None else None
             if carried is not None:
-                carried.record = []
+                carried.record, carried.record_hours = [], []
             out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
@@ -298,7 +298,8 @@ def main():
                                                shape=(shp[0], *shp[2:]))
                 ta[i0:i0 + n] = tr[:, :, ci]
                 del fa, ta
-            for what, x in (("ends", ends), ("rows", rows), ("board", None if carried is None else carried.record)):
+            boards = [None, None] if carried is None else [carried.record, carried.record_hours]  # the evenings' and, with steps of six hours, all
+            for what, x in (("ends", ends), ("rows", rows), ("board", boards[0]), ("hours", boards[1] or None)):
                 if x is not None:  # one array [n·M, …] a day → [N, M, D, …]
                     x = np.stack(x, 1)
                     p = os.path.join(a.out, f"{name}.{what}.npy")

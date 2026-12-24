@@ -5,6 +5,10 @@ hours closer to the start than their number says. Published forecasts are scored
 keeps the state at the end of every day: 18 UTC, exactly 24 k hours after the start. This scores it against ERA5 of that hour: the rmse of
 the ensemble mean with the area of the cells as weights, over all dates, the members' own, their spread and the (fair) CRPS.
 
+The core has no sun that moves and sets out from states without what 18 UTC has of its own in every year, the tides and the warmth of the hour
+(``hourly.py starts --calm``). What it says of 18 UTC is its state and that standing part; to put it on the forecast or to take it off the
+analysis is the same, and the starts of the days are such analyses.
+
 Beside it for the height of 500 hPa and the temperature of 850 hPa: Nguyen et al. 2023 (ClimaX, arXiv:2301.10343), table 10, for the
 years 2017–2018: networks fitted on about 37 years of ERA5 on this grid, and ECMWF's IFS scored on it.
 
@@ -25,12 +29,12 @@ OTHERS = {"z500": {"ClimaX": {1: 96, 3: 244, 5: 440, 7: 599}, "ResNet": {1: 87, 
           "t850": {"ClimaX": {1: 1.11, 3: 1.59, 5: 2.23, 7: 2.77}, "ResNet": {1: 1.26, 3: 1.90, 5: 2.86, 7: 3.51}, "IFS": {1: 0.87, 3: 1.34, 5: 2.01, 7: 2.82}}}
 
 
-def analysis(six, name, days, levels):
-    """[n, lat, lon] of ERA5 at 18 UTC of the ``days``."""
+def analysis(starts, name, days, levels):
+    """[n, lat, lon] of ERA5 at 18 UTC of the ``days``, without that hour's standing part."""
     f, p = FIELD[name]
     out = []
     for d in days:
-        a = np.load(os.path.join(six, str(d.year), f"{f}.npy"), mmap_mode="r")[4 * (d.timetuple().tm_yday - 1) + 3]
+        a = np.load(os.path.join(starts, str(d.year), f"{f}.npy"), mmap_mode="r")[d.timetuple().tm_yday - 1]
         out.append(np.asarray(a if p is None else a[levels.index(p)], np.float64))
     return np.stack(out)
 
@@ -45,8 +49,8 @@ def scores(x, y, w):
 
 
 def main():
-    six = os.environ.get("NCORE_SIX", os.path.join(ROOT, "data/era5_5p625_6h"))
-    st = np.load(os.path.join(six, "static.npz"))
+    starts = os.environ.get("NCORE_STARTS", os.path.join(ROOT, "data/era5_5p625_18utc_calm"))
+    st = np.load(os.path.join(starts, "static.npz"))
     levels, w = [int(p) for p in st["levels"]], np.cos(np.deg2rad(st["lat"].astype(float)))[:, None]
     w = w / w.mean()
     for run in sys.argv[1:]:
@@ -56,7 +60,7 @@ def main():
         D, out = x.shape[2], {}
         print(f"{world}, {dates[0].year}: {len(dates)} starts at 18 UTC, {x.shape[1]} members; hours after the start " + " ".join(f"{24 * k:6d}" for k in range(1, D + 1)))
         for c, name in enumerate(list(FIELD)[: x.shape[3]]):
-            r = np.array([scores(np.asarray(x[:, :, k, c], np.float64), analysis(six, name, [t + dt.timedelta(days=k + 1) for t in dates], levels), w) for k in range(D)]).T
+            r = np.array([scores(np.asarray(x[:, :, k, c], np.float64), analysis(starts, name, [t + dt.timedelta(days=k + 1) for t in dates], levels), w) for k in range(D)]).T
             out[name] = dict(zip(("rmse_mean", "rmse_member", "spread", "crps"), r.tolist()))
             u, f = (1e3, "6.3f") if name == "q700" else (1, "6.2f" if name in ("t850", "u250") else "6.0f")
             for what, v in out[name].items():

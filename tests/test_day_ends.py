@@ -20,9 +20,9 @@ def test_scores_are_those_of_the_definition():
     assert np.isclose(crps, a(np.abs(x - y[:, None]).mean(1) - 0.5 * pairs))
 
 
-def test_the_analysis_is_that_of_18_utc(tmp_path):
-    z = np.arange(1460 * 2 * 2 * 3, dtype=np.float32).reshape(1460, 2, 2, 3)
+def test_the_analysis_is_the_start_of_that_day(tmp_path):
+    z = np.arange(365 * 2 * 2 * 3, dtype=np.float32).reshape(365, 2, 2, 3)
     os.makedirs(tmp_path / "2017")
     np.save(tmp_path / "2017" / "z.npy", z)
     y = de.analysis(str(tmp_path), "z500", [dt.date(2017, 1, 1), dt.date(2017, 1, 3)], [250, 500])
-    assert (y == z[[3, 11], 1]).all()
+    assert (y == z[[0, 2], 1]).all()
