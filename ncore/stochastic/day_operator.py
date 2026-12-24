@@ -39,6 +39,7 @@ import torch
 from torch import nn
 
 from ncore.stochastic.panel import UNet, fixed_channels, season, start_channels, within
+from ncore.stochastic.radial import Radial
 from ncore.stochastic.refined import CoarsePairs, RefinedBoard
 from ncore.stochastic.response import projection
 
@@ -209,11 +210,13 @@ class DayOperator(nn.Module):
     ``level``: the file of factors [rows, N + 1] on the size of what is created, "first" for a forecast's first day and "later" for every day after
     it, or [days, rows, N + 1] for the second, the third …, the last of them for all that follow (``scripts/topo/day_level.py``). Nature's days need so much variance in every row and degree; what panel 1 does not know of it is to be
     created, no more and no less. The law of the draws holds for numbers of size one: the size that panel 1 gives them at every place carries
-    some of the small scales' variance over to the largest, and of a state that a forecast has made panel 1 knows less than of an analysis."""
+    some of the small scales' variance over to the largest, and of a state that a forecast has made panel 1 knows less than of an analysis.
+
+    ``radial``: the file of the radial law of the attractor, annihilation that grows with the distance from the middle (``ncore/stochastic/radial.py``)."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int | None = None, scale: float = 1.0, mean: float = 1.0, board: str | None = None,
                  together: bool = False, order=ORDER, lived: float | list = 0.0, breed: int = 3, along: float = 0.0, reach_km: float = 3000.0, near_km: float = 1000.0,
-                 inside: dict | None = None, refined: str | None = None, level: str | None = None):
+                 inside: dict | None = None, refined: str | None = None, level: str | None = None, radial: str | None = None):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.board_dir = [pi], board  # in a list: the Π field is the core's module, not this one's
@@ -237,6 +240,9 @@ class DayOperator(nn.Module):
                 raise ValueError("the refined board reads the state of a day's end in the modes of what is created there")
             self.order = tuple(k for k in self.order if k < len(STAGES))
         self.lived, self.breed, self.along, self.first = None, int(breed), float(along), None
+        if radial is not None and not self.at_end:
+            raise ValueError("the radial law acts on the state of a day's end")
+        self.radial = None if radial is None else Radial(radial, self.deg, inv, projection(inv))
 
         def by_degree(share):
             at = np.array([[0, share]] if np.ndim(share) == 0 else share, float)

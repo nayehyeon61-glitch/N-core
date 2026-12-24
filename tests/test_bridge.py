@@ -259,3 +259,26 @@ def test_levels_that_hold_alike_are_one():
     assert torch.allclose(one.gain(x), two.gain(y)[:, :K], atol=1e-5) and torch.allclose(one.gain(x), two.gain(y)[:, K:], atol=1e-5)
     p = torch.rand(2, K, 32, 64, Q, generator=g) / Q
     assert torch.allclose(one.chances(p), two.chances(p)[:, :K] + two.chances(p)[:, K:], atol=1e-6)
+
+
+def test_a_price_keeps_the_number_of_the_pairs():
+    """Five kinds that hold each other strongly, all in one cell, come out more often than the open chain says where θ knows nothing of it. A price for every number
+    leaves as many as the pairs' own laws make, and those still lie together."""
+    g, n, storm, two = torch.Generator().manual_seed(13), 12, [0, 2, 4, 7, 9], ((4, 7),) * 6 + ((0, 4),) * 6
+    b, w, p, q = bridge(), wind(1, 6), chain_of(1, 0.4), chain_of(2, 0.4)
+    lnE, low = b.solve(p, q, w).expand(n, -1, -1, -1, -1), torch.ones(n, K, 32, 64, Classes.PARTS)
+    pairs, A = b.chain.carried(drawn(p, n, g), w.expand(n, -1, -1, -1), K), Couples(LAT, KINDS, levels=two)
+    hold = torch.zeros(K, K)
+    hold[np.ix_(storm, storm)] = 1.5 * (1 - torch.eye(5))
+    A.phi[..., 1, 3] = hold.repeat(2, 2)
+    had, together = [], []
+    for law in (None, A, Couples(LAT, **A.state | {"priced": True})):
+        b.couples = law
+        z = b.step(pairs, lnE, classes(), low, g, None if law is None else law.chances(q).expand(n, -1, -1, -1))[:, :K]
+        s = A.shown(torch.bucketize(z.contiguous(), DEPTHS, right=True) - 1)
+        had.append(A.number(s).sum(0).view(2, K)[:, storm])
+        deep = s[:, :K] + s[:, K:]
+        together.append(float((deep[:, 2, 16:] * deep[:, 9, 16:]).sum()))
+    own, free, priced = (v.sum(1) for v in had)  # [the first level, the second]
+    assert float(free[1] / own[1]) > 1.25 and abs(float(priced[0] / own[0]) - 1) < 0.03 and abs(float(priced[1] / own[1]) - 1) < 0.08
+    assert together[2] > 3 * together[0]

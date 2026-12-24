@@ -57,7 +57,8 @@ def powers_of(m):
     """[B, 3, 2P, N + 1] of the day that the core ``m`` has just handed out (``--save-powers``)."""
     P, deg = m.arrival.shape[1], m.pi.deg.long()
     known = torch.zeros_like(m.created) if m.known is None else m.known
-    x = torch.stack([known, m.created, torch.cat([m.arrival + (known + m.created)[:, :P], m.needed], 1)], 1) @ m.pi.fwd
+    given = known + m.created if m.returned is None else known + m.created + m.returned
+    x = torch.stack([known, m.created, torch.cat([m.arrival + given[:, :P], m.needed], 1)], 1) @ m.pi.fwd
     n = torch.bincount(deg)
     return (x.new_zeros(*x.shape[:-1], len(n)).index_add_(-1, deg, x.square()) / n).float().cpu().numpy()
 

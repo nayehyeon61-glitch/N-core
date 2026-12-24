@@ -439,7 +439,7 @@ class RiemannianGCM(nn.Module):
             root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
             def rooted(kw):
-                away = {k: kw[k] for k in ("file", "refined", "level") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
+                away = {k: kw[k] for k in ("file", "refined", "level", "radial") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
                 return {**kw, **{k: os.path.join(root, v) for k, v in away.items()}}
 
             if panel is not None:
@@ -881,6 +881,9 @@ class RiemannianGCM(nn.Module):
                 moved = torch.cat(op(x, doy, arrival, before, grown, live), 1)
                 w = w + sized(moved)
             self.known, self.created, made = made, w, w if made is None else made + w
+            self.returned = None if op.radial is None else op.radial(arrival + made[:, :arrival.shape[1]], doy)  # the further out, the more of it goes
+            if self.returned is not None:
+                made = made + self.returned
             op.settle(self._settled(hours, made, doy) if op.by_hours else [arrival + made[:, :arrival.shape[1]]], doy)
         return made
 
