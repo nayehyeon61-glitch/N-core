@@ -27,9 +27,10 @@ def test_the_files_of_several_units_are_read_as_one(tmp_path):
     assert f.shape == x.shape and len(f) == 50 and np.array_equal(f[i], x[i]) and np.array_equal(f[[20, 20]], x[[20, 20]])
 
 
-def test_a_network_is_fitted_from_units(tmp_path, monkeypatch):
+def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     """The days of two units show the network half of what it is asked for: it leaves less than all of it on days of other years, and its
-    file is one that ``day_end.predict`` and the core can read, marked with the years it has seen."""
+    file is one that ``day_end.predict`` and the core can read, marked with the years it has seen. ``check`` asks it about a unit that it
+    does not know and leaves out one that it does."""
     rng, lat, lon, P = np.random.default_rng(0), -90 + 180 * (np.arange(8) + 0.5) / 8, 360.0 * np.arange(16) / 16, 4
     deg = np.array([0, 1, 1, 1, 2, 2, 2, 2, 2])
     aw = np.repeat(np.cos(np.deg2rad(lat)), 16)
@@ -66,6 +67,12 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch):
         m = N.ask(np.arange(32))[0]  # on the modes
     left = float(ref["counts"]["rows"].square("rows", torch.from_numpy(t.astype(np.float32)) - m @ torch.tensor(ref["to_grid"])).mean())
     assert 0.45 < left < 0.9  # a half of it is noise that nobody knows
+    capsys.readouterr()
+    for unit in ("held", "u1"):
+        du.check(argparse.Namespace(unit=unit, year=2017, nets=["n"], days=32, units_dir=str(tmp_path), out_dir=str(tmp_path)))
+    said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("  ")]
+    shares = [float(x.split("rows ")[1].split()[0]) for x in said if "share left" in x]
+    assert len(said) == 4 and "has seen" in said[2] and len(shares) == 3 and shares[1] == shares[2] and all(0.45 < v < 0.9 for v in shares)
 
 
 def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F811

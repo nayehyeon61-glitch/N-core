@@ -11,6 +11,7 @@ what the panel leaves of days it does not know, which is what the creation and t
 
     python scripts/topo/day_units.py reference --collection runs/topo/frame/it1 --left f7 --train 2009 … 2016 --like e3an
     python scripts/topo/day_units.py make --collection runs/topo/frame/u3 --tables runs/topo/frame/pi_f7.pt --unit u3
+    python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
 """
 from __future__ import annotations
@@ -160,16 +161,58 @@ def make(a):
           + "  ".join(f"{k} {size[:P][r0:r1].mean():.2f} {size[P:][r0:r1].mean():.2f}" for k, (r0, r1) in ref["rows"].items()) + f" ({time.time() - t0:.0f} s)")
 
 
+def of_units(a, ref, units):
+    """The files of ``units`` read as one: the maps shown X and asked for, and what a network needs to know of the days."""
+    file = lambda u, k: os.path.join(ROOT, a.units_dir, u, k)  # noqa: E731
+    X, target = (Files([file(u, k) for u in units]) for k in ("X.npy", "target.npy"))
+    dates = [dt.date.fromisoformat(str(d)) for u in units for d in np.load(file(u, "days.npz"))["dates"]]
+    return X, target, types.SimpleNamespace(**{k: ref[k] for k in KEPT}, st=ref["st"], dates=dates, doy=np.array([d.timetuple().tm_yday - 1 for d in dates]))
+
+
+def left(N, count, target, ix, batch=32):
+    """What the mean of the network N leaves of the days ``ix``, on the grid and without factors by degree, over what is asked for."""
+    import torch
+    got = {k: [0.0, 0.0] for k in count.share}
+    with torch.no_grad():
+        for j in np.array_split(ix, -(-len(ix) // batch)):
+            m, y = N.maps(j)[0], torch.from_numpy(target[j].astype(np.float32))
+            m = m - (m @ count.area)[..., None]
+            for k, v in got.items():
+                v[0] += float(count.square(k, y - m).mean(1).sum())
+                v[1] += float(count.square(k, y).mean(1).sum())
+    return {k: v[0] / v[1] for k, v in got.items()}
+
+
+def check(a):
+    """Are the days of a unit like the later ones? Networks of the later years (``--nets``) are asked about days of the unit and of the unseen
+    year, neither of which they know: they have to leave as much of the one as of the other."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    ref = common(a)
+    for u in (a.unit, str(a.year)):
+        X, target, D = of_units(a, ref, [u])
+        ix = np.linspace(0, len(X) - 1, min(a.days, len(X))).astype(int)
+        size = (target[ix].astype(np.float32) ** 2).mean((0, 2))
+        print(f"{u}: {len(X)} days, {D.dates[0]} to {D.dates[-1]}; variance of what is asked for, day's end and mean of the day: "
+              + "  ".join(f"{k} {size[:ref['P']][r0:r1].mean():.2f} {size[ref['P']:][r0:r1].mean():.2f}" for k, (r0, r1) in ref["rows"].items()), flush=True)
+        for name in a.nets:
+            ck = torch.load(os.path.join(ROOT, a.out_dir, f"{name}.pt"), map_location="cpu", weights_only=False)
+            if {D.dates[i].year for i in ix} & set(ck.get("only") or ck["train"]):
+                print(f"  {name} has seen these years")
+                continue
+            N = de.Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"])
+            N.net.eval()
+            print(f"  share left by {name}: " + "  ".join(f"{k} {v:.3f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
+
+
 def fit(a):
     """A network from the units ``--units``; the held-out days of the later years choose its epoch, the unseen year is read at the end."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     os.makedirs(os.path.join(ROOT, a.out_dir), exist_ok=True)
-    ref, units = common(a), [*a.units, "held", str(a.year)]
-    file = lambda u, k: os.path.join(ROOT, a.units_dir, u, k)  # noqa: E731
-    X, target = (Files([file(u, k) for u in units]) for k in ("X.npy", "target.npy"))
-    dates = [dt.date.fromisoformat(str(d)) for u in units for d in np.load(file(u, "days.npz"))["dates"]]
-    D = types.SimpleNamespace(**{k: ref[k] for k in KEPT}, st=ref["st"], dates=dates, doy=np.array([d.timetuple().tm_yday - 1 for d in dates]))
+    ref = common(a)
+    X, target, D = of_units(a, ref, [*a.units, "held", str(a.year)])
+    dates = D.dates
     tr, held, te = np.split(np.arange(len(dates)), X.at[-3:-1])
     torch.manual_seed(a.seed)
     N, count = de.Net(D, X, a.width, a.blocks, a.drop), ref["counts"][a.counts]
@@ -180,17 +223,13 @@ def fit(a):
     a.left, a.collection, a.train = ref["left"], ref["collection"], ref["train"]
     de.written(a, D, N, ref["keep"], years)
     for name, ix in (("held-out days", held), (str(a.year), te)):
-        with torch.no_grad():
-            m = [N.maps(j)[0] for j in np.array_split(ix, -(-len(ix) // 32))]
-        m = [x - (x @ count.area)[..., None] for x in m]
-        left = {k: sum(float(c.square(k, torch.from_numpy(target[j].astype(np.float32)) - x).mean(1).sum()) for j, x in zip(np.array_split(ix, -(-len(ix) // 32)), m)) / len(ix)
-                for c in (ref["counts"]["scores"],) for k in c.share}
-        print(f"share left by the mean on the grid, without factors by degree, {name}: " + "  ".join(f"{k} {v:.4f}" for k, v in left.items()), flush=True)
+        print(f"share left by the mean on the grid, without factors by degree, {name}: "
+              + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["reference", "make", "fit"])
+    ap.add_argument("mode", choices=["reference", "make", "check", "fit"])
     ap.add_argument("--collection", default="runs/topo/frame/it1")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f7")
@@ -198,7 +237,9 @@ def main():
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--like", default="e3an", help="reference: a network of the later years, whose units the maps get")
     ap.add_argument("--tables", default="runs/topo/frame/pi_f7.pt", help="make: the tables with the annihilation")
-    ap.add_argument("--unit", help="make: the unit's name")
+    ap.add_argument("--unit", help="make, check: the unit's name")
+    ap.add_argument("--nets", nargs="+", default=["e3an", "e3bn"], help="check: networks of the later years")
+    ap.add_argument("--days", type=int, default=192, help="check: how many days of each are read")
     ap.add_argument("--units", nargs="+", help="fit: the units it learns from")
     ap.add_argument("--units-dir", default="runs/topo/units")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
@@ -215,7 +256,7 @@ def main():
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"reference": reference, "make": make, "fit": fit}[a.mode](a)
+    {"reference": reference, "make": make, "check": check, "fit": fit}[a.mode](a)
 
 
 if __name__ == "__main__":
