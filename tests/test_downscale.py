@@ -1,0 +1,104 @@
+"""The refined field drawn on the board (ncore/stochastic/downscale.py)."""
+import numpy as np
+import pytest
+import torch
+
+from ncore.stochastic import downscale as ds
+from ncore.stochastic.refined import ROWS
+
+LAT, LON = np.arange(-90, 90.1, 1.5), np.arange(0, 360, 1.5)
+CLAT, CLON = -87.1875 + 5.625 * np.arange(32), 5.625 * np.arange(64)
+
+
+@pytest.fixture(scope="module")
+def sphere():
+    return ds.Sphere(LAT, len(LON))
+
+
+def test_what_the_core_holds_is_a_projection(sphere):
+    y = torch.randn(2, 2, 121, 240, generator=torch.Generator().manual_seed(0))
+    y[..., 0, :], y[..., -1, :] = 0.3, -0.2
+    x = sphere.low(y, 25)
+    assert torch.allclose(sphere.low(x, 25), x, atol=1e-4) and float(sphere.power(sphere.coef(x))[..., 26:].max()) < 1e-6
+    assert abs(float(((y - x) * x * sphere.area[:, None]).sum(-2).mean())) < 1e-2 * float((x * x * sphere.area[:, None]).sum(-2).mean())
+
+
+def test_harmonics_are_known_again_and_noise_has_its_power(sphere):
+    g = torch.Generator().manual_seed(2)
+    p = np.zeros((120, 2, 2))
+    for n, (a, b, r) in {3: (1.0, 0.5, 0.6), 40: (0.3, 2.0, -0.5), 90: (0.2, 0.1, 0.0)}.items():
+        p[n] = [[a, r * np.sqrt(a * b)], [r * np.sqrt(a * b), b]]
+    y = ds.Normal(sphere, p)(64, g)
+    a = sphere.coef(y)
+    assert torch.allclose(sphere.grid(a), y, atol=0.02)
+    v = sphere.power(a[:, 0], a[:, 1]).mean(0)
+    for n in (3, 40, 90):
+        for i, j in ((0, 0), (1, 1), (0, 1)):
+            q = float(sphere.power(a[:, i], a[:, j]).mean(0)[n])
+            assert abs(q - p[n][i, j]) < 0.2 * np.sqrt(p[n][i, i] * p[n][j, j]) + 1e-3
+    assert float(v[[2, 5, 41, 89]].abs().max()) < 1e-3
+    assert abs(float((y[:, 0] ** 2 * sphere.area[:, None]).mean(0).mean(-1).sum()) - 1.5) < 0.25
+
+
+def test_the_wind_of_a_solid_turn(sphere):
+    la = np.deg2rad(LAT)
+    zeta = torch.as_tensor(2 * 20 * np.sin(la) / ds.EARTH).float()[None, None, :, None].expand(1, 1, -1, 240)  # u = 20 cos φ
+    u, v = sphere.wind(zeta)
+    assert torch.allclose(u[0, 0, :, 7], torch.as_tensor(20 * np.cos(la)).float(), atol=0.05) and float(v.abs().max()) < 0.05
+
+
+def small(net=True):
+    g = np.random.default_rng(0)
+    p = np.eye(6)[None] / (1 + np.arange(120)[:, None, None] / 10.0) ** 2
+    la = np.broadcast_to(np.sin(np.deg2rad(LAT))[:, None], (121, 240))
+    ck = dict(rows=ROWS, lat=LAT, lon=LON, clat=CLAT, clon=CLON, top=25, power=p, clim=np.zeros((4, 3, 6, 121, 240), np.float32),
+              sd=np.ones((6, 121)) * 2, free=np.full(6, 0.4), full=np.stack([np.zeros(6), np.full(6, 3.0)]), static=np.stack([la, 1 - la**2, g.normal(size=(121, 240))]), net=dict(width=8))
+    torch.manual_seed(0)
+    r = ds.Refiner(ck)
+    if net:
+        for q in r.flow.net.last.parameters():
+            torch.nn.init.normal_(q, std=0.1)
+    return r
+
+
+def test_every_draw_keeps_what_the_coarse_state_says():
+    r = small()
+    g = torch.Generator().manual_seed(3)
+    x, S = r.low(torch.randn(2, 6, 121, 240, generator=g)), torch.tensor([[1.0, 0.3, 0.9], [1.0, -1.0, 0.0]])
+    z = torch.rand(2, 12, 32, 64, generator=g)
+    y = r.draw(x, S, [0, 3], z, steps=2, generator=g, guide=1.5)
+    assert y.shape == (2, 6, 121, 240) and torch.allclose(r.low(y), x, atol=2e-3) and float((y - x).std()) > 0.1
+    assert float((y[..., [0, -1], :] - y[..., [0, -1], :1]).abs().max()) < 1e-4
+
+
+def test_the_board_matters_only_where_it_is_told():
+    r = small()
+    x, S, z = torch.zeros(1, 6, 121, 240), torch.tensor([[1.0, 1.0, 0.0]]), torch.rand(1, 12, 32, 64)
+    start = r.start(1, torch.Generator().manual_seed(4))
+    at = lambda b: r.draw(x, S, [1], b, steps=1, start=start)  # noqa: E731
+    assert float((at(z) - at(z * 1.5)).abs().max()) > 1e-3
+    assert torch.equal(r.known(x, S, [1], z, told=torch.tensor([False])), r.known(x, S, [1]))
+
+
+def test_without_a_network_the_noise_stays_as_it_is():
+    r = small(net=False)
+    x, S = torch.zeros(1, 6, 121, 240), torch.tensor([[1.0, 1.0, 0.0]])
+    w = r.start(1, torch.Generator().manual_seed(5))
+    assert torch.allclose(r.draw(x, S, [1], steps=1, start=w), w * r.sd * r.free, atol=1e-3)
+
+
+def test_the_mirrored_world_is_told_as_the_true_one_would_be():
+    """What the flow is told of the mirrored state is the mirror image of what it is told of the state."""
+    r = small()
+    g = torch.Generator().manual_seed(6)
+    r.static[2] = 0.5 * (r.static[2] + r.static[2].flip(0))  # an earth whose mountains are the same on both sides
+    x = ds.Normal(r.sphere, (np.arange(120) < 26)[:, None, None] * np.eye(6)[None] / 26)(1, g)
+    z, S = torch.rand(1, 12, 32, 64, generator=g), torch.tensor([[1.0, 0.6, -0.8]])
+    a = r.known(x, S, [2], z)
+    b = r.known((x * r.spin).flip(-2), S * torch.tensor([1.0, -1.0, -1.0]), [2], z[:, [1, 0, 3, 2, 5, 4, 6, 7, 8, 9, 10, 11]].flip(-2))
+    a = a[:, r.order].flip(-2) * r.sign
+    assert torch.allclose(a[:, :-13], b[:, :-13], atol=1e-3)
+    inside = [k for k in range(121) if abs(LAT[k]) not in (0.0, 22.5, 45.0, 67.5)]  # a row on the edge of two cells belongs to the northern one
+    assert torch.equal(a[:, -13:, inside], b[:, -13:, inside])
+    w, t = r.start(1, g), torch.tensor([0.3])
+    assert torch.allclose(r.way(w, t, a, torch.tensor([False])), r.way(w, t, a))
