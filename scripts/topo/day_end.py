@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from day_annihilation import BANDS, groups  # noqa: E402
-from ncore.stochastic.panel import Mirror, UNet, both_views, fixed_channels, grid_to_cells, limits, placed, season, start_signs  # noqa: E402
+from ncore.stochastic.panel import Mirror, both_views, fixed_channels, grid_to_cells, limits, network, placed, season, start_signs  # noqa: E402
 
 ROOT = df.ROOT
 WHAT = ("day's end", "mean of the day")
@@ -201,7 +201,7 @@ class Net:
         import torch
         self.t, self.D, self.X, self.place, self.deg = torch, D, X, place, torch.as_tensor(np.asarray(D.deg)).long()
         P = D.P
-        self.net = UNet(X.shape[1] + 6, 4 * P, width, blocks, drop)
+        self.net = network(X.shape[1] + 6, 4 * P, width, blocks, drop)
         if state is not None:
             self.net.load_state_dict(state)
         g = fixed_channels(D.st["land_sea_mask"], D.st["geopotential_at_surface"] / 9.81e3, D.st["lat"], len(D.lon))
@@ -343,15 +343,18 @@ def alike(p, q):
 
 def begun(a, N, keep):
     """Gives ``N`` the weights of the network ``--begin``, which has to have been shown the same maps in the same units; the years it
-    was fitted on."""
+    was fitted on. For ``Several`` networks ``--begin`` names each of them, and the years are those that any of them has seen."""
     import torch
-    ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.begin}.pt"), map_location="cpu", weights_only=False)
-    if (ck["width"], ck["blocks"], ck["rows"]) != (a.width, a.blocks, N.D.rows) or not alike(ck["keep"], keep) or not np.allclose(ck["unit"], N.unit[0, :, 0], rtol=1e-3):
-        raise SystemExit(f"{a.begin} is another network than the one asked for, or was shown its maps in other units")
-    if ck.get("place") is not None:
-        raise SystemExit(f"{a.begin} has a readout of every place's own already")
-    N.net.load_state_dict(ck["state"])
-    return list(ck.get("only") or ck["train"])
+    one, seen = isinstance(a.begin, str), set()
+    for name, net, width in [(a.begin, N.net, a.width)] if one else zip(a.begin, N.net.nets, a.width, strict=True):
+        ck = torch.load(os.path.join(ROOT, a.out_dir, f"{name}.pt"), map_location="cpu", weights_only=False)
+        if (ck["width"], ck["blocks"], ck["rows"]) != (width, a.blocks, N.D.rows) or not alike(ck["keep"], keep) or not np.allclose(ck["unit"], N.unit[0, :, 0], rtol=1e-3):
+            raise SystemExit(f"{name} is another network than the one asked for, or was shown its maps in other units")
+        if ck.get("place") is not None:
+            raise SystemExit(f"{name} has a readout of every place's own already")
+        net.load_state_dict(ck["state"])
+        seen |= set(ck.get("only") or ck["train"])
+    return sorted(seen)
 
 
 def fit(a):

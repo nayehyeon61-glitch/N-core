@@ -13,7 +13,7 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py make --collection runs/topo/frame/u3 --tables runs/topo/frame/pi_f7.pt --unit u3
     python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
-    python scripts/topo/day_units.py places --begin e3aw --units u3 u4 --name e3aw4    # its last layer read place by place
+    python scripts/topo/day_units.py places --begin e3an e3aw --units u3 u4 --name q3a    # the last layer of both read as one, place by place
 """
 from __future__ import annotations
 
@@ -232,14 +232,15 @@ def fit(a):
 
 def places(a):
     """The network ``--begin`` with a readout of every place's own (``day_end.by_place``) from the units ``--units``, which it has not seen: a
-    network like any other, that has seen its own years and theirs."""
+    network like any other, that has seen its own years and theirs. Several networks get one readout together (``panel.Several``)."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     ref, t0 = common(a), time.time()
     X, target, D = of_units(a, ref, [*a.units, "held", str(a.year)])
     tr, held, te = np.split(np.arange(len(D.dates)), X.at[-3:-1])
-    ck = torch.load(os.path.join(ROOT, a.out_dir, f"{a.begin}.pt"), map_location="cpu", weights_only=False)
-    a.width, a.blocks = ck["width"], ck["blocks"]
+    one = isinstance(a.begin, str)
+    cks = [torch.load(os.path.join(ROOT, a.out_dir, f"{n}.pt"), map_location="cpu", weights_only=False) for n in ([a.begin] if one else a.begin)]
+    a.width, a.blocks = cks[0]["width"] if one else [ck["width"] for ck in cks], cks[0]["blocks"]
     N, years, count = de.Net(D, X, a.width, a.blocks, 0.0), sorted({D.dates[i].year for i in tr}), ref["counts"]["scores"]
     seen = de.begun(a, N, ref["keep"])
     if set(seen) & set(years):
@@ -273,7 +274,7 @@ def main():
     ap.add_argument("--units-dir", default="runs/topo/units")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--name", default="e4w")
-    ap.add_argument("--begin", help="fit: go on from the weights of this network instead of from nothing; places: the network that gets the readout")
+    ap.add_argument("--begin", nargs="+", help="fit: go on from the weights of this network instead of from nothing; places: the networks that get a readout together")
     ap.add_argument("--width", type=int, default=128)
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)
@@ -286,6 +287,8 @@ def main():
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
+    if a.begin and len(a.begin) == 1:
+        a.begin = a.begin[0]
     {"reference": reference, "make": make, "check": check, "fit": fit, "places": places}[a.mode](a)
 
 

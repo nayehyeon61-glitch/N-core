@@ -41,7 +41,7 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
            "to_grid": (q / np.sqrt(aw)[:, None]).T.astype(np.float32), "to_modes": (q * np.sqrt(aw)[:, None]).astype(np.float32), "cells_to_grid": np.eye(128), "xyz": np.zeros((128, 3)),
            "st": {"land_sea_mask": np.zeros((8, 16)), "geopotential_at_surface": np.zeros((8, 16)), "lat": lat}, "levels": [500], "keep": {}, "left": "f", "collection": "c", "train": [2009]}
     os.makedirs(tmp_path / "all")
-    for unit, year, T in (("u1", 2001, 96), ("u2", 2002, 96), ("held", 2009, 32), ("2017", 2017, 32)):
+    for unit, year, T in (("u1", 2001, 96), ("u2", 2002, 96), ("held", 2009, 32), ("2017", 2017, 32), ("u3", 2003, 96)):
         known, new = rng.normal(size=(2, T, 2 * P, 9)) / 3 * (deg > 0)
         X = rng.normal(size=(T, len(start_signs()) + 2 * P, 8, 16)).astype(np.float16)
         X[:, -2 * P:] = (known @ ref["to_grid"]).reshape(T, 2 * P, 8, 16)
@@ -104,6 +104,18 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
         torch.save({**ck, "keep": {"last": np.ones(2)}}, tmp_path / "other.pt")
         with pytest.raises(SystemExit):
             du.fit(argparse.Namespace(**{**vars(a), k: v}))
+    # two of them get one readout of every place's own, from a unit that neither has seen
+    a.units, a.name, a.begin, a.width = ["u2"], "small", None, 8
+    du.fit(a)
+    with pytest.raises(SystemExit):
+        du.places(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "units": ["u1"], "name": "both"}))
+    du.places(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "units": ["u3"], "name": "both"}))
+    both, small = (torch.load(tmp_path / f"{k}.pt", weights_only=False) for k in ("both", "small"))
+    assert both["width"] == [16, 8] and both["only"] == [2001, 2002, 2003] and both["place"]["weight"].shape == (128, 2 * 24 + 1, 2 * P)
+    one, two, all_ = (de.known(D, X, x) for x in (ck, small, {**both, "place": None}))
+    with torch.no_grad():
+        m = [x.ask(np.arange(32))[0] for x in (one, two, all_, de.known(D, X, both))]
+    assert torch.allclose(m[2], (m[0] + m[1]) / 2, atol=1e-5) and not torch.allclose(m[3], m[2], atol=1e-3)
 
 
 def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F811

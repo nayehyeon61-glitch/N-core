@@ -437,3 +437,12 @@ def test_a_place_may_read_the_network_for_itself(rows, tmp_path):  # noqa: F811
     wave = 3 * 0.5 * (W[:, -1, 1] @ one.to_modes.float()) @ pi.inv.float() * float(ck["unit"][1])
     assert torch.equal(s, t) and torch.allclose((n - m)[:, 1].float(), wave.expand(2, -1), atol=2e-3 * float(wave.abs().max()) + 1e-6 * float(m[:, 1].abs().max()))
     assert float((n - m)[:, [0, 2]].abs().max()) == 0 and float(wave.abs().max()) > 0
+    # two networks as one: the mean of what both say, and a readout that finds the maps of the second one behind those of the first
+    last = {k for k in ck["state"] if k.startswith("last")}
+    times = lambda f: {k: v * f if k in last else v for k, v in ck["state"].items()}  # noqa: E731
+    W1, W2 = torch.zeros(HW, F, 2 * P), torch.zeros(HW, 2 * F - 1, 2 * P)
+    W1[:, 3, 0] = W2[:, 8 + 3, 0] = W1[:, 8 + 2, 1] = W2[:, 16 + 2, 1] = 0.5  # a map of the view as it is, one of the mirrored view
+    for name, state_, width, w in (("mean", times(2.0), 8, W1), ("both", {f"nets.{i}.{k}": v for i, f in enumerate((1.0, 3.0)) for k, v in times(f).items()}, [8, 8], W2)):
+        torch.save({**ck, "gain": gain, "state": state_, "width": width, "place": {"weight": w.half(), "unit": torch.ones(w.shape[1]), "gain": torch.ones(gain.shape)}}, tmp_path / f"{name}.pt")
+    (m, s), (n, t) = (EndPanel(pi, str(tmp_path / f"{k}.pt"), LEVELS)(*a) for k in ("mean", "both"))
+    assert torch.allclose(m, n, atol=1e-4 * float(m.abs().max())) and torch.allclose(s, t, rtol=1e-4) and not torch.allclose(m, one(*a)[0], rtol=0.1)

@@ -7,6 +7,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "topo"))
@@ -174,10 +175,11 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     assert np.array_equal(np.load(tmp_path / "e_lnvar.npy"), np.load(tmp_path / "c_lnvar.npy")) and np.allclose(np.load(tmp_path / "e_mean.npy")[held], np.load(tmp_path / "c_mean.npy")[held], atol=0.1)
 
 
-def test_a_readout_of_every_places_own():
+@pytest.mark.parametrize("width", [8, [5, 3]])
+def test_a_readout_of_every_places_own(width):
     """A network of random weights and days whose rows follow, at every place, a law of the place's own on the maps that its last layer reads:
     the readout finds the laws, and knows days that it has not been fitted on. The fewer the days, the more its coefficients are held back, and
-    a row that follows no law is left alone."""
+    a row that follows no law is left alone. Two networks are read as one."""
     from ncore.stochastic.panel import start_signs
     rng, P, H, W, T = np.random.default_rng(0), 2, 8, 16, 300
     lat, lon = -90 + 180 * (np.arange(H) + 0.5) / H, 360.0 * np.arange(W) / W
@@ -186,8 +188,9 @@ def test_a_readout_of_every_places_own():
                               to_modes=modes, to_grid=modes.T, st={"land_sea_mask": np.zeros((H, W)), "geopotential_at_surface": np.zeros((H, W)), "lat": lat})
     X = rng.normal(size=(T, len(start_signs()) + 2 * P, H, W)).astype(np.float32)
     torch.manual_seed(0)
-    N = de.Net(D, X, 8, 1, 0.0)
-    torch.nn.init.normal_(N.net.last.weight, std=0.1)
+    N = de.Net(D, X, width, 1, 0.0)
+    for net in [N.net] if width == 8 else N.net.nets:
+        torch.nn.init.normal_(net.last.weight, std=0.1)
     N.net.eval()
     count = types.SimpleNamespace(area=torch.full((H * W,), 1 / (H * W)))
     away = lambda x: x - x.mean(-1, keepdim=True)  # noqa: E731 (a row's mean over the sphere is none of the network's business)

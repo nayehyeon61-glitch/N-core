@@ -79,6 +79,36 @@ class UNet(nn.Module):
         return nn.functional.gelu(x)
 
 
+class Several(nn.Module):
+    """Networks that are shown the same maps, as one: its answer is the mean of theirs, its hidden maps are theirs side by side. One readout of
+    every place's own (``placed``) then weighs against each other what all of them have found, instead of adding to each what it alone has missed."""
+
+    def __init__(self, nets):
+        super().__init__()
+        self.nets = nn.ModuleList(nets)
+
+    @property
+    def half(self):
+        return self.nets[0].half
+
+    @half.setter
+    def half(self, on: bool):
+        for n in self.nets:
+            n.half = on
+
+    def forward(self, x, hidden: bool = False):
+        y, h = zip(*(n(x, True) for n in self.nets))
+        y = sum(y) / len(y)
+        return (y, torch.cat(h, 1)) if hidden else y
+
+
+def network(cin: int, cout: int, width, blocks: int = 1, drop: float = 0.0):
+    """A ``UNet`` of the ``width``, or ``Several`` with those of a list."""
+    if isinstance(width, int):
+        return UNet(cin, cout, width, blocks, drop)
+    return Several(UNet(cin, cout, w, blocks, drop) for w in width)
+
+
 def season(doy) -> np.ndarray:
     w = 2 * np.pi * np.asarray(doy, float) / YEAR_DAYS
     return np.stack([np.ones_like(w), np.cos(w), np.sin(w)], 1).astype(np.float32)
@@ -154,9 +184,9 @@ class Mirror:
 
 
 def both_views(net, mirror, x, hidden: bool = False):
-    """What a network says of the maps x [B, C, H, W] in the world as it is and in the mirrored one, the mean of the two [B, cout, H, W].
-    ``hidden``: also the maps [B, F + 1, H · W] that a readout of every place's own reads: those that the last layer reads in both
-    views, the second one turned back, and one that is 1."""
+    """What a network (or ``Several``) says of the maps x [B, C, H, W] in the world as it is and in the mirrored one, the mean of the two
+    [B, cout, H, W]. ``hidden``: also the maps [B, F + 1, H · W] that a readout of every place's own reads: those that the last layer
+    reads in both views, the second one turned back, and one that is 1."""
     if not hidden:
         return 0.5 * (net(x) + mirror.back(net(mirror.into(x))))
     (a, h), (b, g) = net(x, True), net(mirror.into(x), True)
@@ -289,7 +319,7 @@ class EndPanel(nn.Module):
         self.P = pi.P if getattr(pi, "annihilation", None) is None else pi.annihilation.P  # with the vapour's rows, if it has them
         if ck["cout"] != 4 * self.P:
             raise ValueError(f"a network of {ck['cout'] // 4} rows for a field of {self.P}")
-        self.net = UNet(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
+        self.net = network(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
         self.net.load_state_dict(ck["state"])
         self.net.eval()
         for q in self.net.parameters():
