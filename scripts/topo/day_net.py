@@ -90,9 +90,9 @@ def board_channels(a, dates, back, kept):
     out = []
     names = ("high", "low", "owner", "east", "north", "variance")
     ix = [names.index(k) for k in kept]
-    maps = {y: np.load(os.path.join(ROOT, a.board, f"{y}.npy"), mmap_mode="r") for y in sorted({d.year for d in dates})}
-    for d in dates:
-        t = dt.datetime(d.year, d.month, d.day, 18) - dt.timedelta(hours=back)
+    when = [dt.datetime(d.year, d.month, d.day, 18) - dt.timedelta(hours=back) for d in dates]  # it may lie in the next year or in the one before
+    maps = {y: np.load(os.path.join(ROOT, a.board, f"{y}.npy"), mmap_mode="r") for y in sorted({t.year for t in when})}
+    for t in when:
         out.append(maps[t.year][(t - dt.datetime(t.year, 1, 1)).days * 4 + t.hour // 6][:, ix].reshape(-1, *maps[t.year].shape[-2:]))
     x = np.stack(out).astype(np.float32)
     signed = np.array([k in ("owner", "east", "north") for k in kept] * 6)[None, :, None, None]

@@ -145,3 +145,16 @@ def test_a_coarse_field_read_as_a_smooth_one():
     want = np.sign(want) * np.log1p(np.abs(want))
     assert z.shape == want.shape and (want[0, 0] > 0.1).sum() > 3
     assert np.abs(z - want)[:, [0, 1, 3, 4]].max() < 1e-3 and (np.abs(z - want) > 0.02).mean() < 0.01  # rounding can still move a border
+
+
+def test_board_is_read_across_new_year(tmp_path):
+    """Six hours after a start on December 31 it is January 1: the next year's file, also when no start lies in that year."""
+    import datetime as dt
+    from types import SimpleNamespace
+
+    import board_dynamics as bd
+    for y, T in ((2015, 1460), (2016, 1464)):
+        np.save(tmp_path / f"{y}.npy", np.full((T, 6, 6, 4, 8), y - 2010, np.float16) + (np.arange(T) % 4)[:, None, None, None, None].astype(np.float16) / 8)
+    read = lambda d, back: np.expm1(bd.dn.board_channels(SimpleNamespace(board=str(tmp_path)), [d], back, ("high", "low")))  # noqa: E731
+    assert np.allclose(read(dt.date(2015, 12, 31), 0), 5.375, atol=1e-3) and np.allclose(read(dt.date(2015, 12, 31), -12), 6.125, atol=1e-3)
+    assert np.allclose(read(dt.date(2016, 1, 1), 24), 5.375, atol=1e-3)
