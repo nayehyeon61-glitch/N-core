@@ -29,7 +29,7 @@ import torch
 from torch import nn
 
 from ncore.manifold.persistence import MergeForest, grid_edges
-from ncore.stochastic.bridge import Bridge, Word
+from ncore.stochastic.bridge import Bridge, Couples, Word
 from ncore.stochastic.chain import LEAST, Chain, cells
 from ncore.stochastic.panel import UNet, fixed_channels, within
 
@@ -569,7 +569,8 @@ class RefinedBoard(nn.Module):
         self.own_mean, self.own_sd = (t(k[v])[None, :, None, None] for v in ("mean", "sd"))
         self.nets = self.word = None
         if "word" in ck:  # what the state alone says of the board; the way there is solved
-            self.word, self.bridge = Word(**ck["word"]), Bridge(self.motion.chain, self.K)
+            self.word = Word(**ck["word"])
+            self.bridge = Bridge(self.motion.chain, self.K, Couples(lat, **ck["couples"]) if "couples" in ck else None)
             self.word.net.half = True
         else:
             self.nets = BoardNets(ck["n_c"], self.K, ck["width"], ck["blocks"], reach=ck["reach"])
@@ -624,7 +625,8 @@ class RefinedBoard(nn.Module):
         if before is None:
             before = torch.zeros(len(word), 3 * K, *self.shape)
         old = deep(before[:, 3 * K:]) if before.shape[1] > 3 * K else new  # a board that comes without it: as if the state had been the same
-        z = self.bridge.step(self.motion.pairs(wind, before[:, : 3 * K]), self.bridge.solve(old, new, wind), self.word.classes, low, generator)
+        pairs, q = self.motion.pairs(wind, before[:, : 3 * K]), (new * self.bridge.deep[:, None, None]).sum(-1)
+        z = self.bridge.step(pairs, self.bridge.solve(old, new, wind), self.word.classes, low, generator, q)
         return torch.cat([z, word[:, :, n:].flatten(1, 2)], 1)
 
     @torch.no_grad()

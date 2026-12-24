@@ -282,6 +282,8 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
     ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--steps", choices=["adamw", "muon"], default="adamw", help="fit: how the network steps (muon.py)")
+    ap.add_argument("--faster", type=float, default=1.0, help="fit: muon's orthogonal steps against --lr")
     ap.add_argument("--full", action="store_true", help="single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")

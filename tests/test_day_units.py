@@ -56,7 +56,7 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
             ref["counts"] = {k: de.Counted(None, D, s).on_grid(D, torch.ones(2 * P), w @ ref["to_grid"]) for k, s in de.COUNTS.items()}
     torch.save(ref, tmp_path / "reference.pt")
     a = argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
-                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None)
+                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0)
     # a fit that is stopped goes on from its last epoch to the same weights
     b, save, left = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "drop": 0.1}), torch.save, [2]
 

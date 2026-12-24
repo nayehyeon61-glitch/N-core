@@ -10,6 +10,9 @@ nature's (in entropy, the optimal transport between two chains whose masses diff
 and the 0-cochain ln E, what a pair gains by being at v with the depth e, is not learned but solved: E (β + ωᵀF(E)) = λ, where F sums what the pairs of p_t
 send there and λ is what p_{t+1} asks for. The right side of E = λ / (β + ωᵀF(E)) grows with E, but less than E does, so the iteration has one limit and
 finds it. A board that is drawn so has the probabilities the coarse state gives it, and its pairs live, move and die as nature's do as far as these allow.
+
+The open chain is linear and says nothing of what lies together. That is a quadratic form on the chains, φ(c, c) = Σ φ_kl(u − v) c_k(v) c_l(u) (``Couples``): kinds
+that make up a storm hold each other, pairs of one kind keep apart. With it a board is drawn as a whole.
 """
 from __future__ import annotations
 
@@ -98,23 +101,119 @@ class Word(nn.Module):
         return 0.5 * (self.ln(c).exp() + self.turned(self.ln(self.world.into(c), True).exp()))
 
 
+class Couples:
+    """What the pairs of one board hold of each other beyond what the coarse state says of each: inclusion of kinds, exclusion within one. n_k(v) = 1 where the cell
+    v has a pair of the kind k of the depth class ``DEEP[k]`` or deeper, q_k(v): how likely the open chain says it has. A board is
+
+        Π exp [φ_kl(u − v) n_k(v) n_l(u)]  over its couples,    times  Π exp [n_k(v) (θ_k(q) − Σ ln (1 + q_l(u) (e^φ − 1)))]  over its pairs
+
+    times as likely as the pairs' own laws alone say. The second factor takes off what the couples would give to a single cell in the mean, so that the open chain
+    stays what it is and only what is there together changes (the centred autologistic model, but for couples of any strength). ``phi`` [belts, K, K, 3, 7]: for the
+    ``BELTS`` of latitude, the kind that gains, the kind it gains by, and where that lies as seen from it: the rows toward the pole, the columns to the east.
+    ``theta`` [belts, K, nodes]: at the ``NODES`` of q. The southern hemisphere is the mirrored northern one, where the ``kinds`` take each other's places."""
+
+    DEEP = (4,) * 6 + (0,) * 6  # of the vorticity's pairs those that lie eight tenths of the departure's rms deep count, of the temperature's all that are followed
+    BELTS, ROWS, COLS, NODES = (25.0, 60.0), 1, 3, (0.0, 0.05, 0.15, 0.3, 0.5, 0.75, 1.0)
+    ROUNDS = 4  # how often every pair is drawn anew, given all others
+
+    def __init__(self, lat, kinds, phi=None, theta=None):
+        K, belts, self.H, self.kinds = len(kinds), np.digitize(np.asarray(lat)[len(lat) // 2:], self.BELTS), len(lat), torch.as_tensor(np.asarray(kinds))
+        self.rows = [(int(np.argmax(belts == b)), int(np.argmax(belts == b) + (belts == b).sum())) for b in range(len(self.BELTS) + 1)]  # of a hemisphere, belt by belt
+        zero = lambda v, *n: torch.zeros(n) if v is None else torch.as_tensor(np.asarray(v, np.float32))  # noqa: E731
+        self.deep = torch.arange(len(DEPTHS)) >= torch.tensor(self.DEEP)[:, None]  # [K, Q]
+        self.phi = zero(phi, len(self.rows), K, K, 2 * self.ROWS + 1, 2 * self.COLS + 1)
+        self.theta, self.nodes = zero(theta, len(self.rows), K, len(self.NODES)), torch.tensor(self.NODES)
+
+    @property
+    def state(self):
+        return {"phi": self.phi.numpy(), "theta": self.theta.numpy(), "kinds": self.kinds.numpy()}
+
+    def cells(self, W: int):
+        """[P, n]: the cells of one board, counted through kinds, rows and columns, whose pairs may be drawn at the same time: one kind (in the south the one that
+        takes its place there) and cells that do not reach each other (every second row, every fourth column)."""
+        H, K = self.H, len(self.kinds)
+        ids = torch.arange(K * H * W).view(1, K, H, W)
+        slots = self.both(ids)[:, :, 1:].transpose(0, 1)
+        at = torch.arange(H // 2)[:, None] % 2 * (self.COLS + 1) + torch.arange(W) % (self.COLS + 1)
+        return torch.stack([slots[k][:, at == n].flatten() for k in range(K) for n in range(2 * (self.COLS + 1))])
+
+    def both(self, v):
+        """[2B, K, H/2 + 1, W]: the northern hemisphere of the boards v [B, K, H, W] and that of the mirrored ones, with the first row beyond the equator."""
+        return torch.cat([v, v[:, self.kinds].flip(-2)])[:, :, self.H // 2 - 1:]
+
+    def back(self, v):
+        """[2B, K, H/2, W] → [B, K, H, W]."""
+        north, south = v.chunk(2)
+        return torch.cat([south[:, self.kinds].flip(-2), north], -2)
+
+    def near(self, v, weight):
+        """[2B, K, H/2, W]: the sums over what lies around every cell, v as ``both`` gives it, ``weight`` [belts, K, N, 3, 7]."""
+        c = self.COLS
+        x = torch.nn.functional.pad(torch.cat([v[..., -c:], v, v[..., :c]], -1), (0, 0, 0, 1))  # nothing beyond the pole
+        return torch.cat([torch.nn.functional.conv2d(x[:, :, a: b + 2], w) for (a, b), w in zip(self.rows, weight)], 2)
+
+    def share(self, q):
+        """[…, nodes]: q as a mean of the two nodes beside it."""
+        k = torch.bucketize(q.contiguous(), self.nodes[1:-1], right=True)
+        a = ((q - self.nodes[k]) / (self.nodes[k + 1] - self.nodes[k])).clamp(0, 1)
+        out = torch.zeros(*q.shape, len(self.nodes))
+        return out.scatter_(-1, k[..., None], (1 - a)[..., None]).scatter_(-1, k[..., None] + 1, a[..., None])
+
+    def alone(self, q):
+        """[B, K, H, W]: what is taken off a single cell's gain, by the open chain q [B, K, H, W]."""
+        x = self.share(self.both(q))
+        w = -torch.log1p(self.nodes[1:, None, None, None, None, None] * torch.expm1(self.phi))  # [nodes, belts, K, K, 3, 7]
+        got = self.near(x[..., 1:].permute(0, 1, 4, 2, 3).flatten(1, 2), w.permute(1, 2, 3, 0, 4, 5).reshape(len(self.rows), len(self.kinds), -1, *w.shape[-2:]))
+        own = torch.cat([torch.einsum("bkyxn,kn->bkyx", x[:, :, a + 1: b + 1], t) for (a, b), t in zip(self.rows, self.theta)], 2)
+        return self.back(got + own)
+
+    def gain(self, n):
+        """[B, K, H, W]: Σ φ n, what a pair gains in every cell by the deep ones n [B, K, H, W] around it."""
+        return self.back(self.near(self.both(n), self.phi))
+
+    def sums(self, n, q):
+        """What the couples of the boards n [B, K, H, W] (True: a deep pair) come to beside the open chain q: Σ (n − q) (n' − q') over all couples and what it varies by
+        where nothing holds anything [belts, K, K, 3, 7]; Σ (n − q) over the cells and what that varies by [belts, K, nodes]."""
+        c, x, v, near = self.COLS, self.both(n - q), self.both(q * (1 - q)), []
+        share = self.share(self.both(q))
+        wide = lambda f: torch.nn.functional.pad(torch.cat([f[..., -c:], f, f[..., :c]], -1), (0, 0, 0, 1))  # noqa: E731
+        around = [wide(f).unfold(2, 2 * self.ROWS + 1, 1).unfold(3, 2 * c + 1, 1) for f in (x, v)]  # [2B, K, H/2, W, 3, 7]
+        for a, b in self.rows:
+            near.append([torch.einsum("bkyx,blyxrc->klrc", f[:, :, a + 1: b + 1], g[:, :, a:b]) for f, g in zip((x, v), around)]
+                        + [torch.einsum("bkyxn,bkyx->kn", share[:, :, a + 1: b + 1], f[:, :, a + 1: b + 1]) for f in (x, v)])
+        return [torch.stack(f) for f in zip(*near)]
+
+    def toward(self, nature, drawn, step: float):
+        """Moves φ and θ toward where the boards ``drawn`` with them have the ``sums`` of ``nature``: there they are the likeliest for nature's boards (an exponential
+        family). Few couples, small steps."""
+        self.phi = self.phi + step * ((nature[0] - drawn[0]) / (nature[1] + 6)).clamp(-0.7, 0.7)
+        self.phi = (self.phi + self.phi.transpose(1, 2).flip(-1, -2)) / 2  # what one gives is what the other gains
+        self.phi.diagonal(dim1=1, dim2=2)[:, self.ROWS, self.COLS] = 0
+        self.phi = self.phi.clamp(-3, 2)
+        self.theta = self.theta - step * (drawn[2] / (drawn[3] + 6)).clamp(-0.5, 0.5)
+
+    def giving(self):
+        """[H, K, K, 3, 7]: what a deep one of the kind l in the row j gives to every kind k in the rows j − 1 … j + 1 and the columns − 3 … 3 from its own, [j, l, k]."""
+        H, r, belt = self.H, self.ROWS, torch.empty(self.H // 2, dtype=torch.long)
+        for n, (a, b) in enumerate(self.rows):
+            belt[a:b] = n
+        north = self.phi[belt]  # by the row of the one that gains
+        south = north[:, self.kinds][:, :, self.kinds].flip(0, -2)
+        gains, out = torch.cat([south, north]).flip(-1, -2).transpose(1, 2), torch.zeros(H, *self.phi.shape[1:])
+        for n in range(2 * r + 1):
+            d = n - r  # nothing beyond the poles
+            out[max(0, -d): H - max(0, d), :, :, n] = gains[max(0, d): H + min(0, d), :, :, n]
+        return out
+
+
 class Bridge:
-    """``chain``: with nature's ``costs``. ``solve(p, q, wind)`` → ln E for the way from the open chain p to q; ``step(pairs, lnE, low, …)`` → the boards."""
+    """``chain``: with nature's ``costs``; ``couples``: what the pairs of one board hold of each other (none: every pair goes its way by itself).
+    ``solve(p, q, wind)`` → ln E for the way from the open chain p to q; ``step(pairs, lnE, low, …)`` → the boards."""
 
     ROUNDS, COUNTED = 16, (3, 7, 12)
 
-    way = birth = death = depth = 0.0  # the shares of the pairs that follow the noise of their storm (``_shares``)
-
-    def __init__(self, chain: Chain, K: int = 12):
-        c, self.chain, self.K = chain.costs, chain, K
-        # the family of every kind and latitude [K, H], 0 cyclones, 1 anticyclones, −1 none: the vorticity's highs and lows by the hemisphere; warm air at 250 hPa
-        # and cold air at 500 hPa lie above a cyclone
-        north = torch.arange(chain.H) >= chain.H // 2
-        self.kin = torch.full((K, chain.H), -1)
-        if K == 12:
-            for k in range(6):
-                self.kin[k] = torch.where(north, k % 2, 1 - k % 2)
-            self.kin[6], self.kin[7], self.kin[8], self.kin[9] = 0, 1, 1, 0
+    def __init__(self, chain: Chain, K: int = 12, couples: Couples | None = None):
+        c, self.chain, self.K, self.couples = chain.costs, chain, K, couples
         t = lambda v: torch.as_tensor(np.asarray(v, np.float32))  # noqa: E731
         self.goes, self.G, self.near, self.wide = t(c.goes), t(c.goes[:, :, None] * c.grows), t(c.near), t(c.wide)
         lat = chain._lat(torch.arange(chain.H).float()).numpy()
@@ -180,41 +279,103 @@ class Bridge:
         Z = dies + torch.zeros(P).index_add_(0, i, s.sum(1))
         return i, c, s / Z[i, None], dies / Z, self.births[None, :, :, None].expand(B, K, H, W, Q).reshape(-1, Q) * E, g
 
-    def _shares(self, B, H, W, rand):
-        """The noise that the pairs of a storm have in common. ``f(what, cell, follows)`` → a uniform number for each of the ``cell`` (counted through boards and
-        kinds): its own, or where it ``follows`` that of all kinds of its family there. Every pair's own law is the same either way."""
-        common = {}
+    def together(self, i, c, s, dies, born, q, rand):
+        """(way [P], deep [P], sprung [N]): which of the ways every pair goes (−1: it dies), whether it is a deep one (``self.deep``) then, and in which cells a deep
+        one is born. First every pair by its own ``law``, then, ``Couples.ROUNDS`` times, all of them again given the others and what they hold of each other, around
+        the open chain q [B, K, H, W] (Gibbs' sampler; at the same time only those that do not reach each other)."""
+        P, N, A = len(dies), len(born), self.couples
+        if A is not None:
+            (B, K, H, W), parts = q.shape, A.cells(q.shape[-1])
+            part = torch.empty(K * H * W, dtype=torch.long)
+            part[parts] = torch.arange(len(parts))[:, None]
+            p = s.sum(1)
+            home = torch.zeros(P, dtype=torch.long)
+            top = torch.nonzero(p >= torch.zeros(P).scatter_reduce(0, i, p, "amax")[i])[:, 0]
+            home[i[top]] = c[top] % (K * H * W)
+            pair = torch.argsort(part[home], stable=True)  # part by part
+            ends = torch.bincount(part[home], minlength=len(parts)).cumsum(0).tolist()
+        else:
+            pair = torch.arange(P)
+        rank = torch.empty(P, dtype=torch.long)
+        rank[pair] = torch.arange(P)
+        row = torch.argsort(rank[i], stable=True)
+        c, s, dies = c[row], s[row], dies[pair]
+        last = torch.bincount(rank[i], minlength=P).cumsum(0)
+        first = last - torch.bincount(rank[i], minlength=P)
+        is_deep = self.deep_in(c)
+        deep, flat, much = (s * is_deep).sum(1), (s * ~is_deep).sum(1), (born * self.deep_in(torch.arange(N))).sum(1)
+        way, big = torch.full((P,), -1), torch.zeros(P, dtype=torch.bool)
 
-        def f(what, cell, follows):
-            if what not in common:
-                common[what] = rand(B, 2, H, W)
-            kin = self.kin[cell // (H * W) % self.K, cell // W % H]
-            u, some = rand(len(cell)), torch.nonzero(follows & (kin >= 0))[:, 0]
-            u[some] = common[what][cell[some] // (self.K * H * W), kin[some], cell[some] // W % H, cell[some] % W]
-            return u
-        return f
+        def draw(a, b, f):
+            """The pairs a … b anew, ``f(cells)``: how much likelier the others make a deep one there."""
+            if a == b:
+                return
+            r0, r1 = int(first[a]), int(last[b - 1])
+            tall = deep[r0:r1] * (1.0 if f is None else f(c[r0:r1]))
+            up = torch.cat([torch.zeros(1, dtype=torch.float64), (flat[r0:r1] + tall).double().cumsum(0)])
+            lo, hi, d = first[a:b] - r0, last[a:b] - r0, dies[a:b]
+            u = rand(b - a).double() * (d + up[hi] - up[lo])
+            goes = (u >= d) & (hi > lo)
+            take = torch.minimum(torch.maximum(torch.searchsorted(up[1:].contiguous(), up[lo] + u - d), lo), hi - 1).clamp_min(0)
+            way[a:b] = torch.where(goes, take + r0, -1)
+            if r1 > r0:
+                big[a:b] = goes & (rand(b - a) * (flat[r0:r1] + tall)[take] < tall[take])
 
-    def step(self, pairs, lnE, classes: Classes, low, generator=None):
+        draw(0, P, None)
+        sprung = rand(N) < -torch.expm1(-much)
+        if A is not None:
+            has = sprung.long()  # how many deep ones every cell has
+            has.index_add_(0, c[way[big]], torch.ones(int(big.sum()), dtype=torch.long))
+            gain, gives = (A.alone(q) + A.gain((has > 0).float().view(B, K, H, W))).reshape(-1).contiguous(), A.giving()
+            board, r, w = torch.arange(B)[:, None] * (K * H * W), torch.arange(-A.ROWS, A.ROWS + 1)[:, None], torch.arange(-A.COLS, A.COLS + 1)
+            kinds = torch.arange(K)[:, None, None] * (H * W)
+
+            def put(cells, sign):
+                """Deep ones come to the ``cells`` or go away: what the cells around gain or lose by it."""
+                old = has[cells] > 0
+                has.index_add_(0, cells, torch.full((len(cells),), sign))
+                u = cells[(has[cells] > 0) != old].unique()
+                m, k, j, x = u // (K * H * W), u // (H * W) % K, u // W % H, u % W
+                at = (m * (K * H * W))[:, None, None, None] + kinds + (j[:, None, None, None] + r).clamp(0, H - 1) * W + (x[:, None, None, None] + w) % W
+                gain.index_add_(0, at.reshape(-1), sign * gives[j, k].reshape(-1))
+
+            f = lambda v: torch.where(has[v] > 0, 1.0, gain[v].exp())  # a second one in a cell adds nothing  # noqa: E731
+            for _ in range(A.ROUNDS):
+                for n, some in enumerate(parts):
+                    a, b, here = 0 if n == 0 else ends[n - 1], ends[n], (some + board).reshape(-1)
+                    put(torch.cat([here[sprung[here]], c[way[a:b][big[a:b]]]]), -1)
+                    draw(a, b, f)
+                    sprung[here] = rand(len(here)) < -torch.expm1(-much[here] * f(here))
+                    put(torch.cat([here[sprung[here]], c[way[a:b][big[a:b]]]]), 1)
+        back = torch.where(way >= 0, row[way.clamp_min(0)], -1)
+        return back[rank], big[rank], sprung
+
+    @property
+    def deep(self):
+        """[K, Q]: which classes of every kind hold each other; all where nothing does."""
+        return torch.ones(self.K, len(DEPTHS), dtype=torch.bool) if self.couples is None else self.couples.deep
+
+    def deep_in(self, cells):
+        """[n, Q]: the same for the kinds of the ``cells`` (counted through boards and kinds)."""
+        return self.deep[cells // (self.chain.H * self.chain.W) % self.K]
+
+    def step(self, pairs, lnE, classes: Classes, low, generator=None, q=None):
         """The boards [B, 3 K, H, W] six hours later, with the places of their pairs: every pair goes one of its ways or dies, others are born, and a cell shows
-        the deepest it has. ``low`` [B, K, H, W, PARTS]: how likely a cell without a pair is in each of the ``classes`` of those."""
+        the deepest it has. ``low`` [B, K, H, W, PARTS]: how likely a cell without a pair is in each of the ``classes`` of those; ``q`` [B, K, H, W]: how likely a
+        cell has a deep pair, for what the pairs hold of each other."""
         (B, K, H, W, Q), N = lnE.shape, lnE[..., 0].numel()
         i, c, s, dies, born, g = self.law(pairs, lnE)
         rand = lambda *n: torch.rand(*n, generator=generator)  # noqa: E731
-        share = self._shares(B, H, W, rand)
-        b, k, _, y, x, _ = pairs
-        at = ((b * K + k) * H + y.round().long().clamp(0, H - 1)) * W + x.round().long() % W  # where the wind has taken every pair
-        go = s.sum(1)
-        main = go >= torch.zeros(N).scatter_reduce(0, c, go, "amax")[c]  # two of a kind that want to go to the same cell do not follow the same noise there
-        lives = torch.nonzero(share("death", at, rand(len(at)) < self.death) >= dies)[:, 0]
-        alive = torch.zeros(len(g), dtype=torch.bool).index_fill_(0, lives, True)[i]
-        i, c, s, go, main = (v[alive] for v in (i, c, s, go, main))
-        race = go.clamp_min(1e-30).log() - (-share("way", c, (rand(len(g)) < self.way)[i] & main).clamp(1e-7, 1 - 1e-7).log()).log()  # the first of them all is each as often as ``go``
-        won = torch.nonzero(race >= torch.full((len(g),), -torch.inf).scatter_reduce(0, i, race, "amax")[i])[:, 0]
-        cell, w = c[won], s[won].cumsum(1)
-        deep = (share("depth", cell, rand(len(won)) < self.depth)[:, None] * w[:, -1:] > w).sum(1).clamp_max(Q - 1)
+        way, big, sprung = self.together(i, c, s, dies, born, q, rand)
+        won = way[way >= 0]
+        cell, w = c[won], torch.where(big[i[won], None] == self.deep_in(c[won]), s[won], 0).cumsum(1)
+        deep = (rand(len(won), 1) * w[:, -1:] >= w).sum(1).clamp_max(Q - 1)
         come = torch.full((N,), -1).scatter_reduce(0, cell, deep, "amax")
-        here = torch.log1p(-share("birth", torch.arange(N), rand(N) < self.birth)[:, None])  # a Poisson law: none deeper than e with the chance exp −Σ
-        new = (here > -at_least(born)).sum(1) - 1
+        up = at_least(torch.where(sprung[:, None] == self.deep_in(torch.arange(N)), born, 0))  # a Poisson law: none deeper than e with the chance exp −Σ
+        some = torch.where(sprung, torch.expm1(-up[:, 0]), 0)  # of the deep ones there is one at least
+        new = (torch.log1p(some * rand(N))[:, None] > -up).sum(1) - 1
+        flat = torch.log1p(-rand(N))[:, None] > -up
+        new = torch.where(sprung, new, flat.sum(1) - 1)
         e = torch.maximum(come, new)
         some = low.reshape(N, -1).cumsum(1)
         none = (rand(N, 1) * some[:, -1:] > some).sum(1).clamp_max(classes.PARTS - 1)

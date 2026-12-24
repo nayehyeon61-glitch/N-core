@@ -257,6 +257,7 @@ def learn(a, N, count, target, tr, held):
     """Fits the network ``N`` to ``target`` [T, 2P, H · W] on the days ``tr`` and leaves it with the weights of the epoch that did
     best on the days ``held``; its loss there. Where a fit of the same ``a`` was stopped it goes on from the last epoch (<name>.part)."""
     import torch
+    from muon import steps
     rng, aw, part = np.random.default_rng(a.seed), count.area, os.path.join(ROOT, a.out_dir, f"{a.name}.part")
 
     def loss(i, turned=None):
@@ -267,8 +268,8 @@ def learn(a, N, count, target, tr, held):
         return share, nll
 
     lr = a.lr or 2e-3 * 64 / a.width
-    opt = torch.optim.AdamW(N.net.parameters(), lr, weight_decay=a.decay)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
+    opt = steps(N.net, a.steps, lr, a.decay, a.faster)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
 
     def mean(ix):
         with torch.no_grad():
@@ -826,6 +827,8 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="fit: the largest step (default 2e-3 · 64 / width: without normalisation layers the largest stable one falls with the width)")
     ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--steps", choices=["adamw", "muon"], default="adamw", help="fit: how the network steps (muon.py)")
+    ap.add_argument("--faster", type=float, default=1.0, help="fit: muon's orthogonal steps against --lr")
     ap.add_argument("--full", action="store_true", help="fit: single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--counts", choices=sorted(COUNTS), default="rows", help="fit: what the mean's loss is counted in (``Counted``)")

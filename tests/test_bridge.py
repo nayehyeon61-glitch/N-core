@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from ncore.stochastic.bridge import DEPTHS, Bridge, Classes, at_least
+from ncore.stochastic.bridge import DEPTHS, Bridge, Classes, Couples, at_least
 from ncore.stochastic.chain import LEAST, Chain, Costs
 
 LAT, LON, K, Q = -87.1875 + 5.625 * np.arange(32), 5.625 * np.arange(64), 12, len(DEPTHS)
@@ -103,21 +103,81 @@ def test_the_places_follow_the_wind():
     new = b.step(pairs, torch.zeros(n, K, 32, 64, Q), classes(), torch.ones(n, K, 32, 64, Classes.PARTS), g)
     m, j, i = torch.nonzero(new[:, 6] >= LEAST, as_tuple=True)
     y, x = j + new[m, K + 12, j, i] - pairs[3][0], (i + new[m, K + 13, j, i] - pairs[4][0] + 4) % 8 - 4
-    assert abs(float(y.mean())) < 0.07 and abs(float(x.mean())) < 0.07
+    assert abs(float(y.mean())) < 0.11 and abs(float(x.mean())) < 0.07  # three or four rows of the refined field lie unevenly in a cell: half a tenth of it
     two = b.wide[Costs.group(np.array([6]), LAT[[18]], K)[0]] / b.chain.high
     assert abs(float(y.std()) / float((0.8 * two[0] ** 2 + 0.2 * two[1] ** 2 + (1.5 / 5.625) ** 2 / 12).sqrt()) - 1) < 0.2
 
 
-def test_the_noise_of_a_storm_changes_no_pair_s_law():
-    b, w, p, q, g = bridge(), wind(1), chain_of(1), chain_of(2), torch.Generator().manual_seed(4)
-    lnE, low, n = b.solve(p, q, w), torch.full((1, K, 32, 64, Classes.PARTS), 1.0), 24
-    had, both = torch.zeros(2, K, 32, 64), torch.zeros(2)
-    for m, share in enumerate((0.0, 1.0)):
-        b.way = b.birth = b.death = b.depth = share
-        for _ in range(3):
-            z = b.step(b.chain.carried(drawn(p, n, g), w.expand(n, -1, -1, -1), K), lnE.expand(n, -1, -1, -1, -1), classes(), low.expand(n, -1, -1, -1, -1), g)[:, :K] >= LEAST
-            had[m] += z.float().mean(0) / 3
-            both[m] += float((z[:, 6, 16:] & z[:, 9, 16:]).float().mean()) / 3  # warm air at 250 hPa and cold air at 500 hPa of one northern cyclone
-    asked = at_least(q)[0, ..., 0]
-    assert ((had[1].mean((1, 2)) / asked.mean((1, 2))) - 1).abs().max() < 0.06 and abs(float(had[1].mean() / had[0].mean()) - 1) < 0.02
-    assert both[1] > 1.6 * both[0]
+KINDS = [1, 0, 3, 2, 5, 4, 6, 7, 8, 9, 10, 11]  # in the mirrored world the highs of the vorticity are its lows
+
+
+def couples(**phi):
+    """Couples that hold each other as told: ``gains_by_there=φ`` …, both ways, in all belts."""
+    A = Couples(LAT, KINDS)
+    for name, v in phi.items():
+        k, l, j, i = (int(n) for n in name[1:].replace("m", "-").split("_"))
+        A.phi[:, k, l, 1 + j, 3 + i] = A.phi[:, l, k, 1 - j, 3 - i] = v
+    return A
+
+
+def test_a_pair_gains_by_what_lies_around_it():
+    A, n, q = couples(p3_9_1_m2=0.7), torch.zeros(1, K, 32, 64), torch.zeros(1, K, 32, 64)
+    n[0, 9, 24, 1] = n[0, 9, 7, 40] = 1  # a cold pair at 500 hPa in the north and one in the south
+    h = A.gain(n)
+    want = torch.zeros_like(h)
+    want[0, 3, 23, 3], want[0, 2, 8, 42] = 0.7, 0.7  # a low has it to its west and poleward; the low of the south is a high of the vorticity there
+    assert torch.allclose(h, want, atol=1e-6)
+    m = torch.zeros_like(n)
+    m[0, 3, 23, 3] = 1
+    assert torch.allclose(A.gain(m)[0, 9, 24, 1], torch.tensor(0.7)) and A.gain(m).count_nonzero() == 1  # what one gains by the other the other gains by it
+    q[0, 9, 24, 1] = 0.3
+    off = A.alone(q)
+    assert abs(float(off[0, 3, 23, 3]) + float(torch.log(1 + 0.3 * torch.expm1(torch.tensor(0.7))))) < 1e-5 and off.count_nonzero() == 1
+    A.theta[:, 9] = torch.tensor(A.NODES) * 2
+    assert abs(float(A.alone(q)[0, 9, 24, 1]) - 0.6) < 1e-5
+
+
+def test_what_lies_together_changes_and_the_open_chain_does_not():
+    b, g, n = bridge(0.8, 1.0), torch.Generator().manual_seed(6), 24
+    b.births = torch.ones_like(b.births)  # nobody was there before: all pairs are born, by an open chain that says one in five
+    born = torch.zeros(n * K * 32 * 64, Q)
+    born[:, 4:] = -np.log(1 - 0.2) / (Q - 4)
+    none = (torch.zeros(0, dtype=torch.long),) * 2 + (torch.zeros(0, Q), torch.zeros(0), born, torch.full((n, K, 32, 64), 0.2), lambda *m: torch.rand(*m, generator=g))
+    had = []
+    for A in (None, couples(p6_6_0_1=-3.0, p6_6_1_0=-3.0, p3_9_0_0=1.5)):
+        b.couples = A
+        z = torch.stack([b.together(*none)[2].view(n, K, 32, 64).float() for _ in range(3)]).flatten(0, 1)[..., 2:-2, :]
+        beside = (z[:, 6] * z[:, 6].roll(1, -1)).mean() + (z[:, 6, 1:] * z[:, 6, :-1]).mean()
+        had.append([z[:, k].mean() for k in (6, 3, 9, 0)] + [beside, (z[:, 3, 16:] * z[:, 9, 16:]).mean(), (z[:, 0] * z[:, 5]).mean()])
+    had = np.array(had)
+    assert np.abs(had[0, :4] / 0.2 - 1).max() < 0.02 and np.abs(had[1, :4] / 0.2 - 1).max() < 0.1
+    assert had[1, 4] < 0.12 * had[0, 4] and had[1, 5] > 1.9 * had[0, 5] and abs(had[1, 6] / had[0, 6] - 1) < 0.05
+
+
+def test_the_pairs_choose_together():
+    """Two of a kind that lie beside each other, each to stay with four chances in five: the more they shun each other the more often one of them dies alone."""
+    b, g, B = bridge(0.8, 1e-9), torch.Generator().manual_seed(7), 16
+    b.couples = couples(p6_6_0_1=-2.0)
+    m, r, x = (v.flatten() for v in torch.meshgrid(torch.arange(B), torch.arange(32), torch.arange(16), indexing="ij"))
+    n = len(m)
+    c = ((((m * K + 6) * 32 + r) * 64 + 4 * x)[:, None] + torch.arange(2)).flatten()
+    s, had = torch.zeros(2 * n, Q), np.zeros(3)
+    s[:, 5] = 0.8
+    for _ in range(3):
+        way, big, _ = b.together(torch.arange(2 * n), c, s, torch.full((2 * n,), 0.2), torch.zeros(B * K * 32 * 64, Q), torch.zeros(B, K, 32, 64), lambda *m: torch.rand(*m, generator=g))
+        assert (big == (way >= 0)).all()
+        had += np.bincount((way >= 0).view(n, 2).sum(1).numpy(), minlength=3) / n / 3
+    f = 4 * np.exp(-2.0)  # the odds of the second to live, given the first does
+    p = np.array([1, 2 * 4, 4 * f]) / (1 + 8 + 4 * f)
+    assert np.abs((had - p) / np.sqrt(p * (1 - p) / (3 * n))).max() < 4
+
+
+def test_what_one_gives_is_what_the_other_gains():
+    g, A = torch.Generator().manual_seed(8), Couples(LAT, KINDS)
+    A.phi = 0.3 * torch.randn(A.phi.shape, generator=g)
+    n, gives = (torch.rand(1, K, 32, 64, generator=g) < 0.05).float(), A.giving()
+    m, k, j, i = torch.nonzero(n, as_tuple=True)
+    got, r, w = torch.zeros(K, 34, 64), torch.arange(-1, 2)[:, None], torch.arange(-3, 4)  # with a row beyond each pole
+    got.index_put_((torch.arange(K)[:, None, None], 1 + j[:, None, None, None] + r, (i[:, None, None, None] + w) % 64), gives[j, k], accumulate=True)
+    assert torch.allclose(got[:, 1:-1], A.gain(n)[0], atol=1e-5) and got[:, [0, -1]].abs().max() == 0
+    assert len(A.cells(64).unique()) == K * 32 * 64  # every cell in one part
