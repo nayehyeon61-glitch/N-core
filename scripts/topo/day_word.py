@@ -23,6 +23,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
+import muon  # noqa: E402
 from ncore.stochastic.bridge import Classes  # noqa: E402
 from ncore.stochastic.panel import season  # noqa: E402
 from ncore.stochastic.refined import RefinedBoard, Word  # noqa: E402
@@ -148,6 +149,8 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--decay", type=float, default=0.02)
+    ap.add_argument("--steps", choices=("adamw", "muon"), default="adamw", help="how the network learns (``muon.steps``)")
+    ap.add_argument("--faster", type=float, default=0.3, help="muon: the orthogonal steps' size over that of the others")
     ap.add_argument("--every", type=int, default=1, help="learn from every so many-th day only")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -174,8 +177,8 @@ def main():
     print(f"{len(learn)} times of {ck['train']} to learn from, {4 * len(D.test)} of {a.year} to read, {net.net.first.in_channels} maps told ({time.time() - t0:.0f} s)", flush=True)
     net.net.half = True
     net.net.to(memory_format=torch.channels_last)
-    opt, steps, rng, seen, k0 = torch.optim.AdamW(net.net.parameters(), a.lr, weight_decay=a.decay), -(-len(learn) // a.batch) * a.epochs, np.random.default_rng(a.seed), [], 0
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.15)
+    opt, rng, seen = muon.steps(net.net, a.steps, a.lr, a.decay, a.faster), np.random.default_rng(a.seed), []
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=-(-len(learn) // a.batch) * a.epochs, pct_start=0.15)
     for ep in range(a.epochs):
         net.train()
         for b in np.array_split(rng.permutation(learn), -(-len(learn) // a.batch)):
@@ -189,7 +192,6 @@ def main():
                 opt.step()
                 seen.append(float(loss.detach()))
             sched.step()
-            k0 += 1
         net.eval()
         with torch.no_grad():
             print(f"epoch {ep + 1}: learnt {np.mean(seen):.4f}; {a.year}, {read(net, D, w, 5 if ep + 1 < a.epochs else 1)} ({time.time() - t0:.0f} s)", flush=True)
