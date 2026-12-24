@@ -91,3 +91,5 @@ def test_a_forecast_in_steps_of_six_hours_is_read_beside_nature(tmp_path, monkey
         assert abs(r["bound"]["days 2–3, outside"]["6 h later"][0] - 1) < 0.05 and r["bound"]["days 1–1, tropics"]["6 h later"][1] > 0.95
         assert set(r["bound"]["days 2–3, outside"]) == {"together", "6 h later", "24 h later", "around"}
     assert np.allclose(same["born"][0][5], same["born"][1][5])
+    numbers = np.load(tmp_path / "same" / "w_law.npz")
+    assert numbers["outside, nature, together"].shape == (66,) and numbers["outside, days 2–3, around"].shape == (12, 12, 3)

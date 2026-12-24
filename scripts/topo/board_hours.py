@@ -8,7 +8,7 @@ operator that goes on in steps of six hours (``day_board.py --step 6``) leaves i
   born     share of the deep pairs that were not there 6, 12, 18, 24 hours before
   placed   correlation of the members' mean board with the true one, both without the mean of the season and hour
   bound    the law of the combinations (``board_combinations.py``): which kinds are in a cell together, which follows which 6 and 24 hours
-           later, and which lie in the cells around, slope and correlation of the forecast's numbers on nature's
+           later, and which lie in the cells around, slope and correlation of the forecast's numbers on nature's (the numbers: <world>_law.npz)
 
     python scripts/topo/board_hours.py runs/topo/w4z_2017:w4z
 """
@@ -97,8 +97,11 @@ def main():
             print(f"  {g:11s} {t:10s} area with deep pairs; new after 6 12 18 24 h: nature {v[0]} | forecast {v[1]}")
         show = [n for n in (1, 2, 3, 4, 8, 12, 20, 28, 40) if n <= S]
         print(f"  {g:11s} placed after " + ", ".join(f"{6 * n} h {r[n - 1, k].mean():.2f}" for n in show))
+    laws = ("together", "6 h later", "24 h later", "around")
+    np.savez(os.path.join(d, f"{name}_law.npz"), **{f"{b}, {t}, {k}": x for (b, t), v in {**{(b, "nature"): v for b, v in nature.items()},
+                                                    **{(b, t): v for (t, b), v in bound.items()}}.items() for k, x in zip(laws, v)})
     for (t, b), v in bound.items():
-        v = out["bound"][f"{t}, {b}"] = {k: bc.beside(p, n) for k, p, n in zip(("together", "6 h later", "24 h later", "around"), v, nature[b])}
+        v = out["bound"][f"{t}, {b}"] = {k: bc.beside(p, n) for k, p, n in zip(laws, v, nature[b])}
         print(f"  {t:10s} {b:8s} " + " | ".join(f"{k}: slope {s:.2f} correlation {c:.3f}" for k, (s, c) in v.items()), flush=True)
     json.dump(out, open(os.path.join(d, f"{name}_hours.json"), "w"), indent=1)
 
