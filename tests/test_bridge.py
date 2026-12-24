@@ -181,3 +181,42 @@ def test_what_one_gives_is_what_the_other_gains():
     got.index_put_((torch.arange(K)[:, None, None], 1 + j[:, None, None, None] + r, (i[:, None, None, None] + w) % 64), gives[j, k], accumulate=True)
     assert torch.allclose(got[:, 1:-1], A.gain(n)[0], atol=1e-5) and got[:, [0, -1]].abs().max() == 0
     assert len(A.cells(64).unique()) == K * 32 * 64  # every cell in one part
+
+
+def test_the_couples_of_a_board_are_counted_one_by_one():
+    g, A = torch.Generator().manual_seed(9), Couples(LAT, KINDS)
+    n, q = torch.rand(2, K, 32, 64, generator=g) < 0.2, torch.rand(2, K, 32, 64, generator=g) * 0.4
+    near, varies, one, spread = A.sums(n.float(), q)
+    x = np.asarray(n.float() - q)
+    both = np.concatenate([x, x[:, KINDS][:, :, ::-1]])  # the southern hemisphere is a mirrored northern one
+    for k, l, dj, di in ((6, 6, 0, 1), (3, 9, 1, -2), (0, 7, -1, 3)):
+        want = 0.0
+        for j in range(16, 32):
+            if j + dj < 32:  # nothing lies beyond the pole
+                want += (both[:, k, j] * np.roll(both[:, l, j + dj], -di, -1)).sum()
+        assert abs(float(near[:, k, l, 1 + dj, 3 + di].sum()) / want - 1) < 1e-3
+    assert abs(float(one[:, 5].sum()) / float((n.float() - q)[:, [5]][:, :, 16:].sum() + (n.float() - q)[:, [4]][:, :, :16].sum()) - 1) < 1e-3
+    assert (varies >= 0).all() and abs(float(spread.sum()) / float((q * (1 - q)).sum()) - 1) < 1e-4
+
+
+def test_the_couples_are_learnt_from_what_lies_together():
+    b, g, n = bridge(0.8, 1.0), torch.Generator().manual_seed(10), 16
+    b.births = torch.ones_like(b.births)
+    born, q = torch.zeros(n * K * 32 * 64, Q), torch.full((n, K, 32, 64), 0.2)
+    born[:, 4:] = -np.log(1 - 0.2) / (Q - 4)
+    none = (torch.zeros(0, dtype=torch.long),) * 2 + (torch.zeros(0, Q), torch.zeros(0), born, q, lambda *m: torch.rand(*m, generator=g))
+
+    def boards(A):
+        b.couples = A
+        return A.sums(b.together(*none)[2].view(n, K, 32, 64).float(), q)
+
+    nature = [sum(v) for v in zip(*(boards(couples(p6_6_0_1=-1.5, p3_9_0_0=1.0)) for _ in range(2)))]
+    A = Couples(LAT, KINDS)
+    for turn in range(5):
+        A.toward([v / 2 for v in nature], boards(A), 0.7)
+        assert torch.allclose(A.phi, A.phi.transpose(1, 2).flip(-1, -2)) and A.phi.diagonal(dim1=1, dim2=2)[:, 1, 3].abs().max() == 0
+    learnt = A.phi[1]  # the belt in the middle latitudes
+    assert abs(float(learnt[6, 6, 1, 4]) + 1.5) < 0.35 and abs(float(learnt[3, 9, 1, 3]) - 1.0) < 0.25
+    rest = learnt.clone()
+    rest[6, 6, 1, [2, 4]] = rest[3, 9, 1, 3] = rest[9, 3, 1, 3] = 0
+    assert rest.square().mean().sqrt() < 0.12  # nothing else holds anything
