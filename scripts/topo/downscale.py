@@ -36,7 +36,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts", "topo")]
 from ncore.stochastic.refined import ROWS, Board, path  # noqa: E402
-from refined_board import STORED, reference, season  # noqa: E402
+from refined_board import STORED, reference, season, with_season  # noqa: E402
 
 BANDS = ((13, 25), (26, 40), (41, 60), (61, 100))
 COARSE = ((1, 5), (6, 12), (13, 20), (21, 25))
@@ -217,7 +217,7 @@ def opened(a, years):
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     R, D = Refiner(os.path.join(a.out, f"{a.name}.pt")).eval(), Analyses(a, years)
     R.flow.net.half = True
-    return R, D, Board(D.grid["lat"], D.grid["lon"], D.grid["clat"], D.grid["clon"], D.sd, moments=False)
+    return R, D, Board(D.grid["lat"], D.grid["lon"], D.grid["clat"], D.grid["clon"], D.sd, moments=False, season=with_season(a.board))
 
 
 def judge(a):

@@ -103,6 +103,16 @@ class Days:
         return torch.from_numpy(self.e[h][self.row[i]].astype(np.int64))
 
 
+def depths(a, D_train, ck, days: int = 1500):
+    """[K, H, Q]: nature's ln(1 + depth) at the levels of ``ck`` of its distribution at every latitude, from the boards ``--boards`` of ``days`` of the years that
+    are learnt from, at all four hours; a latitude has the pairs of the other half too, mirrored."""
+    some = [D_train[i] for i in np.unique(np.linspace(0, len(D_train) - 1, days).astype(int))]
+    z = np.concatenate([dn.board_channels(SimpleNamespace(board=a.boards), some, -6 * (h + 1), ("high", "low")).astype(np.float16) for h in range(4)])
+    both = lambda k, y: np.concatenate([z[:, k, y].ravel(), z[:, turned[k], -1 - y].ravel()]).astype(np.float32)  # noqa: E731
+    turned = dn.mirror_of("pairs")[0]
+    return np.stack([[np.quantile(both(k, y), ck["kept"]["levels"]) for y in range(z.shape[2])] for k in range(z.shape[1])]).astype(np.float32)
+
+
 def nats(lnp, e, w):
     """[n, K]: −ln p of what the cells hold, the mean over the area."""
     return -(lnp.gather(2, e[:, :, None])[:, :, 0] * w).mean((2, 3))
@@ -138,6 +148,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--board", default="z7", help="the operator of six-hour boards whose units, wind and costs the new one shares")
     ap.add_argument("--boards", default="runs/topo/board")
+    ap.add_argument("--anew", action="store_true", help="nature's distribution of depths is measured anew from --boards, which are not those that --board was made from")
     ap.add_argument("--name", required=True)
     ap.add_argument("--begin", help="go on from the word of this board (none: from the lower layers of the operator's panel)")
     ap.add_argument("--year", type=int, default=2017, help="read, not learnt from")
@@ -161,6 +172,11 @@ def main():
     world = dict(zip(("order", "sign"), dn.mirror_of("arrival + evening", len(ck["size"]))))
     n = len(world["order"])
     world = {"order": np.concatenate([world["order"], n + np.arange(8)]), "sign": np.concatenate([world["sign"], [1, -1] * 3, [1, 1]]), "kinds": dn.mirror_of("pairs")[0]}
+    if a.anew:
+        have = [dt.date(y, 1, 1) + dt.timedelta(days=i) for y in ck["train"] if os.path.exists(os.path.join(ROOT, a.boards, f"{y}.npy")) for i in range(364)]
+        ck["depths"] = np.stack([np.asarray(ck["depths"])[0], depths(a, have, ck)])
+        print(f"nature's depths from {a.boards}: largest {ck['depths'][1].max():.2f} ({time.time() - t0:.0f} s)", flush=True)
+    ck["boards"] = a.boards
     k = {"width": a.width, "blocks": a.blocks, "depths": np.asarray(ck["depths"])[1], "levels": np.asarray(ck["kept"]["levels"]), "world": world}
     net = Word(**k, drop=a.drop)
     if a.begin:

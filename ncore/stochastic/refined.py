@@ -42,10 +42,13 @@ MOVES = (0.55, 0.8, 0.9)  # the share of its level's wind that a pair moves with
 
 class Board:
     """The fields of a batch of times [F, R, lat, lon] → what every coarse cell shows of their pairs and moments, [F, R, 6
-    (``KEPT``), H, W]. ``sd`` [R, lat]: the unit of every row at every latitude. ``moments`` False: only the pairs' three."""
+    (``KEPT``), H, W]. ``sd`` [R, lat]: the unit of every row at every latitude. ``moments`` False: only the pairs' three.
 
-    def __init__(self, lat, lon, clat, clon, sd, moments: bool = True):
-        self.shape, self.C, self.moments = (len(clat), len(clon)), len(clat) * len(clon), moments
+    The strongest high and the strongest low of a field, the oldest components, never die. Without ``season`` they have no depth, and the
+    board lacks the strongest vortex of the globe; with it they end at the season's value, 0 (the fields are departures; design.md §65.51)."""
+
+    def __init__(self, lat, lon, clat, clon, sd, moments: bool = True, season: bool = False):
+        self.shape, self.C, self.moments, self.season = (len(clat), len(clon)), len(clat) * len(clon), moments, season
         self.forest = MergeForest(grid_edges(len(lat), len(lon)), len(lat) * len(lon))
         c, dx, dy, w = cells(lat, lon, clat, clon)
         t = lambda x: torch.as_tensor(np.ascontiguousarray(x))  # noqa: E731
@@ -65,7 +68,11 @@ class Board:
         for k, sign in enumerate((-1.0, 1.0)):  # highs are the lows of −f
             t = self.forest.lows(sign * g)
             d = t.death - t.birth
-            d = torch.where(torch.isfinite(d), d, torch.zeros_like(d))  # the oldest component never dies: no depth
+            oldest = ~torch.isfinite(d)  # it never dies
+            d = torch.where(oldest, torch.zeros_like(d), d)
+            owner.append(d[t.node].view(F * R, V).float())  # the depth of the pair whose basin a point lies in; what surrounds them all is nobody's
+            if self.season:
+                d = torch.where(oldest, (-t.birth).clamp(min=0), d)
             v = t.vertex
             slot = t.field * self.C + self.c[v]
             best = torch.zeros(F * R * self.C).scatter_reduce(0, slot, d.float(), "amax")
@@ -75,7 +82,6 @@ class Board:
                 at = torch.zeros(F * R * self.C, 2)
                 at[slot[n]] = 0.5 * torch.stack([self.dy[v[n]], self.dx[v[n]]], 1)
                 where[:, k] = at.view(F * R, self.C, 2).transpose(1, 2)
-            owner.append(d[t.node].view(F * R, V).float())  # the depth of the pair whose basin a point lies in
         own = torch.where(owner[0] >= owner[1], owner[0], -owner[1])
         mean = lambda y: torch.zeros(F * R, self.C).index_add_(1, self.c, y * self.w) / self.mass  # noqa: E731
         out[:, 2] = mean(own)
@@ -553,6 +559,7 @@ class RefinedBoard(nn.Module):
         super().__init__()
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.inv, self.K, self.steps = np.asarray(ck["inv"]), int(ck["K"]), int(steps or ck["steps"])
+        self.boards = ck.get("boards")  # where nature's boards that it has learnt from lie
         lat, lon = np.asarray(ck["lat"], float), np.asarray(ck["lon"], float)
         self.shape, self.limit = (len(lat), len(lon)), ck["limit"]
         t = lambda v: torch.as_tensor(np.asarray(v)).float()  # noqa: E731

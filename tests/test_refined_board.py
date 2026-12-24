@@ -69,7 +69,7 @@ def test_the_place_of_a_pair_in_its_cell(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(rb, "reference", lambda a: (None, np.ones((6, len(LAT)))))
     monkeypatch.setattr(rb, "anomaly", lambda a, year, i, clim: x[(np.arange(i.start, i.stop) == 7).astype(int)])
     for part in ("0/2", "1/2"):
-        rb.board(SimpleNamespace(out=str(tmp_path / "board"), fine=str(tmp_path / "fine"), coarse=str(tmp_path), years=[2015], part=part, batch=4))
+        rb.board(SimpleNamespace(out=str(tmp_path / "board"), fine=str(tmp_path / "fine"), coarse=str(tmp_path), years=[2015], part=part, batch=4, season=False))
     op = SimpleNamespace(board_dir=str(tmp_path / "board"), refined=SimpleNamespace(placed=True))
     start = Forecaster._board(op, torch.tensor([dt.datetime(2015, 1, 2, 18, tzinfo=dt.timezone.utc).timestamp()]))
     assert start.shape == (1, 36, 32, 64) and "2015 whole" in capsys.readouterr().out
@@ -192,3 +192,25 @@ def test_board_is_read_across_new_year(tmp_path):
     read = lambda d, back: np.expm1(bd.dn.board_channels(SimpleNamespace(board=str(tmp_path)), [d], back, ("high", "low")))  # noqa: E731
     assert np.allclose(read(dt.date(2015, 12, 31), 0), 5.375, atol=1e-3) and np.allclose(read(dt.date(2015, 12, 31), -12), 6.125, atol=1e-3)
     assert np.allclose(read(dt.date(2016, 1, 1), 24), 5.375, atol=1e-3)
+
+
+def test_the_strongest_of_all_ends_at_the_seasons_value():
+    highs, lows = {(30.0, 60.0): 5.0, (42.0, 150.0): 3.0}, {(-40.5, 90.0): -6.0, (10.5, 300.0): -4.0}
+    x = np.zeros((2, 6, len(LAT), len(LON)), np.float32)
+    x[0, 2] = sum(bump(*at, h) for at, h in {**highs, **lows}.items())
+    rng = np.random.default_rng(0)
+    for r in range(6):  # a rough field: many pairs, some in the cell of the strongest
+        x[1, r] = sum(bump(rng.uniform(-80, 80), rng.uniform(0, 360), rng.normal(), 3.0) for _ in range(150))
+    sd = np.ones((6, len(LAT)))
+    sd[2] = 2.0
+    old, new = rb.Board(LAT, LON, CLAT, CLON, sd), rb.Board(LAT, LON, CLAT, CLON, sd, season=True)
+    (y, p), (z, q) = old(x, places=True), new(x, places=True)
+    for k, d in ((0, highs), (1, lows)):
+        for at, h in d.items():
+            assert abs(z[0, 2, k][cell(*at)] - abs(h) / 2) < 0.05
+    assert np.array_equal(y[:, :, 2:], z[:, :, 2:]) and (z >= y)[:, :, :2].all()
+    assert ((z != y).sum((-1, -2))[1, :, :2] <= 1).all() and (z != y)[1].any()
+    # put into the boards that lack them, the same
+    whole = lambda p: (254 * p).round().numpy().astype(np.int8)  # noqa: E731
+    b, at = rb.mended(x, sd, old, y.numpy().astype(np.float16), whole(p))
+    assert np.array_equal(b, z.numpy().astype(np.float16)) and np.array_equal(at, whole(q))

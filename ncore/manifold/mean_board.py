@@ -46,17 +46,23 @@ class Board(NamedTuple):
         return Board(*(v[on] for v in self))
 
 
-def board(f, edges, xyz, least: float = 0.0, among=None) -> Board:
-    """The pairs deeper than ``least`` of the field ``f`` [V] on the graph ``edges``; ``among`` [V] is where their extrema may lie."""
+def board(f, edges, xyz, least: float = 0.0, among=None, top: float = 0.0) -> Board:
+    """The pairs deeper than ``least`` of the field ``f`` [V], a departure from the season, on the graph ``edges``; ``among`` [V] is where their
+    extrema may lie.
+
+    A low is followed from its bottom up to the level ``top`` (0: the season's value), a high down to it. It dies where it meets a deeper one
+    or, if it meets none, at that level. So the deepest low of all, which never dies in the whole filtration, has a depth like the others; and
+    two storms with fair weather between them do not change their depths when the one becomes deeper than the other."""
     out = []
     for sign in (1, -1):
-        g = sign * np.asarray(f, float)
+        g = np.minimum(sign * np.asarray(f, float), top)
         at, up = lower_star_pairs(g, edges).T
-        on = g[up] - g[at] > least
+        birth, death = np.append(g[at], g.min()), np.append(g[up], top)
+        at = np.append(at, g.argmin())
+        on = death - birth > least
         if among is not None:
             on &= among[at]
-        at, up = at[on], up[on]
-        out.append(Board(xyz[at], g[at], g[up], np.full(len(at), sign), np.ones(len(at))))
+        out.append(Board(xyz[at[on]], birth[on], death[on], np.full(on.sum(), sign), np.ones(on.sum())))
     return Board(*(np.concatenate(v) for v in zip(*out)))
 
 

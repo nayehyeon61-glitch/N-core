@@ -18,8 +18,12 @@ departure's own rms at that latitude. Per 5.625° cell and row it keeps
 written as half floats: <out>/<year>.npy [times, 6 rows, 6, 32, 64]; and where in its cell the deepest high and the deepest low lies (design.md §65.45), to
 the north and to the east of the centre, 254 to a cell: <out>/<year>.place.npy [times, 6 rows, 2, 2, 32, 64].
 
+The strongest high and the strongest low of the globe never die, so they have no depth and the board lacks them. ``--season`` lets them end at the
+season's value; ``mend`` puts them into boards made without it (``--of``), which takes seconds a year (design.md §65.51).
+
     python scripts/topo/refined_board.py fetch --years 2013 2014 …
     OMP_NUM_THREADS=1 python scripts/topo/refined_board.py board --years 2013 --part 0/4
+    python scripts/topo/refined_board.py mend --years 2013 --of runs/topo/board --out runs/topo/board_full
 """
 from __future__ import annotations
 
@@ -124,7 +128,7 @@ def board(a):
     os.makedirs(a.out, exist_ok=True)
     clim, sd = reference(a)
     st, co = np.load(os.path.join(a.fine, "static.npz")), np.load(os.path.join(a.coarse, "static.npz"))
-    B = Board(st["lat"].astype(float), st["lon"].astype(float), co["lat"].astype(float), co["lon"].astype(float), sd)
+    B = Board(st["lat"].astype(float), st["lon"].astype(float), co["lat"].astype(float), co["lon"].astype(float), sd, season=a.season)
     p, n = (int(v) for v in a.part.split("/"))
     for y in a.years:
         T = np.load(os.path.join(a.fine, str(y), "vo.npy"), mmap_mode="r").shape[0]
@@ -152,23 +156,74 @@ def board(a):
                 assert len(whole) == T
                 np.save(os.path.join(a.out, f"{y}.tmp.npy"), whole)
                 os.replace(os.path.join(a.out, f"{y}.tmp.npy"), os.path.join(a.out, f"{y}{k}.npy"))
-            json.dump({"rows": ROWS, "kept": KEPT, "times": T}, open(os.path.join(a.out, "about.json"), "w"))
+            json.dump({"rows": ROWS, "kept": KEPT, "times": T, "season": bool(a.season)}, open(os.path.join(a.out, "about.json"), "w"))
             print(f"{y} whole", flush=True)
+
+
+def with_season(out):
+    """Do the boards in the directory ``out`` have the strongest high and low of every field?"""
+    path = os.path.join(out, "about.json")
+    return os.path.exists(path) and bool(json.load(open(path)).get("season", False))
+
+
+def mended(x, sd, B, board, place):
+    """The boards [T, 6, 6, H, W] and places [T, 6, 2, 2, H, W] of the fields x [T, 6, lat, lon] that ``B`` (without ``season``) has made, with the
+    strongest high and low of every field in them, whose depth is what they depart from the season."""
+    T, C = len(x), B.C
+    f = (x / np.asarray(sd)[None, :, :, None]).reshape(T * len(ROWS), -1).astype(np.float32)
+    board, place = np.array(board), np.array(place)
+    c, dy, dx, at = B.c.numpy(), B.dy.numpy(), B.dx.numpy(), np.arange(len(f))
+    for k, g in enumerate((f, -f)):  # KEPT begins with the highs and the lows
+        v = g.argmax(1)
+        depth = g[at, v].astype(np.float16)
+        d, p = board[:, :, k].reshape(-1, C), place[:, :, k].reshape(len(f), 2, C)
+        on = depth > d[at, c[v]]
+        d[at[on], c[v[on]]] = depth[on]
+        p[at[on], :, c[v[on]]] = np.round(254 * 0.5 * np.stack([dy[v[on]], dx[v[on]]], 1)).astype(np.int8)
+        board[:, :, k], place[:, :, k] = d.reshape(board[:, :, k].shape), p.reshape(place[:, :, k].shape)
+    return board, place
+
+
+def mend(a):
+    assert a.of and os.path.realpath(a.of) != os.path.realpath(a.out), "--of: the boards to be mended, --out: another directory"
+    os.makedirs(a.out, exist_ok=True)
+    z = np.load(os.path.join(a.of, "reference.npz"))
+    clim, sd = z["clim"], z["sd"]
+    if not os.path.exists(os.path.join(a.out, "reference.npz")):
+        np.savez(os.path.join(a.out, "reference.npz"), clim=clim, sd=sd)
+    json.dump({"rows": ROWS, "kept": KEPT, "season": True, "mended": a.of}, open(os.path.join(a.out, "about.json"), "w"))
+    st, co = np.load(os.path.join(a.fine, "static.npz")), np.load(os.path.join(a.coarse, "static.npz"))
+    B = Board(st["lat"].astype(float), st["lon"].astype(float), co["lat"].astype(float), co["lon"].astype(float), sd)
+    for y in a.years:
+        t0, old = time.time(), [np.load(os.path.join(a.of, f"{y}{k}.npy"), mmap_mode="r") for k in ("", ".place")]
+        T, more = len(old[0]), 0
+        new = [np.lib.format.open_memmap(os.path.join(a.out, f"{y}{k}.tmp.npy"), "w+", v.dtype, v.shape) for k, v in zip(("", ".place"), old)]
+        for i in range(0, T, 16):
+            j = slice(i, min(T, i + 16))
+            b, p = mended(anomaly(a, y, j, clim), sd, B, old[0][j], old[1][j])
+            more += int((b != old[0][j]).sum())
+            new[0][j], new[1][j] = b, p
+        for k, v in zip(("", ".place"), new):
+            v.flush()
+            os.replace(os.path.join(a.out, f"{y}{k}.tmp.npy"), os.path.join(a.out, f"{y}{k}.npy"))
+        print(f"{y}: {more} of {2 * len(ROWS) * T} strongest highs and lows put in ({time.time() - t0:.0f} s)", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["fetch", "board"])
+    ap.add_argument("mode", choices=["fetch", "board", "mend"])
     ap.add_argument("--years", type=int, nargs="+", default=[2013, 2014, 2015, 2016, 2017, 2018, 2019])
     ap.add_argument("--ref", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--fine", default=os.path.join(ROOT, "data", "era5_1p5_topo"))
     ap.add_argument("--coarse", default=os.path.join(ROOT, "data", "era5_5p625_daily"))
     ap.add_argument("--out", default=os.path.join(ROOT, "runs", "topo", "board"))
+    ap.add_argument("--season", action="store_true", help="board: the strongest high and low end at the season's value")
+    ap.add_argument("--of", help="mend: the directory of the boards made without --season")
     ap.add_argument("--part", default="0/1")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--workers", type=int, default=12)
     a = ap.parse_args()
-    {"fetch": fetch, "board": board}[a.mode](a)
+    {"fetch": fetch, "board": board, "mend": mend}[a.mode](a)
 
 
 if __name__ == "__main__":

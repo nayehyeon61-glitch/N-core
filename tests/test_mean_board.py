@@ -29,9 +29,18 @@ def test_the_pairs_of_a_field():
     bump = lambda la, lo, h: h * np.exp(-(way(xyz, at([la], [lo]))[:, 0] / 900) ** 2)  # noqa: E731
     f = -bump(47.8, 90, 30) - bump(42.2, 180, 12) + bump(-47.8, 270, 20)
     B = board(f, grid_edges(32, 64), xyz, 5)
-    # the deepest low and the highest high never die and are left out; of the lows the second stays
-    low = B.where(B.sign == 1)
-    assert len(low.sign) == 1 and way(low.place, at([42.2], [180]))[0, 0] < 400 and abs(low.depth[0] - 12) < 1
+    order = lambda b: b.where(np.argsort(b.birth))  # noqa: E731
+    low, high = order(B.where(B.sign == 1)), B.where(B.sign == -1)
+    assert len(low.sign) == 2 and len(high.sign) == 1  # the deepest too, up to the season's value
+    np.testing.assert_allclose(low.depth, [30, 12], atol=1)
+    np.testing.assert_allclose(high.depth, 20, atol=1)
+    assert way(low.place, at([47.8, 42.2], [90, 180])).diagonal().max() < 400
+    # the other becomes the deepest: nothing changes but its own depth
+    other = order(board(f - bump(42.2, 180, 25), grid_edges(32, 64), xyz, 5).where(np.array([True, True, False])))
+    np.testing.assert_allclose(other.depth, [37, 30], atol=1)
+    # two lows in one trough: the shallower ends where it meets the deeper
+    two = board(-bump(42.2, 180, 12) - bump(42.2, 208, 10) - 4, grid_edges(32, 64), xyz, 1)
+    assert len(two.sign) == 2 and min(two.depth) < 7 and max(two.depth) > 15
     assert not len(board(f, grid_edges(32, 64), xyz, 5, among=np.zeros(len(xyz), bool)).sign)
 
 

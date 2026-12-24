@@ -231,6 +231,8 @@ class DayOperator(nn.Module):
         self.creation = Creation.of(ck, self.fwd)
         self.refined = None if refined is None else RefinedBoard(refined)
         if self.refined is not None:
+            if board is not None and self.refined.boards not in (None, board):
+                raise ValueError(f"a refined board that has learnt from {self.refined.boards} does not begin with {board}")
             if not self.at_end or self.refined.inv.shape != inv.shape or np.abs(self.refined.inv - inv).max() > 1e-5 * np.abs(inv).max():
                 raise ValueError("the refined board reads the state of a day's end in the modes of what is created there")
             self.order = tuple(k for k in self.order if k < len(STAGES))
