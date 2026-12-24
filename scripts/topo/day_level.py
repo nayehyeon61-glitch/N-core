@@ -5,11 +5,12 @@ the creation has to give the rest, or the scale that gets too little grows quiet
 
     created(row, n) = needed(row, n) − known(row, n).
 
-The law of the creation is right for numbers of size one. The size that panel 1 gives them at every place multiplies the field, which
-carries some of the small scales' variance over to the largest; and of a state that a forecast has made the panel knows less than of an
-analysis, while the size it gives does not grow by as much. Two tables of factors [2P, N + 1] on the created rows bring them to their
-level: "first", from the days of a year that the panel has not seen, as they were, and "later", from the days that forecasts have made
-(``ito_exchange.py --save-powers``).
+The law of the creation is learned on numbers of size one: what is left of a day, divided at every place by the size that panel 1
+gives it. The division carries some of the small scales' variance over to the largest, and multiplying brings it back only as long as
+the relations between the scales are kept; the law draws every degree by itself. Vorticity at degrees 1 to 5 comes out 1.2 to 4 times
+too strong that way. And of a state that a forecast has made the panel knows less than of an analysis, while the size it gives does
+not grow by as much. Two tables of factors [2P, N + 1] on the created rows bring them to their level: "first", from the days of a year
+that the panel has not seen, as they were, and "later", from the days that forecasts have made (``ito_exchange.py --save-powers``).
 
     python scripts/topo/day_level.py first --panel e5c --law b5 --name b5l
     python scripts/topo/day_level.py later --name b5l --powers runs/topo/w5_2017/w5.powers.npy   # a run without a level, or with an earlier one (--used)
