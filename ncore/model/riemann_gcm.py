@@ -867,12 +867,15 @@ class RiemannianGCM(nn.Module):
             if op is not None and grown is not None:
                 grown = op.departures(grown) / (1.0 if size is None else size)
         if op is not None:
-            level = 1.0 if op.level is None else op.level[min(self.lead, len(op.level) - 1)]
+            level = later = 1.0 if op.level is None else op.level[min(self.lead, len(op.level) - 1)]
+            if op.matched is not None and op.level is not None:
+                level = op.level[0]  # the flow is given the draw of a first day, on which it has learnt; what it has made of it grows with the later days
             sized = lambda w: w if size is None else ((w * size) @ self.pi.fwd * level) @ self.pi.inv  # noqa: E731
             if op.inside is None:
                 w = sized(torch.cat(op(x, doy, arrival, before, grown), 1))
                 if op.matched is not None:  # to where it belongs on that day
                     w = op.matched(x, doy, arrival, before, made, self.end_panel.said, size, w)
+                    w = w if later is level else (w @ self.pi.fwd * (later / level)) @ self.pi.inv
             else:
                 w = None
 

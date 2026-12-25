@@ -217,11 +217,12 @@ def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F8
                     **({} if even is None else {"even": even * eye}), **({} if gain is None else {"gain": np.full((P, N), gain)})}, tmp_path / "m.matched.pt")
         return str(tmp_path / "m.matched.pt")
 
-    def day(**kw):
+    def day(n=1, **kw):
         m = model(str(tmp_path / "a.pt"), end_panel={"file": net}, operator={"file": str(tmp_path / "op.pt"), **kw})
-        m.pi.generator = torch.Generator().manual_seed(0)
+        m.pi.generator, y = torch.Generator().manual_seed(0), state()
         with torch.no_grad():
-            m(state(), FORCE)
+            for _ in range(n):
+                y = m(y, FORCE)
         return m, m.created @ m.pi.fwd
 
     (_, was), on = day(), pi.deg > 0
@@ -239,6 +240,15 @@ def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F8
     assert same(got[:, P:], was[:, P:] + (moved * ck["unit"][P:, None] / ck["unit"][:P, None]) @ pi.fwd)
     _, got = day(matched=file(weight=0.3))
     assert torch.isfinite(got).all() and not same(got[:, :P], was[:, :P] * on)
+    # it is given the draw of a first day on every day, and what it has made of it grows with the later ones
+    f = 1 + torch.rand(2, 2 * P, N, generator=torch.Generator().manual_seed(2))
+    f[0, :P] = 1.0
+    torch.save({"first": f[0], "later": f[1]}, tmp_path / "level.pt")
+    at, level = pi.deg.long(), str(tmp_path / "level.pt")
+    assert same(day(matched=file(), level=level)[1][:, P:], was[:, P:] * f[0].to(was)[P:, at])
+    torch.save({"first": 0 * f[0] + 1, "later": f[1]}, level)
+    a, b = (day(2, matched=file(weight=0.3), **kw)[1] for kw in ({}, {"level": level}))
+    assert torch.allclose(b, a * f[1].to(a)[:, at], atol=1e-3 * float(a.abs().max())) and not torch.allclose(a, b, atol=0.05 * float(a.abs().max()))
     with pytest.raises(ValueError, match="draws of other"):
         day(matched=file(creation="other"))
     with pytest.raises(ValueError):

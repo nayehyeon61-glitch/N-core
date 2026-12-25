@@ -47,6 +47,26 @@ def test_the_later_days_go_on_from_the_first():
     assert np.allclose((f / same)[0, 3:] ** 2, 0.8 / 0.6 / 1.1, rtol=0.02)
 
 
+def test_a_flow_is_right_about_the_first_day_by_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "ROOT", str(tmp_path))
+    monkeypatch.setattr(dl.du, "common", lambda a: {"P": 1, "rows": {"zeta": (0, 1)}})
+    os.makedirs(tmp_path / "runs/topo/day_operator")
+    n = np.arange(9)
+    need = np.where(n > 0, 100.0 / (1 + n), 0.0) * np.ones((2, 1))  # one row of the day's end, one of its mean
+    old = {"need": need, "known": 0.6 * need, "drawn": 0.2 * need, "first": np.full((2, 9), 2**0.5), "later": need}
+    torch.save({k: torch.as_tensor(v).float() for k, v in old.items()}, tmp_path / "runs/topo/day_operator/m.level.pt")
+    x = np.zeros((2, 4, 3, 3, 2, 9), np.float32)  # [dates, members, days, known | created | state, rows, degrees]
+    x[:, :, 0, 0], x[:, :, 1:, 0], x[:, :, :, 1] = 0.5 * need, 0.3 * need, 0.4 * need
+    np.save(tmp_path / "powers.npy", x)
+    a = SimpleNamespace(mode="later", name="m", powers=["powers.npy"], used=None, begin=[2, 3], half=2, matched=True)
+    monkeypatch.chdir(tmp_path)
+    dl.later(a)
+    t = {k: v.numpy() for k, v in torch.load(tmp_path / "runs/topo/day_operator/m.level.pt", weights_only=False).items()}
+    assert (t["first"][0] == 1).all() and np.allclose(t["first"][1], 2**0.5) and t["later"].shape == (2, 2, 9)
+    assert np.allclose(t["later"][:, 0, 1:] ** 2, 0.7 / 0.5, rtol=1e-3)  # against the forecasts' own first day
+    assert np.allclose(t["later"][:, 1, 1:] ** 2, 0.7 / 0.4, rtol=1e-3)  # against nature's days: 2 · (.7 / .4) / (.4 / .2)
+
+
 def test_an_ensemble_keeps_what_was_known_and_created():
     from ito_exchange import powers_of, states_of
     P, M, gen = 2, len(DEG), torch.Generator().manual_seed(0)

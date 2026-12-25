@@ -13,6 +13,9 @@ not grow by as much. Two tables of factors [2P, N + 1] on the created rows bring
 that the panel has not seen, as they were, and "later", from the days that forecasts have made (``ito_exchange.py --save-powers``). What
 the panel knows of them falls from the second day to the fourth and stays there; ``--begin 2 3 4`` makes a table for each.
 
+A flow that takes the draws to where they belong (``ncore/stochastic/matched.py``) is right by itself about the size of the rows of a first day's end. With
+``--matched`` their first factor is 1 and the later days are set beside the forecasts' own first day.
+
     python scripts/topo/day_level.py first --panel e5c --law b5 --name b5l
     python scripts/topo/day_level.py later --name b5l --powers runs/topo/w5_2017/w5.powers.npy --begin 2 3 4  # a run without a level, or with an earlier one (--used)
 """
@@ -155,7 +158,10 @@ def later(a):
     read = lambda f: {k: v.double().numpy() for k, v in torch.load(os.path.join(ROOT, f), map_location="cpu", weights_only=False).items()}  # noqa: E731
     old, ref = read(f"runs/topo/day_operator/{a.name}.level.pt"), du.common(a)
     P, x = ref["P"], [np.load(f, mmap_mode="r") for f in a.powers]
-    known, created = (np.mean([np.asarray(v[:, :, 1:, k], np.float64).mean((0, 1)) for v in x], 0) for k in (0, 1))  # [days − 1, 2P, N + 1]
+    known, created = (np.mean([np.asarray(v[:, :, :, k], np.float64).mean((0, 1)) for v in x], 0) for k in (0, 1))  # [days, 2P, N + 1]
+    if a.matched:
+        old["first"][:P], old["known"][:P], old["drawn"][:P] = 1.0, known[0, :P], created[0, :P]
+    known, created = known[1:], created[1:]
     if a.used is not None:
         used = read(a.used)["later"].reshape(-1, *created.shape[1:])
         created = created / used[np.minimum(np.arange(len(created)), len(used) - 1)] ** 2
@@ -168,7 +174,7 @@ def later(a):
             i = slice(n * P, (n + 1) * P)
             table(h, ref["rows"], *((q, v[i] / np.maximum(old["need"][i], 1e-30)) for q, v in (("known", k), ("drawn without a level", c))), ("factor", f[i]), ("over the first day's", f[i] / old["first"][i]))
         made.append(f)
-    keep(a, later=np.stack(made))
+    keep(a, first=old["first"], later=np.stack(made))
 
 
 def main():
@@ -182,6 +188,7 @@ def main():
     ap.add_argument("--units-dir", default="runs/topo/units")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--powers", nargs="+", help="later: NAME.powers.npy of ito_exchange.py --save-powers")
+    ap.add_argument("--matched", action="store_true", help="later: a flow has made the draws of the rows of the day's end")
     ap.add_argument("--used", help="later: the level those forecasts ran with (none: without one)")
     ap.add_argument("--begin", type=int, nargs="+", default=[2], help="later: the day (2, …) from which each of the tables holds")
     ap.add_argument("--half", type=int, default=2, help="later: so many degrees on either side are read together")
