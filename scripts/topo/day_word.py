@@ -157,7 +157,7 @@ def main():
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)
     ap.add_argument("--epochs", type=int, default=12)
-    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--batch", type=int, nargs="+", default=16, help="the times a step sees, or several numbers, each for its part of the epochs")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--steps", choices=("adamw", "muon"), default="adamw", help="how the network learns (``muon.steps``)")
@@ -165,6 +165,7 @@ def main():
     ap.add_argument("--every", type=int, default=1, help="learn from every so many-th day only")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
+    a.batch = a.batch[0] if isinstance(a.batch, list) and len(a.batch) == 1 else a.batch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     torch.manual_seed(a.seed)
     t0, file = time.time(), lambda n: os.path.join(ROOT, a.dir, f"{n}.pt")
@@ -194,7 +195,8 @@ def main():
     net.net.half = True
     net.net.to(memory_format=torch.channels_last)
     opt, rng, seen = muon.steps(net.net, a.steps, a.lr, a.decay, a.faster), np.random.default_rng(a.seed), []
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=-(-len(learn) // a.batch) * a.epochs, pct_start=0.15)
+    sizes, ahead = muon.paces(a.batch, a.epochs)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=sum(k * -(-len(learn) // b) for b, k in zip(sizes, ahead)), pct_start=0.15)
     first, part = 0, os.path.join(ROOT, a.dir, f"{a.name}.part")
     if os.path.exists(part):  # the same fit was stopped: on from its last epoch
         was = torch.load(part, map_location="cpu", weights_only=False)
@@ -206,7 +208,7 @@ def main():
             print(f"goes on after epoch {first}", flush=True)
     for ep in range(first, a.epochs):
         net.train()
-        for b in np.array_split(rng.permutation(learn), -(-len(learn) // a.batch)):
+        for b in np.array_split(rng.permutation(learn), -(-len(learn) // sizes[ep])):
             b = [(b[b[:, 1] == h, 0], h) for h in range(4) if (b[:, 1] == h).any()]
             c, e = torch.cat([D.told(i, h) for i, h in b]), torch.cat([D.held(i, h) for i, h in b])
             turned = bool(rng.integers(2))
@@ -216,7 +218,8 @@ def main():
             if torch.isfinite(torch.nn.utils.clip_grad_norm_(net.net.parameters(), 1.0)):
                 opt.step()
                 seen.append(float(loss.detach()))
-            sched.step()
+            for _ in range(ahead[ep]):
+                sched.step()
         net.eval()
         with torch.no_grad():
             print(f"epoch {ep + 1}: learnt {np.mean(seen):.4f}; {a.year}, {read(net, D, w, 5 if ep + 1 < a.epochs else 1)} ({time.time() - t0:.0f} s)", flush=True)

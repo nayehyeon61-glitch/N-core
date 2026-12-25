@@ -341,7 +341,7 @@ def learn(a, N, count, target, tr, held):
     ``a.batch``: the days a step sees, a number or several, each for its part of the epochs. A network that knows nothing yet gets on
     faster with many steps that see little, one that knows much with fewer that see more."""
     import torch
-    from muon import steps
+    from muon import paces, steps
     rng, aw, part = np.random.default_rng(a.seed), count.area, os.path.join(ROOT, a.out_dir, f"{a.name}.part")
 
     def loss(i, turned=None):
@@ -353,9 +353,7 @@ def learn(a, N, count, target, tr, held):
 
     lr = a.lr or 2e-3 * 64 / a.width
     opt = steps(N.net, a.steps, lr, a.decay, a.faster)
-    sizes = [a.batch] if isinstance(a.batch, int) else a.batch
-    sizes = [sizes[ep * len(sizes) // a.epochs] for ep in range(a.epochs)]
-    ahead = [b // min(sizes) for b in sizes]  # the size of the steps follows the days seen, not the steps made
+    sizes, ahead = paces(a.batch, a.epochs)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=sum(k * -(-len(tr) // b) for b, k in zip(sizes, ahead)), pct_start=0.2)
 
     def mean(ix):

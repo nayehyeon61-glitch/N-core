@@ -63,6 +63,14 @@ class Muon(torch.optim.Optimizer):
                     p.addcdiv_(s["m"], (s["v"] / (1 - b2 ** s["step"])).sqrt_().add_(g["eps"]), value=-lr / (1 - b1 ** s["step"]))
 
 
+def paces(batch, epochs):
+    """What a step sees in every epoch (``batch``: a number, or several, each for its part of the epochs), and how many times the schedule goes on
+    after it: the size of the steps follows what has been seen, not the number of the steps."""
+    sizes = [batch] if isinstance(batch, int) else batch
+    sizes = [sizes[ep * len(sizes) // epochs] for ep in range(epochs)]
+    return sizes, [b // min(sizes) for b in sizes]
+
+
 def steps(net, kind: str, lr: float, decay: float, faster: float = 1.0):
     """The optimiser of ``net``: ``kind`` adamw or muon, whose orthogonal steps are ``faster`` than the others."""
     if kind == "adamw":

@@ -5,7 +5,7 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "topo"))
-from muon import Muon, nearest_orthogonal, steps  # noqa: E402
+from muon import Muon, nearest_orthogonal, paces, steps  # noqa: E402
 
 from ncore.stochastic.panel import UNet  # noqa: E402
 
@@ -41,6 +41,12 @@ def test_the_kernels_inside_step_by_it_and_the_rest_by_adam():
             assert 0.6 * 0.5e-3 < d.square().mean().sqrt() < 1.25 * 0.5e-3, n
             u = nearest_orthogonal(p.grad.flatten(1))  # a first step goes along the gradient
             assert torch.allclose(d, -0.5e-3 * max(u.shape) ** 0.5 * u.view(p.shape), atol=1e-6), n
+
+
+def test_the_schedule_follows_what_has_been_seen():
+    assert paces(16, 3) == ([16, 16, 16], [1, 1, 1])
+    sizes, ahead = paces([4, 8, 16], 6)
+    assert sizes == [4, 4, 8, 8, 16, 16] and ahead == [1, 1, 2, 2, 4, 4]
 
 
 def test_a_fit_goes_on_where_it_was_stopped():
