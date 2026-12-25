@@ -98,9 +98,10 @@ class MatchedCreation(DayMaps):
 
     The rows of the day's end get the covariances of what the panel leaves (``carried``) on the modes, as good as the mesh has them; the flow takes their maps
     from there to where they belong on that day, and what it has moved them by comes back from the grid, which smooths the small scales, with a factor for
-    every row and degree. The mean of the day is moved by what goes with such a change of its end in the law.
+    every row and degree. A velocity learnt by least squares draws a little too small: one more linear map by degree ("even") gives the draws back the
+    covariances of what is left. The mean of the day is moved by what goes with such a change of its end in the law.
 
-    ``file``: what ``scripts/topo/day_matched.py fit`` keeps, "law" in it the maps by degree of ``law``."""
+    ``file``: what ``scripts/topo/day_matched.py fit`` keeps, "law" in it the maps by degree of ``law``, "even" the one of ``even``."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int = 4):
         ck = torch.load(file, map_location="cpu", weights_only=False)
@@ -112,7 +113,8 @@ class MatchedCreation(DayMaps):
         for q in self.flow.parameters():
             q.requires_grad_(False)
         use = ck["law"]["use"]
-        for k, v in (("T", use["T"]), ("q", np.asarray(use["q"])[None, :, None]), ("back", np.asarray(ck["law"]["back"])[:, np.asarray(pi.deg).astype(int)]), ("of_end", ck["law"]["of_end"]),
+        even = ck.get("even")
+        for k, v in (("T", use["T"]), ("even", np.eye(self.P)[None].repeat(len(use["T"]), 0) if even is None else even), ("q", np.asarray(use["q"])[None, :, None]), ("back", np.asarray(ck["law"]["back"])[:, np.asarray(pi.deg).astype(int)]), ("of_end", ck["law"]["of_end"]),
                      ("fwd", pi.fwd), ("from_modes", pi.inv.double() @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)):
             self._reg(k, v)
 
@@ -125,6 +127,6 @@ class MatchedCreation(DayMaps):
         start = maps(base @ self.from_modes / self.q)
         k = (known[:, :P].float() / unit[:, :P]) @ self.fwd @ self.from_modes
         moved = self.flow.draw(c[:, :-6], maps(k), maps(said[:, :P]), start, c[:, -6:], self.steps) - start
-        d = (base - drawn + ((moved.flatten(2) * self.q) @ self.to_modes) * self.back) @ self.inv
+        d = (by_degree(self.even, base + ((moved.flatten(2) * self.q) @ self.to_modes) * self.back, self.at) - drawn) @ self.inv
         mean = by_degree(self.of_end, (d / size[:, :P].float()) @ self.fwd, self.at) @ self.inv * size[:, P:].float()
         return w + (torch.cat([d, mean], 1) * unit).to(self.dtype)

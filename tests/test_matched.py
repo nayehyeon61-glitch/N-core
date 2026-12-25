@@ -162,9 +162,14 @@ def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
     dm.fit(a)
     ck = torch.load(tmp_path / "runs/topo/day_operator/m.matched.pt", weights_only=False)
     assert ck["years"] == [2001, 2002] and ck["law"]["creation"] == "c"
-    dm.tell(args(tmp_path, keep=str(tmp_path / "told.npz")))
-    out = capsys.readouterr().out
-    t = np.load(tmp_path / "told.npz")
+    told = lambda: (dm.tell(args(tmp_path, keep=str(tmp_path / "told.npz"))), np.load(tmp_path / "told.npz"))[1]  # noqa: E731
+    size = lambda t: np.einsum("dmpk,dmpk->pk", *[t["flow"].astype(np.float64) @ F.numpy()] * 2) / t["flow"].shape[0] / 4  # noqa: E731
+    before = size(told())
+    dm.even(a)  # what the network has made too large or too small
+    t = told()
+    out, E = capsys.readouterr().out, np.einsum("nrr->rn", ck["law"]["use"]["E"])[:, DEG]
+    off = [float(np.abs(np.log(s[:, DEG > 0].mean(1) / E[:, DEG > 0].mean(1))).max()) for s in (before, size(t))]
+    assert off[1] < 0.02 and off[1] < off[0]
     assert t["ix"].tolist() == list(range(2, 64)) and t["law"].shape == t["flow"].shape == (62, 4, P, 128) and "CRPS" in out
     # the panel has learnt next to nothing: what it leaves goes with the need of the day before. A draw of the law does so by chance, one that the flow has moved lies along it
     last = np.load(tmp_path / "2017/X.npy")[2:, -P:].reshape(62, P, 128).astype(np.float32) @ ref["to_modes"]
@@ -192,12 +197,13 @@ def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F8
     signs = np.concatenate([start_signs(), sg, sg]), sg
     flow = Matched(*signs, 8)
 
-    def file(T=1.0, of_end=0.0, weight=0.0, creation="op"):
+    def file(T=1.0, of_end=0.0, weight=0.0, creation="op", **even):
         torch.manual_seed(5)
         torch.nn.init.normal_(flow.net.last.weight, std=weight) if weight else torch.nn.init.zeros_(flow.net.last.weight)
         eye = np.eye(P)[None] * (np.arange(N) > 0)[:, None, None]
         torch.save({"state": flow.net.state_dict(), "width": 8, "blocks": 1, "signs": signs, "unit": ck["unit"], **{k: ck[k] for k in ("keep", "xyz", "cells_to_grid", "lat", "lon", "land", "height")},
-                    "law": {"creation": creation, "use": {"T": T * eye, "q": np.ones(P)}, "back": np.ones((P, N)) * (np.arange(N) > 0), "of_end": of_end * eye}}, tmp_path / "m.matched.pt")
+                    "law": {"creation": creation, "use": {"T": T * eye, "q": np.ones(P)}, "back": np.ones((P, N)) * (np.arange(N) > 0), "of_end": of_end * eye},
+                    **{k: v * eye for k, v in even.items()}}, tmp_path / "m.matched.pt")
         return str(tmp_path / "m.matched.pt")
 
     def day(**kw):
@@ -211,6 +217,8 @@ def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F8
     same = lambda a, b: torch.allclose(a, b, atol=2e-5 * float(was.abs().max()))  # noqa: E731
     m, got = day(matched=file())
     assert same(got[:, :P], was[:, :P] * on) and same(got[:, P:], was[:, P:])  # the flow has learnt nothing yet: the law's draw without its mean over the globe
+    m, got = day(matched=file(even=1.2))
+    assert same(got[:, :P], 1.2 * was[:, :P] * on)
     m, got = day(matched=file(T=3.0, of_end=0.5))
     assert same(got[:, :P], 3 * was[:, :P] * on)
     size = (m.end_panel.said @ m.end_panel.size_to_cells).exp()

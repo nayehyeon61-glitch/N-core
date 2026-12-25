@@ -7,8 +7,9 @@ years before those that it has learnt from, and those of its networks that have 
 ``answers``: what a panel says of the rows of the day's end, which the flow is for, on the days of the units; written beside their files, 8 bits a number.
 ``law``: the linear maps, degree by degree, that give draws of the creation's law (``--creation``), times the size that the panel gives to every place, the
 covariances of what it leaves: the base of the flow, for the lessons and for the panel that the forecasts use. ``fit``: the velocity; the last ``--hold``
-days of every unit choose the epoch. ``tell``: draws for days of a year that nobody has seen beside draws of the law, and what is right about them: size by
-scale, the share of the rest that the mean of the draws knows, CRPS.
+days of every unit choose the epoch. ``even``: one more such map, which gives the flow's draws the covariances that a velocity learnt by least squares has
+made a little too small. ``tell``: draws for days of a year that nobody has seen beside draws of the law, and what is right about them: size by scale, the
+share of the rest that the mean of the draws knows, CRPS.
 
 The units hold the need on the grid of the maps, and the way there and back smooths the small scales. So a draw goes the same way before its
 covariances are set beside those of what is left.
@@ -18,6 +19,7 @@ covariances are set beside those of what is left.
     python scripts/topo/day_matched.py answers --units 2017 --panel e6c
     python scripts/topo/day_matched.py law --units $U --known e5c --panel e6c --creation b6 --name m1
     python scripts/topo/day_matched.py fit --units $U --name m1 --width 64 --epochs 12
+    python scripts/topo/day_matched.py even --name m1
     python scripts/topo/day_matched.py tell --name m1
 """
 from __future__ import annotations
@@ -302,28 +304,66 @@ def fit(a):
     os.remove(part)
 
 
-@still
-def tell(a):
+def drawn(a, ref, ck):
+    """(the lessons of the unseen year, draws(i, M)): of the days i M draws each of the law's base and of the flow, [B, M, P, H · W] in units of the rows; the draws of
+    a day have the sum 0 at the start, like the members of a forecast."""
     import torch
-    from ncore.stochastic.matched import Matched
-    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
-    t0, ref, ck = time.time(), du.common(a), torch.load(file(a, "matched.pt"), map_location="cpu", weights_only=False)
+    from ncore.stochastic.matched import Matched, by_degree
     L = Lessons(a, ref, [str(a.year)], ck["law"]["panel"], ck["law"], "use")
     flow = Matched(*ck["signs"], ck["width"], ck["blocks"])
     flow.net.load_state_dict(ck["state"])
     flow.eval()
-    days, area, deg, M = np.arange(2, len(L), a.every_unseen), L.area, torch.as_tensor(L.deg), a.members
-    law = Law(ck["law"]["creation"], L, torch.Generator().manual_seed(a.seed))
-    out = {k: [] for k in ("known", "rest", "law", "flow")}
-    for i in np.array_split(days, -(-len(days) // 16)):
+    law, back = Law(ck["law"]["creation"], L, torch.Generator().manual_seed(a.seed)), torch.as_tensor(np.asarray(ck["law"]["back"])[:, L.deg]).float()
+    more = None if ck.get("even") is None else torch.as_tensor(ck["even"] - np.eye(L.P)).float()
+
+    def draws(i, M):
         known, size = L.panel(i)
         maps, fixed = L.shown(i)
         u = law.draw(len(i) * M, L.P).view(len(i), M, L.P, -1)
         u = (u - u.mean(1, keepdim=True)) * (M / (M - 1)) ** 0.5
-        more = lambda v: v.repeat_interleave(M, 0)  # noqa: E731
-        b = L.base(u.flatten(0, 1), more(size))
-        w = flow.draw(more(maps), more(L.maps(known)), more(L.maps(size)), L.maps(b), more(fixed), a.flow_steps)
-        for k, v in (("known", known), ("rest", L.need(i) - known), ("law", (b * L.q).view(len(i), M, L.P, -1)), ("flow", (w.flatten(2) * L.q).view(len(i), M, L.P, -1))):
+        each = lambda v: v.repeat_interleave(M, 0)  # noqa: E731
+        b = L.base(u.flatten(0, 1), each(size))
+        w = flow.draw(each(maps), each(L.maps(known)), each(L.maps(size)), L.maps(b), each(fixed), a.flow_steps).flatten(2) * L.q
+        if more is not None:
+            w = w + by_degree(more, (w @ L.to_modes) * back, L.at) @ L.to_grid
+        return [v.view(len(i), M, L.P, -1) for v in (b * L.q, w)]
+
+    return L, draws
+
+
+@still
+def even(a):
+    """The map by degree from the covariances of the flow's draws to those of what is left, both seen through the grid, kept as "even" in the flow's file."""
+    import torch
+    from ncore.stochastic.matched import carried
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    t0, ref, f = time.time(), du.common(a), file(a, "matched.pt")
+    ck = torch.load(f, map_location="cpu", weights_only=False)
+    ck.pop("even", None)
+    L, draws = drawn(a, ref, ck)
+    days, was = np.arange(2, len(L), a.every_unseen), 0.0
+    for i in np.array_split(days, -(-len(days) // 16)):
+        was = was + L.second(draws(i, a.members)[1].flatten(0, 1) @ L.to_modes)
+    was, to = was / (len(days) * a.members * np.bincount(L.deg)[:, None, None]), ck["law"]["use"]["E"]
+    ck["even"] = carried(was, to)
+    torch.save(ck, f + ".new")
+    os.replace(f + ".new", f)
+    n, size = np.bincount(L.deg)[1:, None], lambda C: np.einsum("nrr->nr", C)[1:]
+    print("size of the draws over that of what is left before the map: " + "  ".join(f"{k} {np.sqrt((n * size(was))[:, r0:r1].sum() / (n * size(to))[:, r0:r1].sum()):.3f}" for k, (r0, r1) in ref["rows"].items()) +
+          f" ({len(days)} days, {time.time() - t0:.0f} s)", flush=True)
+
+
+@still
+def tell(a):
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    t0, ref, ck = time.time(), du.common(a), torch.load(file(a, "matched.pt"), map_location="cpu", weights_only=False)
+    L, draws = drawn(a, ref, ck)
+    days, area, deg, M = np.arange(2, len(L), a.every_unseen), L.area, torch.as_tensor(L.deg), a.members
+    out = {k: [] for k in ("known", "rest", "law", "flow")}
+    for i in np.array_split(days, -(-len(days) // 16)):
+        known = L.panel(i)[0]
+        for k, v in zip(out, (known, L.need(i) - known, *draws(i, M))):
             out[k].append(v.half())
     out = {k: torch.cat(v).float() for k, v in out.items()}
     print(f"{len(days)} days of {a.year}, {M} draws of each ({time.time() - t0:.0f} s)")
@@ -349,7 +389,7 @@ def tell(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["answers", "law", "fit", "tell"])
+    ap.add_argument("mode", choices=["answers", "law", "fit", "even", "tell"])
     ap.add_argument("--name", help="runs/topo/day_operator/<name>.law.pt and .matched.pt")
     ap.add_argument("--units", nargs="+", default=[])
     ap.add_argument("--units-dir", default="runs/topo/units")
@@ -359,7 +399,7 @@ def main():
     ap.add_argument("--creation", default="b6")
     ap.add_argument("--some", type=int, default=1600, help="law: the most days of the units that are read, spread over all of them")
     ap.add_argument("--year", type=int, default=2017, help="the year that no panel has seen")
-    ap.add_argument("--every-unseen", type=int, default=4, help="tell: every so many days of the unseen year")
+    ap.add_argument("--every-unseen", type=int, default=4, help="even, tell: every so many days of the unseen year")
     ap.add_argument("--hold", type=int, default=45, help="fit: the last days of every unit are held out")
     ap.add_argument("--width", type=int, default=64)
     ap.add_argument("--blocks", type=int, default=1)
@@ -374,12 +414,12 @@ def main():
     ap.add_argument("--full", action="store_true", help="single instead of half precision")
     ap.add_argument("--pool", type=int, default=256, help="fit: draws of the law made anew every epoch, two of which are mixed for a lesson")
     ap.add_argument("--verbose", action="store_true")
-    ap.add_argument("--members", type=int, default=4, help="tell: draws of a day")
+    ap.add_argument("--members", type=int, default=4, help="even, tell: draws of a day")
     ap.add_argument("--flow-steps", type=int, default=4)
     ap.add_argument("--keep", help="tell: keeps known, rest and draws of the day's end in this file")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"answers": answers, "law": law, "fit": fit, "tell": tell}[a.mode](a)
+    {"answers": answers, "law": law, "fit": fit, "even": even, "tell": tell}[a.mode](a)
 
 
 if __name__ == "__main__":
