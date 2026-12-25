@@ -247,29 +247,41 @@ def used(L, ck):
     return f
 
 
-class ByTheBoard:
-    """What the board has to say to the flow (``day_reader.Topology``): the score of two draws of a day, taken from the flow as the core takes them, beside the state
-    that nature had at its end. ``ck``: the flow that the fit begins with, whose "gain" and "even" are kept."""
+class DayEnds:
+    """The states at the ends of the lessons' days as the board's networks are shown them, with what the flow makes of a day taken from it as the core takes it.
+    ``ck``: a flow, whose "gain" and "even" are used; ``size`` [P, 1] and ``limit`` [P, H]: of the board's network, its units and the largest that it is shown."""
+
+    def __init__(self, a, L, ck, size, limit):
+        self.steps, self.used, self.limit = a.flow_steps, used(L, ck), L.t.as_tensor(np.asarray(limit)).float()
+        self.unit = L.unit[0, :L.P] / L.t.as_tensor(np.asarray(size)).float().view(-1, 1)
+
+    def state(self, L, i, made):
+        """[B, P, H, W], from what is ``made`` where the days ``i`` arrive."""
+        from ncore.stochastic.panel import within
+        return within(L.maps((L.arrival(i) + made) * self.unit), self.limit)
+
+    def drawn(self, L, flow, law, i, turned=None, M: int = 2):
+        """``M`` states of each of the days ``i``, from draws that know nothing of one another."""
+        (known, size), (shown, fixed), each = L.panel(i), L.shown(i), lambda v: L.t.cat([v] * M)
+        b = L.base(law(M * len(i)), each(size))
+        w = flow.carry(each(shown), each(L.maps(known)), each(L.maps(size)), L.maps(b), each(fixed), self.steps, turned).flatten(2)
+        return [self.state(L, i, known + v) for v in self.used(b * L.q, w * L.q).chunk(M)]
+
+
+class ByTheBoard(DayEnds):
+    """What the board has to say to the flow (``day_reader.Topology``): the score of two draws of a day beside the state that nature had at its end, what they have more
+    than it, and their storms. ``ck``: the flow that the fit begins with."""
 
     def __init__(self, a, L, ck):
         from day_reader import Reader, Topology
-        self.topology, self.steps, self.used = Topology(Reader.of(file(a, "reader.pt", a.reader)), L.days.lat), a.flow_steps, used(L, ck)
-        self.topology.reader.net.half = not a.full
-        self.unit = L.unit[0, :L.P] / L.t.as_tensor(np.asarray(self.topology.reader.size)).float()[:, None]
-        some = np.linspace(0, len(L) - 1, 256).astype(int)
+        reader = Reader.of(file(a, "reader.pt", a.reader))
+        reader.net.half = not a.full
+        super().__init__(a, L, ck, reader.size, reader.limit)
+        self.topology, some = Topology(reader, L.days.lat), np.linspace(0, len(L) - 1, 256).astype(int)
         self.topology.fit((self.state(L, i, L.need(i)), L.shown(i)[1]) for i in np.array_split(some, 16))
 
-    def state(self, L, i, made):
-        """The day's end as the reader is shown it [B, P, H, W], from what is ``made`` where the days ``i`` arrive."""
-        from ncore.stochastic.panel import within
-        return within(L.maps((L.arrival(i) + made) * self.unit), self.topology.reader.limit)
-
     def __call__(self, L, flow, law, i, turned):
-        (known, size), (shown, fixed), two = L.panel(i), L.shown(i), lambda v: L.t.cat([v, v])
-        b = L.base(law(2 * len(i)), two(size))
-        w = flow.carry(two(shown), two(L.maps(known)), two(L.maps(size)), L.maps(b), two(fixed), self.steps, turned).flatten(2)
-        x = [self.state(L, i, known + v) for v in self.used(b * L.q, w * L.q).chunk(2)]
-        return self.topology(*x, self.state(L, i, L.need(i)), fixed, turned)
+        return self.topology(*self.drawn(L, flow, law, i, turned), self.state(L, i, L.need(i)), L.shown(i)[1], turned)
 
 
 def fit(a):
@@ -306,22 +318,26 @@ def fit(a):
     net.to(memory_format=torch.channels_last)
 
     def judged(L, ix):
-        """Of the days ix, with the same draws every time: the share of the velocity that is missed, the board's score, the complete storms over nature's (0 without a ``--reader``)."""
-        s, law.gen = np.zeros(5), torch.Generator().manual_seed(7)
+        """Of the days ix, with the same draws every time: the share of the velocity that is missed, the board's score, what all days have in excess, the complete storms
+        over nature's (0 without a ``--reader``)."""
+        s, more, law.gen = np.zeros(5), 0.0, torch.Generator().manual_seed(7)
         law.fill()
         with torch.no_grad():
             for i in np.array_split(ix, -(-len(ix) // 32)):
-                score, storms = board(L, flow, law, i, False) if board else (0.0, (0.0, 0.0))
+                score, excess, storms = board(L, flow, law, i, False) if board else (0.0, 0.0, (0.0, 0.0))
+                more = more + excess * len(i) / len(ix)
                 s += np.array([float(v) for v in (*missed(L, flow, law, i, law.gen, None), score, *storms)]) * len(i)
         law.gen = gen
-        return s[0] / s[1], s[2] / len(ix), s[3] / max(s[4], 1e-12)
+        return s[0] / s[1], s[2] / len(ix), a.together * float(board.topology.common(more, more)) if board else 0.0, s[3] / max(s[4], 1e-12)
 
-    by_board = lambda *v: f"; the board's score: {', '.join(f'{x:.4f}' for x in v[:-2])}; complete storms over nature's {v[-2]:.3f}, {v[-1]:.3f}" if board else ""  # noqa: E731
-    t0 = time.time()
+    def by_board(val, *fitted):
+        k = lambda n: ", ".join(f"{v[n]:.4f}" for v in val)  # noqa: E731
+        return f"; the board's score: {', '.join([*(f'{v:.4f}' for v in fitted), k(1)])}; in excess on every day: {k(2)}; complete storms over nature's: {k(3)}" if board else ""
+    t0, owed, n = time.time(), was.get("owed", 0.0) if first else 0.0, first * -(-len(tr) // a.batch)
     if board and not first:
         net.half = not a.full
         val = judged(L, held), judged(new, te)
-        print(f"  as it begins: missed on held-out days {val[0][0]:.4f}, {a.year} {val[1][0]:.4f}" + by_board(*(v[k] for k in (1, 2) for v in val)) + f" ({time.time() - t0:.0f} s)", flush=True)
+        print(f"  as it begins: missed on held-out days {val[0][0]:.4f}, {a.year} {val[1][0]:.4f}" + by_board(val) + f" ({time.time() - t0:.0f} s)", flush=True)
     for ep in range(first, a.epochs):
         law.fill()
         net.train()
@@ -334,17 +350,18 @@ def fit(a):
             turned, score = bool(rng.integers(2)), 0.0
             miss, all_ = missed(L, flow, law, i, gen, turned)
             miss.backward()
+            n += 1
             if board is not None:
-                score = board(L, flow, law, i[:a.scored], turned)[0]
-                (a.weight * all_.detach() * score).backward()
+                score, excess, _ = board(L, flow, law, i[:a.scored], turned)
+                (a.weight * all_.detach() * (score + a.together * board.topology.common(2 * owed, excess))).backward()
+                owed = a.memory * owed + (1 - a.memory) * excess.detach()  # after the step: a price that knew these draws would ask for less spread of them
             if torch.isfinite(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)):
                 opt.step()
-                seen += np.array([miss.item(), all_.item(), float(score)]) * len(i)
+                seen += np.array([miss.item(), all_.item(), float(score.detach()) if board else 0.0]) * len(i)
             sched.step()
-            n = (ep * len(perm) + j) / a.batch
             with torch.no_grad():
                 for k, q in net.state_dict().items():
-                    slow[k].lerp_(q, 1 - min(a.slow, (1 + n) / (10 + n)))
+                    slow[k].lerp_(q, 1 - min(a.slow, n / (9 + n)))
             if a.verbose and j // a.batch % 50 == 0:
                 print(f"    step {j // a.batch} of {-(-len(perm) // a.batch)}: missed {seen[0] / max(seen[1], 1e-9):.4f} ({time.time() - t0:.0f} s)", flush=True)
         net.eval()
@@ -352,18 +369,42 @@ def fit(a):
         fast = {k: v.clone() for k, v in net.state_dict().items()}
         net.load_state_dict(slow)
         val = judged(L, held), judged(new, te)
-        if val[0][0] + a.weight * val[0][1] < best:
-            best, state = val[0][0] + a.weight * val[0][1], {k: v.clone() for k, v in slow.items()}
+        if val[0][0] + a.weight * (val[0][1] + val[0][2]) < best:
+            best, state = val[0][0] + a.weight * (val[0][1] + val[0][2]), {k: v.clone() for k, v in slow.items()}
         net.load_state_dict(fast)
         torch.save({"asked": asked, "net": fast, "slow": slow, "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": rng.bit_generator.state, "gen": gen.get_state(), "drop": torch.get_rng_state(),
-                    "best": best, "state": state, "epochs": ep + 1}, part + ".new")
+                    "best": best, "state": state, "epochs": ep + 1, "owed": owed}, part + ".new")
         os.replace(part + ".new", part)
         print(f"  epoch {ep + 1}: of the velocity's square missed: fitted {seen[0] / seen[1]:.4f}, held-out days {val[0][0]:.4f}, {a.year} {val[1][0]:.4f} (1: the Gaussian law is all there is)"
-              + by_board(seen[2] / len(perm), *(v[k] for k in (1, 2) for v in val)) + f" ({time.time() - t0:.0f} s)", flush=True)
+              + by_board(val, seen[2] / len(perm)) + f" ({time.time() - t0:.0f} s)", flush=True)
         torch.save({"state": state, "width": a.width, "blocks": a.blocks, "signs": L.signs, "law": z, "years": sorted({L.days.dates[i].year for i in tr}), "unit": L.unit[0, :, 0],
                     "land": ref["st"]["land_sea_mask"], "height": ref["st"]["geopotential_at_surface"] / 9.81e3, **{k: ref[k] for k in ("keep", "rows", "lat", "lon", "xyz", "cells_to_grid")}, **had},
                    file(a, "matched.pt"))
     os.remove(part)
+
+
+@still
+def states(a):
+    """Keeps the state that one draw of the flow ``--name`` makes of every day of the ``--units``, and of some of the unseen year, for a reader of the board that is to
+    know such states too (``day_reader.py --also``)."""
+    import torch
+    from ncore.stochastic.matched import Matched
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    t0, ref, ck = time.time(), du.common(a), torch.load(file(a, "matched.pt"), map_location="cpu", weights_only=False)
+    board, z, gen = torch.load(file(a, "pt", a.board), map_location="cpu", weights_only=False), ck["law"], torch.Generator().manual_seed(a.seed)
+    flow, out = Matched(*ck["signs"], ck["width"], ck["blocks"]), []
+    flow.net.load_state_dict(ck["state"])
+    flow.eval()
+    flow.net.half = not a.full
+    for units, panel, side, every in ((a.units, z["known"], "lessons", 1), ([str(a.year)], z["panel"], "use", a.every_unseen)):
+        L = Lessons(a, ref, units, panel, z, side)
+        ends, law, days = DayEnds(a, L, ck, board["size"], board["limit"]), Law(z["creation"], L, gen, a.pool), np.arange(0, len(L), every)
+        for n, i in enumerate(np.array_split(days, -(-len(days) // 32))):
+            if n % 8 == 0:
+                law.fill()
+            out.append((ends.drawn(L, flow, law, i, M=1)[0].half().numpy(), L.shown(i)[1].half().numpy(), [L.days.dates[k].isoformat() for k in i]))
+        print(f"{len(days)} days of {' '.join(units)} ({time.time() - t0:.0f} s)", flush=True)
+    np.savez(a.keep, **{k: np.concatenate(v) for k, v in zip(("x", "fixed", "dates"), zip(*out))})
 
 
 def drawn(a, ref, ck):
@@ -468,7 +509,7 @@ def tell(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["answers", "law", "fit", "even", "tell"])
+    ap.add_argument("mode", choices=["answers", "law", "fit", "even", "tell", "states"])
     ap.add_argument("--name", help="runs/topo/day_operator/<name>.law.pt and .matched.pt")
     ap.add_argument("--units", nargs="+", default=[])
     ap.add_argument("--units-dir", default="runs/topo/units")
@@ -487,6 +528,8 @@ def main():
     ap.add_argument("--begin", help="fit: goes on from the weights of this matched creation")
     ap.add_argument("--reader", help="fit: the board's score of the draws (day_reader.py) is learnt from too; goes on from --begin, whose gain and even it keeps")
     ap.add_argument("--weight", type=float, default=1.0, help="fit: of that score beside the share of the velocity that is missed")
+    ap.add_argument("--together", type=float, default=32.0, help="fit: what the draws have in excess on every day counts as if so many days were scored together")
+    ap.add_argument("--memory", type=float, default=0.96, help="fit: of the running mean of that excess, a step; one that is too long swings")
     ap.add_argument("--scored", type=int, default=4, help="fit: so many days of every batch are drawn and scored")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
@@ -499,10 +542,11 @@ def main():
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--members", type=int, default=4, help="even, tell: draws of a day")
     ap.add_argument("--flow-steps", type=int, default=4)
-    ap.add_argument("--keep", help="tell: keeps known, rest and draws of the day's end in this file")
+    ap.add_argument("--keep", help="tell: keeps known, rest and draws of the day's end in this file; states: keeps them there")
+    ap.add_argument("--board", default="w1d", help="states: the board whose network is to be asked about them")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    {"answers": answers, "law": law, "fit": fit, "even": even, "tell": tell}[a.mode](a)
+    {"answers": answers, "law": law, "fit": fit, "even": even, "tell": tell, "states": states}[a.mode](a)
 
 
 if __name__ == "__main__":
