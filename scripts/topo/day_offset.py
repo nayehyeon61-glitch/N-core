@@ -7,8 +7,8 @@ each that followed.
 
 ``run`` lets the world ``--world`` make forecasts of ``--days`` days from every ``--every``-th day of ``--years``, those that its tables are fitted on, and keeps
 the states at the days' ends. ``fit`` sets them beside nature's: what the end of the first day has too much, and what every later day adds to that, in the mean
-and over the year (its cosine and sine). Only means around the circles of latitude are taken, to degree ``--top``: the rest of a forecast's error is not the same
-from day to day. Chance has its part in what so many starts say; the coefficients of a row are shrunk together until that part is gone.
+and over the year (its cosine and sine), to degree ``--top``. Chance has its part in what so many starts say, most of it in the small scales: the coefficients are
+shrunk until that part is gone (``shrunk``).
 
     python scripts/topo/day_offset.py run --world runs/topo/w11.arg --years 2009 2010 --out runs/topo/drift/w11
     python scripts/topo/day_offset.py fit --runs runs/topo/drift/w11 --name w11
@@ -30,19 +30,13 @@ import day_frame as df  # noqa: E402
 ROOT = df.ROOT
 
 
-def legendre(lat, top: int):
-    """[top + 1, …]: the Legendre polynomials of the sine of ``lat`` (degrees)."""
-    return np.stack([np.polynomial.legendre.legval(np.sin(np.deg2rad(lat)), c) for c in np.eye(top + 1)])
-
-
-def zonal(lat, fwd, inv, deg, top: int):
-    """[top + 1, M], orthonormal: what is the same around a circle of latitude, degree by degree, on the modes ``fwd`` [V, M], ``inv`` [M, V] of the cells at
-    ``lat`` (degrees); and how large a Legendre polynomial each is as a field."""
-    Z, L = np.zeros((top + 1, fwd.shape[1])), legendre(lat, top)
+def zonal(lat, fwd, deg):
+    """[N + 1, M]: of every degree the mode, of length 1, that is the same around the circles of latitude, on the modes ``fwd`` [V, M] of the cells at ``lat`` [V] (radians)."""
+    Z = np.zeros((int(deg.max()) + 1, fwd.shape[1]))
     for n, row in enumerate(Z):
-        c = L[n] @ fwd
+        c = np.polynomial.legendre.legval(np.sin(lat), np.eye(len(Z))[n]) @ fwd
         row[deg == n] = c[deg == n] / np.linalg.norm(c[deg == n])
-    return Z, ((Z @ inv) * L).sum(1) / (L * L).sum(1)
+    return Z
 
 
 def starts(a):
@@ -92,61 +86,64 @@ def run(a):
         if k == a.days - 1:
             kept[-a.days:] = [np.stack(kept[-a.days:], 1)]
             print(f"{sum(map(len, kept))} of {len(days)} starts ({time.time() - t0:.0f} s)", flush=True)
-    pi = m.pi
-    Z, size = zonal(np.asarray(m.mesh.lat, float), pi.fwd.double().numpy(), pi.inv.double().numpy(), np.asarray(pi.deg).astype(int), a.top)
-    np.savez(os.path.join(out, f"{name}.npz"), dates=[d.isoformat() for d in days], states=np.concatenate(kept), zonal=Z, size=size)
+    np.savez(os.path.join(out, f"{name}.npz"), dates=[d.isoformat() for d in days], states=np.concatenate(kept),
+             zonal=zonal(np.asarray(m.mesh.lat, float), m.pi.fwd.double().numpy(), np.asarray(m.pi.deg).astype(int)))
 
 
-def shrunk(c, S):
-    """The fit [3, P, n] of c [T, P, n] on the season S [T, 3], and what is left of it once chance has been taken off: the mean and the cycle of a row lose the share
-    that the errors of their coefficients have in the squares of these, all degrees but the first (the mean over the sphere) together."""
+def shrunk(c, S, deg, Z, kinds):
+    """The fit [3, P, M] of the days c [T, P, M] on the season S [T, 3] without what chance has in it. The coefficients of a kind of rows and of a degree lose, all
+    together, the share that their errors have in their squares: those of the mean over the year and of its cycle, those of what is the same around the circles of latitude
+    and of the rest, each by themselves."""
     G = np.linalg.inv(S.T @ S)
-    b = np.einsum("st,tpn->spn", G @ S.T, c)
-    var = (c - np.einsum("ts,spn->tpn", S, b)).var(0) * len(c) / (len(c) - 3) * np.diag(G)[:, None, None]
-    out = np.zeros_like(b)
-    for s in ((0,), (1, 2)):
-        for n in (slice(0, 1), slice(1, None)):
-            q = np.ix_(s, range(b.shape[1]), range(b.shape[2])[n])
-            much = (b[q] ** 2).sum((0, 2))
-            out[q] = b[q] * np.clip(1 - var[q].sum((0, 2)) / np.maximum(much, 1e-300), 0, None)[None, :, None]
-    return b, out, var
+    b = np.einsum("st,tpm->spm", G @ S.T, c)
+    left, out = c - np.einsum("ts,spm->tpm", S, b), np.zeros_like(b)
+    for n in range(len(Z)):
+        at = np.where(deg == n)[0]
+        z = Z[n, at]
+        ways = [(lambda v: (v @ z)[..., None], z[None])] + ([(lambda v: v - (v @ z)[..., None] * z, np.eye(len(at)))] if len(at) > 1 else [])
+        for take, back in ways:
+            x, var = take(b[..., at]), (take(left[..., at]) ** 2).sum((0, 2)) / (len(c) - 3)  # [3, P, ·], [P]
+            for s in ([0], [1, 2]):
+                for r0, r1 in kinds.values():
+                    much = (x[s, r0:r1] ** 2).sum(2) / (var[r0:r1] * np.diag(G)[s][:, None])  # 1 where there is nothing but chance
+                    out[np.ix_(s, range(r0, r1), at)] += max(0.0, 1 - 1 / much.mean()) * (x[s, r0:r1] @ back)
+    return out
 
 
 def fit(a):
     import torch
     from ncore.stochastic.panel import season
     z = df.load(a.collection, ())
-    on = {str(d)[:10]: i for i, d in enumerate(z["dates"])}
+    on, deg = {str(d)[:10]: i for i, d in enumerate(z["dates"])}, np.asarray(z["deg"]).astype(int)
     doy = np.array([dt.date.fromisoformat(d).timetuple().tm_yday - 1 for d in on])
     x, rows = df.rows_of(a.collection, "truth", 3, vapour=True)
     df.yearly(x, season(doy).astype(np.float64), np.isin([int(d[:4]) for d in on], a.train))
     files = [np.load(os.path.join(ROOT, a.runs, f)) for f in sorted(os.listdir(os.path.join(ROOT, a.runs))) if f.endswith(".npz")]
-    Z, D = files[0]["zonal"], files[0]["states"].shape[1]
-    e, days = [], []
+    few, e, days = np.where(deg <= a.top)[0], [], []
     for f in files:
+        Z = f["zonal"][:a.top + 1, few]
         for d, s in zip(f["dates"], f["states"]):
-            at = [on.get((dt.date.fromisoformat(str(d)) + dt.timedelta(days=k)).isoformat()) for k in range(D)]
+            at = [on.get((dt.date.fromisoformat(str(d)) + dt.timedelta(days=k)).isoformat()) for k in range(len(s))]
             if None not in at:
-                e.append((s - x[at]).astype(np.float64) @ Z.T)
+                e.append((s[..., few] - x[at][..., few]).astype(np.float64))
                 days.append(at)
     e, S = np.stack(e), season(doy).astype(np.float64)[np.array(days)]  # [starts, D, P, n], [starts, D, 3]
-    step = np.concatenate([e[:, :1], np.diff(e, axis=1)], 1)
-    parts = [(step[:, 0], S[:, 0])] + ([(step[:, 1:].reshape(-1, *step.shape[2:]), S[:, 1:].reshape(-1, 3))] if D > 1 else [])
-    fits = [shrunk(*p) for p in parts]
-    there = legendre([-60, -45, -30, -15, 0, 15, 30, 45, 60], len(Z) - 1) * files[0]["size"][:, None]
-    lev = {f"T{p}": rows["temp"][0] + i for i, p in a.levels}
-    print(f"{len(e)} starts of {D} days")
-    for name, (b, s, v), (c, q) in zip(("the first day", "every later day"), fits, parts):
-        half = np.arange(len(c)) % 2 == 0
-        got = shrunk(c[half], q[half])[1]
-        left, was = ((c[~half] - np.einsum("ts,spn->tpn", q[~half], g)).mean(0) for g in (got, np.zeros_like(got)))
-        r = {k: (float((left[r0:r1, 1:] ** 2).sum() / (was[r0:r1, 1:] ** 2).sum())) for k, (r0, r1) in rows.items()}
-        print(f"{name} adds, at 60S 45S 30S 15S 0 15N 30N 45N 60N: ln p (1e-5) " + " ".join(f"{u * 1e5:+.1f}" for u in s[0, rows["lnps"][0]] @ there)
-              + "".join(f"; {k} (K) " + " ".join(f"{u:+.3f}" for u in s[0, r0] @ there) for k, r0 in lev.items())
-              + "; of the square of the mean error left on the starts that it was not fitted on: " + " ".join(f"{k} {u:.2f}" for k, u in r.items()), flush=True)
-    out = os.path.join(ROOT, f"runs/topo/day_operator/{a.name}.drift.pt")
-    torch.save({"days": torch.tensor(np.stack([-(s @ Z) for _, s, _ in fits])).float(), "runs": a.runs, "starts": len(e), "top": len(Z) - 1}, out)
-    print(f"→ {os.path.relpath(out, ROOT)}")
+    step, out = np.concatenate([e[:, :1], np.diff(e, axis=1)], 1), np.zeros((min(2, e.shape[1]), 3, *x.shape[1:]))
+    print(f"{len(e)} starts of {e.shape[1]} days")
+    for k, name in enumerate(("the first day", "every later day")[:len(out)]):
+        c, q = (step[:, 0], S[:, 0]) if k == 0 else (step[:, 1:].reshape(-1, *step.shape[2:]), S[:, 1:].reshape(-1, 3))
+        s, half, left, was = shrunk(c, q, deg[few], Z, rows), np.arange(len(c)) % 2 == 0, 0.0, 0.0
+        out[k][..., few] = -s
+        for h in (half, ~half):
+            left = left + (c[~h] - np.einsum("ts,spm->tpm", q[~h], shrunk(c[h], q[h], deg[few], Z, rows))).mean(0) ** 2
+            was = was + c[~h].mean(0) ** 2
+        size = lambda v, r: float(np.sqrt((v[r[0]:r[1]] ** 2).sum(1).mean()))  # noqa: E731
+        print(f"{name}: " + "; ".join(f"{v} {size(s[0], r) / size(x.std(0)[..., few], r):.4f} of nature's spread, along the circles of latitude {size(s[0] - s[0] @ Z.T @ Z, r) / size(s[0], r):.2f} of it, "
+                                      f"cycle {size(s[1], r) / size(s[0], r):.2f} {size(s[2], r) / size(s[0], r):.2f}, left of the mean error on the other half of the starts "
+                                      f"{left[r[0]:r[1]].sum() / was[r[0]:r[1]].sum():.2f}" for v, r in rows.items()), flush=True)
+    path = os.path.join(ROOT, f"runs/topo/day_operator/{a.name}.drift.pt")
+    torch.save({"days": torch.tensor(out).float(), "runs": a.runs, "starts": len(e), "top": a.top}, path)
+    print(f"→ {os.path.relpath(path, ROOT)}")
 
 
 def main():
@@ -167,7 +164,6 @@ def main():
     ap.add_argument("--train", type=int, nargs="+", default=list(range(2009, 2017)), help="the years that the yearly cycles are fitted on")
     ap.add_argument("--name", default=None)
     a = ap.parse_args()
-    a.levels = ((4, 250), (7, 500), (10, 850))
     {"run": run, "fit": fit}[a.mode](a)
 
 

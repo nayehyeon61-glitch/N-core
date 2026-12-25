@@ -49,34 +49,42 @@ def test_a_day_of_a_forecast_is_given_what_it_needs_besides(rows, tmp_path):  # 
         with_drift(rows, tmp_path, days[:, :, 1:])
 
 
-def test_the_drift_is_found_in_forecasts_and_taken_back(tmp_path, monkeypatch):
+def test_the_zonal_modes_are_those_of_the_sphere(rows):  # noqa: F811
+    import day_offset as do
+    from ncore.manifold import SphereMesh
+    pi, lat = model(rows[0]).pi, np.asarray(SphereMesh.icosahedral(2).lat, float)
+    Z = do.zonal(lat, pi.fwd.double().numpy(), np.asarray(pi.deg).astype(int))
+    f = Z @ pi.inv.double().numpy()
+    for n, want in enumerate((np.ones_like(lat), np.sin(lat), 1.5 * np.sin(lat) ** 2 - 0.5)):
+        assert abs(np.corrcoef(f[n], want)[0, 1] if n else 1.0) > 0.999 and np.abs(f[n] / f[n].max() - want / want.max()).max() < 0.03
+
+
+def test_the_drift_is_found_in_forecasts_and_taken_back(tmp_path, monkeypatch, capsys):
     """Nature with weather of her own, forecasts that lose the same in every day after the first and are wrong by chance besides."""
     import day_offset as do
-    rng, deg = np.random.default_rng(0), np.array([n for n in range(4) for _ in range(2 * n + 1)])
+    from ncore.stochastic.panel import season
+    rng, deg = np.random.default_rng(0), np.array([n for n in range(6) for _ in range(2 * n + 1)])
     M, on = len(deg), [dt.date(2013, 1, 1) + dt.timedelta(days=i) for i in range(730)]
-    names = {"zeta": (0, 2), "temp": (2, 4), "lnps": (4, 5), "q": (5, 7)}
-    truth = rng.normal(size=(730, 7, M))
+    truth, names = rng.normal(size=(730, 7, M)), {"zeta": (0, 2), "temp": (2, 4), "lnps": (4, 5), "q": (5, 7)}
     monkeypatch.setattr(do, "ROOT", str(tmp_path))
     monkeypatch.setattr(do.df, "load", lambda *a, **k: {"dates": np.array([d.isoformat() for d in on]), "deg": deg})
     monkeypatch.setattr(do.df, "rows_of", lambda *a, **k: (truth.copy(), dict(names)))
-    Z = np.zeros((4, M))
-    Z[range(4), [0, 2, 6, 12]] = 1.0  # the zonal mode of every degree
-    from ncore.stochastic.panel import season
-    lost = np.zeros((3, 7, 4))
-    lost[0, 4, 2], lost[0, 2, 1], lost[1, 2, 1] = -3.0, 0.5, 0.8  # the pressure in the mean, a temperature with a yearly cycle
+    Z = np.eye(M)[[n * (n + 1) for n in range(6)]]  # the zonal mode of every degree
+    S = season(np.array([d.timetuple().tm_yday - 1 for d in on])).astype(np.float64)
+    clean, lost = truth.copy(), np.zeros((3, 7, M))
+    do.df.yearly(clean, S)
+    # the pressure along the circles of latitude in the mean, a temperature with a yearly cycle, a vorticity that is not the same around them
+    lost[0, 4, 6], lost[0, 2, 2], lost[1, 2, 2], lost[0, :2, 1], lost[0, 6, 20] = -3.0, 1.0, 1.6, 2.0, 1.5
     os.makedirs(tmp_path / "runs/topo/day_operator")
     os.makedirs(tmp_path / "w")
-    clean = truth.copy()
-    do.df.yearly(clean, season(np.array([d.timetuple().tm_yday - 1 for d in on])).astype(np.float64))
     for y in (0, 365):
         s = np.arange(y, y + 360, 4)
-        S = season(np.array([on[i + 1].timetuple().tm_yday - 1 for i in s])).astype(np.float64)
         e1 = rng.normal(size=(len(s), 7, M))
-        e2 = e1 + rng.normal(size=(len(s), 7, M)) + np.einsum("ts,spn->tpn", S, lost) @ Z
-        np.savez(tmp_path / f"w/{y}.npz", dates=[on[i].isoformat() for i in s], states=np.stack([clean[s] + e1, clean[s + 1] + e2], 1), zonal=Z, size=np.ones(4))
-    do.fit(SimpleNamespace(collection="", runs="w", name="w", train=[2013, 2014], levels=((0, 250), (1, 500))))
-    got = torch.load(tmp_path / "runs/topo/day_operator/w.drift.pt", weights_only=False)["days"].numpy()
-    assert got.shape == (2, 3, 7, M)
-    assert not got[..., [m for m in range(M) if m not in (0, 2, 6, 12)]].any()  # nothing but means around the circles of latitude
-    want = -lost @ Z
-    assert ((got[1] - want) ** 2).sum() < 0.05 * (want**2).sum() and (got[0] ** 2).sum() < 0.05 * (want**2).sum()
+        e2 = e1 + rng.normal(size=(len(s), 7, M)) + np.einsum("ts,spm->tpm", S[s + 1], lost)
+        np.savez(tmp_path / f"w/{y}.npz", dates=[on[i].isoformat() for i in s], states=np.stack([clean[s] + e1, clean[s + 1] + e2], 1), zonal=Z)
+    do.fit(SimpleNamespace(collection="", runs="w", name="w", train=[2013, 2014], top=4))
+    got, out = torch.load(tmp_path / "runs/topo/day_operator/w.drift.pt", weights_only=False)["days"].numpy(), capsys.readouterr().out
+    assert got.shape == (2, 3, 7, M) and not got[..., deg > 4].any() and "180 starts of 2 days" in out
+    raw = 180 ** -1 * 5 * 7 * 25  # what chance alone would leave in the fit of every coefficient
+    assert ((got[1] + lost) ** 2).sum() < 0.5 * raw and (got[0] ** 2).sum() < 0.35 * raw
+    assert np.allclose(got[1][0, 4, 6], 3.0, atol=0.3) and np.allclose(got[1][0, :2, 1], -2.0, atol=0.4)
