@@ -14,6 +14,7 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
     python scripts/topo/day_units.py in_bytes --units u4 u5    # units of before 12-25, written in half precision
     python scripts/topo/day_units.py earlier --units u3 u4    # how the analysis changed in the six hours before every start (§65.63)
+    python scripts/topo/day_units.py make --collection runs/topo/frame/s2009 --starts data/era5_5p625_06utc_calm --hour 6 --apart held --unit s2009    # days that begin at another hour (§65.68)
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
     python scripts/topo/day_units.py fit --units u3 u4 --begin e6w --earlier --hide .33 --epochs 12 --name e9w    # shown those six hours too
     python scripts/topo/day_units.py places --begin e3an e3aw --units u3 u4 --name q3a    # the last layer of both read as one, place by place
@@ -98,10 +99,16 @@ class OnGrid:
         return (self.v[i] @ self.G) / self.unit
 
 
+def begins(a, unit):
+    """[T]: when the days of a unit begin (UTC)."""
+    z = np.load(os.path.join(ROOT, a.units_dir, unit, "days.npz"))
+    return z["dates"].astype("datetime64[h]") + np.timedelta64(int(z["hour"]) if "hour" in z.files else 18, "h")
+
+
 def put(a, ref, unit, dates, arrival, last, w):
     """The files of a unit: X [T, C, H, W], what the network is shown (``day_end.channels``: the start's maps, the rows of the
     arrival and of what the day before needed), and target [T, 2P, H · W], what it is asked for. ``arrival``, ``last``, ``w``: the
-    rows [T, …, M] on the modes."""
+    rows [T, …, M] on the modes. The days begin at ``--hour`` UTC of their dates."""
     out, H, W, keep = os.path.join(ROOT, a.units_dir, unit), len(ref["lat"]), len(ref["lon"]), ref["keep"]
     os.makedirs(out, exist_ok=True)
     maps = {(y, v): np.load(os.path.join(ROOT, a.starts, str(y), f"{v}.npy"), mmap_mode="r") for y in sorted({d.year for d in dates}) for v in keep["start"]}
@@ -115,7 +122,7 @@ def put(a, ref, unit, dates, arrival, last, w):
             X, target = (Bytes(os.path.join(out, f"{k}.npy"), (len(dates), *s)) for k, s in (("X", x.shape[1:]), ("target", (w.shape[1], H * W))))
         X[i], target[i] = x, left[i]
     X.flush(), target.flush()
-    np.savez(os.path.join(out, "days.npz"), dates=np.array([d.isoformat() for d in dates]))
+    np.savez(os.path.join(out, "days.npz"), dates=np.array([d.isoformat() for d in dates]), hour=a.hour)
     print(f"{unit}: {len(dates)} days {dates[0]} … {dates[-1]}, X {X.shape}, target {target.shape}", flush=True)
 
 
@@ -147,7 +154,8 @@ def common(a):
 
 def make(a):
     """The two files of a unit from its collection: the annihilation of ``--tables`` acts on the collected forecasts, what it leaves is
-    what the network is asked for. The first day of a run of days has none before it and is left out."""
+    what the network is asked for. The first day of a run of days has none before it and is left out, and so is every day that shares
+    hours with one of the unit ``--apart``: the held-out days have to stay unseen when the same years are cut at another hour."""
     import torch
     from ncore.stochastic.annihilation import Blocks, slices
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
@@ -170,6 +178,11 @@ def make(a):
     x, last = anomaly(rows("start"), modes(law["start"] - xbar)), anomaly(rows("err", 3), need[3])
     at = {d: i for i, d in enumerate(dates)}
     day = np.array([i for i, d in enumerate(dates) if d - dt.timedelta(days=1) in at])
+    if a.apart:
+        begin = np.array([dates[i].isoformat() for i in day]).astype("datetime64[h]") + np.timedelta64(a.hour, "h")
+        shared = np.abs(begin[:, None] - begins(a, a.apart)).min(1) < np.timedelta64(24, "h")
+        print(f"{shared.sum()} of {len(day)} days share hours with the days of {a.apart} and are left out", flush=True)
+        day = day[~shared]
     prev = np.array([at[dates[i] - dt.timedelta(days=1)] for i in day])
     last = last[prev]
     deg, blocks = slices(z["deg"]), Blocks(z["inv"], z["fwd"], z["deg"])
@@ -217,23 +230,28 @@ def in_bytes(a):
 
 
 def earlier(a):
-    """earlier.npy beside the files of the units ``--units``: how the analysis changed in the six hours before the start of every day, 12 → 18 UTC, both without the
-    standing tide of their hour, as the starts are. u, v, T, q, z on the levels and the surface pressure [T, 5 L + 1, H, W] in their own units (``Bytes``). Read
-    straight from the public archive, a variable of a year at a time: nothing else of it touches the disk."""
+    """earlier.npy beside the files of the units ``--units``: how the analysis changed in the six hours before the start of every day (12 → 18 UTC, or before the hour
+    at which the days of the unit begin), both without the standing tide of their hour, as the starts are. u, v, T, q, z on the levels and the surface pressure
+    [T, 5 L + 1, H, W] in their own units (``Bytes``). Read straight from the public archive, a variable of a year at a time: nothing else of it touches the disk.
+    ``--six`` DIR: from the 6-hourly analyses that are on the disk."""
     from hourly import streamed, tide_season
-    tide, record, t0 = [np.load(os.path.join(ROOT, a.starts, f"tide_{h}.npz")) for h in (12, 18)], streamed(a.workers), time.time()
+    record, t0 = streamed(a.workers) if a.six == "archive" else lambda y, v: np.load(os.path.join(ROOT, a.six, str(y), f"{v}.npy"), mmap_mode="r"), time.time()
     for u in a.units:
         file = os.path.join(ROOT, a.units_dir, u, "earlier.npy")
         if os.path.exists(beside(file)):
             continue
-        dates, out = [dt.date.fromisoformat(str(d)) for d in np.load(os.path.join(ROOT, a.units_dir, u, "days.npz"))["dates"]], None
+        begin = begins(a, u)
+        dates, hour, out = begin.astype("datetime64[D]").tolist(), int(begin[0].astype(int) % 24), None
+        if hour < 6:
+            raise SystemExit(f"{u}: the six hours before {hour:02d} UTC lie in the day before")
+        tide = [np.load(os.path.join(ROOT, a.starts, f"tide_{h:02d}.npz")) for h in (hour - 6, hour)]
         for y in sorted({d.year for d in dates}):
             on, x = np.array([k for k, d in enumerate(dates) if d.year == y]), []
             day = [dates[k].timetuple().tm_yday - 1 for k in on]
             for v in EARLIER:
                 six = record(y, v)
                 S = tide_season(len(six) // 4)[day]
-                was, now = (six[h::4][day] - np.tensordot(S, w[v], 1).astype(np.float32) for h, w in zip((2, 3), tide))
+                was, now = (six[h::4][day] - np.tensordot(S, w[v], 1).astype(np.float32) for h, w in zip((hour // 6 - 1, hour // 6), tide))
                 x.append((now.clip(0) - was.clip(0) if v == "q" else now - was).reshape(len(on), -1, *six.shape[-2:]))
             x = np.concatenate(x, 1)
             if out is None:
@@ -301,6 +319,8 @@ def fit(a):
     dates = D.dates
     tr, held, te = np.split(np.arange(len(dates)), X.at[-3:-1])
     if a.remade:
+        if any((begins(a, u).astype(int) % 24 != 18).any() for u in a.units):
+            raise SystemExit("the fine part is known of starts at 18 UTC only")
         X = de.Remade(X, dates, [os.path.join(ROOT, f) for f in a.remade], ref["keep"]["start"], ref["levels"])
         tr, held, te = (ix[X.there[ix]] for ix in (tr, held, te))
         print(f"the start's fine part as {a.remade[0]} knows it from the day before", flush=True)
@@ -449,6 +469,9 @@ def main():
                     "knows; and what its law leaves of the years that it has not seen (runs/topo/fine/f2.pt runs/topo/fine/f2_2017.pt)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8, help="earlier: pieces of the archive fetched at a time")
+    ap.add_argument("--hour", type=int, default=18, help="make: that of --starts (UTC), at which the days begin")
+    ap.add_argument("--apart", metavar="UNIT", help="make: days that share hours with the days of this unit are left out (held)")
+    ap.add_argument("--six", default="archive", help="earlier: the 6-hourly analyses, a directory or the public archive")
     a = ap.parse_args()
     for k in ("begin", "blocks", "batch"):  # one of them is no list
         if isinstance(getattr(a, k), list) and len(getattr(a, k)) == 1:

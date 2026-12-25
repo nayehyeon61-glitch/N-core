@@ -240,7 +240,7 @@ def test_the_six_hours_before_the_starts_are_read_from_the_archive(tmp_path, mon
     dates = [dt.date(2004, 12, 31), *(dt.date(2003, 5, 1) + dt.timedelta(days=k) for k in range(5)), dt.date(2004, 1, 1)]
     os.makedirs(tmp_path / "u")
     np.savez(tmp_path / "u" / "days.npz", dates=np.array([d.isoformat() for d in dates]))
-    a = argparse.Namespace(units=["u"], units_dir=str(tmp_path), starts=str(tmp_path), workers=1)
+    a = argparse.Namespace(units=["u"], units_dir=str(tmp_path), starts=str(tmp_path), workers=1, six="archive")
     du.earlier(a)
     got, name = du.Files([tmp_path / "u" / "earlier.npy"])[np.arange(7)], {v: k for k, v in short.items()}
     for k, d in enumerate(dates):
@@ -254,6 +254,21 @@ def test_the_six_hours_before_the_starts_are_read_from_the_archive(tmp_path, mon
     assert len(fetched) == 12
     du.earlier(a)
     assert len(fetched) == 12  # it is there
+
+    os.makedirs(tmp_path / "s")  # days that begin at 06 UTC, from analyses on the disk
+    np.savez(tmp_path / "s" / "days.npz", dates=np.array([d.isoformat() for d in dates]), hour=6)
+    for h, t in ((0, tide[12]), (6, tide[18])):
+        np.savez(tmp_path / f"tide_{h:02d}.npz", **t)
+    for y in days:
+        os.makedirs(tmp_path / "six" / str(y))
+        for v in du.EARLIER:
+            np.save(tmp_path / "six" / str(y) / f"{v}.npy", np.roll(six[y, name[v]], -2, 0))  # 12 and 18 UTC at the places of 00 and 06
+    du.earlier(argparse.Namespace(**{**vars(a), "units": ["s"], "six": str(tmp_path / "six")}))
+    assert len(fetched) == 12 and np.allclose(du.Files([tmp_path / "s" / "earlier.npy"])[np.arange(7)], got, atol=1e-6)
+    np.savez(tmp_path / "s" / "days.npz", dates=np.array([d.isoformat() for d in dates]), hour=0)
+    os.remove(tmp_path / "s" / "earlier.size.npy")
+    with pytest.raises(SystemExit, match="day before"):
+        du.earlier(argparse.Namespace(**{**vars(a), "units": ["s"]}))
 
 
 def test_a_start_with_only_what_is_known_of_its_fine_part(tmp_path):
@@ -337,7 +352,8 @@ def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F81
     os.makedirs(tmp_path / "units")
     torch.save(ref, tmp_path / "units" / "reference.pt")
 
-    du.make(argparse.Namespace(units_dir=str(tmp_path / "units"), tables=str(tmp_path / "pi.pt"), collection=str(tmp_path / "c"), starts=str(tmp_path / "starts"), unit="u"))
+    a = argparse.Namespace(units_dir=str(tmp_path / "units"), tables=str(tmp_path / "pi.pt"), collection=str(tmp_path / "c"), starts=str(tmp_path / "starts"), unit="u", hour=18, apart=None)
+    du.make(a)
     X, target = (du.Files([tmp_path / "units" / "u" / f"{k}.npy"])[np.arange(len(day))].astype(np.float64) for k in ("X", "target"))
     assert [dt.date.fromisoformat(str(d)) for d in np.load(tmp_path / "units" / "u" / "days.npz")["dates"]] == [dates[i] for i in day]
     same = lambda a, b: np.abs(a - b).max() < 5e-3 * np.abs(b).max()  # noqa: E731  (a byte: half of 1/127)
@@ -347,3 +363,11 @@ def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F81
     assert same(then[:, 0], on_grid((f + e - left)[day, 3]) / 2) and same(then[:, 1], on_grid(e[[i - 1 for i in day], 3]) / 0.5)
     yday = [dates[i].timetuple().tm_yday - 1 for i in day]
     assert same(X[:, :-2 * P], start_channels({v: m[yday] for v, m in maps.items()}, season(yday), keep["start"], levels))
+
+    os.makedirs(tmp_path / "units" / "held")  # the same days, begun at 06 UTC, beside held-out ones that begin at 18 UTC as units of before say nothing of
+    np.savez(tmp_path / "units" / "held" / "days.npz", dates=np.array([dates[i].isoformat() for i in (4, 5, 15)]))
+    du.make(argparse.Namespace(**{**vars(a), "unit": "s", "hour": 6, "apart": "held"}))
+    rest = [k for k, i in enumerate(day) if i not in (4, 5, 6, 15, 16)]
+    assert np.array_equal(du.begins(a, "s"), np.array([f"{dates[day[k]]}T06" for k in rest], "datetime64[h]")) and du.begins(a, "u")[0] == np.datetime64(f"{dates[1]}T18")
+    X6, target6 = (du.Files([tmp_path / "units" / "s" / f"{k}.npy"])[np.arange(len(rest))] for k in ("X", "target"))
+    assert np.allclose(X6, X[rest], atol=1e-5) and np.allclose(target6, target[rest], atol=1e-5)
