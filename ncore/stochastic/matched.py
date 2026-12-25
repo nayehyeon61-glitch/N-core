@@ -98,10 +98,11 @@ class MatchedCreation(DayMaps):
 
     The rows of the day's end get the covariances of what the panel leaves (``carried``) on the modes, as good as the mesh has them; the flow takes their maps
     from there to where they belong on that day, and what it has moved them by comes back from the grid, which smooths the small scales, with a factor for
-    every row and degree. A velocity learnt by least squares draws a little too small: one more linear map by degree ("even") gives the draws back the
-    covariances of what is left. The mean of the day is moved by what goes with such a change of its end in the law.
+    every row and degree. In it is also how much of such a motion has been right on days that nobody has seen ("gain"). A velocity learnt by least squares
+    draws a little too small: one more linear map by degree ("even") gives the draws back the covariances of what is left. The mean of the day is moved by
+    what goes with such a change of its end in the law.
 
-    ``file``: what ``scripts/topo/day_matched.py fit`` keeps, "law" in it the maps by degree of ``law``, "even" the one of ``even``."""
+    ``file``: what ``scripts/topo/day_matched.py fit`` keeps, "law" in it the maps by degree of ``law``, "gain" [P, N + 1] and "even" those of ``even``."""
 
     def __init__(self, pi, file: str, levels_hpa, steps: int = 4):
         ck = torch.load(file, map_location="cpu", weights_only=False)
@@ -113,8 +114,9 @@ class MatchedCreation(DayMaps):
         for q in self.flow.parameters():
             q.requires_grad_(False)
         use = ck["law"]["use"]
-        even = ck.get("even")
-        for k, v in (("T", use["T"]), ("even", np.eye(self.P)[None].repeat(len(use["T"]), 0) if even is None else even), ("q", np.asarray(use["q"])[None, :, None]), ("back", np.asarray(ck["law"]["back"])[:, np.asarray(pi.deg).astype(int)]), ("of_end", ck["law"]["of_end"]),
+        N, deg = len(use["T"]), np.asarray(pi.deg).astype(int)
+        for k, v in (("T", use["T"]), ("even", ck.get("even", np.eye(self.P)[None].repeat(N, 0))), ("q", np.asarray(use["q"])[None, :, None]), ("of_end", ck["law"]["of_end"]),
+                     ("back", (np.asarray(ck["law"]["back"]) * ck.get("gain", np.ones((self.P, N))))[:, deg]),
                      ("fwd", pi.fwd), ("from_modes", pi.inv.double() @ torch.as_tensor(np.asarray(ck["cells_to_grid"], np.float64)).T)):
             self._reg(k, v)
 

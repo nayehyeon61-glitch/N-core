@@ -58,6 +58,16 @@ def test_the_flow_begins_as_the_law_and_knows_no_hemisphere():
     assert float(here.detach().abs().max()) > 1e-3 and torch.allclose(flow.mirror.back(there), here, atol=1e-5) and torch.allclose(c.flip(-2), size)
 
 
+def test_a_motion_counts_as_far_as_it_has_been_right():
+    g, deg, rows = torch.Generator().manual_seed(0), np.repeat(np.arange(13), 2 * np.arange(13) + 1), {"zeta": [0, 2], "lnps": [2, 3]}
+    true, wrong = torch.randn(2, 400, 3, len(deg), generator=g)
+    small = torch.as_tensor(deg >= 6).float()
+    said = torch.where(torch.arange(3)[:, None] < 2, small * true + (1 - small) * wrong, 0.8 * true)  # the first kind of rows is wrong about the large scales, the other says a little too little
+    got = dm.right(true + torch.randn(true.shape, generator=g), said, deg, rows)
+    assert (got[:, 0] == 0).all() and np.allclose(got[:2, 1:4], 0, atol=0.03) and np.allclose(got[:2, 9:], 1, atol=0.03) and np.allclose(got[2, 1:], 1.25, atol=0.05)
+    assert np.array_equal(got[0], got[1])
+
+
 def small(d, monkeypatch):
     """Units in which the need of a day is told by the maps that it is shown, by what arrives and by the need of the day before."""
     rng, lat, lon, P = np.random.default_rng(0), -90 + 180 * (np.arange(8) + 0.5) / 8, 360.0 * np.arange(16) / 16, 4
@@ -166,7 +176,8 @@ def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
     size = lambda t: np.einsum("dmpk,dmpk->pk", *[t["flow"].astype(np.float64) @ F.numpy()] * 2) / t["flow"].shape[0] / 4  # noqa: E731
     before = size(told())
     dm.even(a)  # what the network has made too large or too small
-    t = told()
+    t, g = told(), torch.load(tmp_path / "runs/topo/day_operator/m.matched.pt", weights_only=False)["gain"]
+    assert (g[:, 0] == 0).all() and (g[:, 1:] > 0.8).all() and (g[:, 1:] < 1.5).all()
     out, E = capsys.readouterr().out, np.einsum("nrr->rn", ck["law"]["use"]["E"])[:, DEG]
     off = [float(np.abs(np.log(s[:, DEG > 0].mean(1) / E[:, DEG > 0].mean(1))).max()) for s in (before, size(t))]
     assert off[1] < 0.02 and off[1] < off[0]
@@ -197,13 +208,13 @@ def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F8
     signs = np.concatenate([start_signs(), sg, sg]), sg
     flow = Matched(*signs, 8)
 
-    def file(T=1.0, of_end=0.0, weight=0.0, creation="op", **even):
+    def file(T=1.0, of_end=0.0, weight=0.0, creation="op", even=None, gain=None):
         torch.manual_seed(5)
         torch.nn.init.normal_(flow.net.last.weight, std=weight) if weight else torch.nn.init.zeros_(flow.net.last.weight)
         eye = np.eye(P)[None] * (np.arange(N) > 0)[:, None, None]
         torch.save({"state": flow.net.state_dict(), "width": 8, "blocks": 1, "signs": signs, "unit": ck["unit"], **{k: ck[k] for k in ("keep", "xyz", "cells_to_grid", "lat", "lon", "land", "height")},
                     "law": {"creation": creation, "use": {"T": T * eye, "q": np.ones(P)}, "back": np.ones((P, N)) * (np.arange(N) > 0), "of_end": of_end * eye},
-                    **{k: v * eye for k, v in even.items()}}, tmp_path / "m.matched.pt")
+                    **({} if even is None else {"even": even * eye}), **({} if gain is None else {"gain": np.full((P, N), gain)})}, tmp_path / "m.matched.pt")
         return str(tmp_path / "m.matched.pt")
 
     def day(**kw):
@@ -219,6 +230,8 @@ def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F8
     assert same(got[:, :P], was[:, :P] * on) and same(got[:, P:], was[:, P:])  # the flow has learnt nothing yet: the law's draw without its mean over the globe
     m, got = day(matched=file(even=1.2))
     assert same(got[:, :P], 1.2 * was[:, :P] * on)
+    _, got = day(matched=file(weight=0.3, gain=0.0))  # a motion of which nothing is right
+    assert same(got[:, :P], was[:, :P] * on)
     m, got = day(matched=file(T=3.0, of_end=0.5))
     assert same(got[:, :P], 3 * was[:, :P] * on)
     size = (m.end_panel.said @ m.end_panel.size_to_cells).exp()

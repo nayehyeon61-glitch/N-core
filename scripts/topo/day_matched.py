@@ -7,8 +7,8 @@ years before those that it has learnt from, and those of its networks that have 
 ``answers``: what a panel says of the rows of the day's end, which the flow is for, on the days of the units; written beside their files, 8 bits a number.
 ``law``: the linear maps, degree by degree, that give draws of the creation's law (``--creation``), times the size that the panel gives to every place, the
 covariances of what it leaves: the base of the flow, for the lessons and for the panel that the forecasts use. ``fit``: the velocity; the last ``--hold``
-days of every unit choose the epoch. ``even``: one more such map, which gives the flow's draws the covariances that a velocity learnt by least squares has
-made a little too small. ``tell``: draws for days of a year that nobody has seen beside draws of the law, and what is right about them: size by scale, the
+days of every unit choose the epoch. ``even``: how much of what the flow does to the draws is right, by rows and degrees, and one more such map, which gives
+them the covariances that a velocity learnt by least squares has made a little too small. ``tell``: draws for days of a year that nobody has seen beside draws of the law, and what is right about them: size by scale, the
 share of the rest that the mean of the draws knows, CRPS.
 
 The units hold the need on the grid of the maps, and the way there and back smooths the small scales. So a draw goes the same way before its
@@ -314,7 +314,7 @@ def drawn(a, ref, ck):
     flow.net.load_state_dict(ck["state"])
     flow.eval()
     law, back = Law(ck["law"]["creation"], L, torch.Generator().manual_seed(a.seed)), torch.as_tensor(np.asarray(ck["law"]["back"])[:, L.deg]).float()
-    more = None if ck.get("even") is None else torch.as_tensor(ck["even"] - np.eye(L.P)).float()
+    more = lambda k, one: torch.as_tensor(ck[k] - one).float()  # noqa: E731
 
     def draws(i, M):
         known, size = L.panel(i)
@@ -324,32 +324,53 @@ def drawn(a, ref, ck):
         each = lambda v: v.repeat_interleave(M, 0)  # noqa: E731
         b = L.base(u.flatten(0, 1), each(size))
         w = flow.draw(each(maps), each(L.maps(known)), each(L.maps(size)), L.maps(b), each(fixed), a.flow_steps).flatten(2) * L.q
-        if more is not None:
-            w = w + by_degree(more, (w @ L.to_modes) * back, L.at) @ L.to_grid
-        return [v.view(len(i), M, L.P, -1) for v in (b * L.q, w)]
+        b = b * L.q
+        if "gain" in ck:
+            w = w + (((w - b) @ L.to_modes) * back * more("gain", 1)[:, L.deg]) @ L.to_grid
+        if "even" in ck:
+            w = w + by_degree(more("even", np.eye(L.P)), (w @ L.to_modes) * back, L.at) @ L.to_grid
+        return [v.view(len(i), M, L.P, -1) for v in (b, w)]
 
     return L, draws
 
 
+def right(rest, mean, deg, rows):
+    """[P, N + 1] what of ``mean`` [B, P, M], the mean of the draws, is right about ``rest``: the regression of one on the other, for all rows of a kind and the degrees
+    around each."""
+    a, b = (np.stack([np.bincount(deg, v) for v in (x * mean).double().sum(0).numpy()]) for x in (rest, mean))
+    n, g = np.arange(a.shape[1]), np.zeros(a.shape)
+    near = ((n[:, None] >= n / 1.25 - 1) & (n[:, None] <= n * 1.25 + 1) & (n[:, None] > 0)).astype(float)
+    for r0, r1 in rows.values():
+        g[r0:r1] = np.clip((a[r0:r1].sum(0) @ near) / np.maximum(b[r0:r1].sum(0) @ near, 1e-30), 0, 2)
+    return g * (n > 0)
+
+
 @still
 def even(a):
-    """The map by degree from the covariances of the flow's draws to those of what is left, both seen through the grid, kept as "even" in the flow's file."""
+    """"gain" and "even" in the flow's file: how much of the motion of the draws is right, by the mean of the draws of a day, and the map by degree from the
+    covariances that they have then to those of what is left. All is seen through the grid."""
     import torch
     from ncore.stochastic.matched import carried
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     t0, ref, f = time.time(), du.common(a), file(a, "matched.pt")
-    ck = torch.load(f, map_location="cpu", weights_only=False)
-    ck.pop("even", None)
+    ck = {k: v for k, v in torch.load(f, map_location="cpu", weights_only=False).items() if k not in ("gain", "even")}
     L, draws = drawn(a, ref, ck)
-    days, was = np.arange(2, len(L), a.every_unseen), 0.0
+    days, seen = np.arange(2, len(L), a.every_unseen), []
     for i in np.array_split(days, -(-len(days) // 16)):
-        was = was + L.second(draws(i, a.members)[1].flatten(0, 1) @ L.to_modes)
-    was, to = was / (len(days) * a.members * np.bincount(L.deg)[:, None, None]), ck["law"]["use"]["E"]
+        b, w = draws(i, a.members)
+        seen.append([v @ L.to_modes for v in (L.need(i) - L.panel(i)[0], w, w - b)])
+    rest, w, moved = (torch.cat(v) for v in zip(*seen))
+    back = torch.as_tensor(np.asarray(ck["law"]["back"])[:, L.deg]).float()
+    ck["gain"] = right(rest, moved.mean(1), L.deg, ref["rows"])
+    w = w + (moved * back * torch.as_tensor(ck["gain"] - 1).float()[:, L.deg]) @ (L.to_grid @ L.to_modes)
+    was, to = L.second(w.flatten(0, 1)) / (len(days) * a.members * np.bincount(L.deg)[:, None, None]), ck["law"]["use"]["E"]
     ck["even"] = carried(was, to)
     torch.save(ck, f + ".new")
     os.replace(f + ".new", f)
-    n, size = np.bincount(L.deg)[1:, None], lambda C: np.einsum("nrr->nr", C)[1:]
-    print("size of the draws over that of what is left before the map: " + "  ".join(f"{k} {np.sqrt((n * size(was))[:, r0:r1].sum() / (n * size(to))[:, r0:r1].sum()):.3f}" for k, (r0, r1) in ref["rows"].items()) +
+    n, size, lay = np.bincount(L.deg)[1:, None], lambda C: np.einsum("nrr->nr", C)[1:], ref["rows"].items()
+    at = [k for k in (1, 2, 4, 7, 10, 15, 20, 25) if k < len(was)]
+    print(f"of the motion right, degrees {' '.join(map(str, at))}: " + "  ".join(f"{k} " + " ".join(f"{ck['gain'][r0, d]:.2f}" for d in at) for k, (r0, _) in lay))
+    print("size of the draws over that of what is left before the map: " + "  ".join(f"{k} {np.sqrt((n * size(was))[:, r0:r1].sum() / (n * size(to))[:, r0:r1].sum()):.3f}" for k, (r0, r1) in lay) +
           f" ({len(days)} days, {time.time() - t0:.0f} s)", flush=True)
 
 
