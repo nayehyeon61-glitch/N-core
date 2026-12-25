@@ -414,7 +414,9 @@ def meet(a):
     prices of a pair, which nobody has to learn.
 
     ``--own``: as many constraints more for the days of the world's own forecasts. They have too much or too little of a pair (``count --own``) for two reasons, what the day
-    has made of it and what the day before has left to it. To end with nature's number a day that inherits the share ``--inherited`` has to give the other part of what lacks."""
+    has made of it and what the day before has left to it. To end with nature's number a day that inherits the share ``--inherited`` has to give the other part of what lacks.
+
+    J and the steps are written down (NAME.J.going.pt, NAME.along.going.pt): the same command goes on with them after an interruption."""
     import torch
     from ncore.stochastic.matched import Matched
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
@@ -441,10 +443,22 @@ def meet(a):
         k = lambda n: ", ".join(f"{v[n]:.4f}" for v in val)  # noqa: E731
         print(f"{name}: on counted days, held-out days, {a.year}: in excess on every day {k(2)}; complete storms over nature's {k(3)}; the board's score {k(1)}; missed of the "
               f"velocity {k(0)} ({time.time() - t0:.0f} s)", flush=True)
-    look("as it is")
+    going, tag = [file(a, f"{k}.going.pt") for k in ("J", "along")], str(sorted((k, str(v)) for k, v in vars(a).items()))
+    been = [z for z in (torch.load(f, weights_only=False) if os.path.exists(f) else {} for f in going) if z.get("tag") == tag]  # of a run that was interrupted
+
+    def note(f, **what):
+        torch.save({"tag": tag, **what}, f + ".tmp")
+        os.replace(f + ".tmp", f)
     D, J = torch.cat([groups(more / board.topology.daily) for *_, more in sides]), []
-    for days, told, parts, _ in sides:
+    if been:
+        J, law.pool = been[0]["J"], been[0]["pool"]
+        gen.set_state(been[0]["gen"])
+        print(f"goes on with {len(J)} of {len(sides)} parts of J and {been[1]['n'] if len(been) > 1 else 0} of {a.along} steps", flush=True)
+    else:
+        look("as it is")
+    for days, told, parts, _ in sides[len(J):]:
         J.append(sum(torch.stack([flat(v, q, retain_graph=True) for v in groups(told(days, flow, law, i, bool(n % 2))[1])]) / len(parts) for n, i in enumerate(parts)))
+        note(going[0], J=J, pool=law.pool, gen=gen.get_state())
     J = torch.cat(J)
     K = (J @ J.T).double()
     solve = lambda v, r: J.T @ torch.linalg.solve(K + r * K.diagonal().mean() * torch.eye(len(K)), v.double()).float()  # noqa: E731
@@ -462,15 +476,19 @@ def meet(a):
             out = out + flat(d, q, dv * L.area / (len(d) * L.P * size), retain_graph=True)
         return out
     step, inside = -solve(D, a.ridge), lambda v: v - solve(J @ v, 1e-6)
-    h = H(step)
-    r, told = -inside(h), [(float(step.norm()), float(step @ h))]
-    p = r
-    for _ in range(a.along):
+    if len(been) > 1:
+        step, h, r, p, told = (been[1][k] for k in ("step", "h", "r", "p", "told"))
+    else:
+        h = H(step)
+        r, told = -inside(h), [(float(step.norm()), float(step @ h))]
+        p = r
+    for n in range(len(told), a.along + 1):
         hp = H(p)
         by, rr = (r @ r) / (p @ hp), r @ r
         step, h, r = step + by * p, h + by * hp, r - by * inside(hp)
         p = r + (r @ r) / rr * p
         told.append((float(step.norm()), float(step @ h)))
+        note(going[1], step=step, h=h, r=r, p=p, told=told, n=n)
     print("length of the change and the share of the velocity that it moves by: " + ", ".join(f"{x:.4f} {1e4 * y:.2f}e-4" for x, y in told) + f" ({time.time() - t0:.0f} s)", flush=True)
     with torch.no_grad():
         for w, m in zip(q, step.split([w.numel() for w in q])):
@@ -479,6 +497,8 @@ def meet(a):
     torch.save({**was, "state": {k: v.detach().clone().contiguous() for k, v in flow.net.state_dict().items()}}, file(a, "matched.pt"))
     if not os.path.exists(file(a, "law.pt")):
         torch.save(z, file(a, "law.pt"))
+    for f in filter(os.path.exists, going[::-1]):
+        os.remove(f)
     look("changed")
 
 
@@ -486,17 +506,24 @@ def meet(a):
 def own(a):
     """Days of the world's own forecasts as lessons without an answer: the forecasts that ``--world`` makes of ``--members`` members and ``--days`` days from every
     ``--every``-th day of ``--years``; of their days from the ``--first`` on (0: the day that sets out from an analysis) what the flow has been shown, what the panel has
-    said to it as the answers of a panel "core", as the need all that the day has been given, and how much more the core has made of its draws. Kept as a unit ``--into``."""
+    said to it as the answers of a panel "core", as the need all that the day has been given, and how much more the core has made of its draws. Kept as a unit ``--into``.
+    Started again after an interruption it goes on after the last ``--batch`` of starts that is there."""
     import torch
     import day_offset as do
     from ito_exchange import states_of
-    out, starts, t0, n = os.path.join(ROOT, a.units_dir, a.into), do.starts(a), time.time(), 0
+    out, starts, t0 = os.path.join(ROOT, a.units_dir, a.into), do.starts(a), time.time()
     os.makedirs(out, exist_ok=True)
-    T, dates, lead, start, keep = len(starts) * a.members * (a.days - a.first), [], [], [], {}
-    for m, some, k in do.forecasts(a, starts, os.path.join(out, "world.arg")):
+    part, per_start = os.path.join(out, "part.npz"), a.members * (a.days - a.first)
+    T, told, keep = len(starts) * per_start, {"dates": [], "lead": [], "start": []}, {}
+    if os.path.exists(part):
+        z = np.load(part)
+        told, level = {k: z[k].tolist() for k in told}, z["level"]
+        keep = {k: np.load(os.path.join(out, f"{k}.npy"), mmap_mode="r+") for k in ("X", "target", "core.known", "core.size")}
+        print(f"goes on after {len(told['lead'])} of {T} days", flush=True)
+    for m, some, k in do.forecasts(a, starts[len(told["lead"]) // per_start:], os.path.join(out, "world.arg")):
         if k < a.first:
             continue
-        flow, op = m.operator.matched, m.operator
+        flow, op, n = m.operator.matched, m.operator, len(told["lead"])
         shown, known, size = flow.saw
         P, W = flow.P, flow.to_grid.shape[1]
         if not keep:
@@ -505,15 +532,18 @@ def own(a):
             each = [int((np.asarray(op.deg) < d).sum()) for d in range(int(np.asarray(op.deg).max()) + 1)]  # one mode of every degree
             level = np.ones((1, P, len(each)), np.float32) if op.level is None else (op.level[:, :P] / op.level[0, :P])[..., each].numpy()
         given = (torch.from_numpy(states_of(m)[:, 1]).to(flow.fwd) - m.arrival.to(flow.fwd) @ flow.fwd) @ flow.from_modes / flow.unit[:, :P]
-        for name, v in zip(("X", "target", *(f"core.{q}" for q in ("known", "size"))), (shown, given, *coded(known, size))):
+        for name, v in zip(keep, (shown, given, *coded(known, size))):
             keep[name][n:n + len(v)] = v.numpy()
-        n += len(shown)
-        dates += [(d + dt.timedelta(days=k)).isoformat() for d in some for _ in range(a.members)]
-        lead += [k] * len(shown)
-        start += [d.isoformat() for d in some for _ in range(a.members)]
+        told["dates"] += [(d + dt.timedelta(days=k)).isoformat() for d in some for _ in range(a.members)]
+        told["lead"] += [k] * len(shown)
+        told["start"] += [d.isoformat() for d in some for _ in range(a.members)]
         if k == a.days - 1:
-            print(f"{n} of {T} days ({time.time() - t0:.0f} s)", flush=True)
-    np.savez(os.path.join(out, "days.npz"), dates=dates, lead=lead, start=start, level=level)
+            for v in keep.values():
+                v.flush()
+            np.savez(part + ".tmp.npz", level=level, **told)
+            os.replace(part + ".tmp.npz", part)
+            print(f"{len(told['lead'])} of {T} days ({time.time() - t0:.0f} s)", flush=True)
+    os.replace(part, os.path.join(out, "days.npz"))
 
 
 @still

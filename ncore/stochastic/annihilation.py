@@ -84,9 +84,11 @@ class Annihilation:
 
     All of this is measured on days that set out from analyses. ``drift``: the file of ``scripts/topo/day_offset.py``, what the days of a
     forecast need besides in the mean of many of them, "days" [K, 3, P, M] on the modes for its first day, the second …, the last of them for
-    all that follow (design.md §65.58). It is there in full at the day's end and grows in step with the time."""
+    all that follow (design.md §65.58). It is there in full at the day's end and grows in step with the time. ``within``: the file of
+    ``scripts/topo/day_hours.py``, how what the end of a day and its mean are given besides lies within it, "within" [3, 2, P, N + 1]
+    (``spread``, design.md §65.61)."""
 
-    def __init__(self, tables: dict, pi, dtype=torch.float32, drift: str | None = None):
+    def __init__(self, tables: dict, pi, dtype=torch.float32, drift: str | None = None, within: str | None = None):
         self.pi, self.at = pi, slices(pi.deg)
         self.vapour = None if tables.get("vapour") is None else Vapour(tables["vapour"], pi, dtype)
         self.P = P = pi.P + (0 if self.vapour is None else self.vapour.variance.shape[1])
@@ -97,6 +99,12 @@ class Annihilation:
             self.drift = (torch.load(drift, map_location="cpu", weights_only=False)["days"].to(pi.inv.dtype) @ pi.inv).to(dtype)  # [K, 3, P, V]
             if self.drift.shape[1:3] != (3, P):
                 raise ValueError(f"the drift is for {self.drift.shape[2]} rows, the annihilation has {P}")
+        self.within = None
+        if within is not None:
+            w = torch.load(within, map_location="cpu", weights_only=False)["within"]
+            if tuple(w.shape) != (len(self.D) - 1, 2, P, len(self.at)):
+                raise ValueError(f"what is given to the hours of a day is for {tuple(w.shape)}, the annihilation has {(len(self.D) - 1, 2, P, len(self.at))}")
+            self.within = w[..., torch.as_tensor(np.asarray(pi.deg)).long()].to(pi.inv.dtype)  # [H − 1, 2, P, M]
         self.blocks = Blocks(pi.inv, pi.fwd, pi.deg)
         self.reads_last = self.D.shape[-1] == 3 * Blocks.n * P
         if tuple(self.D.shape[1:3]) != (len(self.at), P) or self.D.shape[-1] not in (2 * Blocks.n * P, 3 * Blocks.n * P):
@@ -122,15 +130,31 @@ class Annihilation:
         ``last``: what the day before needed, its yearly cycle apart (None: not known, nothing) → what is to be added to
         each beside ``yearly``."""
         dtype = states[0].dtype
-        x = self.blocks(self.modes(start, self.start, doy).float())
+        e = None if last is None or not self.reads_last else (last @ self.pi.fwd.to(last)).float()
+        out = self.taken([self.modes(s, self.forecast[h], doy).float() for h, s in enumerate(states)], self.modes(start, self.start, doy).float(), e)
+        return [y.to(dtype) @ self.pi.inv.to(dtype) for y in out]
+
+    def taken(self, states: list[torch.Tensor], start: torch.Tensor, last: torch.Tensor | None = None) -> list[torch.Tensor]:
+        """The same on the modes [B, P, M], for departures from the yearly cycles."""
+        x, out = self.blocks(start), []
         if self.reads_last:
-            e = torch.zeros_like(start) if last is None else last
-            x = torch.cat([x, self.blocks((e @ self.pi.fwd.to(e)).float())], 1)
-        out = []
+            x = torch.cat([x, self.blocks(torch.zeros_like(start) if last is None else last)], 1)
         for h, s in enumerate(states):
-            c = torch.cat([self.blocks(self.modes(s, self.forecast[h], doy).float()), x], 1)  # [B, 12P or 18P, M]
+            c = torch.cat([self.blocks(s), x], 1)  # [B, 12P or 18P, M]
             y = torch.zeros(len(c), self.P, c.shape[-1])
             for n, m in enumerate(self.at):
                 y[..., m] = self.D[h, n] @ c[..., m]
-            out.append(y.to(dtype) @ self.pi.inv.to(dtype))
+            out.append(y)
         return out
+
+    def spread(self, made: torch.Tensor) -> list[torch.Tensor]:
+        """What each hour of the day is given [B, P, V] when its end and its mean are given ``made`` [B, 2P, V]. With ``within`` the shares of the two that go
+        to every degree there, as strong as what a day needs at that hour. Without, it grows in step with the time, and a parabola that vanishes at both ends of the
+        day gives it its mean."""
+        (end, mean), H = made.chunk(2, 1), len(self.D)
+        if self.within is not None:
+            e, m = (v.to(self.pi.fwd) @ self.pi.fwd for v in (end, mean))
+            return [((a * e + b * m) @ self.pi.inv).to(made) for a, b in self.within] + [end]
+        t = [(h + 1) / H for h in range(H)]
+        hump, middle = [H * v * (1 - v) / sum(u * (1 - u) for u in t) for v in t], sum(t) / H
+        return [t[h] * end + hump[h] * (mean - middle * end) for h in range(H)]

@@ -40,6 +40,7 @@ from ncore.forecast import CORE_E2, VARS, Forecaster, from_arr, to_arr  # noqa: 
 from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
 from ncore.device import save_host  # noqa: E402
+from ncore.resume import Changed, Going  # noqa: E402
 
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-24": (13, 24), "n25-40": (25, 40)}
 HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
@@ -113,6 +114,9 @@ def main():
     ap.add_argument("--save-states", action="store_true",
                     help="of a core that creates at the day's end: NAME.states.npy [N, M, D, 2, rows, modes], the day's ends as departures from the "
                          "season, before the radial law of the attractor takes something from them and after (scripts/topo/day_radial.py)")
+    ap.add_argument("--keep-every", type=int, default=0, metavar="DAYS",
+                    help="write a running forecast down after every so many days (NAME.going.pt): started again after an interruption it goes on "
+                         "from there, bit for bit")
     ap.add_argument("--no-save-mean", action="store_true",
                     help="do not keep the ensemble mean [N, D, C, H, W] of every variant in OUT/NAME.mean.npy "
                          "(kept by default: a Kalman graph world, design.md §19)")
@@ -259,6 +263,7 @@ def main():
                 books, pi_books, failed, start = part["books"], part["pi_books"], part["failed"], part["next"]
                 t_start -= part["seconds"]
                 log(f"{name}: resuming at IC {start}")
+        changed = Changed(model) if a.keep_every and att is None else None
         for i0 in range(start, len(dates), a.ic_batch):
             dd = dates[i0:i0 + a.ic_batch]
             x0, t0 = fc.initial_state(dd)
@@ -269,7 +274,17 @@ def main():
                 model.exchange.generator = torch.Generator().manual_seed(a.seed * 100003 + i0)
             if model.pi is not None:
                 model.pi.generator = torch.Generator().manual_seed(a.seed * 100003 + i0 + 7)
-            if model.pi is not None and (ex.get("warm_start") or model.pi.momentum or model.restarts):
+            allch = {f"{v}{p}": VARS.index(v) * L + lev.index(p) for v in VARS for p in lev}
+            ci = [ch[c] if c in ch else allch[c] for c in a.save_fields]
+            ends = [] if a.save_ends and ci and model.day_means else None
+            rows = [] if a.save_rows and model.pi is not None and model.pi.annihilation is not None else None
+            creates = getattr(model, "operator", None) is not None and model.operator.at_end
+            powers, states = [] if a.save_powers and creates else None, [] if a.save_states and creates else None
+            going = None if changed is None else Going(os.path.join(a.out, f"{name}.going.pt"), a.keep_every, changed, (tag, i0), {
+                k: v for k, v in (("ends", ends), ("rows", rows), ("powers", powers), ("states", states)) if v is not None})
+            if going is not None and going.had is not None:
+                log(f"{name}: ICs {i0}+ goes on after day {going.had['run']['k']}")
+            elif model.pi is not None and (ex.get("warm_start") or model.pi.momentum or model.restarts):
                 # the Π field's past (``Forecaster.pi_warm_start``): the random force starts from what the
                 # deterministic part of the law left unexplained of yesterday's one-day forecast ("warm_start"), the
                 # conjugate momentum of a phase-space law (design.md §28) from the analyses of the days before, an
@@ -282,13 +297,6 @@ def main():
                     att.eq._xi = None  # that forecast is the deterministic equation
                 fc_one.pi_warm_start(x0, t0, members=M, random_force=bool(ex.get("warm_start")))
             t_b = time.time()
-
-            allch = {f"{v}{p}": VARS.index(v) * L + lev.index(p) for v in VARS for p in lev}
-            ci = [ch[c] if c in ch else allch[c] for c in a.save_fields]
-            ends = [] if a.save_ends and ci and model.day_means else None
-            rows = [] if a.save_rows and model.pi is not None and model.pi.annihilation is not None else None
-            creates = getattr(model, "operator", None) is not None and model.operator.at_end
-            powers, states = [] if a.save_powers and creates else None, [] if a.save_states and creates else None
 
             def day_log(m, i0=i0, tm=tm, t_b=t_b, ends=ends, rows=rows, powers=powers, states=states, ci=ci):
                 if ends is not None:
@@ -314,7 +322,7 @@ def main():
             if carried is not None:
                 carried.record, carried.record_hours = [], []
                 carried.record_maps, carried.record_places = ([], []) if a.save_maps else (None, None)
-            out = fc_one.run(xm, tm, D, log=day_log)[name]  # [n·M, D, C, H, W]
+            out = fc_one.run(xm, tm, D, log=day_log, keep=going)[name]  # [n·M, D, C, H, W]
             failed += fc_one.failed[name]
             if model.pi is not None and model.pi.book:
                 pi_books.append({k: v.cpu().numpy() for k, v in model.pi.book.items() if k != "seconds"})
@@ -375,6 +383,8 @@ def main():
                         "ke_t": ke_t, "tv_t": tv_t, "books": books, "pi_books": pi_books, "failed": failed,
                         "next": i0 + n, "seconds": time.time() - t_start}, part_path + ".tmp")
             os.replace(part_path + ".tmp", part_path)
+            if going is not None:
+                going.over()
         r = {"members": M, "failed": failed, "seconds": round(time.time() - t_start),
              "rmse_member": {c: np.sqrt(se_mem[c].mean(0)).round(5).tolist() for c in ch},
              "rmse_mean": {c: np.sqrt(se_mean[c].mean(0)).round(5).tolist() for c in ch},

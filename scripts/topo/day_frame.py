@@ -201,14 +201,20 @@ def stored(p, name):
     return np.load(os.path.join(p, f"{name}.npy"), mmap_mode="r"), u
 
 
-def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
+def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x, days=None):
     """The collection ``out`` (all its parts in order): {name: array, "dates", "deg", "inv", "fwd", "rows", "levels"};
     mode coefficients in the basis of the first part. "err" is the error of the core's own state; with ``handed`` that of
     the state the core hands out (the analysis plus the change of its own state), which does not hold what the balance
-    took from the start. ``take``: what of an array is wanted, e.g. one hour."""
+    took from the start. ``take``: what of an array is wanted, e.g. one hour; ``days``: the numbers of the days that are, in order."""
     ps = parts(out)
     bs = [np.load(os.path.join(p, "basis.npz"), allow_pickle=True) for p in ps]
     done = [json.load(open(os.path.join(p, "state.json")))["done"] for p in ps]
+    if days is None:
+        want = [slice(0, d) for d in done]
+    else:
+        first = np.cumsum([0] + done)
+        want = [np.asarray([d - lo for d in days if lo <= d < hi], int) for lo, hi in zip(first, first[1:])]
+        done = [len(w) for w in want]
     b0, at = bs[0], np.cumsum([0] + done)
     got = {}
     for n in names:
@@ -218,29 +224,29 @@ def load(out, names=("err",), dtype=np.float32, handed=False, take=lambda x: x):
             if k == 0:
                 got[n] = np.empty((at[-1], *f.shape[1:]), dtype)
             x = got[n][at[k]:at[k + 1]]
-            x[:] = f[:done[k]]
+            x[:] = f[want[k]]
             if np.ndim(unit):
                 x *= unit
             if n == "err" and handed:
                 taken, unit = stored(p, "balance")
-                taken = taken[:done[k]] * np.float32(unit)
+                taken = taken[want[k]] * np.float32(unit)
                 x -= taken if x.ndim == taken.ndim else taken[:, None]
             if n not in ("err_q", "err_grid") and np.abs(b["inv"] - b0["inv"]).max() > 1e-6 * np.abs(b0["inv"]).max():
                 turn = (b["inv"] @ b0["fwd"]).astype(dtype)
                 for i in range(0, len(x), 32):
                     x[i:i + 32] = x[i:i + 32] @ turn
-    return {**got, "dates": np.concatenate([b["dates"][:d] for b, d in zip(bs, done)]), "deg": b0["deg"], "inv": b0["inv"], "fwd": b0["fwd"],
+    return {**got, "dates": np.concatenate([b["dates"][w] for b, w in zip(bs, want)]), "deg": b0["deg"], "inv": b0["inv"], "fwd": b0["fwd"],
             "rows": json.loads(str(b0["rows"])), "levels": list(b0["levels"]), "world": json.loads(str(b0["arg"]))["world"]}
 
 
-def rows_of(out, name, hour=None, vapour=False, handed=True):
+def rows_of(out, name, hour=None, vapour=False, handed=True, days=None):
     """[T, P, M] of the collection ``out``: its "start", or the "truth" or "err" after HOURS[``hour``] hours; with
-    ``vapour`` the rows of the humidity after those of the Π field, and "rows" that names them: (array, rows)."""
+    ``vapour`` the rows of the humidity after those of the Π field, and "rows" that names them: (array, rows); of the ``days`` alone, if given."""
     take = (lambda v: v[:, 0]) if name == "start" else (lambda v: v[:, hour])
-    z = load(out, (name,), handed=handed and name == "err", take=take)
+    z = load(out, (name,), handed=handed and name == "err", take=take, days=days)
     x, rows = z[name], dict(z["rows"])
     if vapour:
-        q = load(out, (f"q_{name}",), take=(lambda v: v) if name == "start" else take)[f"q_{name}"]
+        q = load(out, (f"q_{name}",), take=(lambda v: v) if name == "start" else take, days=days)[f"q_{name}"]
         rows["q"] = [x.shape[1], x.shape[1] + q.shape[1]]
         x = np.concatenate([x, q], 1)
     return x, rows
