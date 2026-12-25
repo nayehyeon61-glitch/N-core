@@ -107,7 +107,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
     def __init__(self, ops, orography: torch.Tensor, apvm_tau: float = 0.0, zeta_scale: float = 1.0,
                  scalar_nu: str = "cells", wind_nu: str = "own", scalar_order: int = 2, pv_order: int = 2,
                  output_sharpen: float = 0.12, partner_tau_s: float | None = None, partner_heat: bool = False,
-                 cfl_max: float | None = None, fourth_rotation: float | None = None, fourth_gamma: float = 0.0,
+                 cfl_max: float | None = None, cfl_total: float | None = None, fourth_rotation: float | None = None,
+                 fourth_gamma: float = 0.0,
                  reference_state: str | None = None, continuous_columns: str | None = None,
                  hybrid: dict | None = None, columns_pgf_form: str = "point", columns_diffusion: bool = True,
                  hodge_poly: dict | None = None, **kw):
@@ -125,6 +126,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         0.99/0.93 at n13–24/25–30, design.md §38). ``cfl_max``: a step whose largest edge wind has u·Δt/dc_min above
         it is split into k = ⌈u·Δt/(cfl_max·dc_min)⌉ equal steps (design.md §41.4: the explicit part of SIL3 with the
         fourth-order edge values loses stability near 1.7 = 1.37 × u·Δt/dc, a 90-minute step at ~120 m/s); None: never.
+        ``cfl_total``: the same by all that the explicit part carries at one place, across the cells and through the
+        layers (``advective_number``, design.md §65.57), above it; None: never.
         ``fourth_rotation`` = Ω₄/Ω: the rotation in the plane of the polar axis and the fourth direction of the
         600-cell (design.md §45), an exchange of the wind with a velocity along the fourth direction held at A's cells
         (``fourth_step``); ``fourth_gamma`` (1/s): the rate at which that velocity is lost (0: a pure exchange).
@@ -263,6 +266,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.partner_heat = bool(partner_heat)
         self.partner = None  # [2, B, L, E]: c_A, c_B (the state of the partners, carried across steps)
         self.cfl_max = None if cfl_max is None else float(cfl_max)
+        self.cfl_total = None if cfl_total is None else float(cfl_total)
         self.dc_min = float(d.dc.min())
         self.cfl_splits = 0  # extra steps taken by the CFL split (diagnostic)
         self.cfl_split_max = None  # a step that would need more sub-steps than this raises BlowUp (None: no limit)
@@ -779,19 +783,43 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         u = s.u - gamma * self.GRAD(self.linear_geopotential(temp, lnps))
         return SigmaDualState(u, temp, s.q, lnps)
 
+    def advective_number(self, s: SigmaDualState, dt: float) -> torch.Tensor:
+        """[B, L, V] ω·Δt of the fastest motion that the explicit part of a step has to follow: a |u| Δt/d across the
+        cells, a the largest |Im λ| d/|u| of the scalars' advection by a rigid rotation on this mesh (1.15 for the edge
+        values of second order, 1.77 for those of fourth, not the 1.37 of a uniform line), and the layers that the air
+        crosses up or down. The explicit part of SIL3 has 1 + z + z²/2 + z³/6 and lets a motion grow above √3."""
+        ps = torch.exp(s.lnps - self.ln_p0)
+        if self.hybrid is None:
+            w = self._vmat(self.Wm, self.DIV(self.C2E(ps).unsqueeze(-2) * s.u) / ps.unsqueeze(-2))
+            w = w / (self.sigma[1:] - self.sigma[:-1])[:, None]
+        else:
+            dp, lnp, _ = self.hybrid_column(s.lnps)
+            D = self.DIV(self.C2E(dp) * s.u)
+            w = self.hybrid_b[1:-1, None] * D.sum(-2, keepdim=True) - torch.cumsum(D, -2)[..., :-1, :]
+            p = torch.exp(lnp)
+            w = w / (p[..., 1:, :] - p[..., :-1, :])
+        w = torch.nn.functional.pad(w.abs(), (0, 0, 1, 1))
+        speed = (2 * self.KE(s.u * s.u)).clamp_min(0).sqrt()
+        across = (1.77 if self.scalar_order == 4 else 1.15) * speed / (self.area_cell * 2 / 3**0.5).sqrt()
+        return dt * (across + torch.maximum(w[..., 1:, :], w[..., :-1, :]))
+
     def step_imex_mass(self, s: SigmaDualState, dt: float, forcing=None) -> SigmaDualState:
-        """One step of ``imex_step``, split into k equal steps when the wind is too fast for it (``cfl_max``)."""
+        """One step of ``imex_step``, split into k equal steps when the wind is too fast for it (``cfl_max``,
+        ``cfl_total``)."""
+        largest = lambda x: float(torch.nan_to_num(x, nan=0.0).abs().amax())  # noqa: E731
+        k = 1
         if self.cfl_max is not None:
-            umax = float(torch.nan_to_num(s.u, nan=0.0).abs().amax())
-            k = int(np.ceil(umax * dt / (self.cfl_max * self.dc_min)))
-            if self.cfl_split_max is not None and k > self.cfl_split_max:
-                raise BlowUp(f"largest wind {umax:.0f} m/s needs {k} sub-steps (limit {self.cfl_split_max})")
-            if k > 1:
-                self.cfl_splits += k - 1
-                for _ in range(k):
-                    s = self.imex_step(s, dt / k, forcing)
-                return s
-        return self.imex_step(s, dt, forcing)
+            k = max(k, int(np.ceil(largest(s.u) * dt / (self.cfl_max * self.dc_min))))
+        if self.cfl_total is not None:
+            k = max(k, int(np.ceil(largest(self.advective_number(s, dt)) / self.cfl_total)))
+        if self.cfl_split_max is not None and k > self.cfl_split_max:
+            raise BlowUp(f"largest wind {largest(s.u):.0f} m/s needs {k} sub-steps (limit {self.cfl_split_max})")
+        if k == 1:
+            return self.imex_step(s, dt, forcing)
+        self.cfl_splits += k - 1
+        for _ in range(k):
+            s = self.imex_step(s, dt / k, forcing)
+        return s
 
     def imex_step(self, s: SigmaDualState, dt: float, forcing=None) -> SigmaDualState:
         """SIL3 IMEX as ``SigmaPrimitiveEquations.step_imex_mass``; pₛ in mass form, the stiff part of the mass flux

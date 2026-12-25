@@ -231,6 +231,41 @@ def test_cfl_split_steps():
     assert abs(float(c.total_mass(out) / c.total_mass(s) - 1)) < 1e-12
 
 
+def test_steps_that_carry_too_much_are_split():
+    """``advective_number`` is a |u| Δt/d for a rigid rotation and has the layers crossed on top; a balanced jet far beyond
+    √3 blows up within eight steps, and stays as it is when the steps are split by it (design.md §65.57)."""
+    mesh = SphereMesh.icosahedral(3)
+    c = SigmaDualCore(ManifoldOperators(mesh, dtype=torch.float64), torch.zeros(mesh.n_vertices, dtype=torch.float64),
+                      scalar_order=4, pv_order=4)
+    a, L, dt, U = mesh.radius, len(c.sigma), 14400.0, 95.0
+    d = (c.area_cell * 2 / 3**0.5).sqrt()
+    z, mid = torch.as_tensor(c.dual.x[:, 2]), c.dual.mid / np.linalg.norm(c.dual.mid, axis=1, keepdims=True)
+    u = torch.as_tensor(U * (np.cross([0.0, 0.0, 1.0], mid) * c.dual.n_e).sum(1))
+    lnps = np.log(1e5) - (a * 7.292e-5 * U + U**2 / 2) * z**2 / (R_DRY * 280.0)  # the wind's balance at 280 K
+    flat = SigmaDualState(u.expand(1, L, -1), torch.full((1, L, len(z)), 280.0, dtype=torch.float64),
+                          torch.full((1, L, len(z)), 1e-3, dtype=torch.float64), torch.full_like(lnps, np.log(1e5))[None])
+    n = c.advective_number(flat, dt)  # nothing moves up or down over an even surface pressure
+    want = 1.77 * U * dt * (1 - z**2).sqrt() / d
+    assert float((n - want).abs().max()) < 0.03 * float(want.max())
+    up = SigmaDualState(flat.u + 3.0 * c.GRAD(z) * a, flat.temp, flat.q, flat.lnps)  # a circulation towards the pole
+    even = SigmaDualState(up.u * torch.linspace(-1, 1, L, dtype=torch.float64)[:, None], up.temp, up.q, up.lnps)
+    ps = torch.exp(even.lnps - c.ln_p0)
+    w = c._vmat(c.Wm, c.DIV(c.C2E(ps).unsqueeze(-2) * even.u) / ps.unsqueeze(-2))
+    crossed = (w.abs() / (c.sigma[1:] - c.sigma[:-1])[:, None]).amax() * dt
+    speed = 1.77 * dt * (2 * c.KE(even.u * even.u)).sqrt() / d
+    assert float(crossed) > 0.05 and abs(float((c.advective_number(even, dt) - speed).amax()) / float(crossed) - 1) < 1e-9
+    jet = SigmaDualState(flat.u, flat.temp, flat.q, lnps[None])
+    assert float(c.advective_number(jet, dt).amax()) > 2.5
+    out = {}
+    for limit in (None, 1.7):
+        c.cfl_total, c.cfl_splits, s = limit, 0, jet
+        for _ in range(8):
+            s = c.step_imex_mass(s, dt)
+        out[limit] = float(s.u.abs().max())
+        assert c.cfl_splits == (0 if limit is None else 8)
+    assert not out[None] < 2 * U and abs(out[1.7] / U - 1) < 0.05
+
+
 def test_local_stability_and_column_release():
     """§42: γ from each column's own profile is the reference γ on the reference profile; the column release
     (``release_profile="mass"``) still pays exactly the kinetic energy it adds, and kicks the light lowest layer no
