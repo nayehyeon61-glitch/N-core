@@ -402,9 +402,9 @@ class EndPanel(DayMaps):
     ``file``: what ``scripts/topo/day_end.py fit`` and ``predict`` keep: "gain" [2P, N + 1], what of the mean is right for every
     row and degree; "limit" and "range", the inputs (``within``) and the ln σ² [2P, lat, 2] that the days of the fit had at every
     latitude. Without the last two the size of what is created feeds on itself: a large need yesterday asks for a large size today.
-    ``scale``: a factor on the mean; ``precision``: False, the same size everywhere."""
+    ``scale``: a factor on the mean; ``precision``: False, the same size everywhere; ``half``: the network's convolutions in half precision."""
 
-    def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True):
+    def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True, half: bool = False):
         ck = torch.load(file, map_location="cpu", weights_only=False, mmap=True)  # the readouts of every place (80 MB each) once for all processes
         super().__init__(pi, ck, levels_hpa)
         self.scale, self.precision, self.dtype, self.said = float(scale), bool(precision), pi.inv.dtype, None
@@ -413,7 +413,9 @@ class EndPanel(DayMaps):
         self.net = network(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
         self.net.load_state_dict(ck["state"])
         self.net.eval()
-        self.net.turns = ck.get("turns", 1)
+        self.net.turns, self.net.half = ck.get("turns", 1), bool(half)
+        if half:
+            self.net.to(memory_format=torch.channels_last)
         for q in self.net.parameters():
             q.requires_grad_(False)
         self.mirror, self.place = Mirror(ck["sign"], ck["out_signs"]), ck.get("place")

@@ -458,6 +458,11 @@ def test_several_networks_make_one_panel(rows, tmp_path):  # noqa: F811
     both = end_panel(pi, str(tmp_path / "both.pt"), LEVELS)
     n, t = both(*a)
     assert torch.equal(n, m) and torch.allclose(t, s1, rtol=1e-5) and both.panels[0].to_modes is both.panels[1].to_modes
+    fast = end_panel(pi, str(tmp_path / "both.pt"), LEVELS, half=True)(*a)
+    assert not torch.equal(fast[0], n) and float((fast[0] - n).abs().max()) < 0.03 * float(n.abs().max()) and torch.allclose(fast[1], t, rtol=0.03)
+    torch.save({**ck, "turns": 4}, two)  # asked with the globe turned by 0 ... 3 cells
+    turned = end_panel(pi, two, LEVELS)
+    assert turned.net.turns == 4 and not torch.allclose(turned(*a)[0], m2, atol=1e-3)
 
 
 def test_a_place_may_read_the_network_for_itself(rows, tmp_path):  # noqa: F811
