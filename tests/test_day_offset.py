@@ -88,3 +88,44 @@ def test_the_drift_is_found_in_forecasts_and_taken_back(tmp_path, monkeypatch, c
     raw = 180 ** -1 * 5 * 7 * 25  # what chance alone would leave in the fit of every coefficient
     assert ((got[1] + lost) ** 2).sum() < 0.5 * raw and (got[0] ** 2).sum() < 0.35 * raw
     assert np.allclose(got[1][0, 4, 6], 3.0, atol=0.3) and np.allclose(got[1][0, :2, 1], -2.0, atol=0.4)
+
+
+def test_the_forecasts_go_on_after_an_interruption(tmp_path, monkeypatch, capsys):
+    """What a run keeps is the same whether the machine has stopped in the middle or not; what was asked otherwise is not gone on with."""
+    import day_offset as do
+    monkeypatch.setattr(do, "ROOT", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "ito_exchange", SimpleNamespace(states_of=lambda m: m.states))
+    (tmp_path / "w.arg").write_text("w={}")
+    a = SimpleNamespace(world="w.arg", out="whole", years=[2013, 2014], every=100, days=2, members=3, batch=2, seed=0)
+
+    def forecasts(a, days, arg, drift, stop=99):
+        assert not drift
+        for n in range(0, len(days), a.batch):
+            some = days[n:n + a.batch]
+            rng = np.random.default_rng(some[0].toordinal())
+            for k in range(a.days):
+                if n // a.batch == stop and k:
+                    raise KeyboardInterrupt
+                yield SimpleNamespace(states=rng.normal(size=(len(some) * a.members, 2, 4, 9)), mesh=SimpleNamespace(lat=np.linspace(-1, 1, 9)),
+                                      pi=SimpleNamespace(fwd=torch.eye(9), deg=np.array([0, 1, 1, 1, 2, 2, 2, 2, 2]))), some, k
+    monkeypatch.setattr(do, "forecasts", forecasts)
+    do.run(a)
+    monkeypatch.setattr(do, "forecasts", lambda *b, drift: forecasts(*b, drift, stop=2))
+    a.out = "stopped"
+    with pytest.raises(KeyboardInterrupt):
+        do.run(a)
+    assert sorted(os.listdir(tmp_path / "stopped")) == ["2013-2014.part"] and "4 of 6 starts" in capsys.readouterr().out
+    monkeypatch.setattr(do, "forecasts", forecasts)
+    do.run(a)
+    assert "goes on after 4 of 6 starts" in capsys.readouterr().out
+    x, y = (np.load(tmp_path / d / "2013-2014.npz") for d in ("whole", "stopped"))
+    assert x["states"].shape == (len(do.starts(a)), 2, 4, 9) and all(np.array_equal(x[k], y[k]) for k in ("dates", "states", "zonal"))
+    assert os.listdir(tmp_path / "stopped") == ["2013-2014.npz"]
+    with pytest.raises(KeyboardInterrupt):
+        monkeypatch.setattr(do, "forecasts", lambda *b, drift: forecasts(*b, drift, stop=1))
+        do.run(a)
+    a.seed = 1
+    monkeypatch.setattr(do, "forecasts", forecasts)
+    capsys.readouterr()
+    do.run(a)
+    assert "goes on after 0 of" in capsys.readouterr().out

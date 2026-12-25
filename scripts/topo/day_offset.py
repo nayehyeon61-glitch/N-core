@@ -76,18 +76,30 @@ def forecasts(a, days, arg, drift=True):
 
 
 def run(a):
+    """The states at the days' ends, the mean over the members. What is done is kept after every batch (``YEARS.part``): the same call goes on from it."""
     from ito_exchange import states_of
     out, name, days = os.path.join(ROOT, a.out), "-".join(map(str, a.years)), starts(a)
     os.makedirs(out, exist_ok=True)
-    kept, t0 = [], time.time()
-    for m, some, k in forecasts(a, days, os.path.join(out, f"{name}.arg"), drift=False):
+    part, kept, day, t0 = os.path.join(out, f"{name}.part"), [], [], time.time()
+    asked = json.dumps([open(os.path.join(ROOT, a.world)).read(), a.years, a.every, a.days, a.members, a.batch, a.seed])
+    if os.path.exists(part):
+        with np.load(part) as z:
+            kept = [z["states"]] if str(z["asked"]) == asked else []
+        print(f"goes on after {sum(map(len, kept))} of {len(days)} starts", flush=True)
+    for m, some, k in forecasts(a, days[sum(map(len, kept)):], os.path.join(out, f"{name}.arg"), drift=False):
         s = states_of(m)[:, 1]
-        kept.append(s.reshape(len(some), a.members, *s.shape[1:]).mean(1).astype(np.float32))
+        day.append(s.reshape(len(some), a.members, *s.shape[1:]).mean(1).astype(np.float32))
         if k == a.days - 1:
-            kept[-a.days:] = [np.stack(kept[-a.days:], 1)]
-            print(f"{sum(map(len, kept))} of {len(days)} starts ({time.time() - t0:.0f} s)", flush=True)
-    np.savez(os.path.join(out, f"{name}.npz"), dates=[d.isoformat() for d in days], states=np.concatenate(kept),
+            kept, day = [np.concatenate([*kept, np.stack(day, 1)])], []
+            print(f"{len(kept[0])} of {len(days)} starts ({time.time() - t0:.0f} s)", flush=True)
+            if len(kept[0]) < len(days):
+                with open(part + ".new", "wb") as f:
+                    np.savez(f, asked=asked, states=kept[0])
+                os.replace(part + ".new", part)
+    np.savez(os.path.join(out, f"{name}.npz"), dates=[d.isoformat() for d in days], states=kept[0],
              zonal=zonal(np.asarray(m.mesh.lat, float), m.pi.fwd.double().numpy(), np.asarray(m.pi.deg).astype(int)))
+    if os.path.exists(part):
+        os.remove(part)
 
 
 def shrunk(c, S, deg, Z, kinds):
