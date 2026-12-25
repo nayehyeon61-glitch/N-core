@@ -111,7 +111,7 @@ def small(d, monkeypatch):
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
                                         epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
-                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8, own=None, inherited=0.75), **kw})
+                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8, noises=1, best=0.0, sparse=1, own=None, inherited=0.75), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -288,6 +288,19 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     print(way, gone)
     assert (np.diff(way[:, 1]) <= 0).all() and way[-1, 1] < 0.9 * way[0, 1] and (np.diff(way[:, 0]) >= 0).all() and (moved["gain"] == was["gain"]).all() and (at / "e.law.pt").exists()
     assert ((gone > 0.5) & (gone < 2)).all()
+    # so it does where what the draws of a day have in common weighs more; those of a day are told apart from those of the next
+    dm.meet(args(tmp_path, name="f", begin="m", reader="r", counted=1, noises=4, best=9.0, sparse=4))
+    out = capsys.readouterr().out.splitlines()
+    way, common = ([x for x in out if x.startswith(k)][0] for k in ("length", "of the change"))
+    way = np.array([[float(v) for v in x.split()] for x in way.split("by: ")[1].split(" (")[0].split(", ")])
+    common = [float(x.split(" ")[0]) for x in common.split("in common ")[1].split(", ")]
+    has = (board.topology.groups @ excess("f")[0]).flatten(1)
+    gone = ((had - has) * had).sum(1) / (0.02 * had.square().sum(1))
+    print(way, common, gone)
+    assert (np.diff(way[:, 1]) <= 0).all() and way[-1, 1] < 0.9 * way[0, 1] and ((gone > 0.5) & (gone < 2)).all() and all(0 < x < 1 for x in common)
+    flow = Matched(*L.signs, was["width"], was["blocks"])
+    d, v = dm.miss(L, flow, lambda n: torch.zeros(n, P, L.to_grid.shape[0]), i, torch.Generator().manual_seed(0), False, 3)
+    assert d.shape == (3 * len(i), P, L.to_grid.shape[1]) and torch.allclose(v[:len(i)], v[len(i):-len(i)]) and torch.allclose(v[:len(i)], v[-len(i):]) and not torch.allclose(v[0], v[1])
     # the states that its draws make are kept for the next reader
     torch.save({"size": np.full(P, 0.5), "limit": np.full((P, 8), 2.0)}, at / "w.pt")
     dm.states(args(tmp_path, name="b", board="w", every_unseen=4, keep=str(tmp_path / "s.npz")))

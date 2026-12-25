@@ -224,10 +224,10 @@ class Lessons(Degrees):
         return by_degree(self.T, self.sized(u, size), self.at) @ self.to_grid / self.q
 
 
-def miss(L, flow, law, i, gen, turned):
-    """(what the velocity of the flow has too much, the velocity) [B, P, H · W] of the days ``i`` at times spread over the way."""
+def miss(L, flow, law, i, gen, turned, M: int = 1):
+    """(what the velocity of the flow has too much, the velocity) [M · B, P, H · W] of the days ``i`` at times spread over the way, each day from ``M`` draws at the same time."""
     from ncore.stochastic.matched import between
-    t = (L.t.rand(1, generator=gen) + L.t.arange(len(i)) / len(i)) % 1.0
+    t, i = ((L.t.rand(1, generator=gen) + L.t.arange(len(i)) / len(i)) % 1.0).repeat(M), np.tile(i, M)
     known, size = L.panel(i)
     w, v = between(L.base(law(len(i)), size), (L.need(i) - known) / L.q, t)
     shown, fixed = L.shown(i)
@@ -413,6 +413,9 @@ def meet(a):
     − Jᵀ (J Jᵀ)⁻¹ D, ``--along`` steps of conjugate gradients within J Δ = const go down Δᵀ H Δ, by how much more of the velocity will be missed. The multipliers are the
     prices of a pair, which nobody has to learn.
 
+    ``--best``: a flow that has learnt from every day there is knows the most likely end of a day; what it lacks lies in how its draws differ. What the change of the
+    velocity has in common in ``--noises`` draws of a day, which moves their mean, weighs so many times more in H than what it has not.
+
     ``--own``: as many constraints more for the days of the world's own forecasts. They have too much or too little of a pair (``count --own``) for two reasons, what the day
     has made of it and what the day before has left to it. To end with nature's number a day that inherits the share ``--inherited`` has to give the other part of what lacks.
 
@@ -465,16 +468,24 @@ def meet(a):
     flow.net.half, ways, size = False, [], 0.0
     for days, _, parts, _ in sides:
         for n, i in enumerate(parts):  # what goes from a change of the weights to that of the velocity, and back
-            d, v = miss(days, flow, law, i, gen, bool(n % 2))
+            d, v = miss(days, flow, law, i[::a.sparse], gen, bool(n % 2), a.noises)
             u, size = torch.zeros_like(d, requires_grad=True), size + (v.square() @ L.area).mean()
             ways.append((d, u, torch.autograd.grad(d, q, u, create_graph=True)))
 
+    def change(p):
+        """What the change ``p`` of the weights does to the velocity, by the parts of the lessons [noises, days, P, H · W]."""
+        p = [v.view(w.shape) for v, w in zip(p.split([w.numel() for w in q]), q)]
+        for _, u, g in ways:
+            yield torch.autograd.grad(g, u, p, retain_graph=True)[0].unflatten(0, (a.noises, -1))
+
     def H(p):
-        p, out = [v.view(w.shape) for v, w in zip(p.split([w.numel() for w in q]), q)], 0.0
-        for d, u, g in ways:
-            dv, = torch.autograd.grad(g, u, p, retain_graph=True)
-            out = out + flat(d, q, dv * L.area / (len(d) * L.P * size), retain_graph=True)
-        return out
+        back = ((d, (dv + a.best * dv.mean(0)).flatten(0, 1)) for (d, *_), dv in zip(ways, change(p)))
+        return sum(flat(d, q, dv * L.area / (len(d) * L.P * size), retain_graph=True) for d, dv in back)
+
+    def alike(p):
+        """The share of that change that the draws of a day have in common."""
+        both = np.sum([[float((x.square() @ L.area).mean()) for x in (dv.mean(0), dv)] for dv in change(p)], 0)
+        return both[0] / both[1]
     step, inside = -solve(D, a.ridge), lambda v: v - solve(J @ v, 1e-6)
     if len(been) > 1:
         step, h, r, p, told = (been[1][k] for k in ("step", "h", "r", "p", "told"))
@@ -490,6 +501,8 @@ def meet(a):
         told.append((float(step.norm()), float(step @ h)))
         note(going[1], step=step, h=h, r=r, p=p, told=told, n=n)
     print("length of the change and the share of the velocity that it moves by: " + ", ".join(f"{x:.4f} {1e4 * y:.2f}e-4" for x, y in told) + f" ({time.time() - t0:.0f} s)", flush=True)
+    if a.noises > 1:
+        print(f"of the change of the velocity the {a.noises} draws of a day have in common {alike(-solve(D, a.ridge)):.3f} at first, {alike(step):.3f} at last", flush=True)
     with torch.no_grad():
         for w, m in zip(q, step.split([w.numel() for w in q])):
             w += m.view(w.shape)
@@ -747,6 +760,9 @@ def main():
     ap.add_argument("--lessons", type=int, default=64, help="meet: days on which it is read how the excesses and the velocities go with the weights")
     ap.add_argument("--ridge", type=float, default=0.02, help="meet: of the mean square of a gradient; what holds the prices back where the gradients say little")
     ap.add_argument("--along", type=int, default=30, help="meet: steps from the smallest change of the weights to the smallest of the velocities")
+    ap.add_argument("--noises", type=int, default=1, help="meet: draws of a day from which it is told what of a change of the velocity moves their mean")
+    ap.add_argument("--best", type=float, default=0.0, help="meet: how many times more that part weighs")
+    ap.add_argument("--sparse", type=int, default=1, help="meet: every so many of the lessons' days tell how a velocity changes")
     ap.add_argument("--scored", type=int, default=4, help="fit: so many days of every batch are drawn and scored")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")

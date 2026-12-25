@@ -388,8 +388,7 @@ def learn(a, N, count, target, tr, held):
             else:  # taken, this step would make every weight NaN
                 print(f"  epoch {ep + 1}, step {j // a.batch}: a gradient that is not finite, left out (share {share.item():.3g}, precision {nll.item():.3g})", flush=True)
             sched.step()
-        N.net.eval()
-        N.net.half = False
+        N.net.eval()  # still in half precision: asked with four turns and both views, the held-out days would take longer than the fit
         val = mean(held)
         if not np.isfinite(val).all():
             raise FloatingPointError(f"the fit is lost in epoch {ep + 1}: held out {val}")
@@ -404,6 +403,7 @@ def learn(a, N, count, target, tr, held):
     os.remove(part)
     N.net.load_state_dict(state)
     N.net.eval()
+    N.net.half = False
     return best
 
 
