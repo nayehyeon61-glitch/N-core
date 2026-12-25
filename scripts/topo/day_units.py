@@ -2,8 +2,8 @@
 
 What a network of panel 1 (``day_end.py``) still lacks is days to learn from: the share of the error it leaves falls with every unit
 of four years. A unit's analyses, one-day forecasts and rows take 11 GB, thirty years of them fit neither on the disk nor in the
-memory. What a fit reads of a day is one megabyte: the maps the network is shown and the maps it is asked for, both in half
-precision. So a unit is collected (``day_frame.py collect --compact``), turned into these two files here, and removed again.
+memory. What a fit reads of a day is half a megabyte: the maps the network is shown and the maps it is asked for, both in
+bytes. So a unit is collected (``day_frame.py collect --compact``), turned into these two files here, and removed again.
 
 The older units are for the networks alone. The annihilation, the yearly cycles and the units of the rows are those of the later
 years (``--tables``, ``--like``), and no network that is fitted on the older units has seen a day of the later ones, so all of these tell
@@ -12,6 +12,7 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py reference --collection runs/topo/frame/it1 --left f7 --train 2009 … 2016 --like e3an
     python scripts/topo/day_units.py make --collection runs/topo/frame/u3 --tables runs/topo/frame/pi_f7.pt --unit u3
     python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
+    python scripts/topo/day_units.py in_bytes --units u4 u5    # units of before 12-25, written in half precision
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
     python scripts/topo/day_units.py places --begin e3an e3aw --units u3 u4 --name q3a    # the last layer of both read as one, place by place
     python scripts/topo/day_units.py join --begin e6a e6b q6a q6b --remade runs/topo/fine/g2.pt runs/topo/fine/g2_2017.pt --name e6l    # for later days
@@ -38,24 +39,49 @@ STATIC = ("land_sea_mask", "geopotential_at_surface", "lat")
 KEPT = ("P", "M", "rows", "deg", "size", "area", "lat", "lon", "to_modes", "to_grid", "cells_to_grid", "xyz")
 
 
+def beside(file):
+    """Where the sizes of a file in bytes are."""
+    return str(file)[:-4] + ".size.npy"
+
+
+class Bytes:
+    """A file of maps [T, C, …] to be filled by the day, in whole numbers of one byte: 127 of them to the largest value of each map, so that the
+    rounding is about a hundredth of what the map varies by. Half the room of half precision, on the disk and in the memory."""
+
+    def __init__(self, file, shape):
+        self.file, self.shape, self.v, self.size = file, shape, np.lib.format.open_memmap(file, "w+", np.int8, shape), np.ones(shape[:2], np.float32)
+
+    def __setitem__(self, i, v):
+        size = np.abs(v).reshape(*v.shape[:2], -1).max(-1).astype(np.float32) / 127
+        self.size[i] = np.where(size > 0, size, 1)
+        self.v[i] = np.rint(v / self.size[i].reshape(*size.shape, *[1] * (v.ndim - 2)))
+
+    def flush(self):
+        self.v.flush()
+        np.save(beside(self.file), self.size)
+
+
 class Files:
-    """Arrays on the disk [T_k, …] read as one, by the day."""
+    """Arrays on the disk [T_k, …] read as one, by the day; those written as ``Bytes`` come back in their own units."""
 
     def __init__(self, files):
         self.m = [np.load(f, mmap_mode="r") for f in files]
+        self.size = [np.load(beside(f)) if os.path.exists(beside(f)) else None for f in files]
         self.at = np.cumsum([0] + [len(m) for m in self.m])
         self.shape = (int(self.at[-1]), *self.m[0].shape[1:])
+        self.dtype = self.m[0].dtype if all(s is None for s in self.size) else np.float32
 
     def __len__(self):
         return self.shape[0]
 
     def __getitem__(self, i):
         i = np.asarray(i)
-        out = np.empty((len(i), *self.shape[1:]), self.m[0].dtype)
-        for k, m in enumerate(self.m):
+        out = np.empty((len(i), *self.shape[1:]), self.dtype)
+        for k, (m, size) in enumerate(zip(self.m, self.size)):
             on = np.where((i >= self.at[k]) & (i < self.at[k + 1]))[0]
             order = on[np.argsort(i[on])]
-            out[order] = m[i[order] - self.at[k]]
+            j = i[order] - self.at[k]
+            out[order] = m[j] if size is None else m[j] * size[j].reshape(len(j), -1, *[1] * (m.ndim - 2))
         return out
 
 
@@ -83,7 +109,7 @@ def put(a, ref, unit, dates, arrival, last, w):
         got = {v: np.stack([maps[dates[k].year, v][j] for k, j in zip(i, yday)]).astype(np.float32) for v in keep["start"]}
         x = np.concatenate([start_channels(got, season(yday), keep["start"], ref["levels"]), *(v[i].reshape(len(i), -1, H, W) for v in then)], 1)
         if X is None:
-            X, target = (np.lib.format.open_memmap(os.path.join(out, f"{k}.npy"), "w+", np.float16, (len(dates), *s)) for k, s in (("X", x.shape[1:]), ("target", (w.shape[1], H * W))))
+            X, target = (Bytes(os.path.join(out, f"{k}.npy"), (len(dates), *s)) for k, s in (("X", x.shape[1:]), ("target", (w.shape[1], H * W))))
         X[i], target[i] = x, left[i]
     X.flush(), target.flush()
     np.savez(os.path.join(out, "days.npz"), dates=np.array([d.isoformat() for d in dates]))
@@ -164,6 +190,27 @@ def make(a):
     size = (w.astype(np.float64) ** 2).sum(-1).mean(0) / ref["size"] ** 2
     print("variance of what is left over that of the later years, day's end and mean of the day: "
           + "  ".join(f"{k} {size[:P][r0:r1].mean():.2f} {size[P:][r0:r1].mean():.2f}" for k, (r0, r1) in ref["rows"].items()) + f" ({time.time() - t0:.0f} s)")
+
+
+def in_bytes(a):
+    """The files of the units ``--units`` written anew as ``Bytes``, one after the other in its place."""
+    for u in a.units:
+        for k in ("X", "target"):
+            f = os.path.join(ROOT, a.units_dir, u, f"{k}.npy")
+            if os.path.exists(beside(f)):
+                continue
+            v, new = np.load(f, mmap_mode="r"), f[:-4] + ".new.npy"
+            b, off = Bytes(new, v.shape), 0.0
+            for i in np.array_split(np.arange(len(v)), -(-len(v) // 64)):
+                x = v[i].astype(np.float32)
+                b[i] = x
+                off = max(off, float((np.abs(x - b.v[i] * b.size[i].reshape(len(i), -1, *[1] * (x.ndim - 2))).reshape(*x.shape[:2], -1).max(-1) / b.size[i]).max()))
+            b.flush()
+            if off > 0.51:  # a rounding is at most half a step
+                raise SystemExit(f"{u} {k}: {off} steps off")
+            os.replace(new, f)
+            os.replace(beside(new), beside(f))
+        print(f"{u}: in bytes", flush=True)
 
 
 def of_units(a, ref, units):
@@ -318,7 +365,7 @@ def join(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["reference", "make", "check", "fit", "places", "join"])
+    ap.add_argument("mode", choices=["reference", "make", "in_bytes", "check", "fit", "places", "join"])
     ap.add_argument("--collection", default="runs/topo/frame/it1")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f7")
@@ -355,7 +402,7 @@ def main():
     a = ap.parse_args()
     if a.begin and len(a.begin) == 1:
         a.begin = a.begin[0]
-    {"reference": reference, "make": make, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
+    {"reference": reference, "make": make, "in_bytes": in_bytes, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
 
 
 if __name__ == "__main__":

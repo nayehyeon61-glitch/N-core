@@ -28,6 +28,25 @@ def test_the_files_of_several_units_are_read_as_one(tmp_path):
     assert f.shape == x.shape and len(f) == 50 and np.array_equal(f[i], x[i]) and np.array_equal(f[[20, 20]], x[[20, 20]])
 
 
+def test_units_in_bytes_say_the_same(tmp_path):
+    """Maps written in bytes come back to half a step of the largest value over 127, a map of zeros as zeros; a unit is written anew in its place, and units
+    of both kinds are read as one."""
+    rng = np.random.default_rng(0)
+    x = {u: (rng.normal(size=(70, 3, 4, 5)) * [[[[1e-3]], [[2.0]], [[50.0]]]]).astype(np.float16) for u in ("u1", "u2")}
+    x["u1"][7, 1] = 0
+    for u, v in x.items():
+        os.makedirs(tmp_path / u)
+        np.save(tmp_path / u / "X.npy", v)
+        np.save(tmp_path / u / "target.npy", v.reshape(70, 3, 20))
+    du.in_bytes(argparse.Namespace(units=["u1"], units_dir=str(tmp_path)))
+    assert sorted(os.listdir(tmp_path / "u1")) == ["X.npy", "X.size.npy", "target.npy", "target.size.npy"] and np.load(tmp_path / "u1/X.npy").dtype == np.int8
+    both, i = du.Files([tmp_path / u / "X.npy" for u in x]), rng.permutation(140)[:50]
+    then, now = np.concatenate(list(x.values()))[i].astype(np.float32), both[i]
+    assert now.dtype == np.float32 and np.array_equal(now[i >= 70], then[i >= 70])
+    assert np.all(np.abs(now - then) <= 0.502 / 127 * np.abs(then).max((2, 3), keepdims=True)) and not np.array_equal(now, then)
+    assert not both[[7]][0, 1].any() and np.array_equal(du.Files([tmp_path / "u1/target.npy"])[i[i < 70]], both[i[i < 70]].reshape(-1, 3, 20))
+
+
 def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     """The days of two units show the network half of what it is asked for: it leaves less than all of it on days of other years, and its
     file is one that ``day_end.predict`` and the core can read, marked with the years it has seen. ``check`` asks it about a unit that it
@@ -224,9 +243,9 @@ def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F81
     torch.save(ref, tmp_path / "units" / "reference.pt")
 
     du.make(argparse.Namespace(units_dir=str(tmp_path / "units"), tables=str(tmp_path / "pi.pt"), collection=str(tmp_path / "c"), starts=str(tmp_path / "starts"), unit="u"))
-    X, target = (np.load(tmp_path / "units" / "u" / f"{k}.npy").astype(np.float64) for k in ("X", "target"))
+    X, target = (du.Files([tmp_path / "units" / "u" / f"{k}.npy"])[np.arange(len(day))].astype(np.float64) for k in ("X", "target"))
     assert [dt.date.fromisoformat(str(d)) for d in np.load(tmp_path / "units" / "u" / "days.npz")["dates"]] == [dates[i] for i in day]
-    same = lambda a, b: np.abs(a - b).max() < 2e-3 * np.abs(b).max()  # noqa: E731
+    same = lambda a, b: np.abs(a - b).max() < 5e-3 * np.abs(b).max()  # noqa: E731  (a byte: half of 1/127)
     on_grid = lambda c: c @ inv @ to_grid  # noqa: E731
     assert same(target, on_grid(np.concatenate([left[day, 3], left[day].mean(1)], 1)) / 1.5)
     then = X[:, -2 * P:].reshape(len(day), 2, P, 32)
