@@ -233,9 +233,10 @@ class PiField(nn.Module):
                  transfer: str | dict | None = None, topo_gate: str | dict | None = None,
                  creation_map: str | dict | None = None, latitude: float = 1.0, source_q: float = 1.0,
                  attractor: str | dict | None = None, tie: str | dict | None = None,
-                 flow_op: str | dict | None = None, drift: str | None = None):
+                 flow_op: str | dict | None = None, drift: str | None = None, within: str | None = None):
         """``tie`` (design.md §65.26, "flow" only): the state tie of the small scales, ``set_tie``.
         ``drift`` (design.md §65.58): what the days of a forecast need beside the yearly offset, for tables with an annihilation (``annihilation.Annihilation``).
+        ``within`` (design.md §65.61): how what they are given lies within them, for the same.
         ``flow_op`` (design.md §65.27, "flow" only): the flow-matching operator of the small scales' innovation at
         the end of every forecast day, ``set_flow_op``.
         ``attractor`` (design.md §65.23, "flow" only): the controller that holds the members at the level of
@@ -355,7 +356,7 @@ class PiField(nn.Module):
         self.annihilation = None
         if tables.get("annihilation") is not None:
             from ncore.stochastic.annihilation import Annihilation
-            self.annihilation = Annihilation(tables["annihilation"], self, dtype, drift)
+            self.annihilation = Annihilation(tables["annihilation"], self, dtype, drift, within)
         # what turns a day's errors into the force that made them (design.md §65.30), for ``Forecaster.pi_warm_start``
         self.response = None
         if tables.get("response") is not None:
