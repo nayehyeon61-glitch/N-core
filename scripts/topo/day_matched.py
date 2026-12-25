@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import functools
+import json
 import os
 import sys
 import time
@@ -55,6 +56,16 @@ def still(f):
 
 def file(a, end, name=None):
     return os.path.join(ROOT, "runs/topo/day_operator", f"{name or a.name}.{end}")
+
+
+def flow_of(a, ck):
+    """The flow that is kept in a file NAME.matched.pt, ready to be asked."""
+    from ncore.stochastic.matched import Matched
+    flow = Matched(*ck["signs"], ck["width"], ck["blocks"])
+    flow.net.load_state_dict(ck["state"])
+    flow.eval()
+    flow.net.half = not a.full
+    return flow
 
 
 def coded(known, size):
@@ -418,7 +429,8 @@ def meet(a):
     velocity has in common in ``--noises`` draws of a day, which moves their mean, weighs so many times more in H than what it has not.
 
     ``--own``: as many constraints more for the days of the world's own forecasts. They have too much or too little of a pair (``count --own``) for two reasons, what the day
-    has made of it and what the day before has left to it. To end with nature's number a day that inherits the share ``--inherited`` has to give the other part of what lacks.
+    has made of it and what the day before has left to it. To end with nature's number a day that inherits the share ``--inherited`` has to give the other part of what lacks,
+    counted from the flow that has made these forecasts: what ``--begin`` makes less than that one comes on top.
 
     J and the steps are written down (NAME.J.going.pt, NAME.along.going.pt): the same command goes on with them after an interruption. ``--kept``: what a step needs of
     the lessons, 44 MB for a draw, stays in memory for so many parts of them and is made anew for the others, which takes longer and gives the same."""
@@ -438,7 +450,8 @@ def meet(a):
     sides = [(L, board, cut(some[:a.lessons]), torch.load(file(a, "count.pt", a.begin), weights_only=False)["more"])]
     if a.own:
         O = Lessons(a, ref, a.own, "core", z, "use")
-        more = torch.load(file(a, "own.pt", a.begin), weights_only=False)["more"] * (1 - a.inherited)
+        lacks = torch.load(file(a, "own.pt", a.begin), weights_only=False)
+        more = lacks["more"] * (1 - a.inherited) + lacks["apart"]
         sides.append((O, ByTheBoard(a, O, was, board.topology), cut(np.random.default_rng(a.seed + 1).permutation(len(O))[:a.lessons]), more))
     flat = lambda y, by, v=None, **kw: torch.cat([g.flatten() for g in torch.autograd.grad(y, by, v, **kw)])  # noqa: E731
     groups = lambda excess: (board.topology.groups @ excess).flatten()  # noqa: E731
@@ -582,14 +595,10 @@ def states(a):
     """Keeps the state that one draw of the flow ``--name`` makes of every day of the ``--units``, and of some of the unseen year, for a reader of the board that is to
     know such states too (``day_reader.py --also``)."""
     import torch
-    from ncore.stochastic.matched import Matched
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     t0, ref, ck = time.time(), du.common(a), torch.load(file(a, "matched.pt"), map_location="cpu", weights_only=False)
     board, z, gen = torch.load(file(a, "pt", a.board), map_location="cpu", weights_only=False), ck["law"], torch.Generator().manual_seed(a.seed)
-    flow, out = Matched(*ck["signs"], ck["width"], ck["blocks"]), []
-    flow.net.load_state_dict(ck["state"])
-    flow.eval()
-    flow.net.half = not a.full
+    flow, out = flow_of(a, ck), []
     for units, panel, side, every in ((a.units, z["known"], "lessons", 1), ([str(a.year)], z["panel"], "use", a.every_unseen)):
         L = Lessons(a, ref, units, panel, z, side)
         ends, law, days = DayEnds(a, L, ck, board["size"], board["limit"]), Law(z["creation"], L, gen, a.pool), np.arange(0, len(L), every)
@@ -601,13 +610,25 @@ def states(a):
     np.savez(a.keep, **{k: np.concatenate(v) for k, v in zip(("x", "fixed", "dates"), zip(*out))})
 
 
+def maker(a):
+    """The flow with which the world has made the days of its forecasts in the units ``--own``."""
+    of = set()
+    for u in a.own:
+        with open(os.path.join(ROOT, a.units_dir, u, "world.arg")) as f:
+            of.add(os.path.basename(json.loads(f.read().partition("=")[2])["operator"]["matched"]).partition(".")[0])
+    if len(of) > 1:
+        raise ValueError(f"{' '.join(a.own)} were made with {' and '.join(sorted(of))}: another flow is counted beside one of them")
+    return of.pop()
+
+
 @still
 def count(a):
     """Of the states that ``states`` has kept in ``--keep``: how many complete storms (the five pairs of one, deeper than the second level, in a cell of 25-65°), any two
     of the five, and single pairs the network of the ``--board`` expects in them, over those in nature's states at the ends of the same days, with the error that
     blocks of ten days give. Nature's own number of storms on every fourth day of a year goes up and down by a twentieth: it takes the days of many years. What every
     zone has more of each than nature on the days of the ``--units`` is kept for ``meet``, and so is what nature has of each in the mean of the years at every season.
-    With ``--own``: that of the days of the forecasts of a world with this flow over nature's in their season, kept for ``meet`` too."""
+    With ``--own``: that of days of a world's own forecasts over nature's in their season, kept for ``meet`` too. What the world has made of these days is the work of its
+    own flow; where ``--name`` is another one, it is also told what this one's draws of the same days have more than that one's."""
     import torch
     import day_word as dw
     from day_reader import ALL, LEVELS, Asked, Topology, odds
@@ -616,17 +637,26 @@ def count(a):
     ref, R, z = du.common(a), RefinedBoard(file(a, "pt", a.board)), torch.load(file(a, "law.pt"), map_location="cpu", weights_only=False)
     asked, T = Asked(R), Topology(None, ref["lat"])
     if a.own:
-        L, n, normal, f = Lessons(a, ref, a.own, "core", z, "use"), 12 * len(LEVELS), torch.load(file(a, "count.pt"), weights_only=False)["normal"], []
-        ends = DayEnds(a, L, {"law": z}, R.size, R.limit)
-        for i in np.array_split(np.arange(len(L)), -(-len(L) // 32)):
-            S = dw.season(L.days.doy[i])
-            f.append(T.told(odds(R, asked(ends.state(L, i, L.need(i)), S))).mean(-1) @ T.zones - torch.einsum("ts,sfz->tfz", torch.as_tensor(S).float(), normal))
-        f = torch.cat(f)
-        torch.save({"more": f.mean(0), "days": len(f)}, file(a, "own.pt"))
+        L, n, normal = Lessons(a, ref, a.own, "core", z, "use"), 12 * len(LEVELS), torch.load(file(a, "count.pt"), weights_only=False)["normal"]
+        parts, ends = np.array_split(np.arange(len(L)), -(-len(L) // 32)), DayEnds(a, L, {"law": z}, R.size, R.limit)
+        found = lambda state: torch.cat([T.told(odds(R, asked(state(i), dw.season(L.days.doy[i])))).mean(-1) @ T.zones for i in parts])  # noqa: E731
+
+        def drawn_by(name):
+            ck = torch.load(file(a, "matched.pt", name), map_location="cpu", weights_only=False)
+            flow, law, ends = flow_of(a, ck), Law(z["creation"], L, torch.Generator().manual_seed(a.seed), a.pool), DayEnds(a, L, ck, R.size, R.limit)
+            law.fill()
+            return found(lambda i: ends.drawn(L, flow, law, i, M=1)[0])
+        f = found(lambda i: ends.state(L, i, L.need(i))) - torch.einsum("ts,sfz->tfz", torch.as_tensor(dw.season(L.days.doy)).float(), normal)
+        by, apart = maker(a), torch.zeros_like(f)
+        if by != a.name:
+            apart = drawn_by(a.name) - drawn_by(by)
+        torch.save({"more": f.mean(0), "apart": apart.mean(0), "maker": by, "days": len(f)}, file(a, "own.pt"))
         usual = torch.einsum("ts,sfz->fz", torch.as_tensor(dw.season(L.days.doy)).float(), normal)[:, 1] / len(f)
+        kinds = {"complete storms": slice(ALL, ALL + 1), "two of a storm's": slice(n, n + 10), "single pairs": slice(0, n)}
         for lead in np.unique(L.kept["lead"]):
-            print(f"level {lead}: " + ", ".join(f"{k} {1 + float(f[L.kept['lead'] == lead][:, v, 1].mean() / usual[v].mean()):.3f}" for k, v in
-                                               (("complete storms", slice(ALL, ALL + 1)), ("two of a storm's", slice(n, n + 10)), ("single pairs", slice(0, n)))) + " of the season's", flush=True)
+            print(f"level {lead}: " + ", ".join(f"{k} {1 + float(f[L.kept['lead'] == lead][:, v, 1].mean() / usual[v].mean()):.3f}" for k, v in kinds.items()) + " of the season's", flush=True)
+        if by != a.name:
+            print(f"{a.name} beside {by}, which has made these days: " + ", ".join(f"{k} {float(apart[:, v, 1].mean() / usual[v].mean()):+.3f}" for k, v in kinds.items()), flush=True)
         return
     kept = np.load(a.keep)
     x, at = kept["x"], {str(d): k for k, d in enumerate(kept["dates"])}
@@ -657,12 +687,7 @@ def drawn(a, ref, ck):
     """(the lessons of the unseen year, draws(i, M)): of the days i M draws each of the law's base and of the flow, [B, M, P, H · W] in units of the rows; the draws of
     a day have the sum 0 at the start, like the members of a forecast."""
     import torch
-    from ncore.stochastic.matched import Matched
-    L = Lessons(a, ref, [str(a.year)], ck["law"]["panel"], ck["law"], "use")
-    flow = Matched(*ck["signs"], ck["width"], ck["blocks"])
-    flow.net.load_state_dict(ck["state"])
-    flow.eval()
-    flow.net.half = not a.full
+    L, flow = Lessons(a, ref, [str(a.year)], ck["law"]["panel"], ck["law"], "use"), flow_of(a, ck)
     law, taken = Law(ck["law"]["creation"], L, torch.Generator().manual_seed(a.seed)), used(L, ck)
 
     def draws(i, M):

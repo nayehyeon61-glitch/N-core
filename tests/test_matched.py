@@ -332,11 +332,25 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
         for k in ("known", "size"):
             np.save(tmp_path / f"own/core.{k}.npy", np.load(tmp_path / f"u1/n.{k}.npy"))
         np.savez(tmp_path / "own/days.npz", dates=days_, start=days_, lead=lead, level=level)
+        (tmp_path / "own/world.arg").write_text('w={"operator": {"matched": "some/where/m.matched.pt"}}')
         capsys.readouterr()
         dm.count(args(tmp_path, board="w", own=["own"]))
         out = capsys.readouterr().out.splitlines()
         assert [x.split(":")[0] for x in out] == ["level 2", "level 3", "level 4"], out
         assert low < np.mean([float(x.split("complete storms ")[1].split(",")[0]) for x in out]) < high, out
+    # a flow that has not made these days itself: what it makes more of them than the one that has comes beside; one with larger draws makes more, and the other way round
+    mine = torch.load(at / "m.own.pt", weights_only=False)
+    torch.save({**was, "even": 1.5 * was["even"]}, at / "l.matched.pt")
+    for k in ("count", "law"):
+        torch.save(torch.load(at / f"m.{k}.pt", weights_only=False), at / f"l.{k}.pt")
+    dm.count(args(tmp_path, name="l", board="w", own=["own"]))
+    assert "l beside m, which has made these days: complete storms +" in capsys.readouterr().out
+    more = torch.load(at / "l.own.pt", weights_only=False)
+    (tmp_path / "own/world.arg").write_text('w={"operator": {"matched": "some/where/l.matched.pt"}}')
+    dm.count(args(tmp_path, board="w", own=["own"]))
+    less = torch.load(at / "m.own.pt", weights_only=False)
+    assert mine["maker"] == more["maker"] == "m" and less["maker"] == "l" and not mine["apart"].any() and torch.equal(more["apart"], -less["apart"]) and more["apart"].sum() > 0
+    assert all(torch.equal(k["more"], mine["more"]) for k in (more, less))  # what is in the days themselves is the same whoever asks
     O, law = dm.Lessons(a, torch.load(tmp_path / "reference.pt", weights_only=False), ["own"], "core", z, "use"), dm.Law(z["creation"], L, torch.Generator(), 64)
     assert O.more.shape == (160, P, 3) and (O.more == 1.5).all()
     ends, flow, two = dm.DayEnds(a, O, was, np.full(P, 0.5), np.full((P, 8), 50.0)), Matched(*L.signs, was["width"], was["blocks"]), []
@@ -356,11 +370,11 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
         return [board.topology.groups @ dm.judged(d, flow, dm.Law(z["creation"], L, torch.Generator().manual_seed(0), 64), np.arange(0, len(d), 2), b)[-1] for d, b in ((L, board), (O, mine))]
     had = gone("m")
     x = 0.08 * torch.load(at / "m.own.pt", weights_only=False)["more"].sign() * board.topology.daily
-    torch.save({"more": x}, at / "m.own.pt")
+    torch.save({"more": 0.5 * x, "apart": 0.125 * x}, at / "m.own.pt")  # half of what lacks is there because another flow has made the days
     torch.save({"more": 0.0 * x}, at / "m.count.pt")
     dm.meet(args(tmp_path, name="o", begin="m", reader="r", counted=8, own=["own"]))
     first, later = ((u - v).flatten() for u, v in zip(had, gone("o")))
-    asked = (board.topology.groups @ (0.25 * x / board.topology.daily)).flatten()  # three quarters are what the day before has left
+    asked = (board.topology.groups @ (0.25 * x / board.topology.daily)).flatten()  # of the other half three quarters are what the day before has left
     print("asked", float(asked.norm()), "of the forecast's days", float(later @ asked / asked.square().sum()), "of the first days", float(first.norm() / asked.norm()))
     assert 0.5 < float(later @ asked / asked.square().sum()) < 1.7 and float(first @ asked / asked.square().sum()) < 0.5
     # interrupted after its second step and started again it comes to the same flow, also when it makes most of its lessons anew at every step
