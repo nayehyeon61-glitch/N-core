@@ -22,11 +22,12 @@ def nearest_orthogonal(m, steps: int = 5):
     x = m if wide else m.T
     x = x / (x.norm() + 1e-12)
     G = x @ x.T
-    one = torch.eye(len(G), dtype=G.dtype, device=G.device)
-    all_ = one
-    for _ in range(steps):
+    one, all_ = torch.eye(len(G), dtype=G.dtype, device=G.device), None
+    for k in range(steps):
         p = A * one + B * G + C * G @ G
-        all_, G = p @ all_, p @ G @ p
+        all_ = p if all_ is None else p @ all_
+        if k < steps - 1:
+            G = p @ G @ p
     x = all_ @ x
     return x if wide else x.T
 
