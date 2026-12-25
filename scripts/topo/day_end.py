@@ -130,6 +130,12 @@ def height(a, D, lev=500.0, days=120):
     return out, 1 - float((left**2 * w).sum() / (v**2 * w).sum())
 
 
+def soon(x, i):
+    """Tells the arrays on the disk which days will be asked for (``day_units.Files``); others are there already."""
+    if hasattr(x, "ahead"):
+        x.ahead(i)
+
+
 class Earlier:
     """The maps ``X`` of the days ``D`` with those of the six hours before the start behind them (``day_units.py earlier``), in units of ``size`` (without one:
     their rms over the days ``days``), and one that says whether they are known: all 0 on a day that has none, as on the days of a forecast that do not
@@ -157,6 +163,10 @@ class Earlier:
         if len(on):
             more[on, :-1], more[on, -1] = self.files[self.where[i[on]]] / self.size[:, None, None], 1
         return np.concatenate([x, more], 1)
+
+    def ahead(self, i):
+        soon(self.X, i)
+        soon(self.files, self.where[i][self.where[i] >= 0])
 
 
 class Remade:
@@ -378,7 +388,8 @@ def learn(a, N, count, target, tr, held, where=None):
         N.net.half = not a.full
         perm, seen = rng.permutation(tr), np.zeros(2)
         for j in range(0, len(perm), sizes[ep]):
-            i = perm[j:j + sizes[ep]]
+            i, next_ = perm[j:j + sizes[ep]], perm[j and j + 64:j + 64 + sizes[ep]]
+            soon(N.X, next_), soon(target, next_)
             opt.zero_grad()
             share, nll = loss(i, bool(rng.integers(2)))
             (share + a.precision * nll).backward()

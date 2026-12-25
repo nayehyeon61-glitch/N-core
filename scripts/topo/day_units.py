@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import mmap
 import os
 import sys
 import time
@@ -87,6 +88,16 @@ class Files:
             j = i[order] - self.at[k]
             out[order] = m[j] if size is None else m[j] * size[j].reshape(len(j), m.shape[1], *[1] * (m.ndim - 2))
         return out
+
+    def ahead(self, i):
+        """Asks the disk for the days ``i`` without waiting for them. All units together no longer fit into the memory, and a day that is read when it is needed is
+        read page by page."""
+        for k, m in enumerate(self.m):
+            one = m.nbytes // len(m)
+            for j in np.sort(i[(i >= self.at[k]) & (i < self.at[k + 1])]) - self.at[k]:
+                at = m.offset % mmap.ALLOCATIONGRANULARITY + int(j) * one
+                start = at - at % mmap.PAGESIZE
+                m._mmap.madvise(mmap.MADV_WILLNEED, start, at + one - start)
 
 
 class OnGrid:

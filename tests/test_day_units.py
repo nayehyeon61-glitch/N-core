@@ -25,6 +25,7 @@ def test_the_files_of_several_units_are_read_as_one(tmp_path):
         np.save(tmp_path / f"{k}.npy", x[i:j])
     f = du.Files([tmp_path / f"{k}.npy" for k in range(3)])
     i = np.random.default_rng(1).permutation(50)[:30]
+    f.ahead(i), f.ahead(i[:0]), f.ahead(np.array([49, 0]))  # nothing comes back; the days are read as before
     assert f.shape == x.shape and len(f) == 50 and np.array_equal(f[i], x[i]) and np.array_equal(f[[20, 20]], x[[20, 20]])
 
 
