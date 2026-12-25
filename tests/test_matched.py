@@ -215,10 +215,14 @@ def test_the_boards_score_is_that_of_nature_and_least_for_its_law():
     said, many = {}, 24
     for k, f in law.items():
         said[k] = float(torch.stack([T(f(), f(), true, fixed)[0] for _ in range(many)]).mean())
-        mean = sum(T.seen(f(), fixed) for _ in range(2 * many)) / (2 * many)
-        noise = ((T.seen(f(), fixed) - T.seen(f(), fixed)).square() / 2 / (2 * many)).mean((0, -1)) @ T.area / T.var  # of a mean of so many
-        assert abs(float((((mean - T.seen(true, fixed)).square()).mean((0, -1)) @ T.area / T.var - noise).mean()) / said[k] - 1) < 0.03
+        one, two = (sum(T.seen(f(), fixed) for _ in range(many)) / many - T.seen(true, fixed) for _ in range(2))
+        assert abs(float(T.score(one, two)) / said[k] - 1) < 0.03
     assert said["nature"] < said["alone"] - 0.02 and said["nature"] < said["few"] - 0.02 and said["nature"] < 1
+    # what is lacking on every day weighs the more, the more days are taken together
+    few, off = [T.seen(law["few"](), fixed) - T.seen(true, fixed) for _ in range(2)], []
+    for T.days in (1, 4, 20):
+        off.append(float(T.score(*few)))
+    assert off[0] < off[1] < off[2]
     # the five of a storm in one cell; south of the equator the vorticity's lows are the cyclones
     p = torch.zeros(1, 12, 3, H, W)
     p[0, [2, 0, 4, 6, 9], :, 6, 3] = p[0, [3, 1, 5, 6, 9], :, 1, 5] = 1.0

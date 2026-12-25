@@ -282,11 +282,12 @@ class Triplets:
         under a small change δ of the field it changes by δ(saddle) − δ(minimum). The saddle is found by its value:
         another vertex of the field with exactly that value may be returned instead."""
         F, V = self.f.shape
-        top = self.f.abs().amax(1, keepdim=True).clamp_min(1e-300)
-        block = 4.0 * torch.arange(F, dtype=self.f.dtype, device=self.f.device)
-        key, order = (self.f / top + block.unsqueeze(1)).reshape(-1).sort()
+        f = self.f.detach().double()  # in single precision the fields' numbers would leave no room for their values
+        top = f.abs().amax(1, keepdim=True).clamp_min(1e-300)
+        block = 4.0 * torch.arange(F, dtype=f.dtype, device=f.device)
+        key, order = (f / top + block.unsqueeze(1)).reshape(-1).sort()
         fin = ~self.alive
-        want = torch.where(fin, self.death, self.birth) / top[self.field, 0] + block[self.field]
+        want = torch.where(fin, self.death, self.birth).double() / top[self.field, 0] + block[self.field]
         at = order[torch.searchsorted(key, want).clamp_max(F * V - 1)]
         return torch.where(fin, at - self.field * V, torch.full_like(at, -1))
 

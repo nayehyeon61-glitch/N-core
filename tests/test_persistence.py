@@ -220,6 +220,11 @@ def test_saddles_and_ownership_of_the_pairs():
     s = t.saddles()
     assert (s[~fin] == -1).all() and (s[fin] >= 0).all()
     assert torch.equal(f[t.field[fin], s[fin]], t.death[fin])  # the saddle holds the value at which the pair dies
+    # so too among many fields in single precision
+    many = f.float().repeat(60, 1) * (1 + torch.arange(60 * len(f)).unsqueeze(1) / 1000)
+    t1 = forest.lows(many)
+    s1, fin1 = t1.saddles(), ~t1.alive
+    assert torch.equal(many[t1.field[fin1], s1[fin1]], t1.death[fin1])
     # a small change δ moves a pair's persistence by δ(saddle) − δ(minimum)
     d = 1e-7 * torch.randn(f.shape, generator=torch.Generator().manual_seed(3), dtype=torch.float64)
     t2 = forest.lows(f + d)

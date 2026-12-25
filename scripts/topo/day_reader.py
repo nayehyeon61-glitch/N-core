@@ -73,11 +73,14 @@ class Reader(torch.nn.Module):
 
 
 class Topology:
-    """The score S of two draws by what the ``reader`` says of them. ``lat`` [H] in degrees; ``fit`` sets the variances of the f from states of nature."""
+    """The score S of two draws by what the ``reader`` says of them. ``lat`` [H] in degrees; ``fit`` sets the variances of the f from states of nature. Every f has the
+    same expectation in a perfect forecast as in nature, and a conditional one that no other forecast comes nearer to: S is proper for any weights."""
 
-    def __init__(self, reader, lat):
-        self.reader, c = reader, np.cos(np.deg2rad(np.asarray(lat, float)))
+    def __init__(self, reader, lat, days: int = 4):
+        self.reader, self.days, c = reader, days, np.cos(np.deg2rad(np.asarray(lat, float)))
         self.south, self.area = torch.as_tensor(np.asarray(lat) < 0)[:, None], torch.as_tensor(c / c.sum()).float()
+        single, two, five = 12 * len(LEVELS), 10, 2
+        self.weight = torch.tensor([1 / single] * single + ([0.5 / two] * two + [0.5 / five] * five) * 2) / 3  # as much for the pairs by themselves as for two and for all five of a storm
         self.var = None
 
     def told(self, p):
@@ -105,12 +108,20 @@ class Topology:
         v = ((two / n - (one / n).square()) @ self.area.double()).float()
         self.var = v.clamp_min(1e-6 * float(v.max()))
 
+    def score(self, u, v):
+        """S of the differences ``u``, ``v`` between the f of two draws and those of nature [B, 3, F, H, W]. A fourth size beside the three: the belts in the mean of
+        ``days`` days, where the chance of a day counts for less and what the draws lack on every day for more."""
+        few = min(self.days, len(u))
+        together = lambda w: w[:len(w) // few * few, 2, :, :, 0].unflatten(0, (-1, few)).mean(1)  # noqa: E731
+        parts = torch.cat([(u * v).mean((0, -1)), (few * together(u) * together(v)).mean(0, keepdim=True)])
+        return ((parts @ self.area / self.var[[0, 1, 2, 2]]) @ self.weight).mean()
+
     def __call__(self, x1, x2, x, fixed, turned=None):
-        """S, a third of it for each of the three sizes, in units in which draws that know nothing and make nature's mean number have 1; and how many complete
+        """S, a fourth of it for each of the sizes, in units in which draws that know nothing and make nature's mean number have 1; and how many complete
         storms (all five, at the second level) a cell of the draws and one of nature has [2]."""
         a, b, o = self.seen(torch.cat([x1, x2, x]), fixed.repeat(3, 1, 1, 1), turned).chunk(3)
         storms = torch.stack([(0.5 * (a + b))[:, 0, ALL].mean((0, -1)) @ self.area, o[:, 0, ALL].mean((0, -1)) @ self.area]).detach()
-        return (((a - o) * (b - o)).mean((0, -1)) @ self.area / self.var).mean(), storms
+        return self.score(a - o, b - o), storms
 
 
 def main():

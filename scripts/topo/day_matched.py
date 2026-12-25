@@ -375,6 +375,7 @@ def drawn(a, ref, ck):
     flow = Matched(*ck["signs"], ck["width"], ck["blocks"])
     flow.net.load_state_dict(ck["state"])
     flow.eval()
+    flow.net.half = not a.full
     law, taken = Law(ck["law"]["creation"], L, torch.Generator().manual_seed(a.seed)), used(L, ck)
 
     def draws(i, M):
