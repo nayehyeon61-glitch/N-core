@@ -350,6 +350,60 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     asked = (board.topology.groups @ (0.25 * x / board.topology.daily)).flatten()  # three quarters are what the day before has left
     print("asked", float(asked.norm()), "of the forecast's days", float(later @ asked / asked.square().sum()), "of the first days", float(first.norm() / asked.norm()))
     assert 0.5 < float(later @ asked / asked.square().sum()) < 1.7 and float(first @ asked / asked.square().sum()) < 0.5
+    # interrupted after its second step and started again it comes to the same flow
+    told, real, again = [], os.replace, args(tmp_path, name="i", begin="m", reader="r", counted=8, own=["own"])
+
+    def stops(x, y):
+        real(x, y)
+        told.append("along" in str(y))
+        if sum(told) == 2:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(os, "replace", stops)
+    with pytest.raises(KeyboardInterrupt):
+        dm.meet(again)
+    monkeypatch.setattr(os, "replace", real)
+    assert not (at / "i.matched.pt").exists() and len(list(at.glob("i.*.going.pt"))) == 2
+    capsys.readouterr()
+    dm.meet(again)
+    assert "goes on with 2 of 2 parts of J and 2 of 8 steps" in capsys.readouterr().out and not list(at.glob("*.going.pt"))
+    x, y = (torch.load(at / f"{k}.matched.pt", weights_only=False)["state"] for k in "oi")
+    assert all(torch.equal(x[k], y[k]) for k in x)
+
+
+def test_days_of_own_forecasts_go_on_after_an_interruption(tmp_path, monkeypatch):
+    """The unit that ``own`` keeps is the same whether the machine has stopped in the middle or not."""
+    import day_offset as do
+    P, modes, W = 3, 5, 32
+    law = types.SimpleNamespace(deg=np.array([0, 1, 1, 2, 2]), level=1 + torch.arange(2 * 2 * P * modes).view(2, 2 * P, modes) / 10)
+    flow = types.SimpleNamespace(P=P, fwd=torch.eye(modes), from_modes=torch.ones(modes, W), to_grid=torch.ones(modes, W), unit=torch.ones(1, 2 * P, 1))
+    monkeypatch.setitem(sys.modules, "ito_exchange", types.SimpleNamespace(states_of=lambda m: m.states))
+    a = argparse.Namespace(units_dir=str(tmp_path), into="own", years=[2013, 2014], every=100, days=4, first=2, members=2, batch=2, world="w.arg")
+
+    def forecasts(a, days, arg, stop=99):
+        for n, i in enumerate(range(0, len(days), a.batch)):
+            some = days[i:i + a.batch]
+            g, B = torch.Generator().manual_seed(some[0].toordinal()), len(some) * a.members
+            for k in range(a.days):
+                if n == stop and k == 3:
+                    raise KeyboardInterrupt
+                flow.saw = (torch.randn(B, 7, 4, 8, generator=g), torch.randn(B, P, W, generator=g), torch.rand(B, P, W, generator=g))
+                yield types.SimpleNamespace(operator=types.SimpleNamespace(matched=flow, deg=law.deg, level=law.level), arrival=torch.randn(B, P, modes, generator=g),
+                                            states=torch.randn(B, 2, P, modes, generator=g).numpy()), some, k
+    monkeypatch.setattr(do, "forecasts", forecasts)
+    dm.own(a)
+    monkeypatch.setattr(do, "forecasts", lambda *b: forecasts(*b, stop=2))
+    a.into = "stopped"
+    with pytest.raises(KeyboardInterrupt):
+        dm.own(a)
+    assert not (tmp_path / "stopped/days.npz").exists()
+    monkeypatch.setattr(do, "forecasts", forecasts)
+    dm.own(a)
+    x, y = (np.load(tmp_path / f"{k}/days.npz") for k in ("own", "stopped"))
+    assert len(x["lead"]) == 2 * 2 * len(do.starts(a)) and all(np.array_equal(x[k], y[k]) for k in ("dates", "lead", "start", "level"))
+    for k in ("X", "target", "core.known", "core.size"):
+        x, y = (np.load(tmp_path / f"{d}/{k}.npy") for d in ("own", "stopped"))
+        assert x.std() > 0 and np.array_equal(x, y), k
+    assert not (tmp_path / "stopped/part.npz").exists()
 
 
 def test_a_state_on_the_grid_is_asked_about_as_in_the_core():

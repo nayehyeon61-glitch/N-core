@@ -822,12 +822,13 @@ class Forecaster:
 
     # ------------------------------------------------------------------ run
     @torch.no_grad()
-    def run(self, x0: dict, t0: torch.Tensor, days: int = 10, log=None, ensemble: bool = False) -> dict[str, np.ndarray]:
+    def run(self, x0: dict, t0: torch.Tensor, days: int = 10, log=None, ensemble: bool = False, keep=None) -> dict[str, np.ndarray]:
         """Free runs of every world, {name: [N, D, C, H, W]} in physical units. A sample that blows up goes on as
         climatology (its count is in ``self.failed``). ``ensemble``: a world with M members per initial state
         (``members_of``) runs every initial state M times and returns the ensemble mean; the members are kept in
         ``self.members_out[name]`` [N, M, D, C, H, W]. Without it the batch is taken as it is (the caller has
-        already repeated the initial states)."""
+        already repeated the initial states). ``keep``: a ``resume.Going`` that writes the run down every few days; if its
+        file is there, the run goes on from it."""
         N = t0.shape[0]
         times = torch.stack([t0 + 86400.0 * k for k in range(days + 1)], 1)  # [N, D+1]
         out = {n: np.zeros((N, days, 5 * self.L + 1, len(self.lat), len(self.lon)), np.float32) for n in self.specs}
@@ -843,7 +844,10 @@ class Forecaster:
                 m.pi.reset()
             if getattr(m, "condensation", None) is not None:  # lead of the residual closure
                 m.condensation.lead = 0
-        for k in range(1, days + 1):
+        been = None if keep is None else keep.back()
+        if been is not None:
+            st, self.failed, out, mem = (been[k] for k in ("st", "failed", "out", "mem"))
+        for k in range(1 if been is None else been["k"] + 1, days + 1):
             cl = self.climatology(times[:, k].tolist())
             for n, m in self.models.items():
                 r = M[n]
@@ -868,6 +872,8 @@ class Forecaster:
                     out[n][:, k - 1] = cl.numpy()
             if log:
                 log(f"day {k}/{days}")
+            if keep is not None:
+                keep.day(k, days, st=st, failed=self.failed, out=out, mem=mem)
         self.members_out = {n: a.reshape(N, M[n], *a.shape[1:]) for n, a in mem.items()}
         return out
 
