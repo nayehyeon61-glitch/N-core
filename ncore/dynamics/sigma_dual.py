@@ -165,7 +165,8 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         of its corners' (each from its three edges, by the kites), as Skamarock et al. (2012, eq. 13) do on this grid
         against the instability of Hollingsworth et al. (1983): the vector-invariant form's vorticity flux and energy
         gradient cancel a uniform wind's self-advection only in part, and what is left feeds grid-scale waves in strong
-        winds (design.md §65.66). 0: the cell's own edges."""
+        winds (design.md §65.66). The explicit terms then no longer keep the total energy exactly: 0.003 W/m² on ERA5's
+        winds with α = −0.37. 0: the cell's own edges."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
