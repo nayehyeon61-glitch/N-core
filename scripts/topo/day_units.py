@@ -343,7 +343,7 @@ def places(a):
     tr, held, te = np.split(np.arange(len(D.dates)), X.at[-3:-1])
     one = isinstance(a.begin, str)
     cks = [torch.load(os.path.join(ROOT, a.out_dir, f"{n}.pt"), map_location="cpu", weights_only=False) for n in ([a.begin] if one else a.begin)]
-    a.width, a.blocks = cks[0]["width"] if one else [ck["width"] for ck in cks], cks[0]["blocks"]
+    a.width, a.blocks = (cks[0][k] if one else [ck[k] for ck in cks] for k in ("width", "blocks"))
     early = [ck["earlier"]["size"] for ck in cks if ck.get("earlier")]
     if early:
         X = de.Earlier(X, D, early[0])
@@ -431,7 +431,7 @@ def main():
     ap.add_argument("--name", default="e4w")
     ap.add_argument("--begin", nargs="+", help="fit: go on from the weights of this network instead of from nothing; places: the networks that get a readout together; join: those of one panel")
     ap.add_argument("--width", type=int, default=128)
-    ap.add_argument("--blocks", type=int, default=1)
+    ap.add_argument("--blocks", type=int, nargs="+", default=1, help="fit: residual blocks on every grid, or on the finest, the middle and the coarsest")
     ap.add_argument("--drop", type=float, default=0.05)
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--batch", type=int, default=16)
@@ -450,8 +450,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8, help="earlier: pieces of the archive fetched at a time")
     a = ap.parse_args()
-    if a.begin and len(a.begin) == 1:
-        a.begin = a.begin[0]
+    for k in ("begin", "blocks"):  # one of them is no list
+        if isinstance(getattr(a, k), list) and len(getattr(a, k)) == 1:
+            setattr(a, k, getattr(a, k)[0])
     {"reference": reference, "make": make, "earlier": earlier, "in_bytes": in_bytes, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
 
 

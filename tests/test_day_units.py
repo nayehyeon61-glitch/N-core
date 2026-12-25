@@ -140,14 +140,14 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit):
             du.fit(argparse.Namespace(**{**vars(a), k: v}))
     # two of them get one readout of every place's own, from a unit that neither has seen
-    a.units, a.name, a.begin, a.width, a.turns = ["u2"], "small", None, 8, 4
+    a.units, a.name, a.begin, a.width, a.blocks, a.turns = ["u2"], "small", None, 8, [2, 1, 1], 4
     du.fit(a)
     with pytest.raises(SystemExit):
         du.places(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "units": ["u1"], "name": "both"}))
     du.places(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "units": ["u3"], "name": "both"}))
     both, small = (torch.load(tmp_path / f"{k}.pt", weights_only=False) for k in ("both", "small"))
     assert (ck["turns"], small["turns"], both["turns"]) == (1, 4, [1, 4])  # one of them has been taught with the globe turned, and is asked so
-    assert both["width"] == [16, 8] and both["only"] == [2001, 2002, 2003] and both["place"]["weight"].shape == (128, 2 * 24 + 1, 2 * P)
+    assert both["width"] == [16, 8] and both["blocks"] == [1, [2, 1, 1]] and both["only"] == [2001, 2002, 2003] and both["place"]["weight"].shape == (128, 2 * 24 + 1, 2 * P)
     one, two, all_ = (de.known(D, X, x) for x in (ck, small, {**both, "place": None}))
     with torch.no_grad():
         m = [x.ask(np.arange(32))[0] for x in (one, two, all_, de.known(D, X, both))]

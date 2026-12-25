@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from ncore.stochastic.panel import UNet, pad, widened
+from ncore.stochastic.panel import UNet, network, pad, widened
 
 
 def put_together(x):
@@ -50,3 +50,11 @@ def test_a_network_does_not_look_at_maps_that_it_was_not_shown_before():
     new = UNet(15, 4, 16)
     new.load_state_dict(widened(old.state_dict(), 5))
     assert torch.allclose(new(torch.cat([x[:, :4], more, x[:, 4:]], 1)), old(x), atol=1e-6)
+
+
+def test_every_grid_can_have_its_own_number_of_blocks():
+    net = UNet(6, 4, 8, [3, 1, 2])
+    assert [len(v) for v in net.down] == [3, 1, 2] and [len(v) for v in net.up] == [3, 1] and net(torch.randn(1, 6, 8, 16)).shape == (1, 4, 8, 16)
+    assert UNet(6, 4, 8, 2).state_dict().keys() == UNet(6, 4, 8, [2, 2, 2]).state_dict().keys()
+    one, all_ = network(6, 4, [8, 16], [1, [3, 1, 2]]), network(6, 4, [8, 16], 2)
+    assert [[len(v) for v in n.down] for n in (*one.nets, *all_.nets)] == [[1, 1, 1], [3, 1, 2], [2, 2, 2], [2, 2, 2]]

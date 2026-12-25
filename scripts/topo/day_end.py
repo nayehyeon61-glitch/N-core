@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from day_annihilation import BANDS, groups  # noqa: E402
-from ncore.stochastic.panel import Mirror, both_views, earlier_signs, fixed_channels, grid_to_cells, limits, network, placed, season, start_signs, widened  # noqa: E402
+from ncore.stochastic.panel import Mirror, both_views, each, earlier_signs, fixed_channels, grid_to_cells, limits, network, placed, season, start_signs, widened  # noqa: E402
 
 ROOT = df.ROOT
 WHAT = ("day's end", "mean of the day")
@@ -435,9 +435,9 @@ def begun(a, N, keep):
     was fitted on. For ``Several`` networks ``--begin`` names each of them, and the years are those that any of them has seen."""
     import torch
     one, seen = isinstance(a.begin, str), set()
-    for name, net, width in [(a.begin, N.net, a.width)] if one else zip(a.begin, N.net.nets, a.width, strict=True):
+    for name, net, width, blocks in [(a.begin, N.net, a.width, a.blocks)] if one else zip(a.begin, N.net.nets, a.width, each(a.blocks, a.width), strict=True):
         ck = torch.load(os.path.join(ROOT, a.out_dir, f"{name}.pt"), map_location="cpu", weights_only=False)
-        if (ck["width"], ck["blocks"], ck["rows"]) != (width, a.blocks, N.D.rows) or not alike(ck["keep"], keep) or not np.allclose(ck["unit"], N.unit[0, :, 0], rtol=1e-3):
+        if (ck["width"], ck["blocks"], ck["rows"]) != (width, blocks, N.D.rows) or not alike(ck["keep"], keep) or not np.allclose(ck["unit"], N.unit[0, :, 0], rtol=1e-3):
             raise SystemExit(f"{name} is another network than the one asked for, or was shown its maps in other units")
         if ck.get("place") is not None:
             raise SystemExit(f"{name} has a readout of every place's own already")

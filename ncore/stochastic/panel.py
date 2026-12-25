@@ -72,7 +72,8 @@ class Block(nn.Module):
 
 
 class UNet(nn.Module):
-    """Three grids (5.6°, 11°, 22°) with ``blocks`` residual blocks on the way down and up; the output starts at 0. ``half``:
+    """Three grids (5.6°, 11°, 22°) with ``blocks`` residual blocks on the way down and up, on every grid or, as a list, on the
+    finest, the middle and the coarsest one; the output starts at 0. ``half``:
     the convolutions in half precision (bfloat16), for a fit on a processor that has it (AMX: 2.5 times faster, the gradient's
     direction the same to 1e-5).
 
@@ -82,14 +83,14 @@ class UNet(nn.Module):
 
     half, turns = False, 1
 
-    def __init__(self, cin: int, cout: int, width: int = 64, blocks: int = 1, drop: float = 0.0):
+    def __init__(self, cin: int, cout: int, width: int = 64, blocks=1, drop: float = 0.0):
         super().__init__()
-        w = (width, width * 3 // 2, width * 2)
+        w, many = (width, width * 3 // 2, width * 2), (blocks,) * 3 if isinstance(blocks, int) else tuple(blocks)
         self.first = nn.Conv2d(cin, w[0], 1)
-        self.down = nn.ModuleList([nn.Sequential(*[Block(d, drop) for _ in range(blocks)]) for d in w])
+        self.down = nn.ModuleList([nn.Sequential(*[Block(d, drop) for _ in range(n)]) for d, n in zip(w, many, strict=True)])
         self.coarser = nn.ModuleList([nn.Conv2d(w[i], w[i + 1], 1) for i in range(2)])
         self.finer = nn.ModuleList([nn.Conv2d(w[i + 1], w[i], 1) for i in range(2)])
-        self.up = nn.ModuleList([nn.Sequential(*[Block(d, drop) for _ in range(blocks)]) for d in w[:2]])
+        self.up = nn.ModuleList([nn.Sequential(*[Block(d, drop) for _ in range(n)]) for d, n in zip(w[:2], many)])
         self.last = nn.Conv2d(w[0], cout, 1)
         nn.init.zeros_(self.last.weight)
         nn.init.zeros_(self.last.bias)
@@ -155,11 +156,16 @@ class Several(nn.Module):
         return (y, torch.cat(h, 1)) if hidden else y
 
 
-def network(cin: int, cout: int, width, blocks: int = 1, drop: float = 0.0):
-    """A ``UNet`` of the ``width``, or ``Several`` with those of a list."""
+def each(blocks, width) -> list:
+    """The blocks of every network of a list ``width``: a number is that of all of them, a list has one entry for each."""
+    return [blocks] * len(width) if isinstance(blocks, int) else list(blocks)
+
+
+def network(cin: int, cout: int, width, blocks=1, drop: float = 0.0):
+    """A ``UNet`` of the ``width``, or ``Several`` with those of a list, whose ``blocks`` are then those of ``each``."""
     if isinstance(width, int):
         return UNet(cin, cout, width, blocks, drop)
-    return Several(UNet(cin, cout, w, blocks, drop) for w in width)
+    return Several(UNet(cin, cout, w, b, drop) for w, b in zip(width, each(blocks, width), strict=True))
 
 
 def widened(state: dict, more: int, at: int = -6) -> dict:
