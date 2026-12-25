@@ -111,7 +111,7 @@ def small(d, monkeypatch):
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
                                         epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
-                                        reader=None, weight=1.0, price=1.0, scored=16, counts=2, counted=4), **kw})
+                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -209,15 +209,18 @@ def test_the_boards_score_is_that_of_nature_and_least_for_its_law():
     g, lat, B, H, W = torch.Generator().manual_seed(0), -90 + 180 * (np.arange(8) + 0.5) / 8, 200, 8, 16
     T, known = dr.Topology(Plain(), lat), torch.randn(B, 1, H, W, generator=g)
     new = lambda n=1: torch.randn(B, n, H, W, generator=g)  # noqa: E731
-    law = {"nature": lambda: (known + new()).expand(B, 36, H, W), "alone": lambda: known + new(36), "few": lambda: (known + new()).expand(B, 36, H, W) - 0.7}
+    law = {"nature": lambda: (known + new()).expand(B, 36, H, W), "alone": lambda: known + new(36), "few": lambda: 0.4 * (known + new()).expand(B, 36, H, W)}
     fixed, true = torch.zeros(B, 6, H, W), law["nature"]()
     T.fit([(true[:100], fixed[:100]), (true[100:], fixed[100:])])
-    said, many = {}, 24
+    said, many, level = {}, 24, lambda v: v + ((true - v).mean(-1) @ T.area)[..., None, None]
     for k, f in law.items():
         said[k] = float(torch.stack([T(f(), f(), true, fixed)[0] for _ in range(many)]).mean())
-        one, two = (sum(T.seen(f(), fixed) for _ in range(many)) / many - T.seen(true, fixed) for _ in range(2))
+        one, two = (sum(T.seen(level(f()), fixed) for _ in range(many)) / many - T.seen(true, fixed) for _ in range(2))
         assert abs(float(T.score(one, two)) / said[k] - 1) < 0.03
     assert said["nature"] < said["alone"] - 0.02 and said["nature"] < said["few"] - 0.02 and said["nature"] < 1
+    # all of a field may go up or down: its pairs stay the same
+    one, two = law["alone"](), law["alone"]()
+    assert all(torch.allclose(a, b, atol=1e-4) for a, b in zip(T(one + 3, two - new(1).mean((-2, -1), keepdim=True), true, fixed), T(one, two, true, fixed)))
     # what a law has in excess on every day is nothing for nature's, and less than nothing for one that makes fewer storms
     more = {k: sum(T(f(), f(), true, fixed)[1] for _ in range(many)) / many for k, f in law.items()}
     assert more["few"].shape == (36 + 2 * 12, 3)
@@ -252,7 +255,7 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     there = r.mirror.into(torch.cat([x, fixed], 1))
     assert torch.allclose(r.turned(r(there[:, :P], there[:, P:])), r(x, fixed), atol=1e-5) and not any(q.requires_grad for q in r.parameters())
 
-    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, price=3.0, epochs=3, lr=1e-3), torch.load(at / "m.law.pt", weights_only=False)
+    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, epochs=3, lr=1e-3), torch.load(at / "m.law.pt", weights_only=False)
     L = dm.Lessons(a, torch.load(tmp_path / "reference.pt", weights_only=False), UNITS, "n", z)
     i, unit = np.arange(5), L.unit[0, :P, 0]
     assert torch.allclose(L.arrival(i), torch.from_numpy(L.X[i][:, -2 * P:-P].astype(np.float32)).flatten(2) / unit[:, None])
@@ -262,12 +265,29 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     dm.fit(a)
     out = [x.split("the board's score: ")[1].split("; ") for x in capsys.readouterr().out.splitlines() if "the board's score" in x]
-    said, more = (np.array([[float(v) for v in x[k].split(": ")[-1].split(", ")][-3:] for x in out]) for k in (0, 1))
-    print(said, more)
+    said = np.array([[float(v) for v in x[0].split(", ")][-2:] for x in out])
+    print(said)
     assert len(said) == 4 and (said[-1] < 0.8 * said[0]).all()
-    assert (more[-1] < 0.5 * more[0]).all()  # and what they have in excess on every day, once it has its price
     was, new = (torch.load(at / f"{k}.matched.pt", weights_only=False) for k in "mb")  # it was scored with the old one's factors, and has them
     assert (was["gain"] == new["gain"]).all() and (was["even"] == new["even"]).all()
+    # a fiftieth of what is counted in excess goes by one move of the weights, in both halves of the days, and the velocities are moved less at every step
+    def excess(name):
+        ck = torch.load(at / f"{name}.matched.pt", weights_only=False)
+        flow = Matched(*L.signs, ck["width"], ck["blocks"])
+        flow.net.load_state_dict(ck["state"])
+        law = dm.Law(z["creation"], L, torch.Generator().manual_seed(0), 64)
+        return torch.stack([dm.judged(L, flow, law, i, board)[-1] for i in np.array_split(np.arange(len(L)), 2)]), ck
+    had = excess("m")[0]
+    torch.save({"more": 0.02 * had.mean(0) * board.topology.daily}, at / "m.count.pt")
+    dm.meet(args(tmp_path, name="e", begin="m", reader="r", counted=1))
+    way = [x for x in capsys.readouterr().out.splitlines() if x.startswith("length")][0]
+    way = np.array([[float(v) for v in x.split()] for x in way.split("by: ")[1].split(" (")[0].split(", ")])
+    has, moved = excess("e")
+    had, has = ((board.topology.groups @ v).flatten(1) for v in (had, has))
+    gone = ((had - has) * had).sum(1) / (0.02 * had.square().sum(1))
+    print(way, gone)
+    assert (np.diff(way[:, 1]) <= 0).all() and way[-1, 1] < 0.9 * way[0, 1] and (np.diff(way[:, 0]) >= 0).all() and (moved["gain"] == was["gain"]).all() and (at / "e.law.pt").exists()
+    assert ((gone > 0.5) & (gone < 2)).all()
     # the states that its draws make are kept for the next reader
     torch.save({"size": np.full(P, 0.5), "limit": np.full((P, 8), 2.0)}, at / "w.pt")
     dm.states(args(tmp_path, name="b", board="w", every_unseen=4, keep=str(tmp_path / "s.npz")))

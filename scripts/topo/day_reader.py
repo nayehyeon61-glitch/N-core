@@ -94,6 +94,8 @@ class Topology:
         single, two, five = 12 * len(LEVELS), 10, 2
         self.wrong = getattr(reader, "wrong", 0.0)
         self.weight = torch.tensor([1 / single] * single + ([0.5 / two] * two + [0.5 / five] * five) * 2) / 3  # as much for the pairs by themselves as for two and for all five of a storm
+        mean = lambda n: torch.full((1, n), 1 / n)  # noqa: E731
+        self.groups = torch.block_diag(*[mean(len(LEVELS))] * 12, mean(two), mean(five), mean(two), mean(five))  # [16, F]: the pairs of a kind; of a storm any two, all five; of its opposite
         self.var = self.daily = None
 
     def told(self, p):
@@ -143,7 +145,9 @@ class Topology:
         return (one * other @ self.share) @ self.weight
 
     def __call__(self, x1, x2, x, fixed, turned=None):
-        """S; the excess of these days; and how many complete storms (all five, at the second level) a cell of the draws and one of nature has [2]."""
+        """S; the excess of these days; and how many complete storms (all five, at the second level) a cell of the draws and one of nature has [2]. A field has the same
+        pairs when all of it goes up or down, which the reader does not know: the draws are shown to it with nature's mean over the sphere."""
+        x1, x2 = (v + ((x - v).mean(-1) @ self.area)[..., None, None] for v in (x1, x2))
         a, b, o = self.seen(torch.cat([x1, x2, x]), fixed.repeat(3, 1, 1, 1), turned).chunk(3)
         storms = torch.stack([(0.5 * (a + b))[:, 0, ALL].mean((0, -1)) @ self.area, o[:, 0, ALL].mean((0, -1)) @ self.area]).detach()
         if torch.is_tensor(self.wrong):
