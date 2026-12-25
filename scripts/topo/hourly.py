@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import functools
 import json
 import os
 import sys
@@ -231,15 +232,24 @@ def tide_season(n):
     return np.stack([np.ones(n), np.cos(w), np.sin(w), np.cos(2 * w), np.sin(2 * w)], 1)
 
 
+def streamed(workers: int = 8):
+    """A function (year, variable) → [T, (levels,) lat, lon]: the 6-hourly states of a year straight from the public archive."""
+    from ncore.data import wb2_download as wb
+    meta, names = wb._meta(), {short: name for name, short in {**wb.LEVEL_VARS, **wb.SURFACE_VARS}.items()}
+    span = functools.lru_cache(None)(lambda y: wb._time_index(meta, y))
+    return lambda y, v: wb._fetch_range(names[v], meta, *span(y), workers)
+
+
 def starts(a):
     """``data/era5_5p625_<hour>utc``: the states of ``--hour`` UTC of every day of ``--years``, one record a day.
     ``--calm``: without what that hour of the day differs by from the daily mean in every year (mean, annual and
     half-annual cycle of the difference over ``--tide-years``, or the one that ``--tide-from`` DIR keeps): the core has
     no sun that moves, so the tides and the afternoon's warmth of the analysis would run off as waves; the forecasts are
-    verified as means of the day."""
+    verified as means of the day. ``--six archive`` with ``--tide-from``: the 6-hourly states are read straight from the
+    public archive, a variable of a year at a time, and only the starts touch the disk."""
     out = os.path.join(ROOT, a.out if a.out != "runs/topo/hourly" else f"data/era5_5p625_{a.hour:02d}utc" + ("_calm" if a.calm else ""))
     six = os.path.join(ROOT, a.six)
-    record = lambda y, v: np.load(os.path.join(six, str(y), f"{v}.npy"), mmap_mode="r")  # noqa: E731
+    record = streamed() if a.six == "archive" else lambda y, v: np.load(os.path.join(six, str(y), f"{v}.npy"), mmap_mode="r")
 
     os.makedirs(out, exist_ok=True)
     kept = {}  # variable → [4 hours, 5, (levels,) lat, lon]
@@ -263,7 +273,7 @@ def starts(a):
                 x = x.clip(0) if v == "q" else x
             np.save(os.path.join(out, str(y), f"{v}.npy"), x)
         print(v, "DONE", flush=True)
-    np.savez(os.path.join(out, "static.npz"), **np.load(os.path.join(six, "static.npz")))
+    np.savez(os.path.join(out, "static.npz"), **np.load(os.path.join(os.path.join(ROOT, a.tide_from) if a.six == "archive" else six, "static.npz")))
     if a.calm:
         for j in range(4):
             np.savez(os.path.join(out, f"tide_{6 * j:02d}.npz"), **{v: c[j] for v, c in kept.items()})

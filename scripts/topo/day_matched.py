@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import os
 import sys
 import time
@@ -419,7 +420,8 @@ def meet(a):
     ``--own``: as many constraints more for the days of the world's own forecasts. They have too much or too little of a pair (``count --own``) for two reasons, what the day
     has made of it and what the day before has left to it. To end with nature's number a day that inherits the share ``--inherited`` has to give the other part of what lacks.
 
-    J and the steps are written down (NAME.J.going.pt, NAME.along.going.pt): the same command goes on with them after an interruption."""
+    J and the steps are written down (NAME.J.going.pt, NAME.along.going.pt): the same command goes on with them after an interruption. ``--kept``: what a step needs of
+    the lessons, 44 MB for a draw, stays in memory for so many parts of them and is made anew for the others, which takes longer and gives the same."""
     import torch
     from ncore.stochastic.matched import Matched
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
@@ -446,7 +448,7 @@ def meet(a):
         k = lambda n: ", ".join(f"{v[n]:.4f}" for v in val)  # noqa: E731
         print(f"{name}: on counted days, held-out days, {a.year}: in excess on every day {k(2)}; complete storms over nature's {k(3)}; the board's score {k(1)}; missed of the "
               f"velocity {k(0)} ({time.time() - t0:.0f} s)", flush=True)
-    going, tag = [file(a, f"{k}.going.pt") for k in ("J", "along")], str(sorted((k, str(v)) for k, v in vars(a).items()))
+    going, tag = [file(a, f"{k}.going.pt") for k in ("J", "along")], str(sorted((k, str(v)) for k, v in vars(a).items() if k != "kept"))
     been = [z for z in (torch.load(f, weights_only=False) if os.path.exists(f) else {} for f in going) if z.get("tag") == tag]  # of a run that was interrupted
 
     def note(f, **what):
@@ -454,7 +456,7 @@ def meet(a):
         os.replace(f + ".tmp", f)
     D, J = torch.cat([groups(more / board.topology.daily) for *_, more in sides]), []
     if been:
-        J, law.pool = been[0]["J"], been[0]["pool"]
+        J, law.pool = been[0].pop("J"), been[0]["pool"]
         gen.set_state(been[0]["gen"])
         print(f"goes on with {len(J)} of {len(sides)} parts of J and {been[1]['n'] if len(been) > 1 else 0} of {a.along} steps", flush=True)
     else:
@@ -466,25 +468,41 @@ def meet(a):
     K = (J @ J.T).double()
     solve = lambda v, r: J.T @ torch.linalg.solve(K + r * K.diagonal().mean() * torch.eye(len(K)), v.double()).float()  # noqa: E731
     flow.net.half, ways, size = False, [], 0.0
+
+    def way(days, i, turned):
+        """What goes from a change of the weights to that of the velocity of the days ``i``, and back, and that velocity."""
+        d, v = miss(days, flow, law, i, gen, turned, a.noises)
+        u = torch.zeros_like(d, requires_grad=True)
+        return d, u, torch.autograd.grad(d, q, u, create_graph=True), v
+
+    def again(at, *lesson):
+        """The same with the draws that the generator made when it stood ``at``."""
+        now = gen.get_state()
+        gen.set_state(at)
+        w = way(*lesson)
+        gen.set_state(now)
+        return w
     for days, _, parts, _ in sides:
-        for n, i in enumerate(parts):  # what goes from a change of the weights to that of the velocity, and back
-            d, v = miss(days, flow, law, i[::a.sparse], gen, bool(n % 2), a.noises)
-            u, size = torch.zeros_like(d, requires_grad=True), size + (v.square() @ L.area).mean()
-            ways.append((d, u, torch.autograd.grad(d, q, u, create_graph=True)))
+        for n, i in enumerate(parts):
+            at, lesson = gen.get_state(), (days, i[::a.sparse], bool(n % 2))
+            w = way(*lesson)
+            size = size + (w[-1].square() @ L.area).mean()
+            ways.append(functools.partial(again, at, *lesson) if a.kept is not None and len(ways) >= a.kept else lambda w=w: w)
 
     def change(p):
-        """What the change ``p`` of the weights does to the velocity, by the parts of the lessons [noises, days, P, H · W]."""
+        """By the parts of the lessons what the velocity misses, and what the change ``p`` of the weights does to it [noises, days, P, H · W]."""
         p = [v.view(w.shape) for v, w in zip(p.split([w.numel() for w in q]), q)]
-        for _, u, g in ways:
-            yield torch.autograd.grad(g, u, p, retain_graph=True)[0].unflatten(0, (a.noises, -1))
+        for w in ways:
+            d, u, g, _ = w()
+            yield d, torch.autograd.grad(g, u, p, retain_graph=True)[0].unflatten(0, (a.noises, -1))
 
     def H(p):
-        back = ((d, (dv + a.best * dv.mean(0)).flatten(0, 1)) for (d, *_), dv in zip(ways, change(p)))
+        back = ((d, (dv + a.best * dv.mean(0)).flatten(0, 1)) for d, dv in change(p))
         return sum(flat(d, q, dv * L.area / (len(d) * L.P * size), retain_graph=True) for d, dv in back)
 
     def alike(p):
         """The share of that change that the draws of a day have in common."""
-        both = np.sum([[float((x.square() @ L.area).mean()) for x in (dv.mean(0), dv)] for dv in change(p)], 0)
+        both = np.sum([[float((x.square() @ L.area).mean()) for x in (dv.mean(0), dv)] for _, dv in change(p)], 0)
         return both[0] / both[1]
     step, inside = -solve(D, a.ridge), lambda v: v - solve(J @ v, 1e-6)
     if len(been) > 1:
@@ -763,6 +781,7 @@ def main():
     ap.add_argument("--noises", type=int, default=1, help="meet: draws of a day from which it is told what of a change of the velocity moves their mean")
     ap.add_argument("--best", type=float, default=0.0, help="meet: how many times more that part weighs")
     ap.add_argument("--sparse", type=int, default=1, help="meet: every so many of the lessons' days tell how a velocity changes")
+    ap.add_argument("--kept", type=int, default=None, help="meet: so many parts (of --scored days) of these lessons stay in memory, the others are made anew at every step (all)")
     ap.add_argument("--scored", type=int, default=4, help="fit: so many days of every batch are drawn and scored")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")

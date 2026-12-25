@@ -220,11 +220,8 @@ def earlier(a):
     """earlier.npy beside the files of the units ``--units``: how the analysis changed in the six hours before the start of every day, 12 → 18 UTC, both without the
     standing tide of their hour, as the starts are. u, v, T, q, z on the levels and the surface pressure [T, 5 L + 1, H, W] in their own units (``Bytes``). Read
     straight from the public archive, a variable of a year at a time: nothing else of it touches the disk."""
-    from hourly import tide_season
-
-    from ncore.data import wb2_download as wb
-    tide, meta, t0 = [np.load(os.path.join(ROOT, a.starts, f"tide_{h}.npz")) for h in (12, 18)], wb._meta(), time.time()
-    names = {short: name for name, short in {**wb.LEVEL_VARS, **wb.SURFACE_VARS}.items()}
+    from hourly import streamed, tide_season
+    tide, record, t0 = [np.load(os.path.join(ROOT, a.starts, f"tide_{h}.npz")) for h in (12, 18)], streamed(a.workers), time.time()
     for u in a.units:
         file = os.path.join(ROOT, a.units_dir, u, "earlier.npy")
         if os.path.exists(beside(file)):
@@ -232,9 +229,9 @@ def earlier(a):
         dates, out = [dt.date.fromisoformat(str(d)) for d in np.load(os.path.join(ROOT, a.units_dir, u, "days.npz"))["dates"]], None
         for y in sorted({d.year for d in dates}):
             on, x = np.array([k for k, d in enumerate(dates) if d.year == y]), []
-            day, span = [dates[k].timetuple().tm_yday - 1 for k in on], wb._time_index(meta, y)
+            day = [dates[k].timetuple().tm_yday - 1 for k in on]
             for v in EARLIER:
-                six = wb._fetch_range(names[v], meta, *span, a.workers)
+                six = record(y, v)
                 S = tide_season(len(six) // 4)[day]
                 was, now = (six[h::4][day] - np.tensordot(S, w[v], 1).astype(np.float32) for h, w in zip((2, 3), tide))
                 x.append((now.clip(0) - was.clip(0) if v == "q" else now - was).reshape(len(on), -1, *six.shape[-2:]))

@@ -111,7 +111,7 @@ def small(d, monkeypatch):
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
                                         epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
-                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8, noises=1, best=0.0, sparse=1, own=None, inherited=0.75), **kw})
+                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8, noises=1, best=0.0, sparse=1, kept=None, own=None, inherited=0.75), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -363,7 +363,7 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     asked = (board.topology.groups @ (0.25 * x / board.topology.daily)).flatten()  # three quarters are what the day before has left
     print("asked", float(asked.norm()), "of the forecast's days", float(later @ asked / asked.square().sum()), "of the first days", float(first.norm() / asked.norm()))
     assert 0.5 < float(later @ asked / asked.square().sum()) < 1.7 and float(first @ asked / asked.square().sum()) < 0.5
-    # interrupted after its second step and started again it comes to the same flow
+    # interrupted after its second step and started again it comes to the same flow, also when it makes most of its lessons anew at every step
     told, real, again = [], os.replace, args(tmp_path, name="i", begin="m", reader="r", counted=8, own=["own"])
 
     def stops(x, y):
@@ -377,6 +377,7 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(os, "replace", real)
     assert not (at / "i.matched.pt").exists() and len(list(at.glob("i.*.going.pt"))) == 2
     capsys.readouterr()
+    again.kept = 1
     dm.meet(again)
     assert "goes on with 2 of 2 parts of J and 2 of 8 steps" in capsys.readouterr().out and not list(at.glob("*.going.pt"))
     x, y = (torch.load(at / f"{k}.matched.pt", weights_only=False)["state"] for k in "oi")

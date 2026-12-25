@@ -1,4 +1,5 @@
 """Steps shorter than a day (design.md §65.30): the Π field's forcing is a rate and does not depend on the step."""
+import argparse
 import importlib.util
 import math
 import os
@@ -111,3 +112,30 @@ def test_the_two_kernels_of_a_stencil_give_the_same_sums(monkeypatch):
     y = x.clone().requires_grad_(True)  # gradients take the gathers
     csr(y).sum().backward()
     assert torch.allclose(y.grad, torch.tensor(np.asarray(M.sum(0)).ravel()).expand_as(x))
+
+
+def test_the_starts_are_the_same_straight_from_the_archive(tmp_path, monkeypatch):
+    """Read a variable of a year at a time from the public archive they are those that are made of the states on the disk, and calm: without the standing part of their hour."""
+    from ncore.data import wb2_download as wb
+    h, rng, short = load(), np.random.default_rng(0), {**wb.LEVEL_VARS, **wb.SURFACE_VARS}
+    six = {(y, n): rng.normal(size=(4 * T, *((4, 8) if n in wb.SURFACE_VARS else (2, 4, 8)))).astype(np.float32) for y, T in ((2003, 365), (2004, 366)) for n in short}
+    for (y, n), x in six.items():
+        os.makedirs(tmp_path / f"six/{y}", exist_ok=True)
+        np.save(tmp_path / f"six/{y}/{short[n]}.npy", x)
+    np.savez(tmp_path / "six/static.npz", lat=np.arange(4.0))
+    args = lambda **kw: argparse.Namespace(**{**dict(hour=12, calm=True, six=str(tmp_path / "six"), tide_from="", tide_years=[2003, 2004], years=[2003, 2004]), **kw})  # noqa: E731
+    h.starts(args(out=str(tmp_path / "disk")))
+    monkeypatch.setattr(wb, "_meta", dict)
+    monkeypatch.setattr(wb, "_time_index", lambda meta, y: (y, y + 1))
+    monkeypatch.setattr(wb, "_fetch_range", lambda name, meta, y, end, workers: six[y, name])
+    h.starts(args(out=str(tmp_path / "far"), six="archive", tide_from=str(tmp_path / "disk")))
+    files = sorted(f.relative_to(tmp_path / "disk") for f in (tmp_path / "disk").rglob("*.np[yz]"))
+    assert len(files) == 2 * 7 + 5
+    for f in files:
+        x, y = np.load(tmp_path / "disk" / f), np.load(tmp_path / "far" / f)
+        assert np.array_equal(x, y) if f.suffix == ".npy" else all(np.array_equal(x[k], y[k]) for k in x.files), f
+    t = np.load(tmp_path / "far/2004/t.npy")
+    own = np.concatenate([x[:365 * 4 + 4 * (y == 2004)].reshape(-1, 4, *x.shape[1:]) for y in (2003, 2004) for x in (six[y, "temperature"],)])
+    S = np.concatenate([h.tide_season(365), h.tide_season(366)])
+    left = np.concatenate([np.load(tmp_path / f"far/{y}/t.npy") for y in (2003, 2004)]) - own.mean(1)
+    assert t.shape == (366, 2, 4, 8) and np.abs(np.tensordot(S.T, left, 1)).max() < 1e-2 * np.abs(np.tensordot(S.T, own[:, 2] - own.mean(1), 1)).max()
