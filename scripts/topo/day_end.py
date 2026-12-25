@@ -337,7 +337,9 @@ def on_the_grid(D, N):
 
 def learn(a, N, count, target, tr, held):
     """Fits the network ``N`` to ``target`` [T, 2P, H · W] on the days ``tr`` and leaves it with the weights of the epoch that did
-    best on the days ``held``; its loss there. Where a fit of the same ``a`` was stopped it goes on from the last epoch (<name>.part)."""
+    best on the days ``held``; its loss there. Where a fit of the same ``a`` was stopped it goes on from the last epoch (<name>.part).
+    ``a.batch``: the days a step sees, a number or several, each for its part of the epochs. A network that knows nothing yet gets on
+    faster with many steps that see little, one that knows much with fewer that see more."""
     import torch
     from muon import steps
     rng, aw, part = np.random.default_rng(a.seed), count.area, os.path.join(ROOT, a.out_dir, f"{a.name}.part")
@@ -351,7 +353,10 @@ def learn(a, N, count, target, tr, held):
 
     lr = a.lr or 2e-3 * 64 / a.width
     opt = steps(N.net, a.steps, lr, a.decay, a.faster)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.2)
+    sizes = [a.batch] if isinstance(a.batch, int) else a.batch
+    sizes = [sizes[ep * len(sizes) // a.epochs] for ep in range(a.epochs)]
+    ahead = [b // min(sizes) for b in sizes]  # the size of the steps follows the days seen, not the steps made
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=sum(k * -(-len(tr) // b) for b, k in zip(sizes, ahead)), pct_start=0.2)
 
     def mean(ix):
         with torch.no_grad():
@@ -372,8 +377,8 @@ def learn(a, N, count, target, tr, held):
         N.net.train()
         N.net.half = not a.full
         perm, seen = rng.permutation(tr), np.zeros(2)
-        for j in range(0, len(perm), a.batch):
-            i = perm[j:j + a.batch]
+        for j in range(0, len(perm), sizes[ep]):
+            i = perm[j:j + sizes[ep]]
             opt.zero_grad()
             share, nll = loss(i, bool(rng.integers(2)))
             (share + a.precision * nll).backward()
@@ -381,8 +386,9 @@ def learn(a, N, count, target, tr, held):
                 opt.step()
                 seen += np.array([share.item(), nll.item()]) * len(i)
             else:  # taken, this step would make every weight NaN
-                print(f"  epoch {ep + 1}, step {j // a.batch}: a gradient that is not finite, left out (share {share.item():.3g}, precision {nll.item():.3g})", flush=True)
-            sched.step()
+                print(f"  epoch {ep + 1}, step {j // sizes[ep]}: a gradient that is not finite, left out (share {share.item():.3g}, precision {nll.item():.3g})", flush=True)
+            for _ in range(ahead[ep]):
+                sched.step()
         N.net.eval()  # still in half precision: asked with four turns and both views, the held-out days would take longer than the fit
         val = mean(held)
         if not np.isfinite(val).all():

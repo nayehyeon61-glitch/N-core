@@ -92,18 +92,21 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     does not know and leaves out one that it does."""
     a, ref, rng = little(tmp_path, monkeypatch, (("u1", 2001, 96), ("u2", 2002, 96), ("held", 2009, 32), ("2017", 2017, 32), ("u3", 2003, 96)))
     P = ref["P"]
-    # a fit that is stopped goes on from its last epoch to the same weights
-    b, save, left = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "drop": 0.1, "turns": 4}), torch.save, [2]
+    # a fit that is stopped goes on from its last epoch to the same weights; 192 days are 24 steps of 8 or 12 of 16, and both take the size of the steps as far
+    b, save, left, went = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "batch": [8, 16], "drop": 0.1, "turns": 4}), torch.save, [0], []
 
-    def stopped(x, file):
+    def watched(x, file):
         save(x, file)
-        left[0] -= str(file).endswith(".part.new")
-        if not left[0]:
-            raise KeyboardInterrupt
+        if "sched" in x:  # after an epoch
+            went.append((x["sched"]["last_epoch"], x["sched"]["total_steps"], int(x["opt"]["state"][0]["step"])))
+            left[0] -= 1
+            if left[0] == 0:
+                raise KeyboardInterrupt
 
+    monkeypatch.setattr(torch, "save", watched)
     du.fit(b)
-    b.name = "parts"
-    monkeypatch.setattr(torch, "save", stopped)
+    assert went == [(24, 96, 24), (48, 96, 48), (72, 96, 60), (96, 96, 72)]
+    b.name, left[0] = "parts", 2
     with pytest.raises(KeyboardInterrupt):
         du.fit(b)
     monkeypatch.setattr(torch, "save", save)

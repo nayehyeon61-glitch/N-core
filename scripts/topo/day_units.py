@@ -434,7 +434,7 @@ def main():
     ap.add_argument("--blocks", type=int, nargs="+", default=1, help="fit: residual blocks on every grid, or on the finest, the middle and the coarsest")
     ap.add_argument("--drop", type=float, default=0.05)
     ap.add_argument("--epochs", type=int, default=12)
-    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--batch", type=int, nargs="+", default=16, help="fit: the days a step sees, or several numbers, each for its part of the epochs (4 8 16 for a network from nothing)")
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--steps", choices=["adamw", "muon"], default="adamw", help="fit: how the network steps (muon.py)")
@@ -450,7 +450,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8, help="earlier: pieces of the archive fetched at a time")
     a = ap.parse_args()
-    for k in ("begin", "blocks"):  # one of them is no list
+    for k in ("begin", "blocks", "batch"):  # one of them is no list
         if isinstance(getattr(a, k), list) and len(getattr(a, k)) == 1:
             setattr(a, k, getattr(a, k)[0])
     {"reference": reference, "make": make, "earlier": earlier, "in_bytes": in_bytes, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
