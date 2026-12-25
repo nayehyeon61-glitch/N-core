@@ -44,6 +44,7 @@ def test_units_in_bytes_say_the_same(tmp_path):
     then, now = np.concatenate(list(x.values()))[i].astype(np.float32), both[i]
     assert now.dtype == np.float32 and np.array_equal(now[i >= 70], then[i >= 70])
     assert np.all(np.abs(now - then) <= 0.502 / 127 * np.abs(then).max((2, 3), keepdims=True)) and not np.array_equal(now, then)
+    assert np.array_equal(both[i[i >= 70]], then[i >= 70])  # no day of the unit in bytes is asked for
     assert not both[[7]][0, 1].any() and np.array_equal(du.Files([tmp_path / "u1/target.npy"])[i[i < 70]], both[i[i < 70]].reshape(-1, 3, 20))
 
 

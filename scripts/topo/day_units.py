@@ -81,7 +81,7 @@ class Files:
             on = np.where((i >= self.at[k]) & (i < self.at[k + 1]))[0]
             order = on[np.argsort(i[on])]
             j = i[order] - self.at[k]
-            out[order] = m[j] if size is None else m[j] * size[j].reshape(len(j), -1, *[1] * (m.ndim - 2))
+            out[order] = m[j] if size is None else m[j] * size[j].reshape(len(j), m.shape[1], *[1] * (m.ndim - 2))
         return out
 
 
@@ -204,7 +204,7 @@ def in_bytes(a):
             for i in np.array_split(np.arange(len(v)), -(-len(v) // 64)):
                 x = v[i].astype(np.float32)
                 b[i] = x
-                off = max(off, float((np.abs(x - b.v[i] * b.size[i].reshape(len(i), -1, *[1] * (x.ndim - 2))).reshape(*x.shape[:2], -1).max(-1) / b.size[i]).max()))
+                off = max(off, float((np.abs(x - b.v[i] * b.size[i].reshape(len(i), x.shape[1], *[1] * (x.ndim - 2))).reshape(*x.shape[:2], -1).max(-1) / b.size[i]).max()))
             b.flush()
             if off > 0.51:  # a rounding is at most half a step
                 raise SystemExit(f"{u} {k}: {off} steps off")
