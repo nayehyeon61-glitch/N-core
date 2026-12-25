@@ -15,6 +15,7 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py in_bytes --units u4 u5    # units of before 12-25, written in half precision
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
     python scripts/topo/day_units.py places --begin e3an e3aw --units u3 u4 --name q3a    # the last layer of both read as one, place by place
+    python scripts/topo/day_units.py join --begin q8d e6d e8d --name e8c    # networks that have learnt all the years as one panel
     python scripts/topo/day_units.py join --begin e6a e6b q6a q6b --remade runs/topo/fine/g2.pt runs/topo/fine/g2_2017.pt --name e6l    # for later days
 """
 from __future__ import annotations
@@ -321,15 +322,18 @@ def places(a):
 
 
 def join(a):
-    """The networks ``--begin`` as one panel for the later days of a forecast (NAME.pt, ``panel.Panels``), as ``day_end.together`` makes one for the
-    first: of starts as ``--remade`` makes them the networks know less, and the held-out days give every row and degree of every network the factor that is
-    right there. A network without bounds of its ln σ² gets them from the same days and those of the year that is only read."""
+    """The networks ``--begin`` as one panel (NAME.pt, ``panel.Panels``): the held-out days give every row and degree of every network the factor that is right
+    there, as in ``day_end.together``. With ``--remade`` a panel for the later days of a forecast: of starts as these files make them the networks know less.
+    A network without bounds of its ln σ² gets them from the same days and those of the year that is only read. Kept with the panel: the power that is asked
+    for and that it leaves on the held-out days, by row and degree ("asked", "left")."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     ref, t0 = common(a), time.time()
     X, target, D = of_units(a, ref, ["held", str(a.year)])
-    X = de.Remade(X, D.dates, [os.path.join(ROOT, f) for f in a.remade], ref["keep"]["start"], ref["levels"])
-    held, te = (ix[X.there[ix]] for ix in np.split(np.arange(len(D.dates)), [X.at[1]]))
+    held, te = np.split(np.arange(len(D.dates)), [X.at[1]])
+    if a.remade:
+        X = de.Remade(X, D.dates, [os.path.join(ROOT, f) for f in a.remade], ref["keep"]["start"], ref["levels"])
+        held, te = (ix[X.there[ix]] for ix in (held, te))
     at = {str(d): i for i, d in enumerate(df.load(ref["collection"], ())["dates"])}
     left, ix = np.load(os.path.join(ROOT, ref["collection"], f"left_{ref['left']}.npy"), mmap_mode="r"), np.concatenate([held, te])
     w = np.stack([np.asarray(left[at[D.dates[i].isoformat()]], np.float32).reshape(2 * D.P, -1) for i in ix])
@@ -347,7 +351,9 @@ def join(a):
         print(f"{n} asked ({time.time() - t0:.0f} s)", flush=True)
     H, count, unit = len(held), ref["counts"]["scores"], (D.size / D.area**0.5).astype(np.float32)[:, None]
     g = de.factors([m[:H] for m in said], w[:H], D.deg)
-    torch.save({"panels": [f"{n}.pt" for n in a.begin], "weight": g, "sized": sized}, file(a.name))
+    by = lambda v: np.stack([(v[..., D.deg == n].astype(np.float64) ** 2).sum((0, 2)) for n in range(int(D.deg.max()) + 1)], 1) / H  # noqa: E731
+    rest = w[:H] - sum(m[:H] * f[:, D.deg].astype(np.float32) for m, f in zip(said, g))
+    torch.save({"panels": [f"{n}.pt" for n in a.begin], "weight": g, "sized": sized, "asked": by(w[:H]), "left": by(rest)}, file(a.name))
 
     def share(m, f, days):
         got = np.zeros((2, len(count.share)))

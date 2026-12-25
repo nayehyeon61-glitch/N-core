@@ -160,6 +160,12 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     assert all(torch.load(tmp_path / f, weights_only=False)["range"].shape == (2 * P, 8, 2) for f in late["panels"])
     shares = [float(x.split("rows ")[1].split()[0]) for x in said if x.startswith("share left by the mean, held-out")]
     assert len(shares) == 3 and 0.45 < shares[2] < min(shares[:2]) + 0.01
+    assert late["left"].shape == late["asked"].shape == (2 * P, 3) and np.isclose(late["asked"].sum(), (w[:32][np.arange(32) % 4 < 3].reshape(24, -1) ** 2).sum(1).mean(), rtol=2e-3)
+    assert (late["left"][:, 1:] <= late["asked"][:, 1:] * 1.001).all() and late["left"].sum() < 0.75 * late["asked"].sum()
+    # and for the first day, of whole starts: every held-out day is asked for
+    du.join(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "name": "first", "remade": None}))
+    first = torch.load(tmp_path / "first.pt", weights_only=False)
+    assert np.isclose(first["asked"].sum(), (w[:32].reshape(32, -1) ** 2).sum(1).mean(), rtol=2e-3) and abs(first["left"].sum() / first["asked"].sum() - late["left"].sum() / late["asked"].sum()) < 0.05
 
 
 def test_a_start_with_only_what_is_known_of_its_fine_part(tmp_path):
