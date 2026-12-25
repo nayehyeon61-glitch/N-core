@@ -14,6 +14,7 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
     python scripts/topo/day_units.py places --begin e3an e3aw --units u3 u4 --name q3a    # the last layer of both read as one, place by place
+    python scripts/topo/day_units.py join --begin e6a e6b q6a q6b --remade runs/topo/fine/g2.pt runs/topo/fine/g2_2017.pt --name e6l    # for later days
 """
 from __future__ import annotations
 
@@ -272,9 +273,52 @@ def places(a):
     de.written(a, D, N, ref["keep"], sorted({*years, *seen}))
 
 
+def join(a):
+    """The networks ``--begin`` as one panel for the later days of a forecast (NAME.pt, ``panel.Panels``), as ``day_end.together`` makes one for the
+    first: of starts as ``--remade`` makes them the networks know less, and the held-out days give every row and degree of every network the factor that is
+    right there. A network without bounds of its ln σ² gets them from the same days and those of the year that is only read."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    ref, t0 = common(a), time.time()
+    X, target, D = of_units(a, ref, ["held", str(a.year)])
+    X = de.Remade(X, D.dates, [os.path.join(ROOT, f) for f in a.remade], ref["keep"]["start"], ref["levels"])
+    held, te = (ix[X.there[ix]] for ix in np.split(np.arange(len(D.dates)), [X.at[1]]))
+    at = {str(d): i for i, d in enumerate(df.load(ref["collection"], ())["dates"])}
+    left, ix = np.load(os.path.join(ROOT, ref["collection"], f"left_{ref['left']}.npy"), mmap_mode="r"), np.concatenate([held, te])
+    w = np.stack([np.asarray(left[at[D.dates[i].isoformat()]], np.float32).reshape(2 * D.P, -1) for i in ix])
+    file, said, sized = lambda n: os.path.join(ROOT, a.out_dir, f"{n}.pt"), [], []  # noqa: E731
+    for n in a.begin:
+        ck = torch.load(file(n), map_location="cpu", weights_only=False)
+        N = de.known(D, X, ck)
+        with torch.no_grad():
+            m, s = (np.concatenate(v) for v in zip(*([x.numpy() for x in N.ask(i)] for i in np.array_split(ix, -(-len(ix) // 32)))))
+        said.append(m * (1.0 if ck.get("gain") is None else ck["gain"][:, D.deg].astype(np.float32)))
+        sized.append(ck.get("place") is None)
+        if ck.get("range") is None:
+            s = s.reshape(len(ix), 2 * D.P, len(D.lat), -1)
+            torch.save({**ck, "range": np.stack([s.min((0, 3)), s.max((0, 3))], -1)}, file(n))
+        print(f"{n} asked ({time.time() - t0:.0f} s)", flush=True)
+    H, count, unit = len(held), ref["counts"]["scores"], (D.size / D.area**0.5).astype(np.float32)[:, None]
+    g = de.factors([m[:H] for m in said], w[:H], D.deg)
+    torch.save({"panels": [f"{n}.pt" for n in a.begin], "weight": g, "sized": sized}, file(a.name))
+
+    def share(m, f, days):
+        got = np.zeros((2, len(count.share)))
+        for j in np.array_split(days, -(-len(days) // 32)):
+            y = torch.from_numpy(target[ix[j]].astype(np.float32))
+            r = y - torch.from_numpy(sum(x[j] * q[:, D.deg].astype(np.float32) for x, q in zip(m, f)) @ D.to_grid / unit)
+            got += [[float(count.square(k, v).mean(1).sum()) for k in count.share] for v in (r, y)]
+        return "  ".join(f"{k} {v:.4f}" for k, v in zip(count.share, got[0] / got[1]))
+
+    for name, days in (("held-out days", np.arange(H)), (str(a.year), np.arange(H, len(ix)))):
+        for n, m in zip(a.begin, said):
+            print(f"share left by the mean, {name}, {n}: {share([m], de.factors([m[:H]], w[:H], D.deg), days)}", flush=True)
+        print(f"share left by the mean, {name}, {a.name}: {share(said, g, days)}  ({time.time() - t0:.0f} s)", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["reference", "make", "check", "fit", "places"])
+    ap.add_argument("mode", choices=["reference", "make", "check", "fit", "places", "join"])
     ap.add_argument("--collection", default="runs/topo/frame/it1")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f7")
@@ -290,7 +334,7 @@ def main():
     ap.add_argument("--units-dir", default="runs/topo/units")
     ap.add_argument("--out-dir", default="runs/topo/day_end")
     ap.add_argument("--name", default="e4w")
-    ap.add_argument("--begin", nargs="+", help="fit: go on from the weights of this network instead of from nothing; places: the networks that get a readout together")
+    ap.add_argument("--begin", nargs="+", help="fit: go on from the weights of this network instead of from nothing; places: the networks that get a readout together; join: those of one panel")
     ap.add_argument("--width", type=int, default=128)
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.05)
@@ -305,13 +349,13 @@ def main():
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
     ap.add_argument("--closer", type=int, default=0, metavar="N", help="fit: show the network what a finer analysis of the start holds in N × N parts of every cell")
     ap.add_argument("--finer", default="data/era5_1p5_topo", help="fit: that analysis, YEAR/{vo,t}.npy")
-    ap.add_argument("--remade", nargs="+", metavar="FILE", help="fit: for the later days of a forecast, whose start has no more fine detail than this fine part "
+    ap.add_argument("--remade", nargs="+", metavar="FILE", help="fit, join: for the later days of a forecast, whose start has no more fine detail than this fine part "
                     "knows; and what its law leaves of the years that it has not seen (runs/topo/fine/f2.pt runs/topo/fine/f2_2017.pt)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     if a.begin and len(a.begin) == 1:
         a.begin = a.begin[0]
-    {"reference": reference, "make": make, "check": check, "fit": fit, "places": places}[a.mode](a)
+    {"reference": reference, "make": make, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
 
 
 if __name__ == "__main__":
