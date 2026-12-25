@@ -224,3 +224,27 @@ def test_a_readout_of_every_places_own(width):
         i = np.arange(8)
         assert torch.allclose(N.ask(i)[0] @ N.to_grid, away(N.maps(i)[0]), atol=1e-4)  # on the modes and on the grid
         assert not torch.allclose(N.maps(i)[0], N.maps(i, False)[0])  # a view alone, as in a fit, has no such readout
+
+
+@pytest.mark.parametrize("width", [8, [5, 3]])
+def test_a_globe_that_is_turned_gets_the_same_answer(width):
+    """The coarser grids of the network lie at fixed longitudes, so its answer for a globe that is turned by one cell is another one. Asked with the globe
+    turned by every part of a coarse cell the mean of its answers turns with the globe; and while it is fitted it sees one of them at random."""
+    from ncore.stochastic.panel import network
+    torch.manual_seed(0)
+    x, net = torch.randn(2, 6, 8, 16), network(6, 4, width)
+    for n in [net] if width == 8 else net.nets:
+        torch.nn.init.normal_(n.last.weight, std=0.1)
+    net.eval()
+    with torch.no_grad():
+        one = [net(x.roll(k, -1)).roll(-k, -1) for k in range(8)]
+        assert not torch.allclose(one[1], one[0], atol=1e-2) and torch.allclose(one[5], one[1], atol=1e-5)  # four cells further it is the same again
+        net.turns = 4
+        y, h = net(x, True)
+        assert torch.allclose(y, sum(one[:4]) / 4, atol=1e-5) and torch.allclose(net(x), y)
+        z, g = net(x.roll(1, -1), True)
+        assert torch.allclose(z, y.roll(1, -1), atol=1e-5) and torch.allclose(g, h.roll(1, -1), atol=1e-5)
+        if width == 8:
+            net.train()
+            seen = {min(range(4), key=lambda k: float((one[k] - s).abs().max())): s for s in (net(x) for _ in range(40))}
+            assert sorted(seen) == [0, 1, 2, 3] and all(torch.allclose(s, one[k], atol=1e-5) for k, s in seen.items())

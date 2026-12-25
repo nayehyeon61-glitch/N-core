@@ -412,7 +412,7 @@ def written(a, D, N, keep, only):
     import torch
     torch.save({"state": N.net.state_dict(), "cin": N.X.shape[1] + 6, "cout": 4 * D.P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
                 "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
-                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place, **({"closer": N.X.closer.kept(), "order": N.mirror.order.numpy()} if hasattr(N.X, "closer") else {})},
+                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place, "turns": N.net.turns, **({"closer": N.X.closer.kept(), "order": N.mirror.order.numpy()} if hasattr(N.X, "closer") else {})},
                os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
 
 
@@ -421,6 +421,7 @@ def known(D, X, ck, finer="data/era5_1p5_topo"):
     if ck.get("closer") is not None and not hasattr(X, "closer"):
         X = Closely(X, D.dates, os.path.join(ROOT, finer), ck["closer"]["parts"], kept=ck["closer"])
     N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"], place=ck.get("place"))
+    N.net.turns = ck.get("turns", 1)
     N.net.eval()
     return N
 
@@ -445,6 +446,7 @@ def begun(a, N, keep):
             raise SystemExit(f"{name} has a readout of every place's own already")
         more = net.first.weight.shape[1] - ck["cin"]  # maps that it has not been shown yet
         net.load_state_dict(widened(ck["state"], more) if more else ck["state"])
+        net.turns = ck.get("turns", 1)
         seen |= set(ck.get("only") or ck["train"])
     return sorted(seen)
 

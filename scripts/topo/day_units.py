@@ -278,6 +278,7 @@ def fit(a):
     torch.manual_seed(a.seed)
     N, count = de.Net(D, X, a.width, a.blocks, a.drop), ref["counts"][a.counts]
     seen, years = de.begun(a, N, ref["keep"]) if a.begin else [], sorted({dates[i].year for i in tr})
+    N.net.turns = a.turns or N.net.turns
     print(f"{len(tr)} days of {years[0]}–{years[-1]} ({len(years)} years) fitted{f' from {a.begin}' if seen else ''}, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels, "
           f"{sum(p.numel() for p in N.net.parameters()) / 1e6:.2f} M weights", flush=True)
     de.learn(a, N, count, target, tr, held)
@@ -396,6 +397,7 @@ def main():
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
     ap.add_argument("--decay", type=float, default=0.02)
     ap.add_argument("--steps", choices=["adamw", "muon"], default="adamw", help="fit: how the network steps (muon.py)")
+    ap.add_argument("--turns", type=int, help="fit: 4: the globe is turned by 0 … 3 cells, at random in the fit and by all of them in use (panel.UNet; default: as the network --begin, or not)")
     ap.add_argument("--faster", type=float, default=1.0, help="fit: muon's orthogonal steps against --lr")
     ap.add_argument("--full", action="store_true", help="single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")

@@ -73,9 +73,13 @@ class Block(nn.Module):
 class UNet(nn.Module):
     """Three grids (5.6°, 11°, 22°) with ``blocks`` residual blocks on the way down and up; the output starts at 0. ``half``:
     the convolutions in half precision (bfloat16), for a fit on a processor that has it (AMX: 2.5 times faster, the gradient's
-    direction the same to 1e-5)."""
+    direction the same to 1e-5).
 
-    half = False
+    ``turns``: the coarser grids lie at fixed longitudes, so a globe turned by one cell gets another answer, and a fit can learn by heart
+    where on them a place lies. With 4 (the width of the coarsest cells) the globe is turned by 0 … 3 cells: at random at every call while
+    the network is fitted, by all of them when it is asked, whose answers are turned back and averaged."""
+
+    half, turns = False, 1
 
     def __init__(self, cin: int, cout: int, width: int = 64, blocks: int = 1, drop: float = 0.0):
         super().__init__()
@@ -91,10 +95,18 @@ class UNet(nn.Module):
 
     def forward(self, x, hidden: bool = False):
         """The answer [B, cout, H, W]; with ``hidden`` also the maps [B, width, H, W] that its last layer reads it off."""
+        by = [0] if self.turns == 1 else torch.randint(self.turns, (1,)).tolist() if self.training else range(self.turns)
+        y, h = zip(*(self.once(x, k) for k in by))
+        y, h = (v[0] if len(v) == 1 else sum(v) / len(v) for v in (y, h))
+        return (y, h) if hidden else y
+
+    def once(self, x, k: int):
+        """The answer and the maps that it is read off for the globe turned by ``k`` cells, turned back."""
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=self.half):
+            x = x.roll(k, -1) if k else x
             h = self.maps(x.to(memory_format=torch.channels_last) if self.half else x)
             y = self.last(h).float()
-        return (y, h.float()) if hidden else y
+        return (y.roll(-k, -1), h.float().roll(-k, -1)) if k else (y, h.float())
 
     def maps(self, x):
         x = self.first(x)
@@ -126,6 +138,15 @@ class Several(nn.Module):
     def half(self, on: bool):
         for n in self.nets:
             n.half = on
+
+    @property
+    def turns(self):
+        return [n.turns for n in self.nets]
+
+    @turns.setter
+    def turns(self, of):
+        for n, k in zip(self.nets, [of] * len(self.nets) if isinstance(of, int) else of, strict=True):
+            n.turns = k
 
     def forward(self, x, hidden: bool = False):
         y, h = zip(*(n(x, True) for n in self.nets))
@@ -392,6 +413,7 @@ class EndPanel(DayMaps):
         self.net = network(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
         self.net.load_state_dict(ck["state"])
         self.net.eval()
+        self.net.turns = ck.get("turns", 1)
         for q in self.net.parameters():
             q.requires_grad_(False)
         self.mirror, self.place = Mirror(ck["sign"], ck["out_signs"]), ck.get("place")

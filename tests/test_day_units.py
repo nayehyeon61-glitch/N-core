@@ -76,9 +76,9 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
             ref["counts"] = {k: de.Counted(None, D, s).on_grid(D, torch.ones(2 * P), w @ ref["to_grid"]) for k, s in de.COUNTS.items()}
     torch.save(ref, tmp_path / "reference.pt")
     a = argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
-                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, closer=0, remade=None)
+                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, closer=0, remade=None, turns=None)
     # a fit that is stopped goes on from its last epoch to the same weights
-    b, save, left = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "drop": 0.1}), torch.save, [2]
+    b, save, left = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "drop": 0.1, "turns": 4}), torch.save, [2]
 
     def stopped(x, file):
         save(x, file)
@@ -125,12 +125,13 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit):
             du.fit(argparse.Namespace(**{**vars(a), k: v}))
     # two of them get one readout of every place's own, from a unit that neither has seen
-    a.units, a.name, a.begin, a.width = ["u2"], "small", None, 8
+    a.units, a.name, a.begin, a.width, a.turns = ["u2"], "small", None, 8, 4
     du.fit(a)
     with pytest.raises(SystemExit):
         du.places(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "units": ["u1"], "name": "both"}))
     du.places(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "units": ["u3"], "name": "both"}))
     both, small = (torch.load(tmp_path / f"{k}.pt", weights_only=False) for k in ("both", "small"))
+    assert (ck["turns"], small["turns"], both["turns"]) == (1, 4, [1, 4])  # one of them has been taught with the globe turned, and is asked so
     assert both["width"] == [16, 8] and both["only"] == [2001, 2002, 2003] and both["place"]["weight"].shape == (128, 2 * 24 + 1, 2 * P)
     one, two, all_ = (de.known(D, X, x) for x in (ck, small, {**both, "place": None}))
     with torch.no_grad():
