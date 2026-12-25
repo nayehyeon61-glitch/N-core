@@ -73,15 +73,16 @@ class Matched(nn.Module):
             return both_views(self.net, self.mirror, x)
         return self.mirror.back(self.net(self.mirror.into(x))) if turned else self.net(x)
 
-    @torch.no_grad()
-    def draw(self, shown, known, size, w, fixed, steps: int = 4):
-        """The draw ``w`` carried from t = 0 to 1 by the midpoint rule."""
+    def carry(self, shown, known, size, w, fixed, steps: int = 4, turned=None):
+        """The draw ``w`` carried from t = 0 to 1 by the midpoint rule; it has a derivative by the weights."""
         one = torch.ones(len(w))
         for k in range(steps):
             t, h = k / steps, 1 / steps
-            half = w + 0.5 * h * self(shown, known, size, w, t * one, fixed)
-            w = w + h * self(shown, known, size, half, (t + 0.5 * h) * one, fixed)
+            half = w + 0.5 * h * self(shown, known, size, w, t * one, fixed, turned)
+            w = w + h * self(shown, known, size, half, (t + 0.5 * h) * one, fixed, turned)
         return w
+
+    draw = torch.no_grad()(carry)
 
 
 def between(b, e, t):

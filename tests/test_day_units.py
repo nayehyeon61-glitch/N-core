@@ -116,6 +116,56 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     with torch.no_grad():
         m = [x.ask(np.arange(32))[0] for x in (one, two, all_, de.known(D, X, both))]
     assert torch.allclose(m[2], (m[0] + m[1]) / 2, atol=1e-5) and not torch.allclose(m[3], m[2], atol=1e-3)
+    # the two as one panel for the later days of a forecast: the held-out days whose start can be remade give its factors, no other is asked for
+    dates, w = (np.concatenate(v) for v in zip(*((np.load(tmp_path / u / "days.npz")["dates"], np.load(tmp_path / u / "target.npy") @ ref["to_modes"]) for u in ("held", "2017"))))
+    os.makedirs(tmp_path / "c")
+    np.save(tmp_path / "c" / "left_f.npy", w.reshape(64, 2, P, 9).astype(np.float32))
+
+    class Remade:
+        def __init__(self, X, dates, files, keep, levels):
+            self.X, self.at, self.shape, self.there = X, X.at, X.shape, np.arange(64) % 4 < 3
+
+        def __getitem__(self, i):
+            assert self.there[i].all()
+            return self.X[i]
+
+    monkeypatch.setattr(de, "Remade", Remade)
+    monkeypatch.setattr(du, "ROOT", str(tmp_path))
+    monkeypatch.setattr(du.df, "load", lambda *_: {"dates": dates})
+    torch.save({**ref, "keep": {"start": {}}}, tmp_path / "reference.pt")
+    capsys.readouterr()
+    du.join(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "name": "late", "remade": ["r.pt"]}))
+    late, said = torch.load(tmp_path / "late.pt", weights_only=False), capsys.readouterr().out.splitlines()
+    assert late["panels"] == ["n.pt", "small.pt"] and late["weight"].shape == (2, 2 * P, 3) and late["sized"] == [True, True]
+    assert all(torch.load(tmp_path / f, weights_only=False)["range"].shape == (2 * P, 8, 2) for f in late["panels"])
+    shares = [float(x.split("rows ")[1].split()[0]) for x in said if x.startswith("share left by the mean, held-out")]
+    assert len(shares) == 3 and 0.45 < shares[2] < min(shares[:2]) + 0.01
+
+
+def test_a_start_with_only_what_is_known_of_its_fine_part(tmp_path):
+    """The maps of a start without what the day before does not know of its fine part are those of the fields without it, the ones that
+    are shown whole too. A day whose day before is in none of the files keeps its own. ``draw`` puts a rest of the season in its place."""
+    from ncore.stochastic.fine import FIELDS, SCALE
+    rng, levels, L, T = np.random.default_rng(0), [250, 500, 700, 850, 925], 5, 40
+    for name, year in (("f", 2005), ("g", 2017)):
+        torch.save({"doy": np.arange(365), "train": [year]}, tmp_path / f"{name}.pt")
+        np.save(tmp_path / f"{name}_left.npy", rng.normal(size=(365, 2, 5 * L + 1, 32)).astype(np.float16))
+    keep = {v: {"clim": rng.normal(size=(3, 1 if v == "sp" else L, 4, 8)), "sd": rng.uniform(1, 2, 1 if v == "sp" else L) * SCALE[v],
+                "full_mean": rng.normal(size=len(FULL)), "full_sd": rng.uniform(1, 2, len(FULL)) * SCALE[v]} for v in ("u", "v", "t", "q", "z", "sp")}
+    dates = [dt.date(y, 1, 1) + dt.timedelta(days=i) for y in (2005, 2017) for i in range(T // 2)]
+    S, maps, less = season([d.timetuple().tm_yday - 1 for d in dates]), {}, {}
+    for v in keep:
+        x = rng.normal(size=(T, 1 if v == "sp" else L, 4, 8)) * SCALE[v]
+        f, r = FIELDS.index(v) * L, [np.load(tmp_path / f"{n}_left.npy").astype(np.float64) for n in "fg"]
+        rest = np.stack([r[i // 20][i % 20 - 1, 1, f:f + x.shape[1]].reshape(x.shape[1:]) if i % 20 else 0 * x[0] for i in range(T)]) * SCALE[v]
+        maps[v], less[v] = (y[:, 0] if v == "sp" else y for y in (x, x - rest))
+    X, known = (start_channels(m, S, keep, levels) for m in (maps, less))
+    files = [str(tmp_path / f"{n}.pt") for n in "fg"]
+    R = de.Remade(X, dates, files, keep, levels)
+    assert np.array_equal(R.there, np.arange(T) % 20 > 0) and np.allclose(R[np.arange(T)], known, atol=2e-3) and not np.allclose(X, known, atol=0.1)
+    drawn = de.Remade(X, dates, files, keep, levels, draw=True)[np.arange(T)] - known
+    assert np.array_equal(drawn[[0, 20]] != 0, np.zeros_like(drawn[:2], bool)) or np.abs(drawn[[0, 20]]).max() < 2e-3
+    assert 0.8 < drawn[R.there].std() / (X - known)[R.there].std() < 1.2
 
 
 def test_a_unit_holds_what_the_annihilation_leaves(rows, tmp_path):  # noqa: F811

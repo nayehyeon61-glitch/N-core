@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "top
 import day_end as de  # noqa: E402
 import day_frame as df  # noqa: E402
 import day_matched as dm  # noqa: E402
+import day_reader as dr  # noqa: E402
 import day_units as du  # noqa: E402
 from ncore.stochastic.matched import Matched, between, by_degree, carried, slices  # noqa: E402
 from ncore.stochastic.panel import start_signs  # noqa: E402
@@ -109,7 +110,8 @@ def small(d, monkeypatch):
 
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
-                                        epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None), **kw})
+                                        epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
+                                        reader=None, weight=1.0, scored=16), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -193,6 +195,71 @@ def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
         along[k] = float(np.mean(np.einsum("dmpk,dpk->dm", c, last) ** 2 / np.einsum("dmpk,dmpk->dm", c, c) / np.einsum("dpk,dpk->d", last, last)[:, None]))
     print(out, along)
     assert along["law"] < 0.3 and along["flow"] > along["law"] + 0.25
+
+
+class Plain:
+    """A reader that is told the odds of every pair by the rows themselves."""
+    def __call__(self, x, fixed, turned=None):
+        return (x.view(len(x), 12, 3, *x.shape[2:]) - 1).sigmoid()
+
+
+def test_the_boards_score_is_that_of_nature_and_least_for_its_law():
+    """Two states drawn of nature's law, of one with the same single pairs that knows nothing of their company, and of one that makes too few of them: the
+    score is what the mean of many draws gives for each of them, and nature's law has the least."""
+    g, lat, B, H, W = torch.Generator().manual_seed(0), -90 + 180 * (np.arange(8) + 0.5) / 8, 200, 8, 16
+    T, known = dr.Topology(Plain(), lat), torch.randn(B, 1, H, W, generator=g)
+    new = lambda n=1: torch.randn(B, n, H, W, generator=g)  # noqa: E731
+    law = {"nature": lambda: (known + new()).expand(B, 36, H, W), "alone": lambda: known + new(36), "few": lambda: (known + new()).expand(B, 36, H, W) - 0.7}
+    fixed, true = torch.zeros(B, 6, H, W), law["nature"]()
+    T.fit([(true[:100], fixed[:100]), (true[100:], fixed[100:])])
+    said, many = {}, 24
+    for k, f in law.items():
+        said[k] = float(torch.stack([T(f(), f(), true, fixed)[0] for _ in range(many)]).mean())
+        mean = sum(T.seen(f(), fixed) for _ in range(2 * many)) / (2 * many)
+        noise = ((T.seen(f(), fixed) - T.seen(f(), fixed)).square() / 2 / (2 * many)).mean((0, -1)) @ T.area / T.var  # of a mean of so many
+        assert abs(float((((mean - T.seen(true, fixed)).square()).mean((0, -1)) @ T.area / T.var - noise).mean()) / said[k] - 1) < 0.03
+    assert said["nature"] < said["alone"] - 0.02 and said["nature"] < said["few"] - 0.02 and said["nature"] < 1
+    # the five of a storm in one cell; south of the equator the vorticity's lows are the cyclones
+    p = torch.zeros(1, 12, 3, H, W)
+    p[0, [2, 0, 4, 6, 9], :, 6, 3] = p[0, [3, 1, 5, 6, 9], :, 1, 5] = 1.0
+    f = T.told(p)[0]
+    assert f.shape == (36 + 2 * 12, H, W) and f[dr.ALL].nonzero().tolist() == [[1, 5], [6, 3]] and f[36 + 12:].sum() == 0
+    n = T(law["few"](), law["few"](), true, fixed)[1]
+    assert n[0] < 0.7 * n[1] and abs(float(T(law["nature"](), law["nature"](), true, fixed)[1] @ torch.tensor([1.0, -1.0]) / n[1])) < 0.1
+
+
+def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
+    """On lessons of which the flow has learnt nothing yet the board's score alone makes its draws better, on days that are held out too."""
+    ref = small(tmp_path, monkeypatch)
+    P, at = ref["P"], tmp_path / "runs/topo/day_operator"
+    torch.save({**ref, "keep": {"arrival": np.ones(P)}}, tmp_path / "reference.pt")
+    dm.answers(args(tmp_path, units=[*UNITS, "2017"]))
+    dm.law(args(tmp_path))
+    dm.fit(args(tmp_path, epochs=1, lr=1e-9))
+    dm.even(args(tmp_path))
+    torch.manual_seed(1)
+    had = np.zeros((12, 3, 8, 1))
+    net = dr.Reader(de.signs(ref["rows"], P), dr.SWAPPED, had, 8)
+    torch.nn.init.normal_(net.net.last.weight, std=0.5)
+    torch.save({"sign": de.signs(ref["rows"], P), "kinds": dr.SWAPPED, "had": had, "width": 8, "state": net.net.state_dict(), "size": np.full(P, 0.5), "limit": np.full((P, 8), 50.0)}, at / "r.reader.pt")
+    r, x, fixed = dr.Reader.of(at / "r.reader.pt"), torch.randn(3, P, 8, 16), torch.randn(3, 6, 8, 16)
+    there = r.mirror.into(torch.cat([x, fixed], 1))
+    assert torch.allclose(r.turned(r(there[:, :P], there[:, P:])), r(x, fixed), atol=1e-5) and not any(q.requires_grad for q in r.parameters())
+
+    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, epochs=6, lr=2e-3), torch.load(at / "m.law.pt", weights_only=False)
+    L = dm.Lessons(a, torch.load(tmp_path / "reference.pt", weights_only=False), UNITS, "n", z)
+    i, unit = np.arange(5), L.unit[0, :P, 0]
+    assert torch.allclose(L.arrival(i), torch.from_numpy(L.X[i][:, -2 * P:-P].astype(np.float32)).flatten(2) / unit[:, None])
+    board = dm.ByTheBoard(a, L, torch.load(at / "m.matched.pt", weights_only=False))
+    assert torch.allclose(board.state(L, i, L.need(i)).flatten(2), ((L.arrival(i) + L.need(i)) * unit[:, None] / 0.5))
+    os.link(at / "m.law.pt", at / "b.law.pt")
+    capsys.readouterr()
+    dm.fit(a)
+    said = [[float(v) for v in x.split("score: ")[1].split(";")[0].split(", ")] for x in capsys.readouterr().out.splitlines() if "the board's score" in x]
+    print(said)
+    assert len(said) == 7 and said[-1][1] < said[0][0] - 0.005 and said[-1][2] < said[0][1]
+    was, new = (torch.load(at / f"{k}.matched.pt", weights_only=False) for k in "mb")  # it was scored with the old one's factors, and has them
+    assert (was["gain"] == new["gain"]).all() and (was["even"] == new["even"]).all()
 
 
 def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F811
