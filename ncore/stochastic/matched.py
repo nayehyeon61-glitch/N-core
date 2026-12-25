@@ -129,6 +129,7 @@ class MatchedCreation(DayMaps):
         base = by_degree(self.T, drawn, self.at)
         start = maps(base @ self.from_modes / self.q)
         k = (known[:, :P].float() / unit[:, :P]) @ self.fwd @ self.from_modes
+        self.saw = c[:, :-6], k, said[:, :P]  # for lessons from the days of a forecast (scripts/topo/day_matched.py own)
         moved = self.flow.draw(c[:, :-6], maps(k), maps(said[:, :P]), start, c[:, -6:], self.steps) - start
         d = (by_degree(self.even, base + ((moved.flatten(2) * self.q) @ self.to_modes) * self.back, self.at) - drawn) @ self.inv
         mean = by_degree(self.of_end, (d / size[:, :P].float()) @ self.fwd, self.at) @ self.inv * size[:, P:].float()

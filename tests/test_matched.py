@@ -111,7 +111,7 @@ def small(d, monkeypatch):
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
                                         epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
-                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8), **kw})
+                                        reader=None, weight=1.0, scored=16, counted=4, lessons=64, ridge=0.02, along=8, own=None, inherited=0.75), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -306,6 +306,50 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
         dm.count(args(tmp_path, board="w", keep=str(tmp_path / "k.npz")))
         out = capsys.readouterr().out.splitlines()
         assert len(out) == 1 and out[0].startswith(f"{len(L)} days of u1 u2") and low - 1e-3 <= float(out[0].split("complete storms ")[1].split(" ")[0]) <= high + 1e-3, out
+    # days of the world's own forecasts, from states that it has made itself: as many storms as nature has in the season, and more where the rows are higher
+    lead = np.arange(160) % 3 + 2
+    days_ = [str(d) for d in np.load(tmp_path / "u1/days.npz")["dates"]]
+    level = np.ones((4, P, 3), np.float32)
+    level[2:] = 1.5  # what is drawn on the later days grows
+    dm.count(args(tmp_path, board="w", keep=str(tmp_path / "k.npz")))  # what nature has in every season
+    for more, low, high in ((0.0, 0.9, 1.1), (0.5, 1.2, 3.0)):
+        os.makedirs(tmp_path / "own", exist_ok=True)
+        np.save(tmp_path / "own/X.npy", np.load(tmp_path / "u1/X.npy"))
+        np.save(tmp_path / "own/target.npy", np.load(tmp_path / "u1/target.npy")[:, :P] + np.float16(0.5 * more) / unit.numpy()[None, :, None].astype(np.float16))
+        for k in ("known", "size"):
+            np.save(tmp_path / f"own/core.{k}.npy", np.load(tmp_path / f"u1/n.{k}.npy"))
+        np.savez(tmp_path / "own/days.npz", dates=days_, start=days_, lead=lead, level=level)
+        capsys.readouterr()
+        dm.count(args(tmp_path, board="w", own=["own"]))
+        out = capsys.readouterr().out.splitlines()
+        assert [x.split(":")[0] for x in out] == ["level 2", "level 3", "level 4"], out
+        assert low < np.mean([float(x.split("complete storms ")[1].split(",")[0]) for x in out]) < high, out
+    O, law = dm.Lessons(a, torch.load(tmp_path / "reference.pt", weights_only=False), ["own"], "core", z, "use"), dm.Law(z["creation"], L, torch.Generator(), 64)
+    assert O.more.shape == (160, P, 3) and (O.more == 1.5).all()
+    ends, flow, two = dm.DayEnds(a, O, was, np.full(P, 0.5), np.full((P, 8), 50.0)), Matched(*L.signs, was["width"], was["blocks"]), []
+    for more in (np.ones_like(O.more), O.more):
+        O.more = more
+        law.gen.manual_seed(3)
+        law.fill()
+        two.append(ends.drawn(O, flow, law, i, M=1)[0].flatten(2) - (O.arrival(i) + O.panel(i)[0]) * unit[:, None] / 0.5)
+    back = lambda v: (v @ O.to_modes)[..., DEG > 0]  # noqa: E731
+    assert float((back(two[1]) - 1.5 * back(two[0])).abs().max()) < 0.2 * float(back(two[1]).abs().max())
+    # what they lack is one more side of the change: both sides move by what is asked of them, of the forecast's days the part that the day before does not leave to them
+    mine = dm.ByTheBoard(a, O, was, board.topology)
+
+    def gone(name):
+        ck = torch.load(at / f"{name}.matched.pt", weights_only=False)
+        flow.net.load_state_dict(ck["state"])
+        return [board.topology.groups @ dm.judged(d, flow, dm.Law(z["creation"], L, torch.Generator().manual_seed(0), 64), np.arange(0, len(d), 2), b)[-1] for d, b in ((L, board), (O, mine))]
+    had = gone("m")
+    x = 0.08 * torch.load(at / "m.own.pt", weights_only=False)["more"].sign() * board.topology.daily
+    torch.save({"more": x}, at / "m.own.pt")
+    torch.save({"more": 0.0 * x}, at / "m.count.pt")
+    dm.meet(args(tmp_path, name="o", begin="m", reader="r", counted=8, own=["own"]))
+    first, later = ((u - v).flatten() for u, v in zip(had, gone("o")))
+    asked = (board.topology.groups @ (0.25 * x / board.topology.daily)).flatten()  # three quarters are what the day before has left
+    print("asked", float(asked.norm()), "of the forecast's days", float(later @ asked / asked.square().sum()), "of the first days", float(first.norm() / asked.norm()))
+    assert 0.5 < float(later @ asked / asked.square().sum()) < 1.7 and float(first @ asked / asked.square().sum()) < 0.5
 
 
 def test_a_state_on_the_grid_is_asked_about_as_in_the_core():
