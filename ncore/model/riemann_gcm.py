@@ -425,10 +425,12 @@ class RiemannianGCM(nn.Module):
         # from, as the day's own sources of the Π field and of the vapour (kwargs of ncore.stochastic.panel.DayPanel)
         # and the operator of the day (§65.32): the flow-matching draw of the rest of that error, for every member, from
         # the state and the topology of the refined field, which it carries on (kwargs of ncore.stochastic.day_operator)
-        # ``end_panel``: panel 1 at the day's end instead (kwargs of ncore.stochastic.panel.end_panel), what the annihilation leaves
+        # ``end_panel``: panel 1 at the day's end instead (kwargs of ncore.stochastic.panel.end_panel), what the annihilation leaves;
+        # "later": the file of another one for the days that set out from a day of the forecast (§65.54)
         # ``fine``: what the grid's fields hold beyond the mesh's state (kwargs of ncore.stochastic.fine.FinePart), inferred and
-        # drawn at the end of every day instead of carried along from the start
-        self.panel = self.end_panel = self.operator = self.fine = None
+        # drawn at the end of every day instead of carried along from the start; with "known" panel 1 and the operator are shown
+        # a start of a later day without the draws in its fine part, which are noise to them
+        self.panel = self.end_panel = self.later_panel = self.operator = self.fine = None
         if panel is not None or end_panel is not None or operator is not None or fine is not None:
             from ncore.stochastic.day_operator import DayOperator
             from ncore.stochastic.fine import FinePart
@@ -439,7 +441,7 @@ class RiemannianGCM(nn.Module):
             root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
             def rooted(kw):
-                away = {k: kw[k] for k in ("file", "refined", "level", "radial", "matched") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
+                away = {k: kw[k] for k in ("file", "later", "refined", "level", "radial", "matched", "net") if kw.get(k) and not os.path.isabs(kw[k]) and not os.path.exists(kw[k])}
                 return {**kw, **{k: os.path.join(root, v) for k, v in away.items()}}
 
             if panel is not None:
@@ -447,7 +449,11 @@ class RiemannianGCM(nn.Module):
             if end_panel is not None:
                 if pi.annihilation is None:
                     raise ValueError("end_panel reads what the annihilation leaves: the tables of the Π field have none")
-                self.end_panel = panel_at_the_end(pi, levels_hpa=levels_hpa, **rooted(end_panel))
+                kw = rooted(end_panel)
+                later = kw.pop("later", None)
+                self.end_panel = panel_at_the_end(pi, levels_hpa=levels_hpa, **kw)
+                if later is not None:
+                    self.later_panel = panel_at_the_end(pi, levels_hpa=levels_hpa, **{**kw, "file": later})
             if operator is not None:
                 self.operator = DayOperator(pi, levels_hpa=levels_hpa, **rooted(operator))
                 if self.operator.at_end and pi.annihilation is None:
@@ -457,7 +463,9 @@ class RiemannianGCM(nn.Module):
             if fine is not None:
                 if pi.annihilation is None:
                     raise ValueError("the fine part is renewed at the end of a day that closes with an annihilation: the tables have none")
-                self.fine = FinePart(pi, **rooted(fine))
+                self.fine = FinePart(pi, levels_hpa=levels_hpa, **rooted(fine))
+                if self.fine.net is not None and self.end_panel is None:
+                    raise ValueError("the network of the fine part is shown what the day needed: there is no panel 1 to say it")
         self.restarts = getattr(getattr(self.core, "pi", None), "annihilation", None) is not None  # every day like the first
         if self.restarts and not self.day_means:
             raise ValueError("the annihilation of the day's end belongs to a core that hands out the mean of the day (day_means)")
@@ -830,7 +838,8 @@ class RiemannianGCM(nn.Module):
         before = self.needed if follows else self.yesterday  # what the last day needed at its end
         gone = law(own, start, doy, before)
         passed = self.passed = [self.shifted(s, g + law.yearly(h, doy), doy) for h, (s, g) in enumerate(zip(passed, gone))]
-        made = self._made(x, doy, [s + g for s, g in zip(own, gone)], before, follows, lived)
+        shown = self.fine.told if self.lead > 0 and self.fine is not None and self.fine.known else x
+        made = self._made(shown, doy, [s + g for s, g in zip(own, gone)], before, follows, lived)
         end, self.needed = passed[-1], gone[-1]
         if made is not None:
             end, self.needed = self.shifted(end, made[:, :P], doy), gone[-1] + made[:, :P]
@@ -840,7 +849,8 @@ class RiemannianGCM(nn.Module):
         last = states[-1] if made is None else on_grid(end)
         if self.fine is not None:
             random = self.operator is not None and self.operator.at_end and not self.operator.silent
-            y, last = self.fine(x, self.own_word(e0), y, last, doy, random)
+            seen = None if made is None else (shown, doy, self.arrival, torch.zeros_like(start) if before is None else before, made)
+            y, last = self.fine(x, self.own_word(e0), y, last, doy, random, seen)
         self._last = (y, s1, last, self.shifted(end, held, doy))
         return y
 
@@ -857,8 +867,9 @@ class RiemannianGCM(nn.Module):
         made = size = None
         arrival = self.arrival = end - self.pi.seasonal(self.pi.annihilation.forecast[-1].to(end), doy)
         before = torch.zeros_like(end) if before is None else before
-        if self.end_panel is not None:
-            made, size = self.end_panel(x, doy, arrival, before)
+        panel = self.end_panel if self.later_panel is None or self.lead == 0 else self.later_panel
+        if panel is not None:
+            made, size = panel(x, doy, arrival, before)
         grown = None
         if self.operator is not None and self.operator.lived is not None:
             self.grown = torch.cat([end, torch.stack(hours).mean(0)], 1)
@@ -874,7 +885,7 @@ class RiemannianGCM(nn.Module):
             if op.inside is None:
                 w = sized(torch.cat(op(x, doy, arrival, before, grown), 1))
                 if op.matched is not None:  # to where it belongs on that day
-                    w = op.matched(x, doy, arrival, before, made, self.end_panel.said, size, w)
+                    w = op.matched(x, doy, arrival, before, made, panel.said, size, w)
                     w = w if later is level else (w @ self.pi.fwd * (later / level)) @ self.pi.inv
             else:
                 w = None

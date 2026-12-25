@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from test_annihilation import end_network
 from test_day_parts import FORCE, LAT, LON, model, rows, state  # noqa: F401 (rows: a fixture)
 
 from ncore.stochastic.fine import FIELDS, SCALE, FinePart, harmonics, stack, unstack
@@ -147,3 +148,33 @@ def test_carried_along_it_changes_nothing_and_every_day_starts_from_the_new_one(
     assert torch.allclose(d1, -0.5 * r, atol=2e-3)  # half of the start's fine part after a day …
     c = torch.stack([(d2 * r).sum((0, 2)), (r * r).sum((0, 2))])[:, 26:39]
     assert torch.allclose(c[0] / c[1], torch.full((13,), -0.75), atol=0.05)  # … and a quarter after two
+
+
+def test_the_later_days_have_a_panel_of_their_own(rows, tmp_path):  # noqa: F811
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V, C, G = t["n_max"] + 1, t["xbar"].shape[-1], 66, len(LAT) * len(LON)
+    a, op, fine = (str(tmp_path / f"{k}.pt") for k in ("a", "op", "fine"))
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 12 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, a)
+    pi = model(plain).pi
+    S = np.zeros((N, 2 * P, 2 * P))
+    S[1:, range(L, 2 * L), range(L, 2 * L)] = 0.01 * 4 * np.pi * 6.371e6**2 / len(pi.deg)
+    torch.save({"S": S, "lag1": np.zeros((2, N)), "inv": np.asarray(pi.inv), "deg": np.asarray(pi.deg), "when": "end"}, op)
+    zero, kept = np.zeros((3, C, G), np.float32), np.full((C, 6), 0.5, np.float32)
+    torch.save({"lat": LAT, "lon": LON, "top": 5, "doy": np.arange(365), "rest": {k: zero for k in ("start", "mean", "end")}, "own": {k: zero for k in ("mean", "end")},
+                "alpha": {k: kept for k in ("mean", "end")}, "phi": {k: 0 * kept for k in ("mean", "end")}, "beyond": {k: kept[:, 0] for k in ("mean", "end")}}, fine)
+    np.save(tmp_path / "fine_left.npy", np.random.default_rng(0).normal(size=(365, 2, C, G)).astype(np.float16))
+    one, two = end_network(tmp_path / "one.pt", P, L, 5.0), end_network(tmp_path / "two.pt", P, L, 1.0)
+    alone, both = (model(a, end_panel={"file": one, **kw}, operator={"file": op}, fine={"file": fine, "known": bool(kw)}) for kw in ({}, {"later": two}))
+    shown, speaks = [], both.later_panel.forward
+    both.later_panel.forward = lambda x, *rest: (shown.append(x), speaks(x, *rest))[1]
+    with torch.no_grad():
+        for m in (alone, both):
+            m.pi.generator = torch.Generator().manual_seed(0)
+        y1, y2 = alone(state(), FORCE), both(state(), FORCE)
+        assert not shown and all(torch.equal(y1[k], y2[k]) for k in FIELDS)  # the first day is the first panel's
+        told, last = both.fine.told, both._last[2]
+        z1, z2 = alone(y1, FORCE), both(y2, FORCE)
+    assert len(shown) == 1 and shown[0] is told and not torch.equal(z1["t"], z2["t"])
+    drawn = (last["u"] - told["u"])  # what its start holds beside what is known of it: the members' draws, whose sum is zero
+    assert 0.5 < float(drawn.std()) < 2 and torch.allclose(drawn[0], -drawn[1], atol=1e-2)

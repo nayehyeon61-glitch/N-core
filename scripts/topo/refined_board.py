@@ -70,6 +70,42 @@ def fetch(a):
             print(y, short, f"{time.time() - t0:.0f} s", flush=True)
 
 
+def evenings(a):
+    """The analyses of 18 UTC alone, from which the forecasts of the day's frame set out (``closer.analyses``): of the days ``--days`` or of every
+    day of ``--years``. The files have the shape of a whole year and room on the disk for what is in them; an hour not fetched is 0."""
+    import concurrent.futures as cf
+    import datetime as dt
+
+    import ncore.data.wb2_download as w
+    w.STORE = w.STORES["1.5"]
+    meta = w._meta()
+    lev = w._read_1d("level", meta).astype(int).tolist()
+    ks = [lev.index(p) for p in LEVELS]
+    days = [dt.date.fromisoformat(d) for d in a.days or ()]
+    for y in sorted({d.year for d in days}) or a.years:
+        os.makedirs(os.path.join(a.fine, str(y)), exist_ok=True)
+        i0, i1 = w._time_index(meta, y)
+        at = i0 + 3 + 4 * np.array([d.timetuple().tm_yday - 1 for d in days if d.year == y] or np.arange((i1 - i0) // 4))
+        t0 = time.time()
+        for short, (name, scale, shift) in STORED.items():
+            path, za = os.path.join(a.fine, str(y), short + ".npy"), meta[f"{name}/.zarray"]
+            if os.path.exists(path):
+                out = np.lib.format.open_memmap(path, mode="r+")
+            else:
+                out = np.lib.format.open_memmap(path, mode="w+", dtype=np.float16, shape=(i1 - i0, len(ks), za["shape"][-1], za["shape"][-2]))
+            todo = np.array([j for j in at if not out[j - i0].any()], int)
+
+            def chunk(c, n=za["chunks"][0]):
+                x = w._decode(w._get(f"{w.STORE}/{name}/{c}.0.0.0"), za)
+                for j in todo[todo // n == c]:
+                    out[j - i0] = (np.swapaxes(x[j - c * n, ks], -1, -2) * scale + shift).astype(np.float16)
+
+            with cf.ThreadPoolExecutor(a.workers) as ex:
+                list(ex.map(chunk, np.unique(todo // za["chunks"][0])))
+            out.flush()
+        print(f"{y}: {len(at)} evenings ({time.time() - t0:.0f} s)", flush=True)
+
+
 def read(a, year, i):
     """[times i, 6 rows, lat, lon] in 1e-5/s and K − 250."""
     return np.concatenate([np.load(os.path.join(a.fine, str(year), f"{v}.npy"), mmap_mode="r")[i].astype(np.float32) for v in STORED], 1)
@@ -211,7 +247,8 @@ def mend(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["fetch", "board", "mend"])
+    ap.add_argument("mode", choices=["fetch", "evenings", "board", "mend"])
+    ap.add_argument("--days", nargs="+", help="evenings: these days (YYYY-MM-DD) alone")
     ap.add_argument("--years", type=int, nargs="+", default=[2013, 2014, 2015, 2016, 2017, 2018, 2019])
     ap.add_argument("--ref", type=int, nargs="+", default=[2013, 2014, 2015, 2016])
     ap.add_argument("--fine", default=os.path.join(ROOT, "data", "era5_1p5_topo"))
@@ -223,7 +260,7 @@ def main():
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--workers", type=int, default=12)
     a = ap.parse_args()
-    {"fetch": fetch, "board": board, "mend": mend}[a.mode](a)
+    {"fetch": fetch, "evenings": evenings, "board": board, "mend": mend}[a.mode](a)
 
 
 if __name__ == "__main__":

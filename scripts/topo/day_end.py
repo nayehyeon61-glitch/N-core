@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from day_annihilation import BANDS, groups  # noqa: E402
+from ncore.stochastic.closer import Closer, widened  # noqa: E402
 from ncore.stochastic.panel import Mirror, both_views, fixed_channels, grid_to_cells, limits, network, placed, season, start_signs  # noqa: E402
 
 ROOT = df.ROOT
@@ -130,6 +131,88 @@ def height(a, D, lev=500.0, days=120):
     return out, 1 - float((left**2 * w).sum() / (v**2 * w).sum())
 
 
+class Closely:
+    """The maps ``X`` of the days ``dates`` with the detail behind them that the start's finer analysis holds inside the cells (``closer.Closer``).
+    ``root``: YEAR/{vo,t}.npy [6-hourly, levels, lat, lon] of the years that have one; ``there``: the days that do. ``of``: whose analysis a
+    day is shown instead of its own, to see what it is worth."""
+
+    def __init__(self, X, dates, root, parts, train=None, w=None, kept=None):
+        self.X, self.at, self.of, (H, W) = X, getattr(X, "at", None), np.arange(len(X)), X.shape[2:]
+        self.files = {y: [np.load(os.path.join(root, str(y), f"{k}.npy"), mmap_mode="r") for k in ("vo", "t")] for y in sorted({d.year for d in dates}) if os.path.exists(os.path.join(root, str(y), "t.npy"))}
+        vo, t = next(iter(self.files.values()))
+        self.when = [(d.year, 4 * (d.timetuple().tm_yday - 1) + 3) for d in dates]  # 18 UTC
+        self.there = np.array([y in self.files and bool(self.files[y][1][h, 0, len(t[0, 0]) // 2].any()) for y, h in self.when])  # an evening that was not fetched is 0
+        signs, means = [-1] * vo.shape[1] + [1] * t.shape[1], range(vo.shape[1])  # the start holds the cells' mean temperature, and no vorticity
+        self.closer = Closer((H, W), **(kept or {"fine_shape": vo.shape[2:], "parts": parts, "signs": signs, "means": means}))
+        if kept is None:
+            ix = train[self.there[train]]
+            self.closer.measured(self.fields(ix[:: max(1, len(ix) // 96)]), w)
+        self.sign, self.order = self.closer.sign, self.closer.order
+        self.shape = (len(X), X.shape[1] + self.closer.count, H, W)
+
+    def __len__(self):
+        return len(self.X)
+
+    def fields(self, i):
+        import torch
+        return torch.from_numpy(np.stack([np.concatenate([v[h] for v in self.files[y]]) for y, h in (self.when[k] for k in np.asarray(i))]).astype(np.float32))
+
+    def __getitem__(self, i):
+        i = np.asarray(i)
+        return np.concatenate([self.X[i].astype(np.float32), self.closer(self.fields(self.of[i])).numpy()], 1)
+
+
+class Remade:
+    """The maps ``X`` of the days ``dates`` with the start's fine part, what the grid holds of it beyond the core's state, as a forecast of more
+    than a day knows it (``fine.FinePart``): what the day before says of it, without what that leaves. ``files``: NAME.pt of the fine part and others
+    of years that its fit has not seen (``fine_part.py tell``), beside each NAME_left.npy, what every one of its days left; ``keep``: the units of
+    the maps; ``there``: the days whose day before is among those (another keeps nature's own fine part). ``draw``: with the rest of another day of
+    the fit instead of its own, one of ``members`` whose sum is zero, as the fields have it."""
+
+    def __init__(self, X, dates, files, keep, levels, draw=False, members=4, window=30, seed=0):
+        import torch
+
+        from ncore.stochastic.fine import FIELDS, SCALE
+        from ncore.stochastic.panel import FULL
+        self.X, self.at, self.shape, self.draw, self.M, self.window = X, getattr(X, "at", None), X.shape, draw, members, window
+        self.left, self.rng, of = [np.load(os.path.splitext(f)[0] + "_left.npy", mmap_mode="r") for f in files], np.random.default_rng(seed), {}
+        for k, f in enumerate(files):
+            ck = torch.load(f, map_location="cpu", weights_only=False)
+            doy = np.asarray(ck["doy"])
+            self.days = doy if k == 0 else self.days
+            years = np.asarray(ck["train"])[np.cumsum(doy == 0) - 1]  # the days follow one another, year by year
+            of.update({(int(y), int(d)): (k, j) for j, (y, d) in enumerate(zip(years, doy))})
+        before = [d - dt.timedelta(days=1) for d in dates]
+        self.day = [of.get((d.year, d.timetuple().tm_yday - 1)) for d in before]
+        self.there, self.when = np.array([d is not None for d in self.day]), [d.timetuple().tm_yday - 1 for d in dates]
+        L, lev = len(levels), [int(p) for p in levels]
+        self.source, unit = [], []  # of every map of the start: which field of the fine part it holds, and that field's unit in the map's own
+        for v in ("u", "v", "t", "q", "z", "sp"):
+            f = FIELDS.index(v) * L
+            for ks, sd in ((range(L if v != "sp" else 1), keep[v]["sd"]), ([lev.index(p) for p in FULL], keep[v]["full_sd"] if v in "uvtq" else ())):
+                self.source += [f + k for k, _ in zip(ks, sd)]
+                unit += [SCALE[v] / s for s in sd]
+        self.unit = np.array(unit, np.float32)[:, None, None]
+
+    def __len__(self):
+        return len(self.X)
+
+    def drawn(self, doy):
+        near = np.where(np.abs((self.days - doy + 182) % 365 - 182) <= self.window)[0]
+        e = np.stack([np.asarray(self.left[0][j, 1], np.float32) for j in self.rng.choice(near, self.M, replace=False)])
+        return (e[0] - e.mean(0)) * np.sqrt(self.M / (self.M - 1))
+
+    def __getitem__(self, i):
+        i = np.asarray(i)
+        x = self.X[i].astype(np.float32)
+        for k, d in enumerate(i):
+            if self.there[d]:
+                f, j = self.day[d]
+                other = (self.drawn((self.when[d] - 1) % 365) if self.draw else 0.0) - np.asarray(self.left[f][j, 1], np.float32)
+                x[k, :len(self.source)] += other[self.source].reshape(-1, *self.shape[2:]) * self.unit
+        return x
+
+
 COUNTS = {"rows": {"rows": 1.0}, "scores": {"rows": 0.5, "wind": 0.2, "z500": 0.15, "sp": 0.15}}
 
 
@@ -208,7 +291,11 @@ class Net:
         self.fixed, self.ang = torch.tensor(g)[None], season(D.doy)[:, 1:]
         self.sign = np.concatenate([start_signs(), signs(D.rows, P), signs(D.rows, P)])
         self.out = np.concatenate([np.tile(signs(D.rows, P), 2), np.ones(2 * P)])
-        self.mirror = Mirror(self.sign, self.out) if mirror else None
+        order = None
+        if hasattr(X, "order"):  # other maps behind them, that say themselves how they look in the mirror (``Closely``)
+            order = np.concatenate([np.arange(len(self.sign)), len(self.sign) + X.order])
+            self.sign = np.concatenate([self.sign, X.sign])
+        self.mirror = Mirror(self.sign, self.out, order) if mirror else None
         self.unit = torch.tensor(D.size / D.area**0.5, dtype=torch.float32)[None, :, None]  # a row's rms on the sphere
         self.on = torch.tensor(D.deg > 0, dtype=torch.float32)
         self.to_modes, self.to_grid = torch.tensor(D.to_modes), torch.tensor(D.to_grid)
@@ -325,11 +412,14 @@ def written(a, D, N, keep, only):
     import torch
     torch.save({"state": N.net.state_dict(), "cin": N.X.shape[1] + 6, "cout": 4 * D.P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
                 "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
-                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place}, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
+                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place, **({"closer": N.X.closer.kept(), "order": N.mirror.order.numpy()} if hasattr(N.X, "closer") else {})},
+               os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
 
 
-def known(D, X, ck):
-    """The network of the file ``ck`` as it is asked."""
+def known(D, X, ck, finer="data/era5_1p5_topo"):
+    """The network of the file ``ck`` as it is asked; one that reads the ``finer`` analysis of the start (``Closely``) knows only the days that have one."""
+    if ck.get("closer") is not None and not hasattr(X, "closer"):
+        X = Closely(X, D.dates, os.path.join(ROOT, finer), ck["closer"]["parts"], kept=ck["closer"])
     N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"], place=ck.get("place"))
     N.net.eval()
     return N
@@ -353,7 +443,8 @@ def begun(a, N, keep):
             raise SystemExit(f"{name} is another network than the one asked for, or was shown its maps in other units")
         if ck.get("place") is not None:
             raise SystemExit(f"{name} has a readout of every place's own already")
-        net.load_state_dict(ck["state"])
+        more = net.first.weight.shape[1] - ck["cin"]  # maps that it has not been shown yet
+        net.load_state_dict(widened(ck["state"], more) if more else ck["state"])
         seen |= set(ck.get("only") or ck["train"])
     return sorted(seen)
 
@@ -518,7 +609,7 @@ def asked(a, D, X, limit, size: bool):
     ck["said"] = (D.size / D.M**0.5).astype(np.float32)[:, None]  # what a mode of the row has
     s = None if not size else np.lib.format.open_memmap(os.path.join(out, f"{a.name}_lnvar.npy"), "w+", np.float16, (T, 2 * D.P, H, W))
     only = ck.get("only", a.train)
-    days = np.where(unseen(D, only) | (set(only) == set(a.train)))[0]
+    days = np.where((unseen(D, only) | (set(only) == set(a.train))) & getattr(N.X, "there", True))[0]
     with torch.no_grad():
         for i in np.array_split(days, -(-len(days) // 32)):
             x, y = N.ask(i)
@@ -570,7 +661,7 @@ def gain(a, D, m, days):
     import torch
     file = os.path.join(ROOT, a.out_dir, f"{a.name}.pt")
     ck = torch.load(file, map_location="cpu", weights_only=False)
-    held, told = held_out(D), Told(a, a.name)
+    held, told = np.intersect1d(held_out(D), days), Told(a, a.name)
     g = ck["gain"] = factors([told[held]], D.w[held], D.deg)[0]
     torch.save(ck, file)
     te = np.where(~D.train)[0]

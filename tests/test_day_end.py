@@ -134,7 +134,7 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
 
     class Net:  # a network that is there already
         def __init__(self, D, X, width, blocks, drop, state, place=None):
-            self.net, self.name = types.SimpleNamespace(eval=lambda: None), state
+            self.net, self.name, self.X = types.SimpleNamespace(eval=lambda: None), state, X
 
         def ask(self, i):
             asked.append((self.name, i))

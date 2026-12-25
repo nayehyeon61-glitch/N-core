@@ -17,6 +17,7 @@ what a day leaves that the law has not seen.
     python scripts/topo/fine_part.py collect --part 0/4     (NCORE_STARTS = the 18 UTC starts; four processes, a minute each)
     python scripts/topo/fine_part.py fit --name f1
     python scripts/topo/fine_part.py fit --name f2 --columns --rests runs/topo/residue runs/topo/residue_2005 --train 2005 … 2016
+    python scripts/topo/fine_part.py tell --name f2 --years 2017    (what the law leaves of a year that it has not seen)
 """
 from __future__ import annotations
 
@@ -219,9 +220,37 @@ def fit(a):
     json.dump(result, open(os.path.join(out, f"{a.name}.json"), "w"), indent=1)
 
 
+
+def tell(a):
+    """What the law ``--name`` leaves of the days of ``--years``, which its fit has not seen, beside the law: NAME_YEARS.pt and its _left.npy, for
+    ``day_end.Remade``; not for the members' draws, which belong to the years of the fit."""
+    import torch
+
+    import residual_memory as rm
+    from ncore.stochastic.fine import FinePart, unstack
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
+    days = [d for y in a.years for d in (dt.date(y, 1, 1) + i * DAY for i in range(365))]
+    fc, _, _ = rm.world(argparse.Namespace(data=a.daily, world=a.world))
+    m, law, out = fc.models["w"], FinePart(None, os.path.join(ROOT, a.out_dir, f"{a.name}.pt"), draw=False), os.path.join(ROOT, a.out_dir, "_".join([a.name, *map(str, a.years)]))
+    left, t0 = np.lib.format.open_memmap(f"{out}_left.npy", mode="w+", dtype=np.float16, shape=(len(days), 2, len(NAMES), len(fc.lat) * len(fc.lon))), time.time()
+    with torch.no_grad():
+        for i in np.array_split(np.arange(len(days)), -(-len(days) // 12)):
+            ds = [days[k] for k in i]
+            x, end = (fc.initial_state([(d + k * DAY).isoformat() for d in ds])[0] for k in (0, 1))
+            mean = {**end, **{v: torch.tensor(daily(a, [d + DAY for d in ds], v)).to(end[v].dtype) for v in FIELDS}}
+            own = m.own_word(x)
+            rest = stack(x) - stack(own)
+            told = law(x, own, *(unstack(stack(m.own_word(y)) + rest, y) for y in (mean, end)), torch.tensor([d.timetuple().tm_yday - 1 for d in ds]))
+            left[i] = torch.stack([stack(y) - stack(z) for y, z in zip((mean, end), told)], 1).numpy()
+    left.flush()
+    torch.save({"doy": np.array([d.timetuple().tm_yday - 1 for d in days]), "train": a.years}, f"{out}.pt")
+    print(f"{len(days)} days ({time.time() - t0:.0f} s); rms of what is left at the day's end: "
+          + "  ".join(f"{n} {float(np.sqrt(np.square(left[:, 1, NAMES.index(n)].astype(np.float32)).mean())) * SCALE[n.rstrip('0123456789')]:.3g}" for n in SHOWN), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["collect", "fit"])
+    ap.add_argument("mode", choices=["collect", "fit", "tell"])
     ap.add_argument("--daily", default="data/era5_5p625_daily")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--world", default="runs/topo/f5.arg")
@@ -236,7 +265,7 @@ def main():
     ap.add_argument("--columns", action="store_true", help="after the factors a law for every cell on all fields and levels known there")
     ap.add_argument("--ridge", type=float, default=0.01)
     a = ap.parse_args()
-    {"collect": collect, "fit": fit}[a.mode](a)
+    {"collect": collect, "fit": fit, "tell": tell}[a.mode](a)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ncore.stochastic.panel import season, within
+from ncore.stochastic.panel import DayMaps, Mirror, both_views, network, season, within
 
 FIELDS = ("z", "t", "u", "v", "q", "sp")
 SCALE = {"z": 100.0, "t": 1.0, "u": 1.0, "v": 1.0, "q": 1e-3, "sp": 100.0}  # the units the fine part is kept in
@@ -65,6 +65,31 @@ def harmonics(lat_deg, lon_deg, top: int = 31):
     return np.linalg.solve(A + 1e-9 * np.eye(len(A)), (Y * w[:, None]).T), Y, np.asarray(deg)
 
 
+class FineNet(DayMaps):
+    """What a network knows of the fine part at a day's end that the law of the cells does not (design.md §65.55): ``forward(x, doy, arrival, last,
+    needed)`` → [B, 2, C, lat · lon], in the units of ``SCALE``, of the mean of the day and of its end, from the maps that panel 1 is shown and
+    from the rows ``needed`` [B, 2P, V] that the day was given at its end and in its mean. ``file``: what ``scripts/topo/day_fine.py tell`` keeps."""
+
+    def __init__(self, pi, file: str, levels_hpa):
+        ck = torch.load(file, map_location="cpu", weights_only=False)
+        super().__init__(pi, ck, levels_hpa)
+        self.net = network(ck["cin"], ck["cout"], ck["width"], ck["blocks"])
+        self.net.load_state_dict(ck["state"])
+        self.net.eval()
+        for q in self.net.parameters():
+            q.requires_grad_(False)
+        self.mirror = Mirror(ck["sign"], ck["out_signs"])
+        self._reg("need", torch.as_tensor(np.asarray(ck["need"]))[None, :, None])
+        self._reg("area", np.asarray(ck["weights"]))
+
+    @torch.no_grad()
+    def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor, needed: torch.Tensor):
+        c = self.shown(x, doy, arrival, last)
+        n = ((needed.float() @ self.to_grid) / self.need).view(len(c), -1, *self.shape)
+        m = both_views(self.net, self.mirror, torch.cat([c[:, :-6], n, c[:, -6:]], 1)).flatten(2)[:, : self.unit.shape[1]]
+        return ((m - (m @ self.area)[..., None]) * self.unit).unflatten(1, (2, -1))
+
+
 class FinePart(nn.Module):
     """``forward(x, own, mean, end, doy)`` → (mean, end): the fields that a day hands out and those that the next day starts
     from, with the fine part of the start ``x`` replaced by what is known of theirs, and for every member a draw of the rest.
@@ -73,10 +98,14 @@ class FinePart(nn.Module):
     day on the grid with the fine part of the start carried along; ``doy``: the day of the year of the start. ``file``: what
     ``scripts/topo/fine_part.py fit`` keeps; beside it NAME_left.npy, what every day of the fit left [T, 2, C, lat · lon].
     ``draw``: False, no draws, the members share what is known. ``pi``: the Π field, whose random generator and number of
-    members are used; the draws of the members of an initial state sum to zero."""
+    members are used; the draws of the members of an initial state sum to zero. ``told``: the fields at the end of the last
+    day without their draws; ``known``: the networks of the core are shown the start of a later day like that, for another
+    day's rest is noise to them (design.md §65.54). ``net``: the file of a ``FineNet``, which knows more than the law of the
+    cells and is shown ``seen``; the draws are then of what it leaves of the same days (NAME_left.npy beside that file)."""
 
-    def __init__(self, pi, file: str, draw: bool = True, window: int = 30):
+    def __init__(self, pi, file: str, draw: bool = True, window: int = 30, known: bool = False, net: str | None = None, levels_hpa=None):
         super().__init__()
+        self.known, self.net = bool(known), None if net is None else FineNet(pi, net, levels_hpa)
         ck = torch.load(file, map_location="cpu", weights_only=False)
         self.pi, self.draw, self.window = [pi], bool(draw), int(window)  # in a list: the Π field is the core's module
         to_coef, to_grid, deg = harmonics(ck["lat"], ck["lon"], ck["top"])
@@ -96,7 +125,7 @@ class FinePart(nn.Module):
             reg("sd", np.asarray(ck["sd"])[None, :, None])
             reg("own_start", ck["own"]["start"])
             self.limit = ck["limit"]  # [4 C, lat]
-        self.left = np.load(os.path.splitext(file)[0] + "_left.npy", mmap_mode="r") if self.draw else None
+        self.left, self.told = np.load(os.path.splitext(net or file)[0] + "_left.npy", mmap_mode="r") if self.draw else None, None
         self.days = np.asarray(ck["doy"])  # of the starts of the days in ``left``
 
     def _draws(self, doy: torch.Tensor):
@@ -113,7 +142,7 @@ class FinePart(nn.Module):
         return torch.cat(out)
 
     @torch.no_grad()
-    def forward(self, x: dict, own: dict, mean: dict, end: dict, doy: torch.Tensor, random: bool = True):
+    def forward(self, x: dict, own: dict, mean: dict, end: dict, doy: torch.Tensor, random: bool = True, seen=None):
         S = torch.from_numpy(season(doy.cpu().numpy()))
         T = torch.from_numpy(season((doy.cpu().numpy() + 1) % 365))
         at = lambda c, s: torch.tensordot(s, c, 1)  # noqa: E731
@@ -134,11 +163,15 @@ class FinePart(nn.Module):
             known.insert(1, stack(own) - at(self.own_start, S))
             p = within((torch.cat(known, 1) / self.sd).unflatten(2, (len(self.limit[0]), -1)), self.limit).flatten(2)
             new = new + torch.einsum("bkg,gkc->bcg", p, self.columns.float()).view_as(new)
-        if e is not None:
-            new = new + e
-        out = []
-        for i, y in enumerate((mean, end)):
-            f = unstack(new[:, i], y)
+        if self.net is not None:
+            new = new + self.net(*seen)
+
+        def fields(c, y):
+            f = unstack(c, y)
             f["q"] = f["q"].clamp_min(0)
-            out.append({**y, **f})
-        return out[0], out[1]
+            return {**y, **f}
+        self.told = fields(new[:, 1], end)
+        if e is None:
+            return fields(new[:, 0], mean), self.told
+        new = new + e
+        return fields(new[:, 0], mean), fields(new[:, 1], end)
