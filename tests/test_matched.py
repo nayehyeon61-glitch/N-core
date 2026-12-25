@@ -111,7 +111,7 @@ def small(d, monkeypatch):
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
                                         epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
-                                        reader=None, weight=1.0, scored=16, together=32.0, memory=0.9), **kw})
+                                        reader=None, weight=1.0, price=1.0, scored=16, counts=2, counted=4), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -220,11 +220,11 @@ def test_the_boards_score_is_that_of_nature_and_least_for_its_law():
     assert said["nature"] < said["alone"] - 0.02 and said["nature"] < said["few"] - 0.02 and said["nature"] < 1
     # what a law has in excess on every day is nothing for nature's, and less than nothing for one that makes fewer storms
     more = {k: sum(T(f(), f(), true, fixed)[1] for _ in range(many)) / many for k, f in law.items()}
-    assert more["few"].shape == (36 + 2 * 12, H)
-    T.wrong = more["few"] * T.var[2].sqrt()[:, None]  # as much less, said by a reader that is wrong about draws, is not an excess
+    assert more["few"].shape == (36 + 2 * 12, 3)
+    T.wrong = more["few"] * T.daily  # as much less, said by a reader that is wrong about draws, is not an excess
     assert float(T(law["few"](), law["few"](), true, fixed)[1].abs().max()) < 0.3 * float(more["few"].abs().max())
     T.wrong = 0.0
-    assert float(T.common(more["nature"], more["nature"])) < 0.2 * float(T.common(more["few"], more["few"])) and (more["few"][dr.ALL] @ T.area) < -0.05
+    assert float(T.common(more["nature"], more["nature"])) < 0.2 * float(T.common(more["few"], more["few"])) and (more["few"][dr.ALL] @ T.share) < -0.05
     # the five of a storm in one cell; south of the equator the vorticity's lows are the cyclones
     p = torch.zeros(1, 12, 3, H, W)
     p[0, [2, 0, 4, 6, 9], :, 6, 3] = p[0, [3, 1, 5, 6, 9], :, 1, 5] = 1.0
@@ -252,7 +252,7 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     there = r.mirror.into(torch.cat([x, fixed], 1))
     assert torch.allclose(r.turned(r(there[:, :P], there[:, P:])), r(x, fixed), atol=1e-5) and not any(q.requires_grad for q in r.parameters())
 
-    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, together=1.0, memory=0.97, epochs=3, lr=1e-3), torch.load(at / "m.law.pt", weights_only=False)
+    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, price=3.0, epochs=3, lr=1e-3), torch.load(at / "m.law.pt", weights_only=False)
     L = dm.Lessons(a, torch.load(tmp_path / "reference.pt", weights_only=False), UNITS, "n", z)
     i, unit = np.arange(5), L.unit[0, :P, 0]
     assert torch.allclose(L.arrival(i), torch.from_numpy(L.X[i][:, -2 * P:-P].astype(np.float32)).flatten(2) / unit[:, None])
@@ -262,10 +262,10 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     dm.fit(a)
     out = [x.split("the board's score: ")[1].split("; ") for x in capsys.readouterr().out.splitlines() if "the board's score" in x]
-    said, more = ([[float(v) for v in x[k].split(": ")[-1].split(", ")] for x in out] for k in (0, 1))
+    said, more = (np.array([[float(v) for v in x[k].split(": ")[-1].split(", ")][-3:] for x in out]) for k in (0, 1))
     print(said, more)
-    assert len(said) == 4 and said[-1][1] < 0.8 * said[0][0] and said[-1][2] < 0.8 * said[0][1]
-    assert max(more[-1]) < 0.5 * min(more[0])  # and what they have in excess on every day, once it has its price
+    assert len(said) == 4 and (said[-1] < 0.8 * said[0]).all()
+    assert (more[-1] < 0.5 * more[0]).all()  # and what they have in excess on every day, once it has its price
     was, new = (torch.load(at / f"{k}.matched.pt", weights_only=False) for k in "mb")  # it was scored with the old one's factors, and has them
     assert (was["gain"] == new["gain"]).all() and (was["even"] == new["even"]).all()
     # the states that its draws make are kept for the next reader
@@ -275,6 +275,17 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     assert list(f["dates"]) == days + [str(d) for d in np.load(tmp_path / "2017/days.npz")["dates"]][::4] and f["fixed"].shape == (len(f["dates"]), 6, 8, 16)
     nature = ((L.arrival(np.arange(len(L))) + L.need(np.arange(len(L)))) * unit[:, None] / 0.5).view(len(L), P, 8, 16)
     assert np.abs(f["x"]).max() <= 2 and np.corrcoef(f["x"][:len(L)].ravel(), nature.clamp(-2, 2).numpy().ravel())[0, 1] > 0.5
+    # and its storms are counted beside those of nature's states of the same days: as many in these themselves, more where the rows that the board looks at are higher
+    word = lambda c: torch.cat([1 - c[:, :12, None].sigmoid(), 0 * c[:, :12, None].expand(-1, -1, 7, -1, -1), c[:, :12, None].sigmoid()], 2)  # noqa: E731
+    word.classes = types.SimpleNamespace(PARTS=0)
+    monkeypatch.setattr("ncore.stochastic.refined.RefinedBoard", lambda f: types.SimpleNamespace(word=word, size=np.full((P, 1), 0.5), limit=np.full((P, 8), 2.0)))
+    monkeypatch.setattr(dr, "Asked", lambda R: lambda x, S: x.repeat(1, 3, 1, 1))
+    for more, low, high in ((0.0, 1.0, 1.0), (0.5, 1.2, 3.0)):
+        np.savez(tmp_path / "k.npz", x=(nature.clamp(-2, 2) + more).numpy(), dates=days)
+        capsys.readouterr()
+        dm.count(args(tmp_path, board="w", keep=str(tmp_path / "k.npz")))
+        out = capsys.readouterr().out.splitlines()
+        assert len(out) == 1 and out[0].startswith(f"{len(L)} days of u1 u2") and low - 1e-3 <= float(out[0].split("complete storms ")[1].split(" ")[0]) <= high + 1e-3, out
 
 
 def test_a_state_on_the_grid_is_asked_about_as_in_the_core():
