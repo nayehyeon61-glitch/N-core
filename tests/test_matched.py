@@ -109,7 +109,7 @@ def small(d, monkeypatch):
 
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
-                                        epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0), **kw})
+                                        epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -152,7 +152,7 @@ def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
             raise KeyboardInterrupt
 
     b = args(tmp_path, epochs=4, drop=0.1)
-    for n in ("whole", "parts"):
+    for n in ("whole", "parts", "more"):
         os.link(tmp_path / "runs/topo/day_operator/m.law.pt", tmp_path / f"runs/topo/day_operator/{n}.law.pt")
     b.name = "whole"
     dm.fit(b)
@@ -168,6 +168,9 @@ def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
     assert "goes on after epoch 3" in capsys.readouterr().out and not os.path.exists(f)
     x, y = (torch.load(tmp_path / f"runs/topo/day_operator/{n}.matched.pt", weights_only=False)["state"] for n in ("whole", "parts"))
     assert all(torch.equal(x[k], y[k]) for k in x)
+    dm.fit(args(tmp_path, name="more", begin="whole", epochs=1, lr=1e-12))  # another fit begins where this one has ended
+    y = torch.load(tmp_path / "runs/topo/day_operator/more.matched.pt", weights_only=False)["state"]
+    assert all(torch.allclose(x[k], y[k], atol=1e-6) for k in x)
 
     dm.fit(a)
     ck = torch.load(tmp_path / "runs/topo/day_operator/m.matched.pt", weights_only=False)

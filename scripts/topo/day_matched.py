@@ -239,6 +239,8 @@ def fit(a):
     gen, rng, part, asked = torch.Generator().manual_seed(a.seed), np.random.default_rng(a.seed), file(a, "matched.part"), {**vars(a), "days": len(tr)}
     law, flow = Law(z["creation"], L, gen, a.pool), Matched(*L.signs, a.width, a.blocks, a.drop)
     net, lr = flow.net, a.lr or 2e-3 * 64 / a.width
+    if a.begin:
+        net.load_state_dict(torch.load(file(a, "matched.pt", a.begin), map_location="cpu", weights_only=False)["state"])
     opt = steps(net, a.steps, lr, a.decay, a.faster)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=a.epochs * -(-len(tr) // a.batch), pct_start=0.15)
     slow, first, best, state = {k: v.clone() for k, v in net.state_dict().items()}, 0, 1e9, None
@@ -426,6 +428,7 @@ def main():
     ap.add_argument("--blocks", type=int, default=1)
     ap.add_argument("--drop", type=float, default=0.0)
     ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--begin", help="fit: goes on from the weights of this matched creation")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, help="the largest step (default 2e-3 · 64 / width)")
     ap.add_argument("--decay", type=float, default=0.01)
