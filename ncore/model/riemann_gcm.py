@@ -837,7 +837,7 @@ class RiemannianGCM(nn.Module):
         own = self.handed = [law.pack(s, doy) + held for s in passed]
         before = self.needed if follows else self.yesterday  # what the last day needed at its end
         gone = law(own, start, doy, before)
-        passed = self.passed = [self.shifted(s, g + law.yearly(h, doy), doy) for h, (s, g) in enumerate(zip(passed, gone))]
+        passed = self.passed = [self.shifted(s, g + law.yearly(h, doy, self.lead), doy) for h, (s, g) in enumerate(zip(passed, gone))]
         shown = self.fine.told if self.lead > 0 and self.fine is not None and self.fine.known else x
         made = self._made(shown, doy, [s + g for s, g in zip(own, gone)], before, follows, lived)
         end, self.needed = passed[-1], gone[-1]

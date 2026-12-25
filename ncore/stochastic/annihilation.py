@@ -80,14 +80,23 @@ class Annihilation:
     start, then of what the last day needed), "forecast" [4, 3, P, V] and "start" [3, P, V] the yearly cycles (mean, cosine,
     sine) that the anomalies are taken from, and "rest" [4, 3, P, V] that of the errors, what the world's offset leaves of
     it: small in a day, but a forecast whose every day sets out from the last one's end adds it up. With "vapour" [3, L, V]
-    (``Vapour``) the last L of the P rows are the humidity's. ``pi``: the Π field (its modes and rows)."""
+    (``Vapour``) the last L of the P rows are the humidity's. ``pi``: the Π field (its modes and rows).
 
-    def __init__(self, tables: dict, pi, dtype=torch.float32):
+    All of this is measured on days that set out from analyses. ``drift``: the file of ``scripts/topo/day_offset.py``, what the days of a
+    forecast need besides in the mean of many of them, "days" [K, 3, P, M] on the modes for its first day, the second …, the last of them for
+    all that follow (design.md §65.58). It is there in full at the day's end and grows in step with the time."""
+
+    def __init__(self, tables: dict, pi, dtype=torch.float32, drift: str | None = None):
         self.pi, self.at = pi, slices(pi.deg)
         self.vapour = None if tables.get("vapour") is None else Vapour(tables["vapour"], pi, dtype)
         self.P = P = pi.P + (0 if self.vapour is None else self.vapour.variance.shape[1])
         self.D, self.forecast, self.start = (torch.as_tensor(tables[k]).to(dtype) for k in ("D", "forecast", "start"))
         self.rest = None if tables.get("rest") is None else torch.as_tensor(tables["rest"]).to(dtype)
+        self.drift = None
+        if drift is not None:
+            self.drift = (torch.load(drift, map_location="cpu", weights_only=False)["days"].to(pi.inv.dtype) @ pi.inv).to(dtype)  # [K, 3, P, V]
+            if self.drift.shape[1:3] != (3, P):
+                raise ValueError(f"the drift is for {self.drift.shape[2]} rows, the annihilation has {P}")
         self.blocks = Blocks(pi.inv, pi.fwd, pi.deg)
         self.reads_last = self.D.shape[-1] == 3 * Blocks.n * P
         if tuple(self.D.shape[1:3]) != (len(self.at), P) or self.D.shape[-1] not in (2 * Blocks.n * P, 3 * Blocks.n * P):
@@ -101,9 +110,12 @@ class Annihilation:
     def modes(self, x: torch.Tensor, cycle: torch.Tensor, doy) -> torch.Tensor:
         return (x - self.pi.seasonal(cycle.to(x), doy)) @ self.pi.fwd.to(x)
 
-    def yearly(self, h: int, doy):
-        """[B, P, V]: what the offset leaves of the errors' yearly cycle at the hour ``h`` (0.0 without one)."""
-        return 0.0 if self.rest is None else self.pi.seasonal(self.rest[h], doy)
+    def yearly(self, h: int, doy, lead: int | None = None):
+        """[B, P, V]: what the offset leaves of the errors' yearly cycle at the hour ``h`` (0.0 without one), and of the drift of a forecast's day ``lead``."""
+        rest = 0.0 if self.rest is None else self.pi.seasonal(self.rest[h], doy)
+        if self.drift is None or lead is None:
+            return rest
+        return rest + (h + 1) / len(self.forecast) * self.pi.seasonal(self.drift[min(lead, len(self.drift) - 1)], doy)
 
     def __call__(self, states: list[torch.Tensor], start: torch.Tensor, doy, last: torch.Tensor | None = None) -> list[torch.Tensor]:
         """``states``: the rows [B, P, V] of what the day hands out at its hours, ``start``: of what it set out from,
