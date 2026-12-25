@@ -217,6 +217,12 @@ def test_dry_adjustment_mixes_only_inverted_layers_and_keeps_the_enthalpy(setup)
     s_in = type(s)(s.zeta, s.div, t, s.q, s.lnps)
     s1, _ = col(s_in, 5400.0, bc)  # the step applies it
     assert torch.allclose(s1.temp, t1, atol=1e-5)
+    above = (float(core.sigma[4]) + float(core.sigma[5])) / 2  # layers 0 … 4 only: the pair (4, 5) is left to itself
+    part = ColumnPhysics(core, land, {**base, "dry_adjustment": True, "dry_adjustment_sweeps": 8, "dry_adjustment_above": above})
+    assert torch.equal(part.dry_adjustment(t)[:, 5:], t[:, 5:]) and torch.equal(part.dry_adjustment(t)[:, 4, :50], t[:, 4, :50])
+    t[0, 3, 400:420] -= 40.0  # and the pair (3, 4) is mixed
+    t2 = part.dry_adjustment(t)
+    assert (theta(t2)[0, 3, 400:420] >= theta(t2)[0, 4, 400:420] - 0.05).all() and torch.allclose(h(t2), h(t), rtol=1e-6)
 
 
 def test_kt_sigma_from_pressure_is_the_nominal_sigma_on_sigma_layers(setup):

@@ -111,7 +111,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
                  fourth_gamma: float = 0.0,
                  reference_state: str | None = None, continuous_columns: str | None = None,
                  hybrid: dict | None = None, columns_pgf_form: str = "point", columns_diffusion: bool = True,
-                 hodge_poly: dict | None = None, **kw):
+                 hodge_poly: dict | None = None, ke_corners: float = 0.0, **kw):
         """``ops``/``orography``/``kw``: as ``SigmaPrimitiveEquations`` (vertical_scheme must be "sb81").
         ``partner_tau_s``: the wind's ∇⁴ becomes an exchange with the partners A*, B* (design.md §39–40) with memory
         γ⁻¹ = partner_tau_s (None: the ∇⁴ term); ``partner_heat``: what leaves the partners (2γE*) heats A's cells.
@@ -160,7 +160,12 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         P is 1 on B's discrete rigid rotations (the l = 1 sector, ⋆ of dx, dy, dz), not only ≈ 1. Fitted on level 4
         so that Rossby waves at rest and in a 40 m/s solid-body flow have the sphere's frequencies to n ≈ 20–24 (TRiSK
         alone: 0.91 at n = 12, 0.77 at n = 20); p ≤ 1.25–1.35 keeps the 45-minute step stable (p ≤ 2 blows up on day
-        1: the grid-scale Coriolis and vorticity advection grow by p²). None: off."""
+        1: the grid-scale Coriolis and vorticity advection grow by p²). None: off.
+        ``ke_corners`` = α: the kinetic energy whose gradient drives the wind is (1 − α) of the cell's own edges and α
+        of its corners' (each from its three edges, by the kites), as Skamarock et al. (2012, eq. 13) do on this grid
+        against the instability of Hollingsworth et al. (1983): the vector-invariant form's vorticity flux and energy
+        gradient cancel a uniform wind's self-advection only in part, and what is left feeds grid-scale waves in strong
+        winds (design.md §65.66). 0: the cell's own edges."""
         super().__init__(ops, orography, **kw)
         if self.vertical_scheme != "sb81":
             raise ValueError("the dual core needs vertical_scheme='sb81'")
@@ -176,6 +181,11 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         self.V2C = Stencil(d.VERTEX_TO_CELL, dt)
         self.C2E = Stencil(d.CELL_TO_EDGE, dt)
         self.V2E = Stencil(d.VERTEX_TO_EDGE, dt)
+        self.ke_corners, self.KE_drive = float(ke_corners), self.KE
+        if self.ke_corners:
+            e, v = np.tile(np.arange(d.n_edges), 2), np.concatenate([d.v1, d.v2])
+            corner = sp.csr_matrix((np.tile(d.dc * d.dv / 4, 2) / d.area_tri[v], (v, e)), shape=(d.n_vertices, d.n_edges))
+            self.KE_drive = Stencil((1 - self.ke_corners) * d.KE + self.ke_corners * d.VERTEX_TO_CELL @ corner, dt)
         reg = lambda n, a: self.register_buffer(n, torch.as_tensor(np.asarray(a), dtype=dt), persistent=False)  # noqa: E731
         reg("area_cell", d.area_cell)
         reg("area_edge", d.area_edge)
@@ -481,7 +491,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         omega_p = u_grad - (af + torch.cat([torch.zeros_like(af[..., :1, :]), af[..., :-1, :]], -2)) / dp
         tv = self.virtual_temperature(T, q)
         cor = self.coriolis(u, F, ps, dp_v=self.C2V(dp))
-        K = self.KE(u * u)
+        K = self.KE_drive(u * u)
         if self.continuous_columns is not None and self.columns_pgf:
             c1, c2, x1, x2 = self.edge_columns(tv, s.lnps)
             pgf = -(c2.geopotential(x2) - c1.geopotential(x1)) / self.dc_edge
@@ -647,7 +657,7 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         omega_p = u_grad - self._vmat(self.Om, G)
         tv = self.virtual_temperature(T, q)
         cor = self.coriolis(u, F, ps)
-        K = self.KE(u * u)
+        K = self.KE_drive(u * u)
         if self.continuous_columns is not None and self.columns_pgf:
             c1, c2, x1, x2 = self.edge_columns(tv, s.lnps)
             du = cor - self.GRAD(K) - (c2.geopotential(x2) - c1.geopotential(x1)) / self.dc_edge
@@ -787,7 +797,9 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         """[B, L, V] ω·Δt of the fastest motion that the explicit part of a step has to follow: a |u| Δt/d across the
         cells, a the largest |Im λ| d/|u| of the scalars' advection by a rigid rotation on this mesh (1.15 for the edge
         values of second order, 1.77 for those of fourth, not the 1.37 of a uniform line), and the layers that the air
-        crosses up or down. The explicit part of SIL3 has 1 + z + z²/2 + z³/6 and lets a motion grow above √3."""
+        crosses up or down. The explicit part of SIL3 has 1 + z + z²/2 + z³/6 and lets a motion grow above √3.
+        The wind's own terms are faster than the scalars': 1.95–2.20 |u|/d with ``pv_order`` 4 (1.47–1.50 with 2), so
+        a step is safe for them only up to about 1.5 of this number (design.md §65.66), not up to √3."""
         ps = torch.exp(s.lnps - self.ln_p0)
         if self.hybrid is None:
             w = self._vmat(self.Wm, self.DIV(self.C2E(ps).unsqueeze(-2) * s.u) / ps.unsqueeze(-2))

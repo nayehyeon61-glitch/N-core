@@ -586,3 +586,32 @@ def test_dual_ito_exchange_returns_the_temperatures_loss_in_kind():
         exp = ex.book["expected"]
         assert abs(float(ex.book["quadratic"] / ((1 - share) * exp) - 1)) < 1e-9
         assert abs(float(ex.book["quadratic_ape"] / (share * exp) - 1)) < 2e-2  # over terrain the layers mix a little
+
+
+def test_kinetic_energy_from_the_corners_keeps_the_total_and_calms_the_grid_in_strong_winds():
+    """``ke_corners`` (design.md §65.66): off, the wind is driven by the cells' own energy; on, the whole globe's
+    energy stays the same to rounding, and small disturbances of a 100 m/s rotation, which the vector-invariant form
+    lets grow (Hollingsworth et al. 1983), grow much less."""
+    mesh = SphereMesh.icosahedral(2)
+    ops = ManifoldOperators(mesh, dtype=torch.float64)
+    make = lambda a: SigmaDualCore(ops, torch.zeros(mesh.n_vertices, dtype=torch.float64), scalar_order=4,  # noqa: E731
+                                   pv_order=4, zeta_scale=0.5, ke_corners=a)
+    c, m = make(0.0), make(-0.37)
+    assert c.KE_drive is c.KE
+    u = 30.0 * torch.randn(3, c.dual.n_edges, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    total = lambda k: (c.area_cell * k).sum(-1)  # noqa: E731
+    assert torch.allclose(total(m.KE_drive(u * u)), total(c.KE(u * u)), rtol=1e-12)
+    assert float((m.KE_drive(u * u) - c.KE(u * u)).abs().max()) > 1.0
+    # one internal mode with 10 m/s waves on the rotation, [φ, u] linear: the largest growth a day
+    n, d = mesh.n_vertices, c.dual
+    wind = np.cross([0.36, 0.48, 0.8], d.mid / np.linalg.norm(d.mid, axis=1, keepdims=True))
+    u0 = torch.as_tensor(100.0 * (wind * d.n_e).sum(1))
+    eye, one = torch.eye(n + d.n_edges, dtype=torch.float64), torch.ones(1, n, dtype=torch.float64)
+    p, w = eye[:, :n], eye[:, n:]
+
+    def growth(k):
+        flux = lambda x: k.coriolis(x[None], x[None], one)[0]  # noqa: E731
+        du = 0.5 * (flux(u0 + w) - flux(u0 - w)) - k.GRAD(k.KE_drive(2 * u0 * w)) - 10.0 * k.GRAD(p)
+        dp = -k.DIV(u0 * k.scalar_edge(p)) - 10.0 * k.DIV(w)
+        return float(torch.linalg.eigvals(torch.cat([dp, du], 1)).real.max()) * 86400
+    assert 0 < growth(m) < 0.7 * growth(c)

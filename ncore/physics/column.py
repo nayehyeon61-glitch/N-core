@@ -107,6 +107,7 @@ class ColumnOptions:
     # grow until a column blows up (design.md §34.4)
     dry_adjustment: bool = False
     dry_adjustment_sweeps: int = 4
+    dry_adjustment_above: float = 1.0  # only layers with their middle above this σ: the air next to the ground is unstable in nature too
     # reference state of the relaxation: "hs" = the idealised T_eq above; "climatology" = the day-of-year mean
     # temperature of the training years (an open thermodynamic port, design.md §18): it supplies the planetary
     # APE generation of the real seasonal state; needs bc["t_ref_p"] [B, Lp, V] on the pressure levels bc["ln_p"]
@@ -519,13 +520,14 @@ class ColumnPhysics(nn.Module):
 
         θ = T σ^{-κ} up to the pₛ factor of the column; a pair with θ_upper < θ_lower gets θ* with
         T_u Δσ_u + T_l Δσ_l unchanged (enthalpy; in a hydrostatic column that is internal + potential energy).
-        Even and odd pairs alternate, ``dry_adjustment_sweeps`` times; a stable column is returned unchanged.
+        Even and odd pairs alternate, ``dry_adjustment_sweeps`` times; a stable column is returned unchanged, and so are
+        the layers below ``dry_adjustment_above``.
         """
         if getattr(self.core, "hybrid", None) is not None:
             raise NotImplementedError("the dry adjustment is written for σ layers")
         pik = self.core.sigma**KAPPA
         ds = self.core.dsigma
-        n = temp.shape[-2]
+        n = int((self.core.sigma <= self.opt.dry_adjustment_above).sum())
         for _ in range(self.opt.dry_adjustment_sweeps):
             for start in (0, 1):
                 up, lo = slice(start, n - 1, 2), slice(start + 1, n, 2)
