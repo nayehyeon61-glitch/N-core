@@ -309,6 +309,17 @@ def check(a):
             print(f"  share left by {name}: " + "  ".join(f"{k} {v:.3f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
 
 
+SATELLITES = dt.date(1979, 1, 1)
+
+
+def of_the_north(dates, lat, lon, edge):
+    """([2, H · W], [T]): how much the cells count, and which of the two maps is a day's. Before the satellites the analyses of the southern hemisphere were put right
+    by observations that no state could foretell, while those of the northern had their radiosondes: of such days what lies north of the latitude ``edge`` counts,
+    over ten degrees more and more."""
+    north = np.repeat(np.clip((lat - edge) / 10 + 0.5, 0, 1), len(lon)).astype(np.float32)
+    return np.stack([np.ones_like(north), north]), np.array([d < SATELLITES for d in dates]).astype(int)
+
+
 def fit(a):
     """A network from the units ``--units``; the held-out days of the later years choose its epoch, the unseen year is read at the end."""
     import torch
@@ -318,6 +329,12 @@ def fit(a):
     X, target, D = of_units(a, ref, [*a.units, "held", str(a.year)])
     dates = D.dates
     tr, held, te = np.split(np.arange(len(dates)), X.at[-3:-1])
+    where = None
+    if min(dates[i] for i in tr) < SATELLITES:
+        if a.old_north is None:
+            raise SystemExit(f"days before {SATELLITES}: north of which latitude do they count (--old-north)?")
+        where = of_the_north(dates, D.lat, D.lon, a.old_north)
+        print(f"{where[1].sum()} days before {SATELLITES} count north of {a.old_north:.0f} degrees, {100 * float(where[0][1] @ ref['counts'][a.counts].area.numpy()):.0f} % of the globe", flush=True)
     if a.remade:
         if any((begins(a, u).astype(int) % 24 != 18).any() for u in a.units):
             raise SystemExit("the fine part is known of starts at 18 UTC only")
@@ -338,7 +355,7 @@ def fit(a):
     N.net.turns = a.turns or N.net.turns
     print(f"{len(tr)} days of {years[0]}–{years[-1]} ({len(years)} years) fitted{f' from {a.begin}' if seen else ''}, {len(held)} held out, {len(te)} read; {X.shape[1] + 6} channels, "
           f"{sum(p.numel() for p in N.net.parameters()) / 1e6:.2f} M weights", flush=True)
-    de.learn(a, N, count, target, tr, held)
+    de.learn(a, N, count, target, tr, held, where)
     a.left, a.collection, a.train = ref["left"], ref["collection"], ref["train"]
     de.written(a, D, N, ref["keep"], sorted({*years, *seen}))
     for name, ix in (("held-out days", held), (str(a.year), te)):
@@ -467,6 +484,7 @@ def main():
     ap.add_argument("--hide", type=float, default=0.0, metavar="SHARE", help="fit, places: that share of the days is shown without them, as the later days of a forecast are")
     ap.add_argument("--remade", nargs="+", metavar="FILE", help="fit, join: for the later days of a forecast, whose start has no more fine detail than this fine part "
                     "knows; and what its law leaves of the years that it has not seen (runs/topo/fine/f2.pt runs/topo/fine/f2_2017.pt)")
+    ap.add_argument("--old-north", type=float, metavar="LAT", help="fit: of days before the satellites (1979) only what lies north of this latitude counts")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8, help="earlier: pieces of the archive fetched at a time")
     ap.add_argument("--hour", type=int, default=18, help="make: that of --starts (UTC), at which the days begin")
