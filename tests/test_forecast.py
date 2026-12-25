@@ -1,6 +1,7 @@
 """Forecast front end (design.md §19): the Kalman graph blend weights round-trip and favour the better world."""
 
 import numpy as np
+import pytest
 import torch
 
 from ncore.forecast import KalmanBlend, day_of_year
@@ -121,3 +122,29 @@ def test_core_v6l17_world_kwargs():
     assert ex["c_visc"] == ex["c_ape"] == 0.28 and ex["members"] == 4 and ex["init"] == "zero"
     assert k["pi_field"]["members"] == 4 and os.path.exists(k["pi_field"]["tables"])
     assert k["pi_field"]["tables"] != k6r["pi_field"]["tables"] and "sigma_boundaries" not in k6r
+
+
+def test_a_start_brings_the_six_hours_before_it(tmp_path):
+    """For a panel 1 that reads them: the change since the analysis six hours earlier in its own units and a map of ones; nothing but zeros where there is none."""
+    from ncore.forecast import Forecaster, six_hours_before
+    assert six_hours_before("data/era5_5p625_18utc_calm/") == "data/era5_5p625_12utc_calm"
+    for bad in ("data/daily", "data/era5_00utc"):
+        with pytest.raises(ValueError):
+            six_hours_before(bad)
+    rng, now, was = np.random.default_rng(0), tmp_path / "x_18utc", tmp_path / "x_12utc"
+    maps = {(d, y, v): rng.normal(size=(365, 2, 4, 8) if v in "uvtqz" else (365, 4, 8)).astype(np.float32) for d in (now, was) for y in (2001, 2002) for v in ("u", "v", "t", "q", "z", "sp", "t2m")}
+    for (d, y, v), x in maps.items():
+        if (d, y) != (was, 2002):
+            (d / str(y)).mkdir(parents=True, exist_ok=True)
+            np.save(d / str(y) / f"{v}.npy", x)
+    np.savez(now / "static.npz", lat=np.arange(4), lon=np.arange(8), levels=[500, 850], geopotential_at_surface=np.zeros((4, 8)), land_sea_mask=np.zeros((4, 8)))
+    (now / "meta.json").write_text('{"step_hours": 24}')
+    fc = Forecaster.__new__(Forecaster)
+    fc.L, fc.lat, fc.lon, fc.starts, fc.before = 2, np.arange(4), np.arange(8), str(now), None
+    dates = ["2001-02-01", "2002-01-01"]
+    plain, t = fc.initial_state(dates)
+    fc.before = six_hours_before(fc.starts)
+    x, s = fc.initial_state(dates)
+    assert "earlier" not in plain and torch.equal(s, t) and all(torch.equal(x[k], v) for k, v in plain.items())
+    want = np.concatenate([(maps[now, 2001, v][31] - maps[was, 2001, v][31]).reshape(-1, 4, 8) for v in ("u", "v", "t", "q", "z", "sp")] + [np.ones((1, 4, 8))])
+    assert x["earlier"].shape == (2, 12, 4, 8) and np.allclose(x["earlier"][0], want, atol=1e-6) and not x["earlier"][1].any()

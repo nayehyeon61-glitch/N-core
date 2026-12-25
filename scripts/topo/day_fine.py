@@ -25,8 +25,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_end as de  # noqa: E402
 import day_units as du  # noqa: E402
-from ncore.stochastic.closer import widened  # noqa: E402
 from ncore.stochastic.fine import FIELDS  # noqa: E402
+from ncore.stochastic.panel import widened  # noqa: E402
 
 ROOT = du.ROOT
 NAMES = [f"{v}{p}" for v in FIELDS[:-1] for p in (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)] + ["sp"]
@@ -38,7 +38,7 @@ class Ended:
 
     def __init__(self, X, target, signs):
         self.X, self.target, self.at = X, target, getattr(X, "at", None)
-        self.sign, self.order = np.tile(signs, 2), np.arange(2 * len(signs))
+        self.sign = np.tile(signs, 2)
         self.shape = (len(X), X.shape[1] + 2 * len(signs), *X.shape[2:])
 
     def __len__(self):

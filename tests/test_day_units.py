@@ -48,10 +48,10 @@ def test_units_in_bytes_say_the_same(tmp_path):
     assert not both[[7]][0, 1].any() and np.array_equal(du.Files([tmp_path / "u1/target.npy"])[i[i < 70]], both[i[i < 70]].reshape(-1, 3, 20))
 
 
-def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
-    """The days of two units show the network half of what it is asked for: it leaves less than all of it on days of other years, and its
-    file is one that ``day_end.predict`` and the core can read, marked with the years it has seen. ``check`` asks it about a unit that it
-    does not know and leaves out one that it does."""
+def little(tmp_path, monkeypatch, units, before=0.0):
+    """A reference and units (name, year, days) on a small grid. Their days show the network a half of what it is asked for, in the last maps of X; with ``before``
+    that much more of it lies in how the analysis changed in the six hours before the start. The rest is noise that nobody knows. → the arguments of a fit, the
+    reference and the random numbers."""
     rng, lat, lon, P = np.random.default_rng(0), -90 + 180 * (np.arange(8) + 0.5) / 8, 360.0 * np.arange(16) / 16, 4
     deg = np.array([0, 1, 1, 1, 2, 2, 2, 2, 2])
     aw = np.repeat(np.cos(np.deg2rad(lat)), 16)
@@ -61,22 +61,37 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
            "to_grid": (q / np.sqrt(aw)[:, None]).T.astype(np.float32), "to_modes": (q * np.sqrt(aw)[:, None]).astype(np.float32), "cells_to_grid": np.eye(128), "xyz": np.zeros((128, 3)),
            "st": {"land_sea_mask": np.zeros((8, 16)), "geopotential_at_surface": np.zeros((8, 16)), "lat": lat}, "levels": [500], "keep": {}, "left": "f", "collection": "c", "train": [2009]}
     os.makedirs(tmp_path / "all")
-    for unit, year, T in (("u1", 2001, 96), ("u2", 2002, 96), ("held", 2009, 32), ("2017", 2017, 32), ("u3", 2003, 96)):
+    for unit, year, T in units:
         known, new = rng.normal(size=(2, T, 2 * P, 9)) / 3 * (deg > 0)
         X = rng.normal(size=(T, len(start_signs()) + 2 * P, 8, 16)).astype(np.float16)
         X[:, -2 * P:] = (known @ ref["to_grid"]).reshape(T, 2 * P, 8, 16)
         os.makedirs(tmp_path / unit)
         w = ((known + new) / 2**0.5).astype(np.float32)
+        if before:
+            told, size = rng.normal(size=(T, 2 * P, 9)) / 3 * (deg > 0), np.geomspace(0.01, 100, 66)[:, None, None]
+            maps, w = rng.normal(size=(T, 66, 8, 16)), (w + before * told).astype(np.float32)
+            maps[:, [13, 0, 1, 2, 14, 3, 4, 5]] = (told @ ref["to_grid"]).reshape(T, 2 * P, 8, 16)  # the vorticity's in maps that change their sign in the mirror as it does
+            out = du.Bytes(tmp_path / unit / "earlier.npy", maps.shape)
+            out[np.arange(T)] = (maps * size).astype(np.float32)
+            out.flush()
         np.save(tmp_path / unit / "X.npy", X)
         np.save(tmp_path / unit / "target.npy", (w @ ref["to_grid"]).astype(np.float16))
         np.savez(tmp_path / unit / "days.npz", dates=np.array([(dt.date(year, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(T)]))
-        if unit == "u1":
+        if "counts" not in ref:
             monkeypatch.setattr(de, "height", lambda a, D: (np.array([0.0, 1.0, 1.0, 0.0]), 1.0))
             D = types.SimpleNamespace(**{k: ref[k] for k in du.KEPT}, w=w, train=np.ones(T, bool))
             ref["counts"] = {k: de.Counted(None, D, s).on_grid(D, torch.ones(2 * P), w @ ref["to_grid"]) for k, s in de.COUNTS.items()}
     torch.save(ref, tmp_path / "reference.pt")
-    a = argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
-                           decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, closer=0, remade=None, turns=None)
+    return argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
+                              decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, earlier=False, hide=0.0, remade=None, turns=None), ref, rng
+
+
+def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
+    """The days of two units show the network half of what it is asked for: it leaves less than all of it on days of other years, and its
+    file is one that ``day_end.predict`` and the core can read, marked with the years it has seen. ``check`` asks it about a unit that it
+    does not know and leaves out one that it does."""
+    a, ref, rng = little(tmp_path, monkeypatch, (("u1", 2001, 96), ("u2", 2002, 96), ("held", 2009, 32), ("2017", 2017, 32), ("u3", 2003, 96)))
+    P = ref["P"]
     # a fit that is stopped goes on from its last epoch to the same weights
     b, save, left = argparse.Namespace(**{**vars(a), "name": "whole", "epochs": 4, "drop": 0.1, "turns": 4}), torch.save, [2]
 
@@ -167,6 +182,75 @@ def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
     du.join(argparse.Namespace(**{**vars(a), "begin": ["n", "small"], "name": "first", "remade": None}))
     first = torch.load(tmp_path / "first.pt", weights_only=False)
     assert np.isclose(first["asked"].sum(), (w[:32].reshape(32, -1) ** 2).sum(1).mean(), rtol=2e-3) and abs(first["left"].sum() / first["asked"].sum() - late["left"].sum() / late["asked"].sum()) < 0.05
+
+
+def test_a_network_is_shown_the_six_hours_before_the_start(tmp_path, monkeypatch, capsys):
+    """Half of what can be known of a day lies in how the analysis changed before its start. One network learns to use it and to do without: the days that have none are
+    told no worse than by what the start says. It goes on from one that did not know of those maps, and so do its readout and its panels for the first day and for later ones."""
+    a, ref, _ = little(tmp_path, monkeypatch, (("u1", 2001, 96), ("u2", 2002, 96), ("held", 2009, 32), ("2017", 2017, 32), ("u3", 2003, 96)), before=0.7)
+    share = lambda x, k="rows": float(x.split(f" {k} ")[1].split()[0])  # noqa: E731
+    du.fit(a)
+    said = [x for x in capsys.readouterr().out.splitlines() if "share left by the mean" in x]
+    plain = share(said[0])
+    du.fit(argparse.Namespace(**{**vars(a), "name": "e", "begin": "n", "earlier": True, "hide": 0.4, "epochs": 16}))
+    out = capsys.readouterr().out.splitlines()
+    ck = torch.load(tmp_path / "e.pt", weights_only=False)
+    size = np.sqrt(np.mean([(du.Files([tmp_path / u / "earlier.npy"])[np.arange(96)] ** 2 * np.cos(np.deg2rad(ref["lat"]))[:, None]).sum((2, 3)).mean(0) for u in ("u1", "u2")], 0)
+                   / (16 * np.cos(np.deg2rad(ref["lat"])).sum()))
+    assert ck["cin"] == len(start_signs()) + 2 * ref["P"] + 67 + 6 and np.allclose(ck["earlier"]["size"], size, rtol=1e-4) and len(ck["sign"]) == ck["cin"] - 6
+    assert any("known of 192 of the days fitted, 32 held out, 32 read; 0.40 of" in x for x in out)
+    shown, hidden = (share(next(x for x in out if x.startswith(k))) for k in ("share left by the mean", "  without the six hours"))
+    assert shown < 0.85 * plain and shown < 0.85 * hidden and hidden < 1.1 * plain and "earlier" in torch.load(tmp_path / "n.pt", weights_only=False)
+    # asked by others it is shown them, unless it is told not to be or the unit has none
+    X, target, D = du.of_units(a, ref, ["u3", "2017"])
+    ix = np.arange(96, 128)
+    asked = lambda D, **kw: du.left(de.known(D, X, ck, **kw), ref["counts"]["scores"], target, ix)["rows"]  # noqa: E731
+    here, away = asked(D), asked(D, shown=False)
+    os.rename(tmp_path / "2017" / "earlier.size.npy", tmp_path / "2017" / "kept.npy")
+    D2 = du.of_units(a, ref, ["u3", "2017"])[2]
+    assert np.array_equal(D2.earlier[1], np.where(np.arange(128) < 96, np.arange(128), -1)) and len(D2.earlier[0]) == 96 and asked(D2) == away and here < 0.9 * away
+    assert asked(types.SimpleNamespace(**{k: v for k, v in vars(D).items() if k != "earlier"})) == away  # days of a collection
+    os.rename(tmp_path / "2017" / "kept.npy", tmp_path / "2017" / "earlier.size.npy")
+    # one that has learnt to read them is not gone on from without them, or in other units
+    for more in ({}, {"earlier": True}):
+        torch.save({**ck, "earlier": {"size": 2 * size}} if more else ck, tmp_path / "other.pt")
+        if more:
+            monkeypatch.setattr(de.Earlier, "__init__", lambda s, X, D, size=None, days=None, was=de.Earlier.__init__: was(s, X, D, None, np.arange(96)))
+        with pytest.raises(SystemExit):
+            du.fit(argparse.Namespace(**{**vars(a), "name": "no", "begin": "other", **more}))
+
+
+def test_the_six_hours_before_the_starts_are_read_from_the_archive(tmp_path, monkeypatch, capsys):
+    """The analysis of 18 UTC less that of 12 UTC, both without the standing tide of their hour, for the days of a unit in their order."""
+    from hourly import tide_season
+
+    from ncore.data import wb2_download as wb
+    rng, L, H, W, days, short = np.random.default_rng(0), 2, 4, 8, {2003: 365, 2004: 366}, {**wb.LEVEL_VARS, **wb.SURFACE_VARS}
+    six = {(y, n): rng.normal(size=(4 * T, *((H, W) if short[n] == "sp" else (L, H, W)))).astype(np.float32) for y, T in days.items() for n in short}
+    tide = {h: {v: 0.3 * rng.normal(size=(5, *((H, W) if v == "sp" else (L, H, W)))) for v in du.EARLIER} for h in (12, 18)}
+    for h, t in tide.items():
+        np.savez(tmp_path / f"tide_{h}.npz", **t)
+    fetched = []
+    monkeypatch.setattr(wb, "_meta", dict)
+    monkeypatch.setattr(wb, "_time_index", lambda meta, y: (y, y + 1))
+    monkeypatch.setattr(wb, "_fetch_range", lambda name, meta, y, end, workers: fetched.append(name) or six[y, name])
+    dates = [dt.date(2004, 12, 31), *(dt.date(2003, 5, 1) + dt.timedelta(days=k) for k in range(5)), dt.date(2004, 1, 1)]
+    os.makedirs(tmp_path / "u")
+    np.savez(tmp_path / "u" / "days.npz", dates=np.array([d.isoformat() for d in dates]))
+    a = argparse.Namespace(units=["u"], units_dir=str(tmp_path), starts=str(tmp_path), workers=1)
+    du.earlier(a)
+    got, name = du.Files([tmp_path / "u" / "earlier.npy"])[np.arange(7)], {v: k for k, v in short.items()}
+    for k, d in enumerate(dates):
+        i, want = d.timetuple().tm_yday - 1, []
+        S = tide_season(days[d.year])[i]
+        for v in du.EARLIER:
+            was, now = (six[d.year, name[v]][4 * i + h // 6] - np.tensordot(S, tide[h][v], 1) for h in (12, 18))
+            want.append((now.clip(0) - was.clip(0) if v == "q" else now - was).reshape(-1, H, W))
+        want = np.concatenate(want)
+        assert np.all(np.abs(got[k] - want) <= 0.51 / 127 * np.abs(want).max((1, 2), keepdims=True) + 1e-6)
+    assert len(fetched) == 12
+    du.earlier(a)
+    assert len(fetched) == 12  # it is there
 
 
 def test_a_start_with_only_what_is_known_of_its_fine_part(tmp_path):

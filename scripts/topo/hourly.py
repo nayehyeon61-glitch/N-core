@@ -225,6 +225,12 @@ def cycle_score(a):
             print(f"  {g:5s} {nm:18s}" + " ".join(cells))
 
 
+def tide_season(n):
+    """[n, 5]: what the standing tide of an hour is written in, day by day from 1 January: its mean, its annual and its half-annual cycle."""
+    w = 2 * np.pi * np.arange(n) / 365.25
+    return np.stack([np.ones(n), np.cos(w), np.sin(w), np.cos(2 * w), np.sin(2 * w)], 1)
+
+
 def starts(a):
     """``data/era5_5p625_<hour>utc``: the states of ``--hour`` UTC of every day of ``--years``, one record a day.
     ``--calm``: without what that hour of the day differs by from the daily mean in every year (mean, annual and
@@ -234,10 +240,6 @@ def starts(a):
     out = os.path.join(ROOT, a.out if a.out != "runs/topo/hourly" else f"data/era5_5p625_{a.hour:02d}utc" + ("_calm" if a.calm else ""))
     six = os.path.join(ROOT, a.six)
     record = lambda y, v: np.load(os.path.join(six, str(y), f"{v}.npy"), mmap_mode="r")  # noqa: E731
-
-    def season(n):
-        w = 2 * np.pi * np.arange(n) / 365.25
-        return np.stack([np.ones(n), np.cos(w), np.sin(w), np.cos(2 * w), np.sin(2 * w)], 1)
 
     os.makedirs(out, exist_ok=True)
     kept = {}  # variable → [4 hours, 5, (levels,) lat, lon]
@@ -250,14 +252,14 @@ def starts(a):
                 r = record(y, v)
                 n = len(r) // 4
                 d = np.stack([(q := r[4 * i:4 * i + 4].astype(np.float64)) - q.mean(0) for i in range(n)])
-                S = season(n)
+                S = tide_season(n)
                 xx, xy = xx + S.T @ S, xy + np.stack([np.tensordot(S.T, d[:, j], 1) for j in range(4)])
             kept[v] = np.stack([np.tensordot(np.linalg.inv(xx), q, 1) for q in xy]).astype(np.float32)
         for y in a.years:
             os.makedirs(os.path.join(out, str(y)), exist_ok=True)
             x = np.asarray(record(y, v)[a.hour // 6::4])
             if a.calm:
-                x = x - np.tensordot(season(len(x)), kept[v][a.hour // 6], 1).astype(np.float32)
+                x = x - np.tensordot(tide_season(len(x)), kept[v][a.hour // 6], 1).astype(np.float32)
                 x = x.clip(0) if v == "q" else x
             np.save(os.path.join(out, str(y), f"{v}.npy"), x)
         print(v, "DONE", flush=True)

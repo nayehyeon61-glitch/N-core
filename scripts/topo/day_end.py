@@ -27,8 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_frame as df  # noqa: E402
 import day_net as dn  # noqa: E402
 from day_annihilation import BANDS, groups  # noqa: E402
-from ncore.stochastic.closer import Closer, widened  # noqa: E402
-from ncore.stochastic.panel import Mirror, both_views, fixed_channels, grid_to_cells, limits, network, placed, season, start_signs  # noqa: E402
+from ncore.stochastic.panel import Mirror, both_views, earlier_signs, fixed_channels, grid_to_cells, limits, network, placed, season, start_signs, widened  # noqa: E402
 
 ROOT = df.ROOT
 WHAT = ("day's end", "mean of the day")
@@ -131,35 +130,33 @@ def height(a, D, lev=500.0, days=120):
     return out, 1 - float((left**2 * w).sum() / (v**2 * w).sum())
 
 
-class Closely:
-    """The maps ``X`` of the days ``dates`` with the detail behind them that the start's finer analysis holds inside the cells (``closer.Closer``).
-    ``root``: YEAR/{vo,t}.npy [6-hourly, levels, lat, lon] of the years that have one; ``there``: the days that do. ``of``: whose analysis a
-    day is shown instead of its own, to see what it is worth."""
+class Earlier:
+    """The maps ``X`` of the days ``D`` with those of the six hours before the start behind them (``day_units.py earlier``), in units of ``size`` (without one:
+    their rms over the days ``days``), and one that says whether they are known: all 0 on a day that has none, as on the days of a forecast that do not
+    set out from an analysis (``panel.EndPanel``). ``hide`` [T]: how likely a day is shown without its own, so that one network learns to do without them too."""
 
-    def __init__(self, X, dates, root, parts, train=None, w=None, kept=None):
-        self.X, self.at, self.of, (H, W) = X, getattr(X, "at", None), np.arange(len(X)), X.shape[2:]
-        self.files = {y: [np.load(os.path.join(root, str(y), f"{k}.npy"), mmap_mode="r") for k in ("vo", "t")] for y in sorted({d.year for d in dates}) if os.path.exists(os.path.join(root, str(y), "t.npy"))}
-        vo, t = next(iter(self.files.values()))
-        self.when = [(d.year, 4 * (d.timetuple().tm_yday - 1) + 3) for d in dates]  # 18 UTC
-        self.there = np.array([y in self.files and bool(self.files[y][1][h, 0, len(t[0, 0]) // 2].any()) for y, h in self.when])  # an evening that was not fetched is 0
-        signs, means = [-1] * vo.shape[1] + [1] * t.shape[1], range(vo.shape[1])  # the start holds the cells' mean temperature, and no vorticity
-        self.closer = Closer((H, W), **(kept or {"fine_shape": vo.shape[2:], "parts": parts, "signs": signs, "means": means}))
-        if kept is None:
-            ix = train[self.there[train]]
-            self.closer.measured(self.fields(ix[:: max(1, len(ix) // 96)]), w)
-        self.sign, self.order = self.closer.sign, self.closer.order
-        self.shape = (len(X), X.shape[1] + self.closer.count, H, W)
+    def __init__(self, X, D, size=None, days=None):
+        self.X, self.at, self.hide, (H, W) = X, getattr(X, "at", None), np.zeros(len(X)), X.shape[2:]
+        self.files, self.where = getattr(D, "earlier", (None, np.full(len(X), -1)))
+        if size is None:
+            some, w = self.where[days][self.where[days] >= 0], np.cos(np.deg2rad(D.lat))[:, None]
+            some = some[:: max(1, len(some) // 1024)]
+            size = np.sqrt(sum((self.files[k] ** 2 * w).sum((0, 2, 3), dtype=np.float64) for k in np.array_split(some, -(-len(some) // 64))) / (len(some) * W * w.sum()))
+        self.size = np.asarray(size, np.float32)
+        self.sign = earlier_signs((len(self.size) - 1) // 5)
+        self.shape = (len(X), X.shape[1] + len(self.sign), H, W)
 
     def __len__(self):
         return len(self.X)
 
-    def fields(self, i):
-        import torch
-        return torch.from_numpy(np.stack([np.concatenate([v[h] for v in self.files[y]]) for y, h in (self.when[k] for k in np.asarray(i))]).astype(np.float32))
-
     def __getitem__(self, i):
+        import torch
         i = np.asarray(i)
-        return np.concatenate([self.X[i].astype(np.float32), self.closer(self.fields(self.of[i])).numpy()], 1)
+        x = self.X[i].astype(np.float32)
+        more, on = np.zeros((len(i), len(self.sign), *x.shape[2:]), np.float32), np.where((self.where[i] >= 0) & (torch.rand(len(i)).numpy() >= self.hide[i]))[0]
+        if len(on):
+            more[on, :-1], more[on, -1] = self.files[self.where[i[on]]] / self.size[:, None, None], 1
+        return np.concatenate([x, more], 1)
 
 
 class Remade:
@@ -291,11 +288,9 @@ class Net:
         self.fixed, self.ang = torch.tensor(g)[None], season(D.doy)[:, 1:]
         self.sign = np.concatenate([start_signs(), signs(D.rows, P), signs(D.rows, P)])
         self.out = np.concatenate([np.tile(signs(D.rows, P), 2), np.ones(2 * P)])
-        order = None
-        if hasattr(X, "order"):  # other maps behind them, that say themselves how they look in the mirror (``Closely``)
-            order = np.concatenate([np.arange(len(self.sign)), len(self.sign) + X.order])
+        if hasattr(X, "sign"):  # other maps behind them, that say themselves how they look in the mirror (``Earlier``)
             self.sign = np.concatenate([self.sign, X.sign])
-        self.mirror = Mirror(self.sign, self.out, order) if mirror else None
+        self.mirror = Mirror(self.sign, self.out) if mirror else None
         self.unit = torch.tensor(D.size / D.area**0.5, dtype=torch.float32)[None, :, None]  # a row's rms on the sphere
         self.on = torch.tensor(D.deg > 0, dtype=torch.float32)
         self.to_modes, self.to_grid = torch.tensor(D.to_modes), torch.tensor(D.to_grid)
@@ -412,14 +407,16 @@ def written(a, D, N, keep, only):
     import torch
     torch.save({"state": N.net.state_dict(), "cin": N.X.shape[1] + 6, "cout": 4 * D.P, "width": a.width, "blocks": a.blocks, "keep": keep, "xyz": D.xyz, "unit": N.unit[0, :, 0], "rows": D.rows,
                 "cells_to_grid": D.cells_to_grid.astype(np.float32), "sign": N.sign, "out_signs": N.out, "lat": D.lat, "lon": D.lon, "land": D.st["land_sea_mask"], "height": D.st["geopotential_at_surface"] / 9.81e3,
-                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place, "turns": N.net.turns, **({"closer": N.X.closer.kept(), "order": N.mirror.order.numpy()} if hasattr(N.X, "closer") else {})},
+                "left": a.left, "collection": a.collection, "train": a.train, "only": only, "place": N.place, "turns": N.net.turns, "earlier": {"size": N.X.size} if isinstance(N.X, Earlier) else None},
                os.path.join(ROOT, a.out_dir, f"{a.name}.pt"))
 
 
-def known(D, X, ck, finer="data/era5_1p5_topo"):
-    """The network of the file ``ck`` as it is asked; one that reads the ``finer`` analysis of the start (``Closely``) knows only the days that have one."""
-    if ck.get("closer") is not None and not hasattr(X, "closer"):
-        X = Closely(X, D.dates, os.path.join(ROOT, finer), ck["closer"]["parts"], kept=ck["closer"])
+def known(D, X, ck, shown=True):
+    """The network of the file ``ck`` as it is asked. One that reads the six hours before the start (``Earlier``) finds them with the days ``D``;
+    ``shown``: False, it is asked without them, as on the later days of a forecast."""
+    if ck.get("earlier") is not None:
+        X = Earlier(X, D, ck["earlier"]["size"])
+        X.hide[:] = not shown
     N = Net(D, X, ck["width"], ck["blocks"], 0.0, state=ck["state"], place=ck.get("place"))
     N.net.turns = ck.get("turns", 1)
     N.net.eval()
@@ -444,7 +441,9 @@ def begun(a, N, keep):
             raise SystemExit(f"{name} is another network than the one asked for, or was shown its maps in other units")
         if ck.get("place") is not None:
             raise SystemExit(f"{name} has a readout of every place's own already")
-        more = net.first.weight.shape[1] - ck["cin"]  # maps that it has not been shown yet
+        early, more = ck.get("earlier"), net.first.weight.shape[1] - ck["cin"]  # maps that it has not been shown yet
+        if early is not None and not (isinstance(N.X, Earlier) and np.allclose(early["size"], N.X.size, rtol=1e-3)):
+            raise SystemExit(f"{name} was shown the six hours before the start too, in units of its own")
         net.load_state_dict(widened(ck["state"], more) if more else ck["state"])
         net.turns = ck.get("turns", 1)
         seen |= set(ck.get("only") or ck["train"])

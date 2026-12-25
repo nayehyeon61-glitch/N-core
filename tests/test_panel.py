@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from ncore.stochastic.panel import UNet, pad
+from ncore.stochastic.panel import UNet, pad, widened
 
 
 def put_together(x):
@@ -41,3 +41,12 @@ def test_a_network_learns_the_same_with_either(monkeypatch):
         net(x).square().mean().backward()
         grads.append([p.grad.clone() for p in net.parameters()])
     assert all(torch.allclose(a, b, rtol=1e-5, atol=1e-7) for a, b in zip(*grads))
+
+
+def test_a_network_does_not_look_at_maps_that_it_was_not_shown_before():
+    torch.manual_seed(0)
+    old, x, more = UNet(10, 4, 16), torch.randn(2, 10, 32, 64), torch.randn(2, 5, 32, 64)
+    torch.nn.init.normal_(old.last.weight)
+    new = UNet(15, 4, 16)
+    new.load_state_dict(widened(old.state_dict(), 5))
+    assert torch.allclose(new(torch.cat([x[:, :4], more, x[:, 4:]], 1)), old(x), atol=1e-6)

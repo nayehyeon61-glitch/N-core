@@ -495,3 +495,43 @@ def test_a_place_may_read_the_network_for_itself(rows, tmp_path):  # noqa: F811
         torch.save({**ck, "gain": gain, "state": state_, "width": width, "place": {"weight": w.half(), "unit": torch.ones(w.shape[1]), "gain": torch.ones(gain.shape)}}, tmp_path / f"{name}.pt")
     (m, s), (n, t) = (EndPanel(pi, str(tmp_path / f"{k}.pt"), LEVELS)(*a) for k in ("mean", "both"))
     assert torch.allclose(m, n, atol=1e-4 * float(m.abs().max())) and torch.allclose(s, t, rtol=1e-4) and not torch.allclose(m, one(*a)[0], rtol=0.1)
+
+
+def test_the_first_day_reads_the_six_hours_before_it(rows, tmp_path):  # noqa: F811
+    """A network that was shown how the analysis changed before the start is told it on the day that sets out from the analysis, in the units of its fit, and
+    nothing on the days after; a start without it and a network that does not know of it say the same as ever."""
+    from test_day_parts import LEVELS
+
+    from ncore.stochastic.panel import EndPanel, earlier_signs, end_panel, widened
+    plain, _, P, L = rows
+    t = torch.load(plain, weights_only=False)
+    N, V = t["n_max"] + 1, t["xbar"].shape[-1]
+    torch.save({**t, "annihilation": {"D": torch.zeros(4, N, P, 12 * P), "forecast": torch.zeros(4, 3, P, V), "start": torch.zeros(3, P, V)}}, tmp_path / "a.pt")
+    ck = torch.load(end_network(tmp_path / "old.pt", P, L, 5.0), weights_only=False)
+    sign, size = earlier_signs(13), np.random.default_rng(0).uniform(1, 9, 66)
+    assert len(sign) == 67 and (sign[13:26] == -1).all() and (np.delete(sign, range(13, 26)) == 1).all()
+    more = widened(ck["state"], 67)
+    more["first.weight"][:, -73:-6] = 0.2 * torch.randn_like(more["first.weight"][:, -73:-6])
+    torch.save({**ck, "state": more, "cin": ck["cin"] + 67, "sign": np.concatenate([ck["sign"], sign]), "earlier": {"size": size}}, tmp_path / "new.pt")
+    torch.save({"panels": ["old.pt", "new.pt"], "weight": np.ones((2, 2 * P, N))}, tmp_path / "both.pt")
+    pi, x = model(plain).pi, state()
+    change = torch.cat([torch.randn(2, 66, 32, 64) * torch.tensor(size, dtype=torch.float32)[None, :, None, None], torch.ones(2, 1, 32, 64)], 1)
+    a = torch.tensor([0, 0]), torch.randn(2, P, V), torch.randn(2, P, V)
+    old, new, both = (end_panel(pi, str(tmp_path / f"{k}.pt"), LEVELS) for k in ("old", "new", "both"))
+    assert (old.reads_earlier, new.reads_earlier, both.reads_earlier) == (False, True, True)
+    seen = []
+    new.net.register_forward_pre_hook(lambda m, i: seen.append(i[0]))
+    told = new({**x, "earlier": change}, *a)[0]
+    c = seen[0][:, -73:-6]
+    assert torch.allclose(c[:, :66], change[:, :66] / torch.tensor(size, dtype=torch.float32)[None, :, None, None], atol=1e-5) and (c[:, 66] == 1).all()
+    near = 1e-4 * float(told.abs().max())
+    assert torch.allclose(new(x, *a)[0], old(x, *a)[0], atol=near) and torch.equal(old({**x, "earlier": change}, *a)[0], old(x, *a)[0])  # its new weights meet nothing but zeros
+    assert not torch.allclose(told, new(x, *a)[0], rtol=0.05) and torch.allclose(both({**x, "earlier": change}, *a)[0], told + old(x, *a)[0], atol=near)
+    # in the core: on the first day, and not on the second
+    m, shown = model(str(tmp_path / "a.pt"), end_panel={"file": str(tmp_path / "new.pt")}), []
+    ask = m.end_panel.before
+    m.end_panel.before = lambda x, B: shown.append(ask(x, B)) or shown[-1]
+    assert isinstance(m.end_panel, EndPanel)
+    with torch.no_grad():
+        m(m({**x, "earlier": change}, FORCE), FORCE)
+    assert len(shown) == 2 and shown[0].shape == shown[1].shape == (2, 67, 32, 64) and (shown[0][:, 66] == 1).all() and not shown[1].any()

@@ -268,6 +268,8 @@ def main():
             dd = dates[i0:i0 + a.ic_batch]
             x0, t0 = fc.initial_state(dd)
             n = len(dd)
+            if "earlier" in x0 and not x0["earlier"][:, -1].all():
+                log(f"{name}: ICs {i0}+: {int((x0['earlier'][:, -1, 0, 0] == 0).sum())} starts have no analysis six hours before them: panel 1 does without")
             xm = {k: v.repeat_interleave(M, 0) for k, v in x0.items()}  # members of an IC are adjacent
             tm = t0.repeat_interleave(M, 0)
             if model.exchange is not None:

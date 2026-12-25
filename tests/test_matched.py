@@ -102,7 +102,7 @@ def small(d, monkeypatch):
     S[1:] = 0.2 * np.eye(2 * P) + 0.1 * np.eye(2 * P, k=P) + 0.1 * np.eye(2 * P, k=-P)
     torch.save({"S": S, "lag1": np.zeros((2, 3)), "inv": to_grid, "deg": DEG, "when": "end"}, d / "runs/topo/day_operator/c.pt")
     du.fit(argparse.Namespace(units=["u2"], units_dir=str(d), out_dir=str(d), year=2017, name="n", width=8, blocks=1, drop=0.0, epochs=1, batch=16, lr=4e-3, decay=0.0, full=True, precision=0.5,
-                              counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, turns=None, closer=0, remade=None))
+                              counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, turns=None, earlier=False, hide=0.0, remade=None))
     net = torch.load(d / "n.pt", weights_only=False)
     torch.save({**net, "only": [1999], "range": np.tile([-9.0, 9.0], (2 * P, 8, 1))}, d / "n.pt")  # as if it had learnt from other years
     return ref

@@ -71,7 +71,7 @@ def fetch(a):
 
 
 def evenings(a):
-    """The analyses of 18 UTC alone, from which the forecasts of the day's frame set out (``closer.analyses``): of the days ``--days`` or of every
+    """The analyses of 18 UTC alone, from which the forecasts of the day's frame set out: of the days ``--days`` or of every
     day of ``--years``. The files have the shape of a whole year and room on the disk for what is in them; an hour not fetched is 0."""
     import concurrent.futures as cf
     import datetime as dt

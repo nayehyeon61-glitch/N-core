@@ -13,7 +13,9 @@ what the panel leaves of days it does not know, which is what the creation and t
     python scripts/topo/day_units.py make --collection runs/topo/frame/u3 --tables runs/topo/frame/pi_f7.pt --unit u3
     python scripts/topo/day_units.py check --unit u3 --nets e3an e3bn
     python scripts/topo/day_units.py in_bytes --units u4 u5    # units of before 12-25, written in half precision
+    python scripts/topo/day_units.py earlier --units u3 u4    # how the analysis changed in the six hours before every start (§65.63)
     python scripts/topo/day_units.py fit --units u3 u4 --width 128 --counts scores --epochs 12 --name e4w
+    python scripts/topo/day_units.py fit --units u3 u4 --begin e6w --earlier --hide .33 --epochs 12 --name e9w    # shown those six hours too
     python scripts/topo/day_units.py places --begin e3an e3aw --units u3 u4 --name q3a    # the last layer of both read as one, place by place
     python scripts/topo/day_units.py join --begin q8d e6d e8d --name e8c    # networks that have learnt all the years as one panel
     python scripts/topo/day_units.py join --begin e6a e6b q6a q6b --remade runs/topo/fine/g2.pt runs/topo/fine/g2_2017.pt --name e6l    # for later days
@@ -33,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import day_end as de  # noqa: E402
 import day_frame as df  # noqa: E402
 from day_noise import offset_of, tables_of  # noqa: E402
-from ncore.stochastic.panel import season, start_channels  # noqa: E402
+from ncore.stochastic.panel import EARLIER, season, start_channels  # noqa: E402
 
 ROOT = df.ROOT
 STATIC = ("land_sea_mask", "geopotential_at_surface", "lat")
@@ -214,12 +216,47 @@ def in_bytes(a):
         print(f"{u}: in bytes", flush=True)
 
 
+def earlier(a):
+    """earlier.npy beside the files of the units ``--units``: how the analysis changed in the six hours before the start of every day, 12 → 18 UTC, both without the
+    standing tide of their hour, as the starts are. u, v, T, q, z on the levels and the surface pressure [T, 5 L + 1, H, W] in their own units (``Bytes``). Read
+    straight from the public archive, a variable of a year at a time: nothing else of it touches the disk."""
+    from hourly import tide_season
+
+    from ncore.data import wb2_download as wb
+    tide, meta, t0 = [np.load(os.path.join(ROOT, a.starts, f"tide_{h}.npz")) for h in (12, 18)], wb._meta(), time.time()
+    names = {short: name for name, short in {**wb.LEVEL_VARS, **wb.SURFACE_VARS}.items()}
+    for u in a.units:
+        file = os.path.join(ROOT, a.units_dir, u, "earlier.npy")
+        if os.path.exists(beside(file)):
+            continue
+        dates, out = [dt.date.fromisoformat(str(d)) for d in np.load(os.path.join(ROOT, a.units_dir, u, "days.npz"))["dates"]], None
+        for y in sorted({d.year for d in dates}):
+            on, x = np.array([k for k, d in enumerate(dates) if d.year == y]), []
+            day, span = [dates[k].timetuple().tm_yday - 1 for k in on], wb._time_index(meta, y)
+            for v in EARLIER:
+                six = wb._fetch_range(names[v], meta, *span, a.workers)
+                S = tide_season(len(six) // 4)[day]
+                was, now = (six[h::4][day] - np.tensordot(S, w[v], 1).astype(np.float32) for h, w in zip((2, 3), tide))
+                x.append((now.clip(0) - was.clip(0) if v == "q" else now - was).reshape(len(on), -1, *six.shape[-2:]))
+            x = np.concatenate(x, 1)
+            if out is None:
+                out = Bytes(file, (len(dates), *x.shape[1:]))
+            out[on] = x
+            print(f"{u}: the six hours before the starts of {y} ({time.time() - t0:.0f} s)", flush=True)
+        out.flush()
+
+
 def of_units(a, ref, units):
-    """The files of ``units`` read as one: the maps shown X and asked for, and what a network needs to know of the days."""
+    """The files of ``units`` read as one: the maps shown X and asked for, and what a network needs to know of the days; ``earlier``: the files of the six
+    hours before their starts and where [T] every day is in them (-1: its unit has none)."""
     file = lambda u, k: os.path.join(ROOT, a.units_dir, u, k)  # noqa: E731
     X, target = (Files([file(u, k) for u in units]) for k in ("X.npy", "target.npy"))
     dates = [dt.date.fromisoformat(str(d)) for u in units for d in np.load(file(u, "days.npz"))["dates"]]
-    return X, target, types.SimpleNamespace(**{k: ref[k] for k in KEPT}, st=ref["st"], dates=dates, doy=np.array([d.timetuple().tm_yday - 1 for d in dates]))
+    there = [os.path.exists(beside(file(u, "earlier.npy"))) for u in units]
+    on = np.repeat(there, np.diff(X.at))
+    more = Files([file(u, "earlier.npy") for u, t in zip(units, there) if t]) if any(there) else None
+    return X, target, types.SimpleNamespace(**{k: ref[k] for k in KEPT}, st=ref["st"], dates=dates, doy=np.array([d.timetuple().tm_yday - 1 for d in dates]),
+                                            earlier=(more, np.where(on, np.cumsum(on) - 1, -1)))
 
 
 def left(N, count, target, ix, batch=32):
@@ -270,11 +307,14 @@ def fit(a):
         X = de.Remade(X, dates, [os.path.join(ROOT, f) for f in a.remade], ref["keep"]["start"], ref["levels"])
         tr, held, te = (ix[X.there[ix]] for ix in (tr, held, te))
         print(f"the start's fine part as {a.remade[0]} knows it from the day before", flush=True)
-    if a.closer:
-        X = de.Closely(X, dates, os.path.join(ROOT, a.finer), a.closer, tr, np.cos(np.deg2rad(D.lat)))
-        tr, held, te = (ix[X.there[ix]] for ix in (tr, held, te))
-        print(f"a closer look at the start: {X.closer.count} maps of the finer analysis, {a.closer} × {a.closer} parts of every cell; its detail over the cells' mean, rms: "
-              + " ".join(f"{float(v):.2f}" for v in X.closer.size / X.closer.mean_size), flush=True)
+    if a.earlier:
+        if D.earlier[0] is None:
+            raise SystemExit("none of the units has the six hours before its starts (day_units.py earlier)")
+        was = torch.load(os.path.join(ROOT, a.out_dir, f"{a.begin}.pt"), map_location="cpu", weights_only=False).get("earlier") if a.begin else None
+        X = de.Earlier(X, D, was and was["size"], tr)
+        X.hide[tr] = a.hide
+        print(f"the six hours before the start: known of {(X.where[tr] >= 0).sum()} of the days fitted, {(X.where[held] >= 0).sum()} held out, {(X.where[te] >= 0).sum()} read; "
+              f"{a.hide:.2f} of the days fitted are shown without them", flush=True)
     torch.manual_seed(a.seed)
     N, count = de.Net(D, X, a.width, a.blocks, a.drop), ref["counts"][a.counts]
     seen, years = de.begun(a, N, ref["keep"]) if a.begin else [], sorted({dates[i].year for i in tr})
@@ -287,10 +327,9 @@ def fit(a):
     for name, ix in (("held-out days", held), (str(a.year), te)):
         print(f"share left by the mean on the grid, without factors by degree, {name}: "
               + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
-        if a.closer:
-            X.of[ix] = np.roll(ix, 7)
-            print("  shown the detail of the day a week before: " + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
-            X.of[ix] = ix
+        if a.earlier:
+            X.hide[ix] = 1
+            print("  without the six hours before the start: " + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
     if a.remade:
         X.there[:] = False
         print("shown nature's own fine part, held-out days: " + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, held).items()), flush=True)
@@ -298,7 +337,8 @@ def fit(a):
 
 def places(a):
     """The network ``--begin`` with a readout of every place's own (``day_end.by_place``) from the units ``--units``, which it has not seen: a
-    network like any other, that has seen its own years and theirs. Several networks get one readout together (``panel.Several``)."""
+    network like any other, that has seen its own years and theirs. Several networks get one readout together (``panel.Several``).
+    ``--hide 1``: for the later days of a forecast, that have no six hours before the start."""
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     ref, t0 = common(a), time.time()
@@ -307,6 +347,10 @@ def places(a):
     one = isinstance(a.begin, str)
     cks = [torch.load(os.path.join(ROOT, a.out_dir, f"{n}.pt"), map_location="cpu", weights_only=False) for n in ([a.begin] if one else a.begin)]
     a.width, a.blocks = cks[0]["width"] if one else [ck["width"] for ck in cks], cks[0]["blocks"]
+    early = [ck["earlier"]["size"] for ck in cks if ck.get("earlier")]
+    if early:
+        X = de.Earlier(X, D, early[0])
+        X.hide[:] = a.hide
     N, years, count = de.Net(D, X, a.width, a.blocks, 0.0), sorted({D.dates[i].year for i in tr}), ref["counts"]["scores"]
     seen = de.begun(a, N, ref["keep"])
     if set(seen) & set(years):
@@ -341,7 +385,7 @@ def join(a):
     file, said, sized = lambda n: os.path.join(ROOT, a.out_dir, f"{n}.pt"), [], []  # noqa: E731
     for n in a.begin:
         ck = torch.load(file(n), map_location="cpu", weights_only=False)
-        N = de.known(D, X, ck)
+        N = de.known(D, X, ck, not a.remade)
         with torch.no_grad():
             m, s = (np.concatenate(v) for v in zip(*([x.numpy() for x in N.ask(i)] for i in np.array_split(ix, -(-len(ix) // 32)))))
         said.append(m * (1.0 if ck.get("gain") is None else ck["gain"][:, D.deg].astype(np.float32)))
@@ -372,7 +416,7 @@ def join(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["reference", "make", "in_bytes", "check", "fit", "places", "join"])
+    ap.add_argument("mode", choices=["reference", "make", "earlier", "in_bytes", "check", "fit", "places", "join"])
     ap.add_argument("--collection", default="runs/topo/frame/it1")
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
     ap.add_argument("--left", default="f7")
@@ -402,15 +446,16 @@ def main():
     ap.add_argument("--full", action="store_true", help="single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
-    ap.add_argument("--closer", type=int, default=0, metavar="N", help="fit: show the network what a finer analysis of the start holds in N × N parts of every cell")
-    ap.add_argument("--finer", default="data/era5_1p5_topo", help="fit: that analysis, YEAR/{vo,t}.npy")
+    ap.add_argument("--earlier", action="store_true", help="fit: show the network also how the analysis changed in the six hours before the start (day_units.py earlier)")
+    ap.add_argument("--hide", type=float, default=0.0, metavar="SHARE", help="fit, places: that share of the days is shown without them, as the later days of a forecast are")
     ap.add_argument("--remade", nargs="+", metavar="FILE", help="fit, join: for the later days of a forecast, whose start has no more fine detail than this fine part "
                     "knows; and what its law leaves of the years that it has not seen (runs/topo/fine/f2.pt runs/topo/fine/f2_2017.pt)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=8, help="earlier: pieces of the archive fetched at a time")
     a = ap.parse_args()
     if a.begin and len(a.begin) == 1:
         a.begin = a.begin[0]
-    {"reference": reference, "make": make, "in_bytes": in_bytes, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
+    {"reference": reference, "make": make, "earlier": earlier, "in_bytes": in_bytes, "check": check, "fit": fit, "places": places, "join": join}[a.mode](a)
 
 
 if __name__ == "__main__":

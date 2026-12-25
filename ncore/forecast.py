@@ -31,6 +31,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 
 import numpy as np
 import torch
@@ -39,6 +40,7 @@ from ncore.assimilation import WorldLevels, blend, blue_weights, error_covarianc
 from ncore.data.era5 import ERA5Pairs
 from ncore.hybrid import ManifoldPhysics
 from ncore.model.riemann_gcm import RiemannianGCM
+from ncore.stochastic.panel import EARLIER
 
 VARS = ("u", "v", "t", "z", "q")
 # the pure core of design.md §18.2 (E2): surface drag and momentum mixing, Casimir dissipation, Noether mass fixer,
@@ -337,6 +339,15 @@ def day_of_year(t: float) -> int:
     return min(dt.datetime.fromtimestamp(float(t), dt.timezone.utc).timetuple().tm_yday - 1, 364)
 
 
+def six_hours_before(starts: str) -> str:
+    """The directory of the analyses six hours before those of ``starts``: …/era5_5p625_18utc_calm → …/era5_5p625_12utc_calm."""
+    root, name = os.path.split(os.path.normpath(starts))
+    hour = re.search(r"(\d\d)utc", name)
+    if hour is None or int(hour[1]) < 6:
+        raise ValueError(f"panel 1 reads the six hours before the start: the hour of {starts} is not in its name, or is before 06 UTC")
+    return os.path.join(root, name.replace(hour[0], f"{int(hour[1]) - 6:02d}utc"))
+
+
 class Forecaster:
     """Builds the worlds once and runs them free from daily-mean initial states (one step = one day)."""
 
@@ -363,6 +374,9 @@ class Forecaster:
         self._clim = None
         self.specs = dict(worlds)
         self.models = {n: self._build_world(s) for n, s in worlds.items() if s != "clim"}
+        # a panel 1 that reads the six hours before the start (design.md §65.63) finds them in the analyses of that hour beside the starts
+        reads = any(getattr(getattr(m, "end_panel", None), "reads_earlier", False) for m in self.models.values())
+        self.before = six_hours_before(self.starts) if reads else None
         # design.md §64: the worlds are built on the CPU (their operators come from numpy and scipy) and then moved;
         # NCORE_DEVICE=cuda puts every world of every script on the GPU. Outputs come back to the CPU in ``run``.
         self.device = torch.device(device or os.environ.get("NCORE_DEVICE", "cpu"))
@@ -540,7 +554,7 @@ class Forecaster:
     # ------------------------------------------------------------------ states
     def initial_state(self, dates) -> tuple[dict, torch.Tensor]:
         """ERA5 states of the given dates ('YYYY-MM-DD', one or a list) from the directory of the starts (daily means
-        unless ``starts`` names another)."""
+        unless ``starts`` names another); with ``earlier`` [N, 5 L + 2, H, W] if panel 1 of a world reads it (``_earlier``)."""
         dates = [dates] if isinstance(dates, str) else list(dates)
         xs, ts = [], []
         for d in dates:
@@ -549,9 +563,20 @@ class Forecaster:
             i = (day - dt.datetime(day.year, 1, 1, tzinfo=dt.timezone.utc)).days
             s = ds[i]
             xs.append({v: s[v][0] for v in (*VARS, "sp", "t2m")})
+            if self.before is not None:
+                xs[-1]["earlier"] = self._earlier(xs[-1], day.year, i)
             ts.append(float(s["time"][0]))
         x0 = {v: torch.stack([x[v] for x in xs]) for v in xs[0]}
         return x0, torch.tensor(ts, dtype=torch.float64)
+
+    def _earlier(self, now: dict, year: int, i: int) -> torch.Tensor:
+        """How the analysis has changed in the six hours before the start ``now``, day ``i`` of ``year``: [5 L + 1, H, W] of ``panel.EARLIER`` in their
+        own units, and a map that is 1. All 0 for a day without an analysis of that hour: panel 1 then does without it."""
+        out, p = torch.zeros(5 * self.L + 2, len(self.lat), len(self.lon)), os.path.join(self.before, str(year))
+        if os.path.exists(os.path.join(p, "sp.npy")):
+            was = {v: torch.from_numpy(np.array(np.load(os.path.join(p, f"{v}.npy"), mmap_mode="r")[i])) for v in EARLIER}
+            out[:-1], out[-1] = torch.cat([(now[v] - was[v]).reshape(-1, *out.shape[1:]) for v in EARLIER]), 1.0
+        return out
 
     def truth(self, t0: torch.Tensor, days: int) -> np.ndarray | None:
         """ERA5 at the valid times [N, D, C, H, W], or None when the data directory does not reach them."""

@@ -17,6 +17,7 @@ from torch import nn
 
 FULL = (250, 500, 700, 850, 925)  # hPa: the levels whose full wind, temperature and vapour the network sees
 YEAR_DAYS = 365.25
+EARLIER = ("u", "v", "t", "q", "z", "sp")  # the fields whose change in the six hours before the start a network may be shown (§65.63)
 
 
 class Around(torch.autograd.Function):
@@ -161,6 +162,12 @@ def network(cin: int, cout: int, width, blocks: int = 1, drop: float = 0.0):
     return Several(UNet(cin, cout, w, blocks, drop) for w in width)
 
 
+def widened(state: dict, more: int, at: int = -6) -> dict:
+    """The weights ``state`` of a ``UNet`` for ``more`` input channels, put in before the channel ``at``, that it does not look at yet."""
+    w = state["first.weight"]
+    return {**state, "first.weight": torch.cat([w[:, :at], w.new_zeros(w.shape[0], more, *w.shape[2:]), w[:, at:]], 1)}
+
+
 def season(doy) -> np.ndarray:
     w = 2 * np.pi * np.asarray(doy, float) / YEAR_DAYS
     return np.stack([np.ones_like(w), np.cos(w), np.sin(w)], 1).astype(np.float32)
@@ -210,6 +217,11 @@ def start_signs() -> np.ndarray:
     """The channels of ``start_channels`` in the mirrored world: the northward wind changes its sign."""
     n = {"u": 13 + len(FULL), "v": 13 + len(FULL), "t": 13 + len(FULL), "q": 13 + len(FULL), "z": 13, "sp": 1}
     return np.concatenate([np.full(c, -1.0 if v == "v" else 1.0) for v, c in n.items()]).astype(np.float32)
+
+
+def earlier_signs(levels: int = 13) -> np.ndarray:
+    """The maps of the six hours before the start, ``EARLIER`` and one that says whether they are known, in the mirrored world."""
+    return np.concatenate([*(np.full(1 if v == "sp" else levels, -1.0 if v == "v" else 1.0) for v in EARLIER), [1.0]]).astype(np.float32)
 
 
 class Mirror:
@@ -343,7 +355,7 @@ class Panels(nn.Module):
             for k in ("to_modes", "to_grid", "size_to_cells"):  # one copy of what is the same for all
                 if torch.equal(getattr(p, k), getattr(self.panels[0], k)):
                     setattr(p, k, getattr(self.panels[0], k))
-        self.sized = ck.get("sized", [True] * len(self.panels))
+        self.sized, self.reads_earlier = ck.get("sized", [True] * len(self.panels)), any(p.reads_earlier for p in self.panels)
 
     @torch.no_grad()
     def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
@@ -381,15 +393,15 @@ class DayMaps(nn.Module):
     def _reg(self, name, v):
         self.register_buffer(name, torch.as_tensor(v).float(), persistent=False)
 
-    def shown(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
-        """[B, C, H, W]; the last six maps are the fixed ones and the season."""
+    def shown(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor, *more):
+        """[B, C, H, W]; the last six maps are the fixed ones and the season, and before them ``more``."""
         S = season(doy.cpu().numpy())
         ch = torch.tensor(start_channels({v: x[v].detach().cpu().numpy() for v in ("u", "v", "t", "q", "z", "sp")}, S, self.keep, self.levels))
         B, (H, W) = len(S), self.shape
         ang = torch.tensor(S[:, 1:])[:, :, None, None].expand(B, 2, H, W)
         c = {"start": ch, **{k: ((v.float() @ self.to_grid) / s).view(B, self.P, H, W) for k, v, s in (("arrival", arrival, self.arrival), ("last", last, self.last))}}
         c = [v if self.limit is None else within(v, self.limit[k]) for k, v in c.items()]
-        return torch.cat([*c, self.fixed.expand(B, -1, -1, -1), ang], 1)
+        return torch.cat([*c, *more, self.fixed.expand(B, -1, -1, -1), ang], 1)
 
 
 class EndPanel(DayMaps):
@@ -402,6 +414,8 @@ class EndPanel(DayMaps):
     ``file``: what ``scripts/topo/day_end.py fit`` and ``predict`` keep: "gain" [2P, N + 1], what of the mean is right for every
     row and degree; "limit" and "range", the inputs (``within``) and the ln σ² [2P, lat, 2] that the days of the fit had at every
     latitude. Without the last two the size of what is created feeds on itself: a large need yesterday asks for a large size today.
+    "earlier" {"size": [5 L + 1]}: the network is also shown how the analysis changed in the six hours before the start, in units of these sizes:
+    ``x["earlier"]`` [B, 5 L + 2, H, W] (``Forecaster._earlier``), which only a day that sets out from an analysis has.
     ``scale``: a factor on the mean; ``precision``: False, the same size everywhere; ``half``: the network's convolutions in half precision."""
 
     def __init__(self, pi, file: str, levels_hpa, scale: float = 1.0, precision: bool = True, half: bool = False):
@@ -424,10 +438,18 @@ class EndPanel(DayMaps):
         lo, hi = (-np.inf, np.inf) if ck.get("range") is None else np.repeat(np.asarray(ck["range"], np.float32), self.shape[1], 1).transpose(2, 0, 1)
         self._reg("least", lo)
         self._reg("most", hi)
+        self.reads_earlier = ck.get("earlier") is not None
+        self._reg("earlier", np.append(ck["earlier"]["size"], 1.0)[None, :, None, None] if self.reads_earlier else np.zeros((1, 0, 1, 1)))
+
+    def before(self, x: dict, B: int):
+        """The maps of the six hours before the start and the one that says whether they are known, as the network is shown them; all 0 without."""
+        if self.reads_earlier and "earlier" in x:
+            return x["earlier"].float() / self.earlier
+        return self.earlier.new_zeros(B, self.earlier.shape[1], *self.shape)
 
     @torch.no_grad()
     def forward(self, x: dict, doy: torch.Tensor, arrival: torch.Tensor, last: torch.Tensor):
-        c = self.shown(x, doy, arrival, last)
+        c = self.shown(x, doy, arrival, last, self.before(x, len(arrival)))
         if self.place is None:
             o, more = both_views(self.net, self.mirror, c), 0.0
         else:
