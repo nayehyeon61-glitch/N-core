@@ -148,7 +148,7 @@ def collect(a):
             humid = lambda s: law.pack(view(s).q, doy).to(pi.fwd)  # noqa: E731
             div = lambda s: view(s).div @ pi.fwd.to(view(s).div)  # noqa: E731
             for k, h in enumerate(HOURS):
-                times = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=h) for d in ds]
+                times = [dt.datetime(d.year, d.month, d.day, a.hour) + dt.timedelta(hours=h) for d in ds]
                 x = calm(hr.snapshots(six, times), times, tides[times[0].hour])
                 enc = m.encode(x)
                 put("err", (now, k), (pi.pack_state(enc) - pi.pack_state(m.passed[k])) @ pi.fwd)
@@ -456,7 +456,7 @@ def vapour(a):
                     raise SystemExit("the balance took something of the vapour: q_err has to be told of it")
                 A["start"][i:i + len(ds)] = ((rows(enc) @ pi.fwd).float() @ there).numpy()
                 for j, h in enumerate(HOURS):
-                    times = [dt.datetime(d.year, d.month, d.day, 18) + dt.timedelta(hours=h) for d in ds]
+                    times = [dt.datetime(d.year, d.month, d.day, a.hour) + dt.timedelta(hours=h) for d in ds]
                     o = rows(m.encode(calm(hr.snapshots(six, times), times, tides[times[0].hour])))
                     A["truth"][i:i + len(ds), j] = ((o @ pi.fwd).float() @ there).numpy()
                     A["err"][i:i + len(ds), j] = (((o - rows(m.passed[j])) @ pi.fwd).float() @ there).numpy()
@@ -571,6 +571,7 @@ def main():
     ap.add_argument("--world", default=os.path.join(ROOT, "runs/topo/subgrid/world.arg"))
     ap.add_argument("--data", default=os.path.join(ROOT, "data/era5_5p625_daily"))
     ap.add_argument("--starts", default="data/era5_5p625_18utc_calm")
+    ap.add_argument("--hour", type=int, default=18, help="that of --starts (UTC), at which the days begin")
     ap.add_argument("--six", default="data/era5_5p625_6h")
     ap.add_argument("--out", default="runs/topo/frame/it0")
     ap.add_argument("--years", type=int, nargs="+", default=[2013, 2014, 2015, 2016, 2017])
