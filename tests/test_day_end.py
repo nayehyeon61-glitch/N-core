@@ -144,7 +144,7 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     monkeypatch.setattr(de, "Net", Net)
     monkeypatch.setattr(de, "channels", lambda a, D: (None, {"limit": 3.0}))
     monkeypatch.setattr(de, "height", lambda a, D: (np.array([0.0, 1.0, 1.0]), 1.0))
-    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores", sized=None)
+    a = types.SimpleNamespace(out_dir=str(tmp_path), panels=["a", "b"], train=[2001, 2002, 2003, 2004], year=2005, counts="scores", sized=None, core=None)
     for name, years in {"a": [2001, 2002], "b": [2003, 2004]}.items():
         own = np.isin(year, years)
         own[held] = False
@@ -173,6 +173,16 @@ def test_a_day_is_told_by_the_networks_that_have_not_seen_it(tmp_path, monkeypat
     de.together(types.SimpleNamespace(**vars(a), name="e"))
     assert not os.path.exists(tmp_path / "d_lnvar.npy") and torch.load(tmp_path / "e.pt", weights_only=False)["sized"] == [True, True, False]
     assert np.array_equal(np.load(tmp_path / "e_lnvar.npy"), np.load(tmp_path / "c_lnvar.npy")) and np.allclose(np.load(tmp_path / "e_mean.npy")[held], np.load(tmp_path / "c_mean.npy")[held], atol=0.1)
+    # one that has seen all the years and knows more of new ones goes into the core alone; what is left of the years is still told by the two that have not seen them
+    a.panels, a.sized, a.core = ["a", "b", "all"], ["a", "b", "all"], ["all"]
+    says["b"][held], says["b"][year == 2005] = (known + 0.3 * rng.normal(size=known.shape))[held], (known + 0.3 * rng.normal(size=known.shape))[year == 2005]  # "all" answers as b does
+    torch.save({"only": a.train, "state": "b", "width": 1, "blocks": 1, "keep": {}}, tmp_path / "all.pt")
+    de.predict(types.SimpleNamespace(**{**vars(a), "panels": ["all"]}, name=""))
+    de.together(types.SimpleNamespace(**vars(a), name="f"))
+    f, own = torch.load(tmp_path / "f.pt", weights_only=False), seen(2001, 2002, 2003, 2004)
+    assert f["panels"] == ["all.pt"] and f["sized"] == [True] and f["weight"].shape[0] == 1
+    assert np.array_equal(np.load(tmp_path / "f_mean.npy")[own], np.load(tmp_path / "c_mean.npy")[own]) and np.array_equal(np.load(tmp_path / "f_lnvar.npy")[own], np.load(tmp_path / "c_lnvar.npy")[own])
+    assert ((w - np.load(tmp_path / "f_mean.npy")) ** 2)[year == 2005][..., 1:].mean() < 0.95 * new
 
 
 @pytest.mark.parametrize("width", [8, [5, 3]])

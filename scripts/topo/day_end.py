@@ -690,7 +690,10 @@ def together(a):
 
     What a network leaves on the days that it was fitted on is not what it leaves on new ones: it has learnt some of their weather by
     heart, first of all the deep structures of the storms, and a creation that is fitted there makes them too weak. So where some of
-    the networks have not seen a day (``--only``: each was fitted on a part of the years), the two files hold what these say of it."""
+    the networks have not seen a day (``--only``: each was fitted on a part of the years), the two files hold what these say of it.
+
+    A network that has seen all the years knows more of a forecast to come than one that had to leave a part of them out, but cannot tell what a
+    panel leaves of any of them. So the core may get networks of the first kind (``--core``), while the others stand in for them on their own days."""
     import torch
     out = os.path.join(ROOT, a.out_dir)
     D = Days(a)
@@ -699,15 +702,16 @@ def together(a):
     first = next(x for x in s if x is not None)
     held, te, apart = held_out(D), np.where(~D.train)[0], []
     only = [torch.load(os.path.join(out, f"{p}.pt"), map_location="cpu", weights_only=False).get("only", a.train) for p in a.panels]
-    g = factors([x[held] for x in m], D.w[held], D.deg)
-    torch.save({"panels": [f"{p}.pt" for p in a.panels], "weight": g, "sized": [x is not None for x in s]}, os.path.join(out, f"{a.name}.pt"))
+    core = [j for j, p in enumerate(a.panels) if not a.core or p in a.core]
+    g = factors([m[j][held] for j in core], D.w[held], D.deg)
+    torch.save({"panels": [f"{a.panels[j]}.pt" for j in core], "weight": g, "sized": [s[j] is not None for j in core]}, os.path.join(out, f"{a.name}.pt"))
     M, V = (np.lib.format.open_memmap(os.path.join(out, f"{a.name}_{k}.npy"), "w+", t, x.shape) for k, t, x in (("mean", np.float32, D.w), ("lnvar", first.dtype, first)))
     f = g[:, :, D.deg].astype(np.float32)
     fresh = np.stack([unseen(D, q) for q in only])  # [K, T]
     part = ~fresh.all(0) & fresh.any(0)  # the days that some have seen and others have not
     for i in np.array_split(np.where(~part)[0], -(-int((~part).sum()) // 64)):
-        M[i] = sum(x[i] * q for x, q in zip(m, f))
-        V[i] = np.mean([x[i].astype(np.float32) for x in s if x is not None], 0)
+        M[i] = sum(m[j][i] * q for j, q in zip(core, f))
+        V[i] = np.mean([s[j][i].astype(np.float32) for j in core if s[j] is not None], 0)
     for some in np.unique(fresh[:, part], axis=1).T:
         k, day = np.where(some)[0], np.where((fresh == some[:, None]).all(0))[0]
         q = factors([m[j][day[::2]] for j in k], D.w[day[::2]], D.deg)[:, :, D.deg].astype(np.float32)
@@ -717,8 +721,8 @@ def together(a):
         print(f"{len(day)} days of {sorted({D.dates[i].year for i in day})} told by {', '.join(a.panels[j] for j in k)}")
         apart.append((f"{D.dates[day[0]].year}–{D.dates[day[-1]].year}", day, k))
     M.flush(), V.flush()
-    print(f"factor of {', '.join(a.panels)} by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days by each → by all together   " + "   ".join(BANDS))
-    v, every = D.w[te], [x[te] for x in (*m, M)]
+    print(f"factor of {', '.join(a.panels[j] for j in core)} by row and degree (from {len(held)} held-out days) | share left on the {len(te)} other days by each → by all together   " + "   ".join(BANDS))
+    v, every = D.w[te], [x[te] for x in (*(m[j] for j in core), M)]
     for k, q in groups(D.rows):
         c = []
         for lo, hi in BANDS.values():
@@ -729,8 +733,7 @@ def together(a):
             c.append(" ".join(f"{x[q][:, lo:hi + 1].mean():.2f}" for x in g) + " | " + " ".join(f"{x:.3f}" for x in left[:-1]) + f" → {left[-1]:.3f}")
         print(f"  {k:9s} " + "   ".join(c), flush=True)
     count = Counted(a, D, COUNTS[a.counts])
-    both = range(len(m))
-    for name, ix, told in (("held-out days", held, both), (str(a.year), te, both), *apart):
+    for name, ix, told in (("held-out days", held, core), (str(a.year), te, core), *apart):
         for p, x in (*((a.panels[j], m[j]) for j in told), (a.name, M)):
             q = [{k: float(u) * len(j) for k, u in count.left(torch.from_numpy(D.w[j] - z)).items()} for j in np.array_split(ix, -(-len(ix) // 32)) for z in (np.asarray(x[j]), 0.0)]
             print(f"share left by the mean, {name}, {p}: " + "  ".join(f"{k} {sum(r[k] for r in q[::2]) / sum(r[k] for r in q[1::2]):.4f}" for k in count.what), flush=True)
@@ -927,6 +930,7 @@ def main():
     ap.add_argument("--panels", nargs="+", help="together: the networks that become one panel; predict: the networks that are asked")
     ap.add_argument("--world", default="runs/topo/f5.arg", help="creation: the world that takes it")
     ap.add_argument("--on", type=int, nargs="+", help="creation: the years its covariance is fitted on (default --train)")
+    ap.add_argument("--core", nargs="+", help="together: those of the networks that the core gets (default all); the others only tell the days that these were fitted on")
     ap.add_argument("--sized", nargs="+", help="predict: the networks that tell the size too (default all)")
     ap.add_argument("--keep", action="store_true", help="creation: keep ŵ of all days, <collection>/force_<name>.npy")
     ap.add_argument("--seed", type=int, default=0)
