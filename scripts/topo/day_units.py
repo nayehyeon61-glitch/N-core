@@ -217,6 +217,15 @@ def fit(a):
     X, target, D = of_units(a, ref, [*a.units, "held", str(a.year)])
     dates = D.dates
     tr, held, te = np.split(np.arange(len(dates)), X.at[-3:-1])
+    if a.remade:
+        X = de.Remade(X, dates, [os.path.join(ROOT, f) for f in a.remade], ref["keep"]["start"], ref["levels"])
+        tr, held, te = (ix[X.there[ix]] for ix in (tr, held, te))
+        print(f"the start's fine part as {a.remade[0]} knows it from the day before", flush=True)
+    if a.closer:
+        X = de.Closely(X, dates, os.path.join(ROOT, a.finer), a.closer, tr, np.cos(np.deg2rad(D.lat)))
+        tr, held, te = (ix[X.there[ix]] for ix in (tr, held, te))
+        print(f"a closer look at the start: {X.closer.count} maps of the finer analysis, {a.closer} × {a.closer} parts of every cell; its detail over the cells' mean, rms: "
+              + " ".join(f"{float(v):.2f}" for v in X.closer.size / X.closer.mean_size), flush=True)
     torch.manual_seed(a.seed)
     N, count = de.Net(D, X, a.width, a.blocks, a.drop), ref["counts"][a.counts]
     seen, years = de.begun(a, N, ref["keep"]) if a.begin else [], sorted({dates[i].year for i in tr})
@@ -228,6 +237,13 @@ def fit(a):
     for name, ix in (("held-out days", held), (str(a.year), te)):
         print(f"share left by the mean on the grid, without factors by degree, {name}: "
               + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
+        if a.closer:
+            X.of[ix] = np.roll(ix, 7)
+            print("  shown the detail of the day a week before: " + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, ix).items()), flush=True)
+            X.of[ix] = ix
+    if a.remade:
+        X.there[:] = False
+        print("shown nature's own fine part, held-out days: " + "  ".join(f"{k} {v:.4f}" for k, v in left(N, ref["counts"]["scores"], target, held).items()), flush=True)
 
 
 def places(a):
@@ -287,6 +303,10 @@ def main():
     ap.add_argument("--full", action="store_true", help="single instead of half precision")
     ap.add_argument("--precision", type=float, default=0.5, help="weight of the precision's likelihood beside the mean's share")
     ap.add_argument("--counts", choices=sorted(de.COUNTS), default="scores")
+    ap.add_argument("--closer", type=int, default=0, metavar="N", help="fit: show the network what a finer analysis of the start holds in N × N parts of every cell")
+    ap.add_argument("--finer", default="data/era5_1p5_topo", help="fit: that analysis, YEAR/{vo,t}.npy")
+    ap.add_argument("--remade", nargs="+", metavar="FILE", help="fit: for the later days of a forecast, whose start has no more fine detail than this fine part "
+                    "knows; and what its law leaves of the years that it has not seen (runs/topo/fine/f2.pt runs/topo/fine/f2_2017.pt)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     if a.begin and len(a.begin) == 1:
