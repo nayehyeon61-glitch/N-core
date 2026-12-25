@@ -39,6 +39,8 @@ def test_the_kernels_inside_step_by_it_and_the_rest_by_adam():
         else:
             d = p - was[n] * (1 - 0.5e-3 * 0.02)
             assert 0.6 * 0.5e-3 < d.square().mean().sqrt() < 1.25 * 0.5e-3, n
+            u = nearest_orthogonal(p.grad.flatten(1))  # a first step goes along the gradient
+            assert torch.allclose(d, -0.5e-3 * max(u.shape) ** 0.5 * u.view(p.shape), atol=1e-6), n
 
 
 def test_a_fit_goes_on_where_it_was_stopped():

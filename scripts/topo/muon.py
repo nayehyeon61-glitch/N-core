@@ -55,8 +55,9 @@ class Muon(torch.optim.Optimizer):
                 p.mul_(1 - lr * g["weight_decay"])
                 s["m"].lerp_(d, 1 - b1)
                 if g["orthogonal"]:
-                    u = nearest_orthogonal(d.lerp(s["m"], b1).flatten(1))  # Nesterov's look ahead
-                    p.add_(u.reshape(p.shape), alpha=-lr * max(u.shape) ** 0.5)
+                    x = d.lerp(s["m"], b1).movedim(1, -1)  # Nesterov's look ahead; the inputs last, as a kernel lies in the memory (their order does not matter)
+                    u = nearest_orthogonal(x.flatten(1))
+                    p.add_(u.view(x.shape).movedim(-1, 1), alpha=-lr * max(u.shape) ** 0.5)
                 else:
                     s["v"].lerp_(d.square(), 1 - b2)
                     p.addcdiv_(s["m"], (s["v"] / (1 - b2 ** s["step"])).sqrt_().add_(g["eps"]), value=-lr / (1 - b1 ** s["step"]))
