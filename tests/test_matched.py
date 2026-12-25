@@ -111,7 +111,7 @@ def small(d, monkeypatch):
 def args(d, **kw):
     return argparse.Namespace(**{**dict(units=UNITS, units_dir=str(d), out_dir=str(d), panel="n", known="n", creation="c", name="m", year=2017, some=1000, every_unseen=1, hold=16, width=16, blocks=1, drop=0.0,
                                         epochs=30, batch=16, lr=4e-3, decay=0.0, steps="adamw", faster=1.0, slow=0.9, full=True, pool=64, verbose=False, members=4, flow_steps=4, keep=None, seed=0, begin=None,
-                                        reader=None, weight=1.0, scored=16), **kw})
+                                        reader=None, weight=1.0, scored=16, together=32.0, memory=0.9), **kw})
 
 
 def test_the_flow_learns_what_belongs_to_the_day(tmp_path, monkeypatch, capsys):
@@ -218,18 +218,20 @@ def test_the_boards_score_is_that_of_nature_and_least_for_its_law():
         one, two = (sum(T.seen(f(), fixed) for _ in range(many)) / many - T.seen(true, fixed) for _ in range(2))
         assert abs(float(T.score(one, two)) / said[k] - 1) < 0.03
     assert said["nature"] < said["alone"] - 0.02 and said["nature"] < said["few"] - 0.02 and said["nature"] < 1
-    # what is lacking on every day weighs the more, the more days are taken together
-    few, off = [T.seen(law["few"](), fixed) - T.seen(true, fixed) for _ in range(2)], []
-    for T.days in (1, 4, 20):
-        off.append(float(T.score(*few)))
-    assert off[0] < off[1] < off[2]
+    # what a law has in excess on every day is nothing for nature's, and less than nothing for one that makes fewer storms
+    more = {k: sum(T(f(), f(), true, fixed)[1] for _ in range(many)) / many for k, f in law.items()}
+    assert more["few"].shape == (36 + 2 * 12, H)
+    T.wrong = more["few"] * T.var[2].sqrt()[:, None]  # as much less, said by a reader that is wrong about draws, is not an excess
+    assert float(T(law["few"](), law["few"](), true, fixed)[1].abs().max()) < 0.3 * float(more["few"].abs().max())
+    T.wrong = 0.0
+    assert float(T.common(more["nature"], more["nature"])) < 0.2 * float(T.common(more["few"], more["few"])) and (more["few"][dr.ALL] @ T.area) < -0.05
     # the five of a storm in one cell; south of the equator the vorticity's lows are the cyclones
     p = torch.zeros(1, 12, 3, H, W)
     p[0, [2, 0, 4, 6, 9], :, 6, 3] = p[0, [3, 1, 5, 6, 9], :, 1, 5] = 1.0
     f = T.told(p)[0]
     assert f.shape == (36 + 2 * 12, H, W) and f[dr.ALL].nonzero().tolist() == [[1, 5], [6, 3]] and f[36 + 12:].sum() == 0
-    n = T(law["few"](), law["few"](), true, fixed)[1]
-    assert n[0] < 0.7 * n[1] and abs(float(T(law["nature"](), law["nature"](), true, fixed)[1] @ torch.tensor([1.0, -1.0]) / n[1])) < 0.1
+    n = T(law["few"](), law["few"](), true, fixed)[2]
+    assert n[0] < 0.7 * n[1] and abs(float(T(law["nature"](), law["nature"](), true, fixed)[2] @ torch.tensor([1.0, -1.0]) / n[1])) < 0.1
 
 
 def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
@@ -250,7 +252,7 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     there = r.mirror.into(torch.cat([x, fixed], 1))
     assert torch.allclose(r.turned(r(there[:, :P], there[:, P:])), r(x, fixed), atol=1e-5) and not any(q.requires_grad for q in r.parameters())
 
-    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, epochs=6, lr=2e-3), torch.load(at / "m.law.pt", weights_only=False)
+    a, z = args(tmp_path, name="b", begin="m", reader="r", weight=30.0, together=1.0, memory=0.97, epochs=3, lr=1e-3), torch.load(at / "m.law.pt", weights_only=False)
     L = dm.Lessons(a, torch.load(tmp_path / "reference.pt", weights_only=False), UNITS, "n", z)
     i, unit = np.arange(5), L.unit[0, :P, 0]
     assert torch.allclose(L.arrival(i), torch.from_numpy(L.X[i][:, -2 * P:-P].astype(np.float32)).flatten(2) / unit[:, None])
@@ -259,11 +261,32 @@ def test_the_flow_learns_from_the_board(tmp_path, monkeypatch, capsys):
     os.link(at / "m.law.pt", at / "b.law.pt")
     capsys.readouterr()
     dm.fit(a)
-    said = [[float(v) for v in x.split("score: ")[1].split(";")[0].split(", ")] for x in capsys.readouterr().out.splitlines() if "the board's score" in x]
-    print(said)
-    assert len(said) == 7 and said[-1][1] < said[0][0] - 0.005 and said[-1][2] < said[0][1]
+    out = [x.split("the board's score: ")[1].split("; ") for x in capsys.readouterr().out.splitlines() if "the board's score" in x]
+    said, more = ([[float(v) for v in x[k].split(": ")[-1].split(", ")] for x in out] for k in (0, 1))
+    print(said, more)
+    assert len(said) == 4 and said[-1][1] < 0.8 * said[0][0] and said[-1][2] < 0.8 * said[0][1]
+    assert max(more[-1]) < 0.5 * min(more[0])  # and what they have in excess on every day, once it has its price
     was, new = (torch.load(at / f"{k}.matched.pt", weights_only=False) for k in "mb")  # it was scored with the old one's factors, and has them
     assert (was["gain"] == new["gain"]).all() and (was["even"] == new["even"]).all()
+    # the states that its draws make are kept for the next reader
+    torch.save({"size": np.full(P, 0.5), "limit": np.full((P, 8), 2.0)}, at / "w.pt")
+    dm.states(args(tmp_path, name="b", board="w", every_unseen=4, keep=str(tmp_path / "s.npz")))
+    f, days = np.load(tmp_path / "s.npz"), [str(d) for u in UNITS for d in np.load(tmp_path / u / "days.npz")["dates"]]
+    assert list(f["dates"]) == days + [str(d) for d in np.load(tmp_path / "2017/days.npz")["dates"]][::4] and f["fixed"].shape == (len(f["dates"]), 6, 8, 16)
+    nature = ((L.arrival(np.arange(len(L))) + L.need(np.arange(len(L)))) * unit[:, None] / 0.5).view(len(L), P, 8, 16)
+    assert np.abs(f["x"]).max() <= 2 and np.corrcoef(f["x"][:len(L)].ravel(), nature.clamp(-2, 2).numpy().ravel())[0, 1] > 0.5
+
+
+def test_a_state_on_the_grid_is_asked_about_as_in_the_core():
+    """The pairs are found in its rows in their physical units, and the wind is that of its modes."""
+    P, M, H, W = 5, 12, 8, 16
+    G, c, size = torch.randn(M, H * W), torch.randn(3, P, M), torch.rand(1, P, 1) + 0.5
+    R = types.SimpleNamespace(to_grid=G, size=size, own_rows=[1, 4], scale=torch.tensor([2.0, 3.0]).view(1, 2, 1), shape=(H, W), own=lambda v: v, own_mean=1.0, own_sd=0.5,
+                              motion=types.SimpleNamespace(wind=lambda c, S, h: (c, S, h)), alone=lambda x, wind, S, h: (x, wind))
+    x, (at, S, h) = dr.Asked(R)(((c @ G) / size).view(3, P, H, W), "season", 2)
+    f = (c @ G).view(3, P, H, W)
+    assert torch.allclose(x[:, :P] * size[..., None], f, atol=1e-5) and torch.allclose(x[:, P:] * 0.5 + 1, f[:, [1, 4]] * torch.tensor([2.0, 3.0]).view(1, 2, 1, 1), atol=1e-4)
+    assert torch.allclose(at, c, atol=2e-3) and (S, h) == ("season", 2)
 
 
 def test_in_the_core_it_takes_the_place_of_the_draw(rows, tmp_path):  # noqa: F811
