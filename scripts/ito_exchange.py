@@ -40,7 +40,7 @@ from ncore.forecast import CORE_E2, VARS, Forecaster, from_arr, to_arr  # noqa: 
 from ncore.manifold.spectra import ModalSpectrum  # noqa: E402
 from ncore.stochastic.pifield import PiField  # noqa: E402
 from ncore.device import save_host  # noqa: E402
-from ncore.resume import Changed, Going  # noqa: E402
+from ncore.resume import Changed, Going, in_pieces  # noqa: E402
 
 BANDS = {"n1-5": (1, 5), "n6-12": (6, 12), "n13-24": (13, 24), "n25-40": (25, 40)}
 HEAD = (("z", 500), ("t", 850), ("u", 250), ("q", 700))
@@ -85,6 +85,9 @@ def main():
     ap.add_argument("--ic-offset", type=int, default=0,
                     help="the first of the --n-ics dates to keep: with --ic-stride k, the offsets 0 … k−1 split a run "
                          "into pieces that scripts/topo/merge_pieces.py puts together again")
+    ap.add_argument("--pieces", type=int, nargs="+", metavar="OFFSET",
+                    help="these --ic-offset side by side, in processes of one thread that share the memory of the world: OUT.q{OFFSET} and its .log for "
+                         "each; a finished piece is not made again")
     ap.add_argument("--dates-of", type=int, default=None, metavar="DAYS",
                     help="take the start dates of a run of this many days (the dates depend on the length: a shorter "
                          "run is paired with a longer one's dates only with this)")
@@ -151,6 +154,8 @@ def main():
                                          if any(k in ex for k in MODEL_KEYS) else {"energy_exchange": ex})
             specs[name] = a.hybrid + ("|" + json.dumps(add) if add else "")
     fc = Forecaster(a.data, specs)
+    if a.pieces:
+        a.ic_offset, a.out = in_pieces(a.out, a.pieces)
     L, lev = fc.L, list(fc.levels)
     lat = fc.lat
     w = torch.tensor(np.cos(np.deg2rad(lat)), dtype=torch.float64)[:, None]

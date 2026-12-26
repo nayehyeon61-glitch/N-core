@@ -1,5 +1,7 @@
 """A forecast that was interrupted goes on bit for bit (ncore/resume.py, design.md §65.62)."""
 import copy
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -110,3 +112,27 @@ def test_a_forecast_goes_on_bit_for_bit(rows, tmp_path):  # noqa: F811
             assert np.array_equal(out, whole) and torch.equal(m.needed, kept), begins
         going.over()
         assert not (tmp_path / "w.going.pt").exists()
+
+
+def test_pieces_share_what_was_loaded_and_only_the_missing_ones_are_made_again(tmp_path):
+    code = """
+import sys
+from ncore.resume import in_pieces
+print("loaded", flush=True)
+name, own = in_pieces(sys.argv[1], [0, 4, 8])
+print("piece", name, flush=True)
+if name == int(sys.argv[2]):
+    sys.exit(3)
+open(own + "/answer", "a").write(str(2 * name))
+"""
+    out = tmp_path / "world"
+
+    def run(fails):
+        r = subprocess.run([sys.executable, "-c", code, str(out), str(fails)], capture_output=True, text=True)
+        return r.returncode, sorted(r.stdout.split("\n")[:-1])
+
+    answers = lambda: {n: (tmp_path / f"world.q{n}" / "answer").exists() and (tmp_path / f"world.q{n}" / "answer").read_text() for n in (0, 4, 8)}  # noqa: E731
+    assert run(4) == (1, ["loaded", "piece 0: done", "piece 4: ended with 3", "piece 8: done"])  # loaded once, and what the pieces print is in their logs
+    assert answers() == {0: "0", 4: False, 8: "16"} and (tmp_path / "world.q8.log").read_text() == "piece 8\n"
+    assert run(-1) == (0, ["loaded", "piece 4: done"])
+    assert answers() == {0: "0", 4: "8", 8: "16"}

@@ -3,11 +3,13 @@
 More crosses from one day of a forecast to the next than the state that is handed out: the core goes on from its own, the annihilation reads what the last day
 needed, and the members' boards, their random numbers and the records of a run lie in half a dozen objects. ``Changed`` finds it all without being told. It looks at
 everything that hangs on a model when the model has been built, and later names what is no longer the same; a model built in the same way that is given these
-things is the model of the interrupted run. ``Going`` keeps them in a file while a run is going on.
+things is the model of the interrupted run. ``Going`` keeps them in a file while a run is going on. ``in_pieces`` is for a run that is made as several side by side.
 """
 from __future__ import annotations
 
+import gc
 import os
+import sys
 import zlib
 
 import numpy as np
@@ -125,3 +127,34 @@ class Going:
         """The run is over: its file goes."""
         if os.path.exists(self.path):
             os.remove(self.path)
+
+
+def in_pieces(out: str, names) -> tuple:
+    """Goes on once for every one of the ``names``, each time in a child process, and gives it (name, OUT.q{name}), the piece and where its output belongs. The children
+    share the memory of all that has been loaded before, so four pieces of a large world need little more than one; each must have one thread. What a child prints
+    goes to OUT.q{name}.log, and OUT.q{name}/DONE says that it has come to its end; such a piece is not made again. The process that has called waits and ends."""
+    left, bad = {}, 0
+    gc.collect()
+    gc.freeze()  # the collector would write into what the children share, and every written page becomes one's own
+    sys.stdout.flush()
+    for name in names:
+        own = f"{out}.q{name}"
+        if os.path.exists(os.path.join(own, "DONE")):
+            continue
+        os.makedirs(own, exist_ok=True)
+        child = os.fork()
+        if child == 0:
+            with open(own + ".log", "w") as log:
+                for stream in (1, 2):
+                    os.dup2(log.fileno(), stream)
+            return name, own
+        left[child] = name, own
+    while left:
+        child, status = os.wait()
+        name, own = left.pop(child)
+        code = os.waitstatus_to_exitcode(status)
+        print(f"piece {name}: {'done' if code == 0 else f'ended with {code}'}", flush=True)
+        if code == 0:
+            open(os.path.join(own, "DONE"), "w").close()
+        bad += code != 0
+    sys.exit(1 if bad else 0)
