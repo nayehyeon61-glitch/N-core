@@ -63,6 +63,28 @@ def test_the_offset_is_read_off_and_does_not_go_in(rows):
     assert torch.equal(a._last[1].temp, b._last[1].temp) and torch.equal(a._last[1].lnps, b._last[1].lnps)
 
 
+def test_the_first_day_has_the_core_of_the_lessons(rows):
+    """``first_day`` (design.md §65.70): the day from an analysis is that of the core without the mendings, every later one that of the mended core."""
+    col = {"bl_scalars": False, "convection": False, "condensation": False, "radiation": False, "newtonian": True}
+    kw = dict(input_remap="face", output_remap="face", remap_nmax=6, lsm=np.zeros((32, 64)))
+    two = {"scalar_order": 2, "pv_order": 2}
+    mended = dict(dual_variables={**two, "ke_corners": -0.37, "cfl_total": 0.05}, column_physics={**col, "dry_adjustment": True}, **kw)
+    a, b = model(rows[0], dual_variables=two, column_physics=col, **kw), model(rows[0], **mended)
+    c = model(rows[0], first_day={"ke_corners": 0.0, "cfl_total": None, "dry_adjustment": False}, **mended)
+    x = {**state(), "t2m": torch.full((2, 32, 64), 285.0)}
+    same = lambda y, z: all(torch.equal(y[k], z[k]) for k in ("t", "u", "z", "sp"))  # noqa: E731
+    with torch.no_grad():
+        first = c(x, FORCE)
+        assert same(first, a(x, FORCE)) and not same(first, b(x, FORCE)) and c.core.cfl_splits == 0
+        b._last = c._last  # the mended core goes on from the same end of the day
+        second = c(first, FORCE)
+        assert same(second, b(first, FORCE)) and c.core.cfl_splits > 0 and c.column.opt.dry_adjustment
+        assert same(c(x, FORCE), first)  # another forecast
+    for wrong in ({"ke_corners": -0.2}, {"cfl": None}):
+        with pytest.raises(ValueError, match="first_day"):
+            model(rows[0], first_day=wrong, **mended)
+
+
 def network(tmp_path, P, L, xyz, scale):
     torch.manual_seed(0)
     cin, cout = len(start_signs()) + 6, 2 * P + L

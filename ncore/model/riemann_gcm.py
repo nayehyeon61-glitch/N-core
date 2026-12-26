@@ -112,6 +112,7 @@ class RiemannianGCM(nn.Module):
         cover_eta: bool = False,
         dual_variables: bool | dict = False,
         day_means: int = 0,
+        first_day: dict | None = None,
     ):
         super().__init__()
         # day_means = k (design.md §65.30): the output of a step is the mean of the k equally spaced states it passes
@@ -485,6 +486,20 @@ class RiemannianGCM(nn.Module):
             self.core.apvm_tau = float(casimir_tau_s) * apvm_scale
             self.core.casimir_tau = 0.0
             self.remap_in.add_dual_edges(self.core.dual)
+        # first_day (design.md §65.70): {"ke_corners": 0.0, "cfl_total": None, "dry_adjustment": False}, what of the core is
+        # not so on the first day of a forecast. A panel answers for the core on whose days it was taught: what a mended core
+        # moves in the day from the analysis (10 m²/s² of z500) it leaves in the forecast, where it grows with the error.
+        # The mendings are for the later days, whose jets are the forecast's own
+        self.first_day = dict(first_day or {})
+        if self.first_day:
+            if set(self.first_day) - {"ke_corners", "cfl_total", "dry_adjustment"} or self.first_day.get("ke_corners"):
+                raise ValueError(f"first_day knows ke_corners (only 0), cfl_total and dry_adjustment, not {first_day}")
+            if not dual_variables or self.column is None or not continuous_mesh:
+                raise ValueError("first_day needs dual_variables, column_physics and continuous_mesh")
+            if "ke_corners" in self.first_day:
+                del self.first_day["ke_corners"]
+                self.first_day["KE_drive"] = self.core.KE
+        self._later_days = {k: getattr(self.column.opt if k == "dry_adjustment" else self.core, k) for k in self.first_day}
         self.step_seconds = step_hours * 3600.0
         self.n_substeps = n_substeps
         self.physics = physics
@@ -705,6 +720,12 @@ class RiemannianGCM(nn.Module):
             return type(s)(s.u + self.core.wind_increment(z), s.temp + t, q, s.lnps + p[:, 0])
         return type(s)(s.zeta + z, s.div, s.temp + t, q, s.lnps + p[:, 0])
 
+    def _as_taught(self, first: bool):
+        """Puts the core of a forecast's first day in place (``first_day``), or that of the later ones."""
+        for name, value in self.first_day.items():
+            box = self.column.opt if name == "dry_adjustment" else self.core
+            setattr(box, name, value if first else self._later_days[name])
+
     def forward(self, x: dict[str, torch.Tensor], forcings: dict[str, torch.Tensor] | None = None) -> dict:
         x, forcings = self.on_device(x), self.on_device(forcings)
         self.offset = drawn = None  # the day's own: from panel 1's network, and the operator's random part
@@ -719,6 +740,7 @@ class RiemannianGCM(nn.Module):
                 bc["ln_p"] = self.ln_p_levels
         follows = self.continuous_mesh and self._last is not None and x is self._last[0]
         self.lead = self.lead + 1 if follows else 0
+        self._as_taught(self.lead == 0)
         if follows and not self.restarts:
             s0 = seen = self._last[1]  # the mesh state where yesterday ended (no encode, no balance)
             if self.day_means:  # what was handed out is the mean of the day: that end on the grid, and what of the
