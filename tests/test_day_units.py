@@ -84,7 +84,7 @@ def little(tmp_path, monkeypatch, units, before=0.0):
             ref["counts"] = {k: de.Counted(None, D, s).on_grid(D, torch.ones(2 * P), w @ ref["to_grid"]) for k, s in de.COUNTS.items()}
     torch.save(ref, tmp_path / "reference.pt")
     return argparse.Namespace(units=["u1", "u2"], units_dir=str(tmp_path), out_dir=str(tmp_path), year=2017, name="n", width=16, blocks=1, drop=0.0, epochs=12, batch=16, lr=4e-3,
-                              decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, earlier=False, hide=0.0, remade=None, turns=None, old_north=None), ref, rng
+                              decay=0.0, full=True, precision=0.5, counts="scores", seed=0, begin=None, steps="adamw", faster=1.0, earlier=False, hide=0.0, remade=None, turns=None), ref, rng
 
 
 def test_a_network_is_fitted_from_units(tmp_path, monkeypatch, capsys):
@@ -222,27 +222,6 @@ def test_a_network_is_shown_the_six_hours_before_the_start(tmp_path, monkeypatch
             monkeypatch.setattr(de.Earlier, "__init__", lambda s, X, D, size=None, days=None, was=de.Earlier.__init__: was(s, X, D, None, np.arange(96)))
         with pytest.raises(SystemExit):
             du.fit(argparse.Namespace(**{**vars(a), "name": "no", "begin": "other", **more}))
-
-
-def test_days_before_the_satellites_count_in_the_north_only(tmp_path, monkeypatch, capsys):
-    """Half of the days are from before 1979 and wrong in the south beyond all that a state can tell. A network taught on all of them knows less of later days than one that is
-    asked for them in the north only; without being told where they count nothing is fitted."""
-    a, ref, rng = little(tmp_path, monkeypatch, (("u1", 1978, 96), ("u2", 2002, 32), ("held", 2009, 32), ("2017", 2017, 32)))
-    lat = np.repeat(ref["lat"], 16)
-    t = np.load(tmp_path / "u1/target.npy").astype(np.float32)
-    np.save(tmp_path / "u1/target.npy", (t + (lat < 0) * 4 * rng.normal(size=t.shape)).astype(np.float16))
-    with pytest.raises(SystemExit, match="north"):
-        du.fit(a)
-    w, old = du.of_the_north([dt.date(1978, 12, 31), dt.date(1979, 1, 1)], ref["lat"], ref["lon"], 11.25)
-    assert old.tolist() == [1, 0] and (w[0] == 1).all() and np.allclose(w[1].reshape(8, 16)[:, 0], [0, 0, 0, 0, 0.5, 1, 1, 1])
-    share = {}
-    for name, edge in (("north", 11.25), ("all", -200.0)):
-        capsys.readouterr()
-        du.fit(argparse.Namespace(**{**vars(a), "name": name, "old_north": edge}))
-        out = capsys.readouterr().out
-        assert "96 days before 1979-01-01 count north of" in out
-        share[name] = float(next(x for x in out.splitlines() if "2017" in x and "share left" in x).split(" rows ")[1].split()[0])
-    assert share["north"] < share["all"] - 0.03
 
 
 def test_the_six_hours_before_the_starts_are_read_from_the_archive(tmp_path, monkeypatch, capsys):

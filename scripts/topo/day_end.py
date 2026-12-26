@@ -345,12 +345,11 @@ def on_the_grid(D, N):
     return target
 
 
-def learn(a, N, count, target, tr, held, where=None):
+def learn(a, N, count, target, tr, held):
     """Fits the network ``N`` to ``target`` [T, 2P, H · W] on the days ``tr`` and leaves it with the weights of the epoch that did
     best on the days ``held``; its loss there. Where a fit of the same ``a`` was stopped it goes on from the last epoch (<name>.part).
     ``a.batch``: the days a step sees, a number or several, each for its part of the epochs. A network that knows nothing yet gets on
-    faster with many steps that see little, one that knows much with fewer that see more. ``where``: how much an error
-    counts in the cells [K, H · W], and which of these maps [T] is a day's; without it 1 everywhere."""
+    faster with many steps that see little, one that knows much with fewer that see more."""
     import torch
     from muon import paces, steps
     rng, aw, part = np.random.default_rng(a.seed), count.area, os.path.join(ROOT, a.out_dir, f"{a.name}.part")
@@ -358,9 +357,8 @@ def learn(a, N, count, target, tr, held, where=None):
     def loss(i, turned=None):
         m, s = N.maps(i, turned)
         r = torch.from_numpy(target[i]).float() - (m - (m @ aw)[..., None])
-        w = 1.0 if where is None else torch.from_numpy(where[0][where[1][i]])[:, None]
-        share = count(r * w)  # 1: nothing known
-        nll = 0.5 * (((s + r.detach().square() * (-s).exp()) * w**2) @ aw).mean()  # 0.5: every cell and day the same size
+        share = count(r)  # 1: nothing known
+        nll = 0.5 * ((s + r.detach().square() * (-s).exp()) @ aw).mean()  # 0.5: every cell and day the same size
         return share, nll
 
     lr = a.lr or 2e-3 * 64 / a.width
