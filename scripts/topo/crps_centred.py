@@ -11,11 +11,12 @@ low by (1 − sqrt((M − 1)/M)) × pair, which is a BONUS THAT GROWS WITH THE S
 alike under both estimates; a world that adds spread must be judged by the centred one (an upper bound once the
 members have lost the centring at long leads, where the fair one is the lower bound).
 
-    python -I scripts/topo/crps_centred.py NEW_DIR[:world] REF_DIR[:world] [--leads 1 2 3 5 7 10] [--centring FILE]
+    python -I scripts/topo/crps_centred.py NEW_DIR[:world] REF_DIR[:world] [--leads 1 2 3 5 7 10] [--centring FILE [FILE_OF_THE_REFERENCE]]
 
 ``--centring``: the pair factor c per day and variable that ``member_centring.py`` measured from two independent
 groups of members (sqrt((M − 1)/M) while centred, 1 once independent); adds the estimate "measured CRPS" =
-mean_k |x_k − y| − c pair, the one to go by.
+mean_k |x_k − y| − c pair, the one to go by. How long the members stay centred is a matter of the world: a second
+file is that of the reference's own members (without it the first counts for both).
 
 Several runs a side, joined by "+" (pairs that differ in the same thing, NEW1+NEW2 against REF1+REF2): every date counts once,
 with the mean over its runs.
@@ -56,6 +57,18 @@ def terms(f: np.ndarray, t: np.ndarray) -> dict:
     }
 
 
+def factors(file: str, m: int, names, days: int) -> np.ndarray:
+    """[days, variables]: the pair factor measured in ``file``; beyond its days the members count as independent."""
+    cj = json.load(open(file))
+    if cj["members"] != m:
+        raise SystemExit("the centring was measured with another number of members")
+    out = np.ones((days, len(names)))
+    for vi, v in enumerate(names):
+        col = np.asarray(cj["c"][v], float)[:days]
+        out[: len(col), vi] = col
+    return out
+
+
 def change(x: np.ndarray, y: np.ndarray, root: bool, rng) -> tuple[float, bool]:
     """Relative change of the date mean (of its root), and whether the 90 % interval of a paired bootstrap is off 0."""
     g = np.sqrt if root else (lambda v: v)
@@ -71,7 +84,7 @@ def main() -> None:
     ap.add_argument("ref")
     ap.add_argument("--leads", type=int, nargs="+", default=[1, 2, 3, 5, 7, 10])
     ap.add_argument("--vars", nargs="+", default=["z500", "t850", "u250", "q700", "sp"])
-    ap.add_argument("--centring", default=None, help="json of member_centring.py: the measured pair factor")
+    ap.add_argument("--centring", nargs="+", default=[], help="json of member_centring.py: the measured pair factor; a second file: the reference's own")
     a = ap.parse_args()
     runs = [[load(s) for s in specs.split("+")] for specs in (a.new, a.ref)]
     tn = runs[0][0][1]
@@ -85,16 +98,11 @@ def main() -> None:
     leads = [L for L in a.leads if L <= tn.shape[1]]
     c = np.sqrt((m - 1) / m)
     score = {"fair CRPS": lambda s: s["abs"] - s["pair"], "centred CRPS": lambda s: s["abs"] - c * s["pair"]}
+    if len(a.centring) > 2:
+        raise SystemExit("one measured centring for both worlds, or one for each")
     if a.centring:
-        cj = json.load(open(a.centring))
-        if cj["members"] != m:
-            raise SystemExit("the centring was measured with another number of members")
-        days = tn.shape[1]
-        cm = np.ones((days, tn.shape[2]))  # [days, variables]; beyond the measured days the members count as independent
-        for vi, v in enumerate(a.vars[: tn.shape[2]]):
-            col = np.asarray(cj["c"][v], float)[:days]
-            cm[: len(col), vi] = col
-        score["measured CRPS"] = lambda s: s["abs"] - cm * s["pair"]
+        cm = [factors(f, m, a.vars[: tn.shape[2]], tn.shape[1]) for f in a.centring]
+        score["measured CRPS"] = lambda s: s["abs"] - (cm[-1] if s is r else cm[0]) * s["pair"]
     score.update({"rmse(mean)": lambda s: s["err2"], "spread": lambda s: s["var"]})
     print(f"{wn} against {wr}: {tn.shape[0]} dates × {m} members, leads {leads} | * = 90 % interval off 0")
     for name, fun in score.items():
