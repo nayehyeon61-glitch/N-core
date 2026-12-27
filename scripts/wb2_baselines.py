@@ -46,7 +46,7 @@ MODELS = {  # name → store (64x32 equiangular conservative), by year where the
 VARS = {"z500": ("geopotential", 500), "t850": ("temperature", 850)}
 DAYS = 10
 HOURS = (0, 6, 12, 18)  # valid times of a daily mean
-INIT_HOUR = 12
+INIT_HOUR = 12  # hours after 00 UTC of the initial date; 24: the run of the next day's 00 UTC (``fetch --init-hour``)
 
 
 def _get(url: str, retries: int = 6) -> bytes:
@@ -85,7 +85,7 @@ def initial_dates(year: int, n_ics: int = 48, days: int = DAYS) -> list[dt.date]
     return [dt.date(year, 1, 1) + dt.timedelta(days=int(i)) for i in ics]
 
 
-def fetch(name: str, year: int, out: str, workers: int = 8) -> None:
+def fetch(name: str, year: int, out: str, workers: int = 8, init_hour: int = INIT_HOUR) -> None:
     path = MODELS[name]
     path = path.get(year) if isinstance(path, dict) else path
     if path is None:
@@ -108,7 +108,7 @@ def fetch(name: str, year: int, out: str, workers: int = 8) -> None:
     lead_pos = {int(h): j for j, h in enumerate(lead_h)}
     for k in range(1, DAYS + 1):
         for j, h in enumerate(HOURS):
-            L = 24 * k + h - INIT_HOUR
+            L = 24 * k + h - init_hour
             if L in lead_pos:
                 times[k - 1, j] = True
     fc = np.full((len(dates), DAYS, len(VARS), len(lat), 64), np.nan, np.float32)
@@ -118,7 +118,7 @@ def fetch(name: str, year: int, out: str, workers: int = 8) -> None:
         dims = meta[f"{wb_name}/.zattrs"]["_ARRAY_DIMENSIONS"]
         lev_i = int(np.where(levels == p)[0][0])
         for i, d in enumerate(dates):
-            init = dt.datetime(d.year, d.month, d.day, INIT_HOUR)
+            init = dt.datetime(d.year, d.month, d.day) + dt.timedelta(hours=init_hour)
             hrs = (init - t_ref).total_seconds() / 3600
             ti = np.where(tv.astype(np.int64) == int(hrs))[0]
             if len(ti) == 0:
@@ -128,7 +128,7 @@ def fetch(name: str, year: int, out: str, workers: int = 8) -> None:
                 for j, h in enumerate(HOURS):
                     if not times[k - 1, j]:
                         continue
-                    li = lead_pos[24 * k + h - INIT_HOUR]
+                    li = lead_pos[24 * k + h - init_hour]
                     idx = {"time": ti, "prediction_timedelta": li, "level": lev_i}
                     ck = [idx.get(dn, 0) // c if dn in idx else 0 for dn, c in zip(dims, za["chunks"])]
                     url = f"{store}/{wb_name}/" + ".".join(map(str, ck))
@@ -264,6 +264,7 @@ def main():
     f.add_argument("--out", required=True)
     f.add_argument("--models", default=",".join(MODELS))
     f.add_argument("--workers", type=int, default=8)
+    f.add_argument("--init-hour", type=int, default=INIT_HOUR, choices=[12, 24], help="24: the run of the next day's 00 UTC")
     s = sub.add_parser("score")
     s.add_argument("--year", type=int, default=2020)
     s.add_argument("--dir", required=True)
@@ -276,7 +277,7 @@ def main():
         os.makedirs(a.out, exist_ok=True)
         for name in a.models.split(","):
             if not os.path.exists(os.path.join(a.out, f"{name}.npz")):
-                fetch(name, a.year, a.out, a.workers)
+                fetch(name, a.year, a.out, a.workers, a.init_hour)
     else:
         score(a.year, a.dir, a.out, a.core, a.data6h, a.data)
 
