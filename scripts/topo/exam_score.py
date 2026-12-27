@@ -118,7 +118,7 @@ def main():
         res["models"]["core"]["variance over square error"] = {
             v[0]: (width[ok].mean(0) / mse["core"][ok].mean(0))[:, j].tolist() for j, v in enumerate(VARS)}
         res["lost dates"] = [d for d, x in zip(dates, np.isfinite(mse["core"]).all((1, 2))) if not x]
-    json.dump(res, open(a.out, "w"), indent=1)
+    json.dump(res, open(a.out, "w"))
 
     leads = [0, 1, 2, 4, 6, 9]
     for v, (var, _, _) in enumerate(VARS):
