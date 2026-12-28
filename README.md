@@ -22,6 +22,9 @@ tests/         연산자·보존법칙·IMEX·Itô 규칙·Feynman–Kac
 
 ## 빠른 시작
 
+1.5° 자료로 세 층(확률, 위상 조작판, flow matching 조작자)을 96 GB GPU 한 장에서 배우는 + 버전은
+[`docs/plus_topology.md`](docs/plus_topology.md)에 있습니다.
+
 예보(코어, 하이브리드, Kalman graph 블렌드)와 평가·학습 명령 전체는 [`docs/USAGE.md`](docs/USAGE.md)에 있습니다.
 
 ```bash

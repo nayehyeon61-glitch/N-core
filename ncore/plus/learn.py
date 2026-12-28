@@ -1,5 +1,6 @@
 """One way of learning for all networks of the + version (design.md §65.75): AdamW, a warm start and a cosine down, the running mean of the
-weights is what is kept. A run that is cut off goes on from its last ``.part`` file with the same lessons in the same order."""
+weights is what is kept, as it was when it did best on the days that are only looked at: a network that begins to know its days by heart is
+not followed there. A run that is cut off goes on from its last ``.part`` file with the same lessons in the same order."""
 
 from __future__ import annotations
 
@@ -29,7 +30,8 @@ def rate(step: int, steps: int, warm: int, least: float = 0.01) -> float:
 def learn(net: nn.Module, loss_of, lessons, steps: int, file: str, *, about: dict | None = None, lr: float = 3e-4, warm: int = 5000, decay: float = 0.05,
           clip: float = 1.0, mean: float = 0.9999, seed: int = 0, probe=None, probe_every: int = 5000, save_minutes: float = 15.0, log_every: int = 100, log=print) -> dict:
     """``lessons(start)``: an iterator of batches from the step ``start`` on; ``loss_of(net, batch)`` → (loss, numbers to print);
-    ``probe(net)`` → text, with the mean weights, now and then and at the end. Writes ``file`` = {"state": mean weights, "about", "steps"}."""
+    ``probe(net)`` → (text, how much it misses), with the mean weights, now and then and at the end. Writes ``file`` = {"state": the mean weights
+    of the best probe, "about", "steps", "best": its step}."""
     if os.path.exists(file):
         log(f"{file} is there")
         return torch.load(file, map_location="cpu", weights_only=True)
@@ -39,7 +41,7 @@ def learn(net: nn.Module, loss_of, lessons, steps: int, file: str, *, about: dic
     params = [p for p in net.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(groups(net, decay), lr=lr, betas=(0.9, 0.98), fused=cuda or None)
     kept = [p.detach().clone() for p in params]
-    first, warm = 0, max(1, min(warm, steps // 5))
+    first, warm, best = 0, max(1, min(warm, steps // 5)), {"missed": math.inf, "step": 0}
     if os.path.exists(part):
         was = torch.load(part, map_location="cpu", weights_only=False)
         if was["steps"] != steps:
@@ -49,6 +51,8 @@ def learn(net: nn.Module, loss_of, lessons, steps: int, file: str, *, about: dic
         for q, v in zip(kept, was["kept"]):
             q.copy_(v)
         first = was["step"]
+        if os.path.exists(file + ".best"):
+            best = {k: v for k, v in torch.load(file + ".best", map_location="cpu", weights_only=True).items() if k != "kept"}
         log(f"goes on after step {first}")
     torch.manual_seed(seed + first)
     net.train()
@@ -63,10 +67,14 @@ def learn(net: nn.Module, loss_of, lessons, steps: int, file: str, *, about: dic
         exchange()
         net.eval()
         with torch.no_grad():
-            text = probe(net)
+            text, missed = probe(net)
         net.train()
         exchange()
         log(f"step {step}: {text}")
+        if missed < best["missed"]:
+            best.update(missed=float(missed), step=step)
+            torch.save({**best, "kept": [q.cpu() for q in kept]}, file + ".best.new")
+            os.replace(file + ".best.new", file + ".best")
 
     def written(step):
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "kept": [q.cpu() for q in kept], "step": step, "steps": steps}, part + ".new")
@@ -113,11 +121,16 @@ def learn(net: nn.Module, loss_of, lessons, steps: int, file: str, *, about: dic
     if step < steps:
         raise ValueError(f"the lessons ended after {step} of {steps} steps")
     looked(step)
+    if 0 < best["step"] < step:
+        log(f"the weights of step {best['step']} did best on the days looked at: they are kept")
+        for q, v in zip(kept, torch.load(file + ".best", map_location="cpu", weights_only=True)["kept"]):
+            q.copy_(v)
     exchange()
-    out = {"state": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "about": dict(about or {}), "steps": steps}
+    out = {"state": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "about": dict(about or {}), "steps": steps, "best": best["step"] or steps}
     torch.save(out, file + ".new")
     os.replace(file + ".new", file)
-    if os.path.exists(part):
-        os.remove(part)
+    for f in (part, file + ".best"):
+        if os.path.exists(f):
+            os.remove(f)
     log(f"{file}: {steps} steps ({(time.time() - t0) / 60:.1f} min)")
     return out

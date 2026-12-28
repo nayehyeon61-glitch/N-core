@@ -110,28 +110,33 @@ class Store:
         return np.concatenate([np.zeros(0, np.int64)] + [first_of(y) + np.nonzero(self.ok(kind, y))[0] for y in sorted(years)])
 
     def _open(self, kind: str, year: int):
+        """(the file as an array to write to, its number to read from)"""
         with self._lock:
             if (kind, year) not in self._files:
-                self._files[kind, year] = np.load(self.path(kind, f"{year}.npy"), mmap_mode="r+")
+                f = self.path(kind, f"{year}.npy")
+                self._files[kind, year] = np.load(f, mmap_mode="r+"), os.open(f, os.O_RDONLY)
             return self._files[kind, year]
 
     def read(self, kind: str, ks, out: np.ndarray | None = None) -> np.ndarray:
+        """Every time in one piece: a disk far away is not asked for page after page."""
         out = np.empty((len(ks), *KINDS[kind][1]), KINDS[kind][0]) if out is None else out
         for i, k in enumerate(ks):
             y = year_of(k)
-            out[i] = self._open(kind, y)[int(k) - first_of(y)]
+            m, fd = self._open(kind, y)
+            if os.preadv(fd, [memoryview(out[i]).cast("B")], m.offset + (int(k) - first_of(y)) * out[i].nbytes) != out[i].nbytes:
+                raise OSError(f"{self.path(kind, f'{y}.npy')} is shorter than its year")
         return out
 
     def write(self, kind: str, ks, x: np.ndarray) -> None:
         for k, v in zip(ks, x, strict=True):
             y = year_of(k)
-            self._open(kind, y)[int(k) - first_of(y)] = v
+            self._open(kind, y)[0][int(k) - first_of(y)] = v
 
     def mark(self, kind: str, ks) -> None:
         """The times are written: only now do they count."""
         with self._lock:
             for y in sorted({year_of(k) for k in ks}):
-                self._files[kind, y].flush()
+                self._files[kind, y][0].flush()
                 done = self.ok(kind, y)
                 done[[int(k) - first_of(y) for k in ks if year_of(k) == y]] = True
                 f = self.path(kind, f"{y}.ok.npy")

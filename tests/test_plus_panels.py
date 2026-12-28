@@ -82,13 +82,27 @@ def test_a_panel_learns(frame, lesson, tmp_path):
     with pytest.raises(Cut):
         learn(net, lambda net, d: net.loss(frame, d), lambda s: lessons(s, 12), 24, f, save_minutes=0, **args)
     assert os.path.exists(f + ".part") and not os.path.exists(f)
-    got = learn(Panel("tiny"), lambda net, d: net.loss(frame, d), lessons, 24, f, save_minutes=0, probe=lambda net: "looked", **args)
+    got = learn(Panel("tiny"), lambda net, d: net.loss(frame, d), lessons, 24, f, save_minutes=0, probe=lambda net: ("looked", 1.0), **args)
     assert any("goes on after step 12" in s for s in said) and any("looked" in s for s in said) and got["steps"] == 24 and not os.path.exists(f + ".part")
     left = [float(s.split("left ")[1].split()[0]) for s in said if "left " in s]
     assert left[0] > 0.97 and left[-1] < 0.8 * left[0]
     again = Panel("tiny")
     again.load_state_dict(torch.load(f, weights_only=True)["state"])
     assert learn(net, None, None, 24, f, log=said.append)["about"]["size"] == "tiny"
+
+
+def test_what_did_best_on_unseen_days_is_kept(tmp_path):
+    """From the tenth step on the network gets worse on the days that are only looked at."""
+    net, f, said, seen = nn.Linear(1, 1, bias=False), str(tmp_path / "x.pt"), [], {}
+
+    def probe(net):
+        step = 5 * (len(seen) + 1)
+        seen[step] = net.weight.detach().clone()
+        return "looked", abs(step - 10)
+
+    out = learn(net, lambda net, b: ((net(torch.ones(1, 1)) - 3).square().mean(), {}), lambda s: itertools.count(s), 20, f, lr=0.1, mean=0.5, probe=probe, probe_every=5, log=said.append)
+    assert list(seen) == [5, 10, 15, 20] and out["best"] == 10 and torch.equal(out["state"]["weight"], seen[10]) and not torch.equal(seen[10], seen[20])
+    assert any("the weights of step 10 did best" in s for s in said) and os.listdir(tmp_path) == ["x.pt"]
 
 
 def test_steps_that_are_not_finite_are_left_out(tmp_path):

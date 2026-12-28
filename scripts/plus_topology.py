@@ -2,7 +2,7 @@
 
     python scripts/plus_topology.py STAGE --root DATA --run RUN [options]
 
-    check       is this machine ready? the core on the CPU and on the GPU, the whole chain on four days with tiny networks, and how
+    check       is this machine ready? the core on the CPU and on the GPU, the whole chain on six days with tiny networks, and how
                 fast and how large the real ones are here → the hours that every stage will take
     data        ERA5 at 1.5° from the public archive into the store                                                            (no GPU)
     climate     the seasonal cycle
@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -70,7 +71,7 @@ def options(argv=None) -> argparse.Namespace:
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--samples", type=float, default=1e6, help="how many lessons the bases and the operator take")
     ap.add_argument("--word-samples", type=float, default=3e5)
-    ap.add_argument("--last", type=float, default=0.15, help="the share of the word's and the operator's lessons, the last ones, that are of --unseen years")
+    ap.add_argument("--last", type=float, default=0.25, help="the share of the word's and the operator's lessons, the last ones, that are of --unseen years")
     ap.add_argument("--no-board", type=float, default=0.15, help="the share of the operator's lessons in which it is not told the board")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--save-memory", action="store_true", help="compute the networks' middle twice instead of keeping it (for --size l)")
@@ -265,7 +266,8 @@ def panel(a):
             left, had = left + ((d.y - m).square() * F.area).mean((-1, -2)).sum(0), had + (d.y.square() * F.area).mean((-1, -2)).sum(0)
             z = ps.at("z500")
             n += float((((d.y - m)[:, z] * F.unit[z]).square() * F.area).mean((-1, -2)).sum())
-        return "left of the unseen year: " + ", ".join(f"{v} {float(left[c] / had[c]):.3f}" for v, c in names.items()) + f"; z500 rmse on day 1 {np.sqrt(n / len(some)):.1f}"
+        text = "left of the unseen year: " + ", ".join(f"{v} {float(left[c] / had[c]):.3f}" for v, c in names.items()) + f"; z500 rmse on day 1 {np.sqrt(n / len(some)):.1f}"
+        return text, float((left * F.weight[:, 0, 0]).sum() / (had * F.weight[:, 0, 0]).sum())
 
     learn(net, lambda net, d: net.loss(F, d), lesson_batches, steps, os.path.join(a.run, f"panel_{a.base}.pt"), about={"size": a.size, "base": a.base, "years": a.train},
           lr=a.lr, seed=seed, probe=probe, probe_every=max(steps // 20, 10), log_every=min(100, max(steps // 10, 1)), log=say)
@@ -331,7 +333,7 @@ def word(a):
             p = net(*told(d))
             got[0].append(float(bd.nats(p, cell, w)) * len(cell))
             got[1].append(float(bd.nats(net.had.expand(len(cell), bd.HOURS, -1, -1, -1, 64), cell, w)) * len(cell))
-        return f"nats a cell in the unseen year {sum(got[0]) / len(some):.4f}, without any knowledge {sum(got[1]) / len(some):.4f}"
+        return f"nats a cell in the unseen year {sum(got[0]) / len(some):.4f}, without any knowledge {sum(got[1]) / len(some):.4f}", sum(got[0]) / len(some)
 
     learn(net, loss, batches, steps, os.path.join(a.run, "word.pt"), about={"size": a.word_size}, lr=a.lr, seed=7, probe=probe, probe_every=max(steps // 10, 10),
           log_every=min(100, max(steps // 10, 1)), log=say)
@@ -370,7 +372,7 @@ def operator(a):
             for has in got:
                 r, given = told(d, boards, torch.full((len(d.x),), has, device=d.x.device))
                 got[has] += float(net.loss(F, r, seeds, *given, t=t)[0]) * len(d.x)
-        return f"flow matching in the unseen year {got[True] / len(some):.4f} with nature's board, {got[False] / len(some):.4f} without"
+        return f"flow matching in the unseen year {got[True] / len(some):.4f} with nature's board, {got[False] / len(some):.4f} without", got[True] / len(some)
 
     learn(net, loss, batches, steps, os.path.join(a.run, "operator.pt"), about={"size": a.size}, lr=a.lr, seed=11, probe=probe, probe_every=max(steps // 20, 10),
           log_every=min(100, max(steps // 10, 1)), log=say)
@@ -437,26 +439,20 @@ def verdict(a):
 
 # ---------------------------------------------------------------------- is this machine ready?
 def check(a):
-    """In a store of its own beside --root (four days of January 2015, 0.2 GB)."""
-    dev, cuda = torch.device(a.device), a.device.startswith("cuda")
+    """In a store of its own beside --root (six days of January 2015, 0.4 GB), with networks that every check makes anew."""
+    cuda = a.device.startswith("cuda")
     b = argparse.Namespace(**vars(a))
     b.root, b.run = a.root.rstrip("/") + "_check", a.run.rstrip("/") + "_check"
     b.train = b.unseen = b.choose = b.judge = [2015]
     b.only_days, b.size, b.word_size, b.batch, b.samples, b.word_samples = (0, 6), "tiny", "tiny", 2, 40, 20
     b.starts, b.members, b.days, b.forecast_batch, b.core_batch, b.workers = 2, 2, 2, 4, 4, min(a.workers, 4)
+    shutil.rmtree(b.run, ignore_errors=True)
+    os.makedirs(b.run)
     say(f"torch {torch.__version__}, {torch.cuda.get_device_name(0) if cuda else 'no GPU'}, {os.cpu_count()} cores")
     data(b)
     climate(b)
-    st = ps.Store(b.root)
-    x, normal = ps.Units(b.root).state(torch.from_numpy(st.read("state", st.have("state", [2015])[:1]))), ps.Climate(os.path.join(b.root, "climate.pt"))
-    k = torch.as_tensor(st.have("state", [2015])[:1])
-    if cuda:  # the same six hours on both
-        c = core_of(b.root, b.level, b.substeps, oro_path=b.orography)
-        here = c(x, normal(k, ps.group("t")), hours=6)
-        there_ = c.to(dev)(x.to(dev), normal(k, ps.group("t")).to(dev), hours=6).cpu()
-        off = ((here - there_).square().mean((0, 2, 3)).sqrt() / ps.Units(b.root).unit[:, 0, 0]).max()
-        say(f"six hours of the core on the CPU and on the GPU differ by {float(off):.1e} of a channel's spread at most: {'OK' if off < 1e-3 else 'NOT OK, please send this log'}")
-        del c
+    if cuda:
+        alike(b)
     for name in ("core", "annihilate", "pairs", "panel", "gauge", "word", "operator", "tune", "verdict"):
         t0 = time.time()
         if name == "verdict":
@@ -465,6 +461,45 @@ def check(a):
         say(f"— {name}: the chain holds ({time.time() - t0:.0f} s)")
     if cuda:
         hours(a, b)
+
+
+def alike(b):
+    """Six hours of the core on the CPU and on the device: the same?"""
+    st, u, dev = ps.Store(b.root), ps.Units(b.root), torch.device(b.device)
+    ks = st.have("state", [2015])[:1]
+    x, normal = u.state(torch.from_numpy(st.read("state", ks))), ps.Climate(os.path.join(b.root, "climate.pt"))(torch.as_tensor(ks), ps.group("t"))
+    c = core_of(b.root, b.level, b.substeps, oro_path=b.orography)
+    here = c(x, normal, hours=6)
+    off = float(((here - c.to(dev)(x.to(dev), normal.to(dev), hours=6).cpu()).square().mean((0, 2, 3)).sqrt() / u.unit[:, 0, 0]).max())
+    say(f"six hours of the core on the CPU and on the GPU differ by {off:.1e} of a channel's spread at most")
+    if not off < 1e-3:
+        raise SystemExit("NOT OK: the core does something else on this GPU. Please send this log.")
+
+
+def disk(st, year: int, threads: int) -> float:
+    """The MB a second that states come from the store's disk, past the system's memory; nan where the disk cannot be asked so."""
+    import mmap
+    from concurrent.futures import ThreadPoolExecutor
+
+    ks, one = st.have("state", [year]) - ps.first_of(year), 2 * ps.C * ps.H * ps.W // 4096 * 4096
+    try:
+        fd = os.open(st.path("state", f"{year}.npy"), os.O_RDONLY | os.O_DIRECT)
+    except (OSError, AttributeError):
+        return float("nan")
+
+    def read(k):
+        with mmap.mmap(-1, one) as room:  # whole pages, as such a read demands
+            return os.preadv(fd, [room], int(k) * one)
+
+    try:
+        with ThreadPoolExecutor(threads) as pool:
+            t0 = time.time()
+            got = sum(pool.map(read, np.resize(ks, 256)))
+            return got / (time.time() - t0) / 1e6
+    except OSError:
+        return float("nan")
+    finally:
+        os.close(fd)
 
 
 def hours(a, b):
@@ -519,6 +554,8 @@ def hours(a, b):
         return step
 
     pace("panel (each base)", step_of(net, lambda net: net.loss(F, d)[0]), a.samples / a.batch, f"a step of {a.batch}")
+    asks = sum(v[0].numel() * v.element_size() for v in raw[:4]) / 1e6 * a.samples / total["panel (each base)"] / 3600
+    say(f"at that pace the panel reads {asks:.0f} MB a second; the disk of {b.root} gives {disk(st, 2015, a.workers):.0f}")
     one = First([Panel(a.size).to(dev) for _ in range(2)]).to(dev).eval().requires_grad_(False)
 
     def told():
@@ -540,11 +577,12 @@ def hours(a, b):
 
     pace("operator", step_of(net, creation), a.samples / a.batch, f"a step of {a.batch}")
     whole = sum(total.values()) + total["panel (each base)"]
-    say(f"with two bases about {whole:.0f} h of GPU for core, panel, word and operator; data, climate, annihilate, pairs, gauge, tune and verdict come on top")
+    say(f"OK: with two bases about {whole:.0f} h of GPU for core, panel, word and operator; data, climate, annihilate, pairs, gauge, tune and verdict come on top")
 
 
 if __name__ == "__main__":
     args = options()
+    torch.backends.cudnn.benchmark = True  # the maps never change their size
     os.makedirs(args.run, exist_ok=True)
     globals()[args.stage](args)
     json.dump(vars(args), open(os.path.join(args.run, f"{args.stage}.json"), "w"), indent=1)

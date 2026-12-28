@@ -26,7 +26,7 @@ SIZES = {  # widths at 1.5°, 3°, 6°; blocks on the way down (and as many up) 
 def precision(device) -> torch.autocast:
     """Half precision (bf16) for a network's middle on a GPU, and for nothing else; the CPU, on which only tests run, keeps full."""
     kind = torch.device(device).type
-    return torch.autocast(kind, torch.bfloat16, enabled=kind == "cuda")
+    return torch.autocast("cuda" if kind == "cuda" else "cpu", torch.bfloat16, enabled=kind == "cuda")
 
 
 def wrap(x: torch.Tensor, p: int) -> torch.Tensor:

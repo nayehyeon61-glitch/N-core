@@ -1,0 +1,128 @@
+# 세 층 구조(w16/w17)의 + 버전: 1.5°, GPU 한 장(96 GB)에서 학습하기 (2026-12-28)
+
+요청(12-28 11:00 KST): "마지막으로 이것도 gpu 96G에서 1.5도로 학습할 수 있는 + version". 여기서 "이것"은 이 스레드의 구조,
+곧 **1차 패널(확률) → 2차 패널(위상 조작판) → 조작자(flow matching)** 와 그 아래의 이중 이십면체 코어, 소멸 항이다.
+설계와 잰 숫자는 [design.md](design.md) §65.75에 있다.
+
+## 0. 먼저 알아 둘 것
+
+- **GPU에서는 아직 한 번도 돌려 보지 못했다.** 쓴 기계에는 GPU가 없다. CPU에서는 자료 받기부터 판정까지 열두 단계를 실제
+  날짜로, 아주 작은 망(0.2 M)과 거친 코어로 끝까지 돌렸다. GPU에서만 드러나는 실수(다른 장치의 텐서, 절반 정밀도의 자료형)는
+  검사기와 절반 정밀도 시험으로 찾아 고쳤다. 그래도 **첫 명령은 꼭 `check`** 로 하고, 멈추면 그 기록을 보내 주면 된다.
+- **학습은 처음부터다.** 5.625°에서 배운 w16의 망은 격자가 달라 쓸 수 없다. 가져온 것은 쌍의 결합 법칙과 하루의 이동
+  법칙(`assets/plus_topology/pairs.npz`)뿐이다.
+- 점수가 w16보다 얼마나 나을지는 모른다. 아래 6번에 견줄 숫자를 적어 두었다.
+
+## 1. 준비
+
+```bash
+git clone https://github.com/nayehyeon61-glitch/n-core && cd n-core
+git checkout claude/project-thread-nmvuxp
+pip install -e ".[test]" scipy            # torch는 그 기계의 CUDA에 맞는 2.4 이상
+python -m pytest tests/test_plus_*.py     # 몇 분. 모두 통과해야 한다
+```
+
+- **디스크**: 한 해에 약 9 GB, 1979–2019년이면 약 360 GB. 배움 한 건마다 12 MB를 읽으므로 **그 기계 안의 NVMe**여야 한다
+  (네트워크 볼륨이면 GPU가 자료를 기다린다). 자리는 `ROOT=/빠른/디스크/plus_1p5`로 정한다.
+- **메모리**: 64 GB 이상을 권한다. CPU 코어는 16개쯤이면 자료 읽기와 2차 패널의 조합 풀기(CPU에서 돈다)에 넉넉하다.
+- 자료는 WeatherBench 2의 공개 ERA5(1.5°, 6시간, 13층)이고 계정이 필요 없다. 받는 양은 약 340 GB다.
+
+## 2. 먼저 확인 (10–30분으로 어림)
+
+```bash
+STAGES="check" bash scripts/run_plus_topology.sh
+```
+
+2015년 1월 엿새(0.4 GB)로 다섯 가지를 본다. 기록은 `runs/plus_topology/m/logs/check.log`.
+
+1. 코어의 여섯 시간이 CPU와 GPU에서 같은가. 다르면 `NOT OK`를 찍고 멈춘다.
+2. 아주 작은 망으로 열한 단계가 끝까지 이어지는가. 단계마다 `the chain holds`가 나온다.
+3. 진짜 크기의 망이 한 걸음에 몇 초, 몇 GB인가.
+4. 디스크가 그 속도를 따라가는가. `the panel reads … MB a second; the disk … gives …`에서 뒤의 수가 앞의 수보다 커야 한다.
+5. 그래서 단계마다 몇 시간인가. 마지막 줄이 `OK: with two bases about … h of GPU`다.
+
+`GB`가 카드보다 크면 `MORE="--save-memory"`나 `BATCH=8`로 다시 본다.
+
+## 3. 본 실행
+
+```bash
+bash scripts/run_plus_topology.sh                    # check부터 verdict까지 차례로
+```
+
+**끊기면 같은 명령을 다시 주면 된다.** 자료와 코어의 하루는 끝낸 곳부터, 학습은 마지막 15분 안의 저장점부터 같은 순서로
+이어진다. 나누어 돌리려면 `STAGES="data climate core annihilate pairs"`, 그다음 `STAGES="panel gauge word operator"`,
+마지막에 `STAGES="tune verdict"`로 준다.
+
+| 단계 | 하는 일 | 어디서 | 크기의 어림 |
+|---|---|---|---|
+| data | ERA5 1.5° 받기 | 네트워크 | 340 GB, 회선에 달림 |
+| climate | 계절의 평년값 | GPU | 짧다 |
+| core | 모든 분석에서 코어의 하루: 코어가 놓치는 것 | GPU | 상태 6만 개, check가 잼 |
+| annihilate | 치우침과 규모별 소멸을 닫힌 식으로 | GPU | 짧다 |
+| pairs | 모든 상태의 고기압·저기압 쌍(위상) | GPU, CPU | 짧다 |
+| panel | 1차 패널의 바탕 망 두 개 (각 1억 4,500만 개) | GPU | 망마다 배움 100만 건 |
+| gauge | σ를 안 본 해에 맞추기, 생성이 출발할 잡음의 공분산 | GPU | 짧다 |
+| word | 2차 패널: 하루 안의 네 때, 칸마다 쌍이 있을 확률 | GPU | 배움 30만 건 |
+| operator | 조작자(flow matching): 1차 패널과 조작판을 보고 생성 | GPU | 배움 100만 건 |
+| tune | 생성의 양과 하루마다의 치우침을 2017년 예보에서 | GPU, CPU | 앙상블 6벌 |
+| verdict | 2018, 2019년의 앙상블을 채점 | GPU, CPU | 48날짜 × 8멤버 × 10일 × 2해 |
+
+**시간**은 check가 재는 값을 믿어야 한다. 연산 수로만 어림하면 panel 두 개, word, operator의 학습은 모두 약 1.1 × 10¹⁹번이고,
+카드가 이 망에서 초당 100조(10¹⁴) 번을 실제로 해내면 31시간, 200조 번이면 16시간이다. 여기에 core 단계가 더해진다.
+
+## 4. 크기 바꾸기
+
+```bash
+SIZE=l MORE="--save-memory" bash scripts/run_plus_topology.sh    # 망 3억 6,600만 개, 연산은 약 2.4배
+TRAIN=1999-2016 bash scripts/run_plus_topology.sh                # 자료 21해, 디스크 약 185 GB
+LEVEL=6 ROOT=data/plus_1p5_l6 bash scripts/run_plus_topology.sh  # 코어를 120 km로. 코어의 시간은 8배, 첫날 오차는 약 7 % 작다
+STAGES="panel" BASES="c" bash scripts/run_plus_topology.sh       # 셋째 바탕 망. 뒤이어 temper.pt와 seeds.pt를 지우고 gauge부터 다시
+```
+
+`RUN=…`으로 결과 자리를 따로 주면 여러 벌을 견줄 수 있다. 코어가 만든 자료(`ROOT`)는 단계(LEVEL)가 같으면 함께 쓴다.
+
+## 5. 보면서 판단할 것
+
+1. **core**: 해마다 `z500 rmse`가 나온다. 여기서 잰 1월의 세 날은 136 m²/s²(단계 5)였고 아무것도 안 하면 620이다.
+2. **panel**: `left of the unseen year`는 안 본 2017년에서 코어가 놓친 것의 제곱 가운데 남은 몫이다. 1에서 시작해 내려가야 한다.
+   내려가다 다시 오르면 배운 날을 외우기 시작한 것이다. 그래도 가장 낮았던 때의 망이 남으니 그대로 두면 되고, 절반도 못 가서
+   오르면 `SAMPLES=5e5`로 줄이거나 작은 `SIZE=s`가 낫다.
+3. **word**: `nats a cell in the unseen year`가 `without any knowledge`보다 작아야 조작판이 무엇을 아는 것이다.
+4. **operator**: `with nature's board`가 `without`보다 작아야 위상 조작판이 생성에 실제로 쓰이는 것이다. **이 구조의 핵심 물음**이다.
+5. **verdict**: `MORE="--ways core,closure,mean,noboard,full"`로 돌리면 층을 하나씩 켠 점수가 나온다. `noboard`와 `full`의 차이가
+   예보에서 조작판이 주는 이득이다.
+
+끝나거나 멈추면 이것만 보내 주면 된다(수 MB).
+
+```bash
+tar czf plus_topology_report.tgz runs/plus_topology/m/logs runs/plus_topology/m/*.json $(ls runs/plus_topology/m/{tune.pt,temper.pt,verdict_*.npz} 2>/dev/null)
+```
+
+## 6. 견줄 점수
+
+- **w16과 같은 자**: verdict의 `z500 daily means, 5.625°` 줄. w16의 2017–2019년 평균은 1, 5, 10일에 46, 379, 680 m²/s²다.
+  w16은 네 멤버의 평균이고 여기는 여덟 멤버라 뒤로 갈수록 조금 유리하다(w16에서 멤버를 넷에서 여덟로 늘리면 열흘째가 4 % 작았다).
+- **1.5° 순간값의 24시간 z500 rmse(2020년)**: IFS HRES 42.3, GraphCast 39.8, NeuralGCM 37.9, ArchesWeather-M 45.0, Keisler 66.9
+  m²/s² ([ArchesWeather 논문](https://arxiv.org/abs/2412.12971)의 표). verdict의 `z500 rmse` 첫날과 견주되, 해가 다르고 이쪽은
+  앙상블 평균이다. 한 번의 예보와 견주려면 `--ways mean`의 줄을 쓴다.
+- 2020년은 이미 한 번 열었으니 고르는 데 쓰지 않는다. **2021, 2022년은 열지 않았다.** 마지막 시험으로 남겨 둔다.
+
+## 7. w16에서 달라진 것
+
+```
+x(t) ─ 코어(단계 5, 하루 64걸음) ─ 치우침·소멸 ─▶ a
+1차  코어가 놓친 것의 확률: 평균 m과 크기 σ           (바탕 망 둘)
+2차  칸마다 쌍이 있을 확률 ─ 비용이 가장 작은 조합 ─▶ 다음 하루의 조작판 (12시간, 24시간)
+조작자  잡음 ─ flow matching(x, m, σ, 조작판) ─▶ r
+x(t + 24시간) = a + 단위 · (m + σ · r)
+```
+
+- 세 층이 모두 1.5°(120 × 240)에서 이어진다. w16의 망은 5.625°였다.
+- **뽑힌 조작판이 조작자의 조건으로 들어간다.** w16에서는 조작판이 예보를 읽기만 했다. "1차 확률적 선택 후 이를 조건부로"
+  (12-24 00:14)를 그대로 옮긴 것이다. 학습 때는 자연의 조작판을, 예보 때는 뽑힌 조작판을 본다.
+- 코어에 칸 수 × 칸 수의 행렬이 없어서 단계 5(240 km)와 6(120 km)에서도 돈다.
+- 소멸과 생성은 w16처럼 하루의 끝에 일어난다. w16에서 코어의 적분 안에 있던 Π 법칙(30차까지)은 없다. 그 몫은 닫힌 식의 소멸과
+  1차 패널이 1.5°에서 새로 배운다.
+- 1차 패널과 조작자의 짜임(결정론 평균 + 남은 것의 flow matching)과 학습량은
+  [ArchesWeatherGen](https://arxiv.org/abs/2412.12971)을 따랐다. 다른 점은 물리 코어 위에서 남은 것만 배우는 것, 위상 조작판, 규모별
+  공분산을 가진 잡음에서 출발하는 것이다.
