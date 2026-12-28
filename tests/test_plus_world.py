@@ -98,7 +98,10 @@ def test_the_scores(there, plus_root):
             e = x[DAY + s] - x[DAY + s + DAY * (day + 1)]
             assert out["rmse2"][s, day, j] == pytest.approx(float((e.square() * area).sum() / W), rel=1e-4)
             assert out["crps"][s, day, j] == pytest.approx(float((e.abs() * area).sum() / W), rel=1e-4)
-    assert np.allclose(out["spread2"], 0) and len(said) == 2 and "NOT ALL" not in table(out)
+    assert np.allclose(out["spread2"], 0) and np.allclose(out["daily_spread2"], 0) and len(said) == 2 and "NOT ALL" not in table(out)
+    made = {**out, **{n: np.full_like(out[n], 25.0) for n in ("rmse2", "daily2")}, **{n: np.full_like(out[n], 32.0) for n in ("spread2", "daily_spread2")}}
+    rows = [r.split() for r in table(made).splitlines() if "∞" in r]
+    assert len(rows) == len(SCORED) + 1 and all(r[-2:] == ["3", "3"] for r in rows)  # two members' chance taken off: 25 − 32 / 2
     w.core.until = 1
     out = judge(w, st, ks[DAY:DAY + 2], members=2, days=2, batch=2, log=said.append)
     assert np.isfinite(out["rmse2"][0, 0]).all() and np.isnan(out["rmse2"][0, 1]).all() and np.isnan(out["rmse2"][1]).all()

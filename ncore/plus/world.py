@@ -183,8 +183,9 @@ def crps(ens: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
 
 def judge(world: World, store: Store, starts, members: int = 8, days: int = 10, batch: int = 32, seed: int = 0, log=print) -> dict:
     """Scores by start, lead and variable of ``SCORED``: "rmse2" of the ensemble mean, "crps", "spread2" (their variance, unbiased), "climate2" (the
-    season's normal); "daily2", "daily_climate2": of z500's daily means on the 5.625° grid (6, 12, 18, 24 h); "bias" [starts, days, C, H]: the
-    zonal mean of the ensemble mean − truth; "shown", "own" [starts, days, 12]: how far the fields show the boards they were made for."""
+    season's normal); "daily2", "daily_spread2", "daily_climate2": of z500's daily means on the 5.625° grid (6, 12, 18, 24 h); "bias" [starts,
+    days, C, H]: the zonal mean of the ensemble mean − truth; "shown", "own" [starts, days, 12]: how far the fields show the boards they were
+    made for; "members"."""
     F, dev = world.frame, world.frame.area.device
     starts, per = np.asarray(starts), max(1, batch // members)
     ch = [at(v) for v in SCORED]
@@ -192,7 +193,8 @@ def judge(world: World, store: Store, starts, members: int = 8, days: int = 10, 
     mean = lambda e: (e * area).sum((-2, -1)) / W  # noqa: E731
     N, V = len(starts), len(ch)
     out = {n: np.full((N, days, V), np.nan) for n in ("rmse2", "crps", "spread2", "climate2")}
-    out |= {n: np.full((N, days), np.nan) for n in ("daily2", "daily_climate2")}
+    out |= {n: np.full((N, days), np.nan) for n in ("daily2", "daily_spread2", "daily_climate2")}
+    out["members"] = np.array(members)
     out |= {"bias": np.full((N, days, C, H), np.nan, np.float32), "shown": np.full((N, days, 12), np.nan), "own": np.full((N, days, 12), np.nan)}
     north, east = (v.to(dev) for v in shares(rows_of(H), 360 / W * np.arange(W)))
     coarse = lambda z: north @ z @ east.T  # noqa: E731
@@ -220,11 +222,13 @@ def judge(world: World, store: Store, starts, members: int = 8, days: int = 10, 
                 out["spread2"][at_] = mean(ens[:, :, ch].var(1)).cpu().numpy()
             out["crps"][at_] = mean(crps(ens[:, :, ch].transpose(0, 1), truth[:, ch])).cpu().numpy()
             z, hours = at("z500"), k[:, None] - DAY + np.arange(1, HOURS + 1)
-            fore = torch.stack([s[:, z] for s in states]).mean(0).view(S, M, H, W).mean(1)
+            fore = torch.stack([s[:, z] for s in states]).mean(0).view(S, M, H, W)
             true = truth_at(hours.ravel())[:, z].view(S, HOURS, H, W).mean(1)
             normal = F.climate(torch.as_tensor(hours.ravel()), [z])[:, 0].view(S, HOURS, H, W).mean(1)
-            for name, e in (("daily2", fore), ("daily_climate2", normal)):
-                out[name][at_] = (coarse(e - true).square() * small).mean((-2, -1)).cpu().numpy()
+            over = lambda e: (e * small).mean((-2, -1)).cpu().numpy()  # noqa: E731
+            out["daily2"][at_], out["daily_climate2"][at_] = over(coarse(fore.mean(1) - true).square()), over(coarse(normal - true).square())
+            if M > 1:
+                out["daily_spread2"][at_] = over(coarse(fore).var(1))
             if "boards" in on:
                 own = world.pairs(m.k, m.x).cpu()
                 for s in range(S):
@@ -243,20 +247,25 @@ def _mean(v) -> float:
 
 
 def table(out: dict, leads=(1, 2, 3, 5, 7, 10)) -> str:
-    """The scores as text."""
-    days = out["rmse2"].shape[1]
+    """The scores as text. "rmse ∞" is the error of the mean of members without end, rmse² − spread² / members: members drawn independently of
+    each other leave a part of their noise in the mean, which those of w16 (their noise adds up to nothing on the first day) do not."""
+    days, M = out["rmse2"].shape[1], int(out["members"])
     leads = [d for d in leads if d <= days]
     rows = ["day               " + "".join(f"{d:>9d}" for d in leads)]
     if short := int(np.isnan(out["rmse2"][:, -1, 0]).sum()):
         rows.insert(0, f"NOT ALL HOLD: {short} of {len(out['rmse2'])} forecasts end before day {days}")
     root = lambda a, d, *i: float(np.sqrt(_mean(a[(slice(None), d - 1, *i)])))  # noqa: E731
+    many = lambda a, s, d, *i: float(np.sqrt(max(root(a, d, *i) ** 2 - root(s, d, *i) ** 2 / M, 0)))  # noqa: E731
     for j, v in enumerate(SCORED):
         rows.append(f"{v:6s} rmse       " + "".join(f"{root(out['rmse2'], d, j):9.4g}" for d in leads))
         rows.append(f"{v:6s} climate    " + "".join(f"{root(out['climate2'], d, j):9.4g}" for d in leads))
         rows.append(f"{v:6s} CRPS       " + "".join(f"{_mean(out['crps'][:, d - 1, j]):9.4g}" for d in leads))
-        if np.isfinite(out["spread2"]).any():
+        if M > 1:
+            rows.append(f"{v:6s} rmse ∞     " + "".join(f"{many(out['rmse2'], out['spread2'], d, j):9.4g}" for d in leads))
             rows.append(f"{v:6s} spread/err " + "".join(f"{root(out['spread2'], d, j) / root(out['rmse2'], d, j):9.2f}" for d in leads))
     rows.append("z500 daily means, 5.625°: rmse  " + "".join(f"{root(out['daily2'], d):9.4g}" for d in leads))
+    if M > 1:
+        rows.append("                       rmse ∞   " + "".join(f"{many(out['daily2'], out['daily_spread2'], d):9.4g}" for d in leads))
     rows.append("                       climate  " + "".join(f"{root(out['daily_climate2'], d):9.4g}" for d in leads))
     if np.isfinite(out["shown"]).any():
         rows.append("deep pairs of the drawn board that the field shows: " + " ".join(f"{_mean(out['shown'][:, d - 1]):.2f}" for d in leads))
