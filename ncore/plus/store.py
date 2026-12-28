@@ -7,6 +7,8 @@ One time is 67 maps on 120 × 240 points (``CHANNELS``: z, t, u, v, q on 13 pres
     ROOT/fixed.npz           the ground: surface geopotential, land, the height's spread inside a cell
     ROOT/state/YEAR.npy      float16 [times of the year, C, H, W], every six hours:   5.6 GB a year
     ROOT/need/YEAR.npy       int8, what the core's day from this time lacked (truth 24 h later − core):   2.8 GB a year
+    ROOT/board/YEAR.npy      float16 [times, 36, 32, 64], the topology of every state (``board``):   0.2 GB a year
+    ROOT/cell/YEAR.npy       uint8 [times, 12, 32, 64], the same as one class per kind and cell
     ROOT/*/YEAR.ok.npy       which times are there (the files are sparse; an interrupted stage goes on where it stopped)
     ROOT/climate.pt          the seasonal cycle of every point for each of the four hours
 
@@ -30,6 +32,7 @@ from ncore.plus.sphere import rows_of, shift_rows
 LEVELS = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)
 CHANNELS = [f"{v}{p}" for v in "ztuvq" for p in LEVELS] + ["sp", "t2m"]
 C, H, W = len(CHANNELS), 120, 240
+KINDS = {"state": (np.float16, (C, H, W)), "need": (np.int8, (C, H, W)), "board": (np.float16, (36, 32, 64)), "cell": (np.uint8, (12, 32, 64))}
 START = dt.datetime(1959, 1, 1)
 YEAR = 365.2425  # days
 WIDEST = 50.0  # the largest need in units that a byte still tells
@@ -87,11 +90,11 @@ class Store:
         return os.path.join(self.root, *names)
 
     # ------------------------------------------------------------------ files of a year
-    def create(self, kind: str, year: int, dtype) -> None:
+    def create(self, kind: str, year: int) -> None:
         os.makedirs(self.path(kind), exist_ok=True)
-        f, T = self.path(kind, f"{year}.npy"), first_of(year + 1) - first_of(year)
+        f, T, (dtype, shape) = self.path(kind, f"{year}.npy"), first_of(year + 1) - first_of(year), KINDS[kind]
         if not os.path.exists(f):
-            np.lib.format.open_memmap(f, mode="w+", dtype=dtype, shape=(T, C, H, W)).flush()  # sparse until it is written
+            np.lib.format.open_memmap(f, mode="w+", dtype=dtype, shape=(T, *shape)).flush()  # sparse until it is written
             np.save(self.path(kind, f"{year}.ok.npy"), np.zeros(T, bool))
 
     def ok(self, kind: str, year: int) -> np.ndarray:
@@ -113,8 +116,7 @@ class Store:
             return self._files[kind, year]
 
     def read(self, kind: str, ks, out: np.ndarray | None = None) -> np.ndarray:
-        first = self._open(kind, year_of(ks[0]))
-        out = np.empty((len(ks), C, H, W), first.dtype) if out is None else out
+        out = np.empty((len(ks), *KINDS[kind][1]), KINDS[kind][0]) if out is None else out
         for i, k in enumerate(ks):
             y = year_of(k)
             out[i] = self._open(kind, y)[int(k) - first_of(y)]
@@ -193,7 +195,7 @@ def download(root: str, years, workers: int = 16, days: tuple[int, int] | None =
             st.mark("state", k[keep])
 
         for y in years:
-            st.create("state", y, np.float16)
+            st.create("state", y)
             k0, k1 = span(y)
             there, first = st.ok("state", y), first_of(y)
             todo = [c for c in range(k0 // n, (k1 - 1) // n + 1) if not there[max(c * n, k0) - first: min((c + 1) * n, k1) - first].all()]
@@ -244,7 +246,8 @@ class Feed:
         pin = self.device.type == "cuda"
         out, jobs = [], []
         for kind, off in self.parts:
-            raw = torch.empty((len(ks), C, H, W), dtype=torch.float16 if kind == "state" else torch.int8, pin_memory=pin)
+            dtype, shape = KINDS[kind]
+            raw = torch.empty((len(ks), *shape), dtype=torch.from_numpy(np.empty(0, dtype)).dtype, pin_memory=pin)
             v = raw.numpy()
             jobs += [pool.submit(self.store.read, kind, ks[i:i + 1] + off, v[i:i + 1]) for i in range(len(ks))]
             out.append(raw)
@@ -289,7 +292,7 @@ def at_random(ks, batch: int, steps: int, seed: int, start: int = 0):
 def year_waves(k: torch.Tensor, waves: int = 2) -> torch.Tensor:
     """[B, 1 + 2 waves]: 1, cos and sin of the year and its halves."""
     g = season(k)[:, None] * torch.arange(1, waves + 1, device=k.device)
-    return torch.cat([torch.ones_like(g[:, :1]), g.cos(), g.sin()], 1)
+    return torch.cat([g.new_ones(len(g), 1), g.cos(), g.sin()], 1)
 
 
 class Climate(nn.Module):

@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from ncore.devcheck import DeviceCheck
+from ncore.dynamics.sigma_dual import BlowUp
 from ncore.plus.core import CoreDay
 from ncore.plus.sphere import SparseMap, rows_of
 from ncore.plus.store import CHANNELS, LEVELS, C, H, W, at, group
@@ -81,3 +82,20 @@ def test_everything_moves_with_the_module(cache, monkeypatch):
 
 def test_the_channels():
     assert C == 67 and CHANNELS[at("t850")] == "t850" and group("q") == slice(52, 65)
+
+
+def test_a_day_that_does_not_hold_is_taken_again(day, monkeypatch):
+    """With a half and with a quarter of the step; then it is given up."""
+    x, asked = an_atmosphere(), []
+
+    def go(x, normal_t, hours, n, steps):
+        asked.append(steps)
+        if len(asked) == 1:
+            raise BlowUp("too fast")
+        return [x * (float("nan") if len(asked) == 2 else 1.0)]
+
+    monkeypatch.setattr(day, "_go", go)
+    assert torch.equal(day(x, None), x) and asked == [16, 32, 64]
+    monkeypatch.setattr(day, "_go", lambda x, *a: [x * float("nan")])
+    with pytest.raises(BlowUp):
+        day(x, None)

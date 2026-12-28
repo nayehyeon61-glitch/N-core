@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ncore.dynamics.sigma_dual import SigmaDualCore
+from ncore.dynamics.sigma_dual import BlowUp, SigmaDualCore
 from ncore.manifold import ManifoldOperators, SphereMesh
 from ncore.model.riemann_gcm import RiemannianGCM
 from ncore.physics import ColumnPhysics
@@ -54,6 +54,7 @@ class CoreDay(nn.Module):
         self.core = SigmaDualCore(ops, maps.scalar_to_mesh(torch.as_tensor(fixed["orography"])), hyperdiffusion_tau_s=3 * 3600.0,
                                   t_ref=np.interp(np.log(SIGMA_CENTRES), np.log(np.array(LEVELS) / 1000.0), np.asarray(t_ref, float)), **DUAL)
         self.core.flux_continuity = self.core.exact_harmonic = True
+        self.core.cfl_split_max = 8  # strong jets ask for 2 or 3; more is a state that has gone astray
         # The anticipated potential vorticity diffuses it along the stream by ½ τ |u|². w16's hour damps the smallest vortices of level 4
         # in a jet within 20 minutes; those of level 5 it would damp in 5, faster than an explicit step can follow (a 90 m/s jet over the
         # Pacific blew up within three hours), so τ falls with the square of the cells' size and the grid scale lives as long on every level
@@ -73,13 +74,22 @@ class CoreDay(nn.Module):
     @torch.no_grad()
     def forward(self, x: torch.Tensor, normal_t: torch.Tensor, hours: float = 24.0, on_the_way: int = 0):
         """x [B, C, H, W] in physical units, ``normal_t`` [B, 13, H, W] the climate's temperature of the date → the state ``hours`` later
-        with t2m as it was; ``on_the_way`` = n: the list of the states after every n-th part of the time instead."""
+        with t2m as it was; ``on_the_way`` = n: the list of the states after every n-th part of the time instead. A time that does not
+        hold is gone through again with steps of a half and of a quarter; after that ``BlowUp``."""
+        for finer in (1, 2, 4):
+            try:
+                out = self._go(x, normal_t, hours, on_the_way or 1, finer * max(1, round(self.steps * hours / 24)))
+            except BlowUp:
+                continue
+            if all(bool(y.isfinite().all()) for y in out):
+                return out if on_the_way else out[-1]
+        raise BlowUp(f"{hours:.0f} hours of the core do not hold from {len(x)} states, not even with a quarter of the step")
+
+    def _go(self, x, normal_t, hours, n, steps):
         f = self.fields(x)
         s0 = self.core.nnmi(self._encode_sigma(f))
         bc = {"ts": self.column.surface_temperature(self.remap.scalar_to_mesh(f["t2m"])),
               "t_ref_p": self.remap.scalar_to_mesh(normal_t), "ln_p": self.ln_p_levels}
-        steps = max(1, round(self.steps * hours / 24))
-        n = on_the_way or 1
         if steps % n:
             raise ValueError(f"{steps} steps do not fall into {n} parts")
         passed = []
@@ -95,7 +105,7 @@ class CoreDay(nn.Module):
             y[:, at("sp")] += inc["sp"]
             y[:, group("q")] = y[:, group("q")].clamp_min(0)
             out.append(y)
-        return out if on_the_way else out[-1]
+        return out
 
 
 def _centres() -> np.ndarray:
