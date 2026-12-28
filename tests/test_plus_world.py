@@ -126,8 +126,9 @@ def test_nothing_is_left_behind_on_the_way_to_a_gpu(there, plus_root):
     d, run = there
     w = World(d, run, "full", core=Still(), flow_steps=1).eval()
     with DeviceCheck(models=[w], root=os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))) as c:
-        judge(w, Store(d), plus_root[1][DAY:DAY + 1], members=2, days=1, batch=2, log=lambda s: None)
+        out = judge(w, Store(d), plus_root[1][DAY:DAY + 1], members=2, days=1, batch=2, log=lambda s: None)
     assert not c.sites and not c.host, c.report()
+    assert all(np.isfinite(out[n]).all() for n in ("deep", "shown", "own", "chance")) and "by another member" in table(out)
 
 
 def test_half_precision(there, plus_root, monkeypatch):
