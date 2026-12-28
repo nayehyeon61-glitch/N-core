@@ -39,6 +39,8 @@ OPTS=(--root "$ROOT" --run "$RUN" --size "$SIZE" --orography "$ORO" --batch "${B
       --train "${TRAIN:-1979-2016}" --unseen "${UNSEEN:-2010,2013,2016}" --choose "${CHOOSE:-2017}" --judge "${JUDGE:-2018,2019}")
 read -r -a MORE <<< "${MORE:-}"          # e.g. MORE="--compile --members 16"
 mkdir -p "$RUN/logs"
+exec 9> "$RUN/.lock"                     # held as long as this run or anything it has started lives
+flock -n 9 || { echo "another run is at work in $RUN: this one ends here, the other goes on"; exit 1; }
 
 stage() {  # stage NAME [options]: its words go to the screen and to the log
   local log="$RUN/logs/$1${3:+_$3}.log"
