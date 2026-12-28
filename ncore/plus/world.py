@@ -73,8 +73,14 @@ class Rides:
     def day(self, board, had, word, winds, seeds) -> torch.Tensor:
         parts = [None if v is None else v.numpy() for v in (board, had, word, winds)]
         jobs = [tuple(None if v is None else v[i] for v in parts) + (int(s),) for i, s in enumerate(seeds)]
-        got = [_one(*j) for j in jobs] if self.pool is None else [f.result() for f in [self.pool.submit(_one, *j) for j in jobs]]
-        return torch.from_numpy(np.stack(got))
+        if self.pool is not None:
+            return torch.from_numpy(np.stack([f.result() for f in [self.pool.submit(_one, *j) for j in jobs]]))
+        n = torch.get_num_threads()
+        torch.set_num_threads(1)  # as in the pool: sums over more threads round differently, and what is drawn turns on the last digit
+        try:
+            return torch.from_numpy(np.stack([_one(*j) for j in jobs]))
+        finally:
+            torch.set_num_threads(n)
 
 
 # ---------------------------------------------------------------------- the forecast
