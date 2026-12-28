@@ -43,6 +43,7 @@ from torch import nn
 
 from ncore.dynamics.columns import ContinuousColumns
 from ncore.dynamics.primitive import CP_DRY, GRAVITY, KAPPA, OMEGA, R_DRY, StateOps
+from ncore.dynamics.helmholtz import Chebyshev
 from ncore.dynamics.sigma import SigmaPrimitiveEquations, SigmaState
 from ncore.manifold.trisk import DualMesh
 
@@ -210,18 +211,26 @@ class SigmaDualCore(SigmaPrimitiveEquations):
         reg("n_edge", d.n_e)  # unit direction i1 → i2 at the crossing point
         self.register_buffer("edge_i1", torch.as_tensor(i1, dtype=torch.long), persistent=False)
         self.register_buffer("edge_i2", torch.as_tensor(i2, dtype=torch.long), persistent=False)
-        # A's cell Laplacian Δ_A = DIV∘GRAD: −A Δ_A is symmetric; its eigenmodes carry the Helmholtz solve and NNMI
+        # A's cell Laplacian Δ_A = DIV∘GRAD: −A Δ_A is symmetric; its eigenmodes carry the Helmholtz solve and NNMI. Without
+        # dense matrices (``ManifoldOperators(mesh, dense=False)``, the way to mesh level 6) both go by Chebyshev iteration
         LA = (d.DIV @ d.GRAD).tocsr()
-        K = -(sp.diags(d.area_cell) @ LA).toarray()
-        K = 0.5 * (K + K.T)
         sq = np.sqrt(d.area_cell)
-        mu, U = np.linalg.eigh(K / sq[:, None] / sq[None, :])
-        mu = np.maximum(mu, 0.0)
-        mu[0] = 0.0
-        reg("hm_fwd", sq[:, None] * U)
-        reg("hm_inv", (U / sq[:, None]).T)
-        reg("hm_mu", mu)
-        self.lambda_cells = float(mu[-1])
+        self.helmholtz = None
+        if ops.K_dense is None:
+            KA = -(sp.diags(sq) @ LA @ sp.diags(1 / sq))
+            self.lambda_cells = float(spl.eigsh(0.5 * (KA + KA.T), k=1, which="LA", tol=1e-6)[0][0])
+            self.LAP = Stencil(LA, dt)
+            self.helmholtz = Chebyshev(self.LAP, self.vm_c2.tolist(), self.lambda_cells)
+        else:
+            K = -(sp.diags(d.area_cell) @ LA).toarray()
+            K = 0.5 * (K + K.T)
+            mu, U = np.linalg.eigh(K / sq[:, None] / sq[None, :])
+            mu = np.maximum(mu, 0.0)
+            mu[0] = 0.0
+            reg("hm_fwd", sq[:, None] * U)
+            reg("hm_inv", (U / sq[:, None]).T)
+            reg("hm_mu", mu)
+            self.lambda_cells = float(mu[-1])
         # B's rotational operator CURL∘SKEW = ½ CURL CURLᵀ (≥ 0, symmetric in triangle areas; L_r = −SKEW∘CURL
         # maps SKEW ψ to −SKEW(CURL SKEW ψ)): μ₁ = its l = 1 eigenvalue, so (L_r + μ₁) SKEW ψ₁ = 0 for B's rotations
         KB = (sp.diags(d.area_tri) @ (d.CURL @ d.SKEW)).tocsr()
@@ -786,9 +795,12 @@ class SigmaDualCore(SigmaPrimitiveEquations):
             return s
         g = self.linear_geopotential(s.temp, s.lnps)
         rhs = self.DIV(s.u) - gamma * self.lap_cells(g)
-        r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd
-        r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :])
-        delta = self._vmat(self.vm_E, r @ self.hm_inv)
+        if self.helmholtz is not None:
+            r = self.helmholtz(self._vmat(self.vm_Einv, rhs), gamma)
+        else:
+            r = self._vmat(self.vm_Einv, rhs) @ self.hm_fwd
+            r = r / (1 + gamma**2 * self.vm_c2[:, None] * self.hm_mu[None, :]) @ self.hm_inv
+        delta = self._vmat(self.vm_E, r)
         temp = s.temp + gamma * self._vmat(self.A_lin, delta)
         lnps = s.lnps + gamma * (delta * self.b_lin[:, None]).sum(-2)
         u = s.u - gamma * self.GRAD(self.linear_geopotential(temp, lnps))
@@ -1064,9 +1076,24 @@ class SigmaDualCore(SigmaPrimitiveEquations):
     def nnmi(self, s: SigmaDualState, n_iter: int = 3, period_cutoff_h: float | None = None, relax: float = 1.0,
              forcing=None) -> SigmaDualState:
         """Machenhauer's nonlinear normal-mode initialisation (``ncore.dynamics.initialization``, method "modes") with
-        δ = DIV u on A's cells: the δ correction enters the wind as GRAD Δ_A⁻¹ (a divergent wind, ζ untouched)."""
-        from ncore.dynamics.initialization import _adiabatic, fast_mode_mask
+        δ = DIV u on A's cells: the δ correction enters the wind as GRAD Δ_A⁻¹ (a divergent wind, ζ untouched). Without
+        the eigenmodes the cut-off is the smooth one of ``initialization`` (method "helmholtz", 6 h): with H = 1 − γ²c²Δ_A
+        and γ = 1/ω_c, χ = −γ² H⁻¹ ġ and w = γ² H⁻¹ δ̇ in the vertical modes, one solve each."""
+        from ncore.dynamics.initialization import DEFAULT_CUTOFF_H, _adiabatic, fast_mode_mask
 
+        if self.helmholtz is not None:
+            gamma = (DEFAULT_CUTOFF_H["helmholtz"] if period_cutoff_h is None else period_cutoff_h) * 3600.0 / (2 * np.pi)
+            moves = relax * gamma**2 * (self.vm_c2 > 1e-8 * self.vm_c2.max()).to(self.vm_c2.dtype)[:, None]
+            for _ in range(n_iter):
+                with _adiabatic(self):
+                    Fs = self.tendency(s)
+                if forcing is not None:
+                    Fs = Fs + forcing(s)
+                r = torch.stack([-self.linear_geopotential(Fs.temp, Fs.lnps), self.DIV(Fs.u)])
+                chi, w = self._vmat(self.vm_E, moves * self.helmholtz(self._vmat(self.vm_Einv, r), gamma, tol=1e-4))
+                s = SigmaDualState(s.u + self.GRAD(chi), s.temp + self._vmat(self.A_lin, w), s.q,
+                                   s.lnps + (w * self.b_lin[:, None]).sum(-2))
+            return s
         mask = fast_mode_mask(self, 12.0 if period_cutoff_h is None else period_cutoff_h)
         one = torch.ones((), dtype=self.vm_c2.dtype)
         inv_c2 = torch.where(mask, relax / torch.where(mask, self.vm_c2[:, None].expand_as(mask), one), 0.0)

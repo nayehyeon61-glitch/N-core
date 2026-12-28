@@ -229,16 +229,21 @@ class SigmaPrimitiveEquations(nn.Module):
         assert np.allclose(lam.imag, 0, atol=1e-6 * np.abs(lam).max()), lam
         assert np.all(lam.real < 1e-5 * np.abs(lam).max()), lam
         lam, E = np.minimum(lam.real, 0.0), E.real
-        Mh = ops.mass.double().cpu().numpy()
-        Kd = ops.K_dense.double().cpu().numpy()
-        mu, U = np.linalg.eigh(Kd / np.sqrt(Mh)[:, None] / np.sqrt(Mh)[None, :])
-        mu = np.maximum(mu, 0)
+        if ops.K_dense is None:  # no eigenmodes (SigmaDualCore solves by iteration): the fastest vertical modes first
+            order = np.argsort(lam, kind="stable")
+            lam, E = lam[order], E[:, order]
         reg("t_ref", t_ref)
         reg("A_lin", A)
         reg("b_lin", b)
         reg("vm_E", E)
         reg("vm_Einv", np.linalg.inv(E))
         reg("vm_c2", -lam)
+        if ops.K_dense is None:
+            return
+        Mh = ops.mass.double().cpu().numpy()
+        Kd = ops.K_dense.double().cpu().numpy()
+        mu, U = np.linalg.eigh(Kd / np.sqrt(Mh)[:, None] / np.sqrt(Mh)[None, :])
+        mu = np.maximum(mu, 0)
         reg("hm_fwd", np.sqrt(Mh)[:, None] * U)
         reg("hm_inv", (U / np.sqrt(Mh)[:, None]).T)
         reg("hm_mu", mu)
