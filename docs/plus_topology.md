@@ -79,6 +79,9 @@ LEVEL=6 ROOT=data/plus_1p5_l6 bash scripts/run_plus_topology.sh  # 코어를 120
 STAGES="panel" BASES="c" bash scripts/run_plus_topology.sh       # 셋째 바탕 망. 뒤이어 temper.pt와 seeds.pt를 지우고 gauge부터 다시
 ```
 
+**GPU 메모리**(절반 정밀도, 이 기계에서 셈한 값이고 check가 실제로 잰다): 배움 한 건에 s 1.4 GB, m 3.5 GB, l 6.5 GB이고, 망과 그
+기울기에 s 0.6, m 2.7, l 6.8 GB가 더 든다. 기본값(m, 16건씩)은 60 GB쯤이다. l은 16건이면 카드를 넘으니 `--save-memory`가 필요하다.
+
 `RUN=…`으로 결과 자리를 따로 주면 여러 벌을 견줄 수 있다. 코어가 만든 자료(`ROOT`)는 단계(LEVEL)가 같으면 함께 쓴다.
 
 ## 5. 보면서 판단할 것

@@ -227,7 +227,7 @@ def made(a, net):
     return net
 
 
-def first_of_run(a, F, names=None) -> First:
+def first_of_run(a, F) -> First:
     bases = sorted(f for f in os.listdir(a.run) if f.startswith("panel_") and f.endswith(".pt"))
     if not bases:
         raise SystemExit(f"no panel_*.pt in {a.run}: first the stage panel")
@@ -511,11 +511,14 @@ def hours(a, b):
     def pace(name, step, times, size):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        for i in range(12):
-            if i == 4:
-                torch.cuda.synchronize()
-                t0 = time.time()
-            step()
+        try:
+            for i in range(12):
+                if i == 4:
+                    torch.cuda.synchronize()
+                    t0 = time.time()
+                step()
+        except torch.cuda.OutOfMemoryError:
+            raise SystemExit(f"NOT OK: {name}, {size} does not fit on this card. A smaller --batch, or --save-memory.")
         torch.cuda.synchronize()
         s = (time.time() - t0) / 8
         total[name] = s * times / 3600
