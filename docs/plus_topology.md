@@ -20,6 +20,23 @@
 
 리눅스, 파이썬 3.11 이상, NVIDIA 드라이버 580 이상(지금 PyTorch의 리눅스판이 CUDA 13으로 지어졌다)을 기준으로 한다.
 
+**한 번에 다 하기.** `ROOT`만 그 기계의 NVMe로 바꾸어 통째로 붙여 넣는다. 받기, 설치, 시험, 확인(2번), 본 실행(3번)을 차례로 하고, 하나라도
+어긋나면 거기서 멈춘다. 끊기면 같은 명령을 다시 준다. 끝낸 곳부터 이어지고, 한 번 `OK`가 난 확인은 다시 하지 않는다.
+
+```bash
+export ROOT=/data/plus_1p5; cd ~ \
+&& { [ -d n-core-1p5 ] || git clone -b claude/project-thread-nmvuxp https://github.com/nayehyeon61-glitch/n-core.git n-core-1p5; } \
+&& cd n-core-1p5 && git pull \
+&& python3 -m venv .venv && source .venv/bin/activate \
+&& pip install torch && pip install -e ".[test]" scipy \
+&& python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))" \
+&& python -m pytest tests/test_plus_*.py \
+&& { nohup bash scripts/run_plus_topology.sh >> plus.out 2>&1 & } \
+&& tail -F plus.out
+```
+
+**나누어 하기.**
+
 ```bash
 git clone -b claude/project-thread-nmvuxp https://github.com/nayehyeon61-glitch/n-core.git
 cd n-core
@@ -63,7 +80,7 @@ STAGES="data climate core annihilate pairs panel gauge word operator tune verdic
 tail -f plus.out                                     # Ctrl-C로 나가도 학습은 계속된다
 ```
 
-며칠 걸릴 수 있어 `nohup`으로 돌린다. `STAGES`를 주지 않으면 check부터 다시 한다.
+며칠 걸릴 수 있어 `nohup`으로 돌린다. 한 `RUN`에는 한 번에 하나만 돌고, 두 번째 것은 스스로 물러난다.
 
 **끊기면 같은 명령을 다시 주면 된다.** 자료와 코어의 하루는 끝낸 곳부터, 학습은 마지막 15분 안의 저장점부터 같은 순서로
 이어진다. 나누어 돌리려면 `STAGES="data climate core annihilate pairs"`, 그다음 `STAGES="panel gauge word operator"`,
