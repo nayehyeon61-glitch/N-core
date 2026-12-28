@@ -62,7 +62,8 @@ def _one(board, had, word, winds, seed):
 
 
 class Rides:
-    """``Ride.day`` for a batch, member by member with a seed each, so that the boards do not depend on the number of ``workers`` (0: here)."""
+    """``Ride.day`` for a batch, member by member with a seed each, so that the boards do not depend on the number of ``workers``. 0: here, with
+    all the threads of this process; sums over many threads round differently, and what is drawn turns on the last digit."""
 
     def __init__(self, depths, ranks, workers: int = 0):
         self.pool = cf.ProcessPoolExecutor(workers, mp.get_context("spawn"), _ready, (depths, ranks)) if workers else None
@@ -73,14 +74,8 @@ class Rides:
     def day(self, board, had, word, winds, seeds) -> torch.Tensor:
         parts = [None if v is None else v.numpy() for v in (board, had, word, winds)]
         jobs = [tuple(None if v is None else v[i] for v in parts) + (int(s),) for i, s in enumerate(seeds)]
-        if self.pool is not None:
-            return torch.from_numpy(np.stack([f.result() for f in [self.pool.submit(_one, *j) for j in jobs]]))
-        n = torch.get_num_threads()
-        torch.set_num_threads(1)  # as in the pool: sums over more threads round differently, and what is drawn turns on the last digit
-        try:
-            return torch.from_numpy(np.stack([_one(*j) for j in jobs]))
-        finally:
-            torch.set_num_threads(n)
+        got = [_one(*j) for j in jobs] if self.pool is None else [f.result() for f in [self.pool.submit(_one, *j) for j in jobs]]
+        return torch.from_numpy(np.stack(got))
 
 
 # ---------------------------------------------------------------------- the forecast

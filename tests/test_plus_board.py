@@ -74,7 +74,7 @@ def test_the_ride_keeps_to_the_word(plus_root, plus_sphere):
     word = r.classes.width.permute(0, 2, 1)[None, None, ..., None].expand(2, HOURS, -1, -1, -1, 64).contiguous()
     north, east = shares(rows_of(H), LON)
     winds = 5 * (north @ x[:2, None, WINDS].expand(-1, HOURS, -1, -1, -1) @ east.T)
-    a = Rides(d, z["ranks"]).day(b[:2], None, word, winds, [3, 4])
+    a = Rides(d, z["ranks"], workers=1).day(b[:2], None, word, winds, [3, 4])
     assert a.shape == (2, HOURS, 3 * K, 32, 64) and not torch.equal(a[0], a[1])
     deep = float(np.log1p(0.8))
     asked = word[:, -1, :, r.classes.PARTS + 4:].sum(2).sum((0, 2, 3))
