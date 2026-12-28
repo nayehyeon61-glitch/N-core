@@ -49,6 +49,8 @@ STAGES="check" bash scripts/run_plus_topology.sh
 bash scripts/run_plus_topology.sh                    # check부터 verdict까지 차례로
 ```
 
+며칠 걸릴 수 있으니 `tmux` 안에서 돌리거나 `nohup bash scripts/run_plus_topology.sh > plus.out 2>&1 &`로 돌린다.
+
 **끊기면 같은 명령을 다시 주면 된다.** 자료와 코어의 하루는 끝낸 곳부터, 학습은 마지막 15분 안의 저장점부터 같은 순서로
 이어진다. 나누어 돌리려면 `STAGES="data climate core annihilate pairs"`, 그다음 `STAGES="panel gauge word operator"`,
 마지막에 `STAGES="tune verdict"`로 준다.

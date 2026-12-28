@@ -282,7 +282,7 @@ def gauge(a):
         left = one.gauge(F, (d for d, _ in seen(a, F, st, ks[:: max(1, len(ks) // 2000)], a.batch)))
         torch.save(one.temper.cpu(), t)
         say(f"{len(one.bases)} bases on unseen days leave " + ", ".join(f"{v} {float(left[ps.at(v)]):.3f}" for v in SCORED)
-            + f"; σ² was {float(one.temper.exp().mean()):.2f} of what it should be")
+            + f"; the square of what they miss is {float(one.temper.exp().mean()):.2f} times what σ² had said (now put right)")
     if not os.path.exists(s):
         one, law = first_of_run(a, F), Seeds(F.coefficients).to(a.device)
         law.begin()
