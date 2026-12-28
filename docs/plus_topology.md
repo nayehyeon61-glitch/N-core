@@ -18,15 +18,24 @@
 
 ## 1. 준비
 
+리눅스, 파이썬 3.11 이상, NVIDIA 드라이버 580 이상(지금 PyTorch의 리눅스판이 CUDA 13으로 지어졌다)을 기준으로 한다.
+
 ```bash
-git clone https://github.com/nayehyeon61-glitch/n-core && cd n-core
-git checkout claude/project-thread-nmvuxp
-pip install -e ".[test]" scipy            # torch는 그 기계의 CUDA에 맞는 2.4 이상
+git clone -b claude/project-thread-nmvuxp https://github.com/nayehyeon61-glitch/n-core.git
+cd n-core
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch
+pip install -e ".[test]" scipy
+
+python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
 python -m pytest tests/test_plus_*.py     # 몇 분. 모두 통과해야 한다
+
+export ROOT=/data/plus_1p5                # 자료를 둘 곳: 그 기계 안의 NVMe
+mkdir -p "$ROOT" && df -h "$ROOT"         # 빈자리 360 GB 이상
 ```
 
 - **디스크**: 한 해에 약 9 GB, 1979–2019년이면 약 360 GB. 배움 한 건마다 12 MB를 읽으므로 **그 기계 안의 NVMe**여야 한다
-  (네트워크 볼륨이면 GPU가 자료를 기다린다). 자리는 `ROOT=/빠른/디스크/plus_1p5`로 정한다.
+  (네트워크 볼륨이면 GPU가 자료를 기다린다). 새 터미널을 열면 `source .venv/bin/activate`와 `export ROOT=…`를 다시 준다.
 - **메모리**: 64 GB 이상을 권한다. CPU 코어는 16개쯤이면 자료 읽기와 2차 패널의 조합 풀기(CPU에서 돈다)에 넉넉하다.
 - 자료는 WeatherBench 2의 공개 ERA5(1.5°, 6시간, 13층)이고 계정이 필요 없다. 받는 양은 약 340 GB다.
 
@@ -49,10 +58,12 @@ STAGES="check" bash scripts/run_plus_topology.sh
 ## 3. 본 실행
 
 ```bash
-bash scripts/run_plus_topology.sh                    # check부터 verdict까지 차례로
+STAGES="data climate core annihilate pairs panel gauge word operator tune verdict" \
+  nohup bash scripts/run_plus_topology.sh > plus.out 2>&1 &
+tail -f plus.out                                     # Ctrl-C로 나가도 학습은 계속된다
 ```
 
-며칠 걸릴 수 있으니 `tmux` 안에서 돌리거나 `nohup bash scripts/run_plus_topology.sh > plus.out 2>&1 &`로 돌린다.
+며칠 걸릴 수 있어 `nohup`으로 돌린다. `STAGES`를 주지 않으면 check부터 다시 한다.
 
 **끊기면 같은 명령을 다시 주면 된다.** 자료와 코어의 하루는 끝낸 곳부터, 학습은 마지막 15분 안의 저장점부터 같은 순서로
 이어진다. 나누어 돌리려면 `STAGES="data climate core annihilate pairs"`, 그다음 `STAGES="panel gauge word operator"`,
