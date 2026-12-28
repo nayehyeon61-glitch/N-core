@@ -105,11 +105,11 @@ class World(nn.Module):
             self.first.temper.copy_(torch.load(file("temper.pt"), map_location="cpu", weights_only=True))
         if n >= 3:
             self.operator, self.seeds = load(Operator(size_of(file("operator.pt"))), file("operator.pt")), Seeds(self.frame.coefficients, file("seeds.pt"))
-        if way == "full":
             z = np.load(os.path.join(root, "pairs.npz"))
+            self.pairs = Pairs(self.frame.sphere, self.frame.climate, z["unit"])
+        if way == "full":
             self.rides = Rides(z["depths"], z["ranks"], workers)
             self.word = load(Word(Frame.TOLD + 2 * C, Frame.NUMBERS, size_of(file("word.pt")), torch.as_tensor(z["width"])), file("word.pt"))
-            self.pairs = Pairs(self.frame.sphere, self.frame.climate, z["unit"])
             north, east = shares(rows_of(H), 360 / W * np.arange(W))
             self.register_buffer("north", north, persistent=False)
             self.register_buffer("east", east, persistent=False)
@@ -184,8 +184,10 @@ def crps(ens: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
 def judge(world: World, store: Store, starts, members: int = 8, days: int = 10, batch: int = 32, seed: int = 0, log=print) -> dict:
     """Scores by start, lead and variable of ``SCORED``: "rmse2" of the ensemble mean, "crps", "spread2" (their variance, unbiased), "climate2" (the
     season's normal); "daily2", "daily_spread2", "daily_climate2": of z500's daily means on the 5.625° grid (6, 12, 18, 24 h); "bias" [starts,
-    days, C, H]: the zonal mean of the ensemble mean − truth; "shown", "own" [starts, days, 12]: how far the fields show the boards they were
-    made for; "members"."""
+    days, C, H]: the zonal mean of the ensemble mean − truth; "members". Of the topology, when the members are drawn: "pairs" [starts, days]: the
+    CRPS of the boards of their fields, ln(1 + depth) cell by cell; "deep" [starts, days, 12]: how many deep pairs a field has for each of
+    nature's (a normal law with nature's power and its rms at every latitude has 1.4: nature gathers the same power in fewer); "shown", "own"
+    [starts, days, 12]: the same boards beside those that were drawn for them (``board.shown``)."""
     F, dev = world.frame, world.frame.area.device
     starts, per = np.asarray(starts), max(1, batch // members)
     ch = [at(v) for v in SCORED]
@@ -193,9 +195,9 @@ def judge(world: World, store: Store, starts, members: int = 8, days: int = 10, 
     mean = lambda e: (e * area).sum((-2, -1)) / W  # noqa: E731
     N, V = len(starts), len(ch)
     out = {n: np.full((N, days, V), np.nan) for n in ("rmse2", "crps", "spread2", "climate2")}
-    out |= {n: np.full((N, days), np.nan) for n in ("daily2", "daily_spread2", "daily_climate2")}
-    out["members"] = np.array(members)
-    out |= {"bias": np.full((N, days, C, H), np.nan, np.float32), "shown": np.full((N, days, 12), np.nan), "own": np.full((N, days, 12), np.nan)}
+    out |= {n: np.full((N, days), np.nan) for n in ("daily2", "daily_spread2", "daily_climate2", "pairs")}
+    out |= {n: np.full((N, days, 12), np.nan) for n in ("deep", "shown", "own")}
+    out |= {"bias": np.full((N, days, C, H), np.nan, np.float32), "members": np.array(members)}
     north, east = (v.to(dev) for v in shares(rows_of(H), 360 / W * np.arange(W)))
     coarse = lambda z: north @ z @ east.T  # noqa: E731
     small = torch.as_tensor(np.cos(np.deg2rad(CLAT)), dtype=torch.float32, device=dev)[:, None]
@@ -229,11 +231,14 @@ def judge(world: World, store: Store, starts, members: int = 8, days: int = 10, 
             out["daily2"][at_], out["daily_climate2"][at_] = over(coarse(fore.mean(1) - true).square()), over(coarse(normal - true).square())
             if M > 1:
                 out["daily_spread2"][at_] = over(coarse(fore).var(1))
-            if "boards" in on:
-                own = world.pairs(m.k, m.x).cpu()
+            if world.way in WAYS[3:]:
+                own, nature = world.pairs(m.k, m.x).view(S, M, 36, len(CLAT), 64), world.pairs(torch.as_tensor(k), truth)
+                out["pairs"][at_] = (crps(own[:, :, :12].transpose(0, 1), nature[:, :12]) * small).mean((1, 2, 3)).cpu().numpy()
+                own, nature = own.cpu(), nature.cpu()
                 for s in range(S):
-                    a, b = shown(on["boards"][s * M:(s + 1) * M, -1], own[s * M:(s + 1) * M])
-                    out["shown"][i + s, d], out["own"][i + s, d] = a.numpy(), b.numpy()
+                    out["deep"][i + s, d] = shown(nature[s].expand(M, -1, -1, -1), own[s])[1].numpy()
+                    if "boards" in on:
+                        out["shown"][i + s, d], out["own"][i + s, d] = (v.numpy() for v in shown(on["boards"][s * M:(s + 1) * M, -1], own[s]))
         z = SCORED.index("z500")
         far = lambda v: " ".join(f"{np.sqrt(_mean(v[: i + S, d])):.0f}" for d in range(days))  # noqa: E731
         log(f"starts {i + S}/{N}: z500 rmse {far(out['rmse2'][:, :, z])}; daily, 5.625°: {far(out['daily2'])}")
@@ -267,8 +272,13 @@ def table(out: dict, leads=(1, 2, 3, 5, 7, 10)) -> str:
     if M > 1:
         rows.append("                       rmse ∞   " + "".join(f"{many(out['daily2'], out['daily_spread2'], d):9.4g}" for d in leads))
     rows.append("                       climate  " + "".join(f"{root(out['daily_climate2'], d):9.4g}" for d in leads))
+    line = lambda t, a: rows.append(f"{t:30s}" + "".join(f"{_mean(a[:, d - 1]):9.3g}" for d in leads))  # noqa: E731
+    if np.isfinite(out["pairs"]).any():
+        line("pairs  CRPS", out["pairs"])
+        line("       deep ones over nature's", out["deep"])
     if np.isfinite(out["shown"]).any():
-        rows.append("deep pairs of the drawn board that the field shows: " + " ".join(f"{_mean(out['shown'][:, d - 1]):.2f}" for d in leads))
+        line("       of the drawn, shown", out["shown"])
+        line("       deep ones over the drawn", out["own"])
     return "\n".join(rows)
 
 

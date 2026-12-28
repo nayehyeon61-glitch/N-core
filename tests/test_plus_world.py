@@ -108,6 +108,19 @@ def test_the_scores(there, plus_root):
     assert "NOT ALL HOLD: 2 of 2 forecasts end before day 2" in table(out) and any("over" in s for s in said)
 
 
+def test_the_topology_of_the_members(there, plus_root):
+    """Members that are nature itself have nature's pairs, all of them and no more."""
+    d, run = there
+    w, st, ks = World(d, run, "noboard", core=Still(), flow_steps=1).eval(), Store(d), plus_root[1][DAY:DAY + 1]
+    out = judge(w, st, ks, members=2, days=1, batch=2, log=lambda s: None)
+    assert out["pairs"][0, 0] > 0 and np.isfinite(out["deep"]).all() and np.isnan(out["shown"]).all()
+    assert "deep ones over nature's" in table(out) and "of the drawn" not in table(out)
+    after = Units(d).state(torch.from_numpy(st.read("state", ks + DAY))).repeat(2, 1, 1, 1)
+    w.day = lambda m, generator: (m._replace(k=m.k + DAY, x=after), [after] * 4, {})
+    out = judge(w, st, ks, members=2, days=1, batch=2, log=lambda s: None)
+    assert out["rmse2"].max() < 1e-6 and out["pairs"][0, 0] == 0 and np.isin(out["deep"], (0, 1)).all() and out["deep"].max() == 1
+
+
 def test_nothing_is_left_behind_on_the_way_to_a_gpu(there, plus_root):
     """Every tensor of a forecast day and of its scores is where the world is; and half precision stays within the networks."""
     d, run = there
