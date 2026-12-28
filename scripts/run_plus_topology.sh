@@ -24,6 +24,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 unset NCORE_STENCIL                      # the CPU's way to apply the core's stencils
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 ROOT=${ROOT:-data/plus_1p5}              # the store: a fast local disk (every lesson reads 12 MB)
 SIZE=${SIZE:-m}                          # tiny, s (33 M weights), m (145 M), l (366 M)
 RUN=${RUN:-runs/plus_topology/$SIZE}     # networks, scores, logs

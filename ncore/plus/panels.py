@@ -146,7 +146,10 @@ class First(nn.Module):
 
 
 class Operator(nn.Module):
-    """The creation: ``draw`` leads the seeds z (at the flow's time 0) to r (at 1) along dz/dt = velocity(z, t | what is told)."""
+    """The creation: ``draw`` leads the seeds z (at the flow's time 0) to r (at 1) along dz/dt = velocity(z, t | what is told).
+
+    Of two normal laws with one covariance, seeds and rest, the velocity is known, whatever the covariance: ``by_law`` · z. The network adds
+    to that what start, arrival and boards tell of the rest; one that has learnt nothing gives back the seeds, the rest's law at every scale."""
 
     WAVES, BOARDS = 16, 2  # the boards at 12 and at 24 h
 
@@ -162,8 +165,14 @@ class Operator(nn.Module):
         z = self.paint(boards.to(second.device).flatten(0, 1)).view(B, -1, H, W)
         return torch.cat([second, z * h, h.expand(B, 1, H, W)], 1), torch.cat([numbers, h[:, :, 0, 0]], 1)
 
+    @staticmethod
+    def by_law(t: torch.Tensor) -> torch.Tensor:
+        """Cov(r − z, z_t) / Var(z_t) on the straight way z_t = (1 − t) z + t r between independent z and r of one law."""
+        return (2 * t - 1) / (t.square() + (1 - t).square())
+
     def forward(self, z, t, maps, numbers):
-        return self.maps(self.net(torch.cat([z, maps], 1), torch.cat([numbers, moments(t, self.WAVES)], 1)))
+        told = self.maps(self.net(torch.cat([z, maps], 1), torch.cat([numbers, moments(t, self.WAVES)], 1)))
+        return self.by_law(t).view(-1, 1, 1, 1) * z + told
 
     def loss(self, frame: Frame, r, seeds, maps, numbers, t=None):
         """Flow matching on the straight way from ``seeds`` to r."""

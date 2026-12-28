@@ -77,6 +77,7 @@ bash scripts/run_plus_topology.sh                    # check부터 verdict까지
 ```bash
 SIZE=l MORE="--save-memory" bash scripts/run_plus_topology.sh    # 망 3억 6,600만 개, 연산은 약 2.4배
 TRAIN=1999-2016 bash scripts/run_plus_topology.sh                # 자료 21해, 디스크 약 185 GB
+MORE="--compile" bash scripts/run_plus_topology.sh               # 망을 컴파일. 대개 빨라진다. 오류가 나면 빼면 된다
 LEVEL=6 ROOT=data/plus_1p5_l6 bash scripts/run_plus_topology.sh  # 코어를 120 km로. 코어의 시간은 8배, 첫날 오차는 약 7 % 작다
 STAGES="panel" BASES="c" bash scripts/run_plus_topology.sh       # 셋째 바탕 망. 뒤이어 temper.pt와 seeds.pt를 지우고 gauge부터 다시
 ```
@@ -94,6 +95,8 @@ STAGES="panel" BASES="c" bash scripts/run_plus_topology.sh       # 셋째 바탕
    오르면 `SAMPLES=5e5`로 줄이거나 작은 `SIZE=s`가 낫다.
 3. **word**: `nats a cell in the unseen year`가 `without any knowledge`보다 작아야 조작판이 무엇을 아는 것이다.
 4. **operator**: `with nature's board`가 `without`보다 작아야 위상 조작판이 생성에 실제로 쓰이는 것이다. **이 구조의 핵심 물음**이다.
+   처음 값은 π/2 ≈ 1.57 안팎이다. 규모별 잡음의 법칙만으로 아는 답은 닫힌 식으로 들어 있기 때문이고, 거기서 내려간 만큼이 상태와
+   조작판에서 배운 것이다.
 5. **verdict**: `MORE="--ways core,closure,mean,noboard,full"`로 돌리면 층을 하나씩 켠 점수가 나온다. `noboard`와 `full`의 차이가
    예보에서 조작판이 주는 이득이다.
 

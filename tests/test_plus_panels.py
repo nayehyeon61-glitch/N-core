@@ -127,6 +127,18 @@ def test_the_flow_leads_the_seeds_to_the_rest(frame, plus_sphere):
     assert torch.allclose(r, 2 * z + known, atol=3e-3 * float(r.abs().max()))
 
 
+def test_an_operator_that_has_learnt_nothing_gives_back_the_law(frame, lesson):
+    """Its draws are the seeds, and what it misses is π / 2 for seeds and rest of size 1: the least that is possible without being told more."""
+    op, g = Operator("tiny"), torch.Generator().manual_seed(0)
+    second = frame.second(lesson.k, lesson.x, lesson.a, lesson.before, torch.zeros_like(lesson.y), torch.zeros_like(lesson.y))
+    given = op.given(second, frame.numbers(lesson.k), torch.zeros(2, 2, 36, 32, 64), torch.zeros(2))
+    z, r = torch.randn(lesson.y.shape, generator=g), torch.randn(lesson.y.shape, generator=g)
+    assert torch.allclose(op.draw(z, *given, steps=8), z, rtol=1e-3, atol=1e-5)
+    times = (torch.arange(8) + 0.5) / 8
+    missed = [float(op.loss(frame, r, z, *given, t=times[i:i + 2])[0].detach()) for i in range(0, 8, 2)]
+    assert np.mean(missed) == pytest.approx(np.pi / 2, rel=0.01)
+
+
 def test_the_operator_learns_and_sees_the_board(frame, lesson):
     torch.manual_seed(0)
     way = frame.told(lesson.k, lesson.x, lesson.a, lesson.before)[:, 2 * C:3 * C]
@@ -138,8 +150,8 @@ def test_the_operator_learns_and_sees_the_board(frame, lesson):
     maps, numbers = op.given(second, frame.numbers(lesson.k), boards, torch.tensor([True, False]))
     assert maps[0, -13:-1].sum() == 1 and maps[1, -13:-1].sum() == 0 and maps[:, -1].mean((1, 2)).tolist() == [1, 0]
     seeds, opt, seen = torch.randn_like(lesson.y), torch.optim.Adam(op.parameters(), 3e-3), []
-    for _ in range(12):
-        loss, _ = op.loss(frame, lesson.y, seeds, maps, numbers)
+    for _ in range(13):  # always at the same times of the flow, so that its misses can be compared
+        loss, _ = op.loss(frame, lesson.y, seeds, maps, numbers, t=torch.tensor([0.3, 0.7]))
         opt.zero_grad()
         loss.backward()
         opt.step()
