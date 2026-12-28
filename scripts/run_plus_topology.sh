@@ -2,7 +2,8 @@
 # The + version of the three-layer world (w16/w17: probability, topology board, flow-matching operator) at 1.5° on one GPU of
 # 96 GB (asked 2026-12-28 11:00 KST; design.md §65.75, how to use it: docs/plus_topology.md).
 #
-#   bash scripts/run_plus_topology.sh                       everything in turn; a second call goes on where the first was cut off
+#   bash scripts/run_plus_topology.sh                       everything in turn; a second call goes on where the first was cut off (a check
+#                                                           that came to its OK is not made again)
 #   STAGES="check" bash scripts/run_plus_topology.sh        first of all: does this GPU do what the CPU does, and how long will it take?
 #
 #   check       six days of January 2015: the core on CPU and GPU, the whole chain with tiny networks, the pace of the real ones
@@ -29,7 +30,10 @@ ROOT=${ROOT:-data/plus_1p5}              # the store: a fast local disk (every l
 SIZE=${SIZE:-m}                          # tiny, s (33 M weights), m (145 M), l (366 M)
 RUN=${RUN:-runs/plus_topology/$SIZE}     # networks, scores, logs
 BASES=${BASES:-"a b"}                    # the base networks of layer 1; more of them can be added later (then remove temper.pt, seeds.pt)
-STAGES=${STAGES:-"check data climate core annihilate pairs panel gauge word operator tune verdict"}
+if [ -z "${STAGES:-}" ]; then
+  STAGES="check data climate core annihilate pairs panel gauge word operator tune verdict"
+  if grep -qs "OK: with two bases" "$RUN/logs/check.log"; then STAGES=${STAGES#check }; fi
+fi
 ORO=${ORO:-data/orography/era5_0p25_orography.npz}
 OPTS=(--root "$ROOT" --run "$RUN" --size "$SIZE" --orography "$ORO" --batch "${BATCH:-16}" --samples "${SAMPLES:-1e6}" --level "${LEVEL:-5}"
       --train "${TRAIN:-1979-2016}" --unseen "${UNSEEN:-2010,2013,2016}" --choose "${CHOOSE:-2017}" --judge "${JUDGE:-2018,2019}")

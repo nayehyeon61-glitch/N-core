@@ -103,7 +103,21 @@ def there(file: str) -> bool:
 
 
 # ---------------------------------------------------------------------- what is measured once
+def room(a):
+    """Stops here when the disk cannot hold the store: its files take their room only as they are written, and would fill it hours later."""
+    years = {*a.train, *a.unseen, *a.choose, *a.judge}
+    whole = 1461.0 * len(years) * sum(np.dtype(t).itemsize * float(np.prod(shape)) for t, shape in ps.KINDS.values())
+    os.makedirs(a.root, exist_ok=True)
+    has = sum(os.stat(os.path.join(d, f)).st_blocks * 512 for d, _, files in os.walk(a.root) for f in files)
+    free = shutil.disk_usage(a.root).free
+    say(f"{len(years)} years take {whole / 1e9:.0f} GB in {a.root}: {has / 1e9:.0f} GB are there, {free / 1e9:.0f} GB are free")
+    if whole - has > free:
+        raise SystemExit("NOT OK: that disk is too small. ROOT=... on a larger one, or fewer years: TRAIN=1999-2016.")
+
+
 def data(a):
+    if not a.only_days:
+        room(a)
     ps.download(a.root, sorted({*a.train, *a.unseen, *a.choose, *a.judge}), workers=a.workers, days=a.only_days, log=say)
 
 
@@ -449,6 +463,8 @@ def check(a):
     shutil.rmtree(b.run, ignore_errors=True)
     os.makedirs(b.run)
     say(f"torch {torch.__version__}, {torch.cuda.get_device_name(0) if cuda else 'no GPU'}, {os.cpu_count()} cores")
+    if cuda:
+        room(a)
     data(b)
     climate(b)
     if cuda:
